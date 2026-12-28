@@ -863,3 +863,52 @@ def test_paris_provisioner_makes_no_app_runner_call(tmp_path: Path) -> None:
     assert any(call[:2] == ["aws", "ec2"] for call in run.calls), "the run reached the node steps"
     assert not [call for call in run.calls if call[:2] == ["aws", "apprunner"]]
     assert "VPC_CONNECTOR_ARN" not in run.stdout
+
+
+@pytest.mark.parametrize("name", ["clickhouse_cluster.sh", "clickhouse_node.sh"])
+def test_clickhouse_scripts_never_create_or_widen_the_internal_firewall(name: str) -> None:
+    # The GCP cluster's firewall is owned by Terraform (quill-cloud-infra
+    # envs/gcp-prod): clients' subnets only, members to each other, and a deny
+    # for every other internal source. A deploy script that writes
+    # tr-clickhouse-internal back to the whole VPC undoes that on every run.
+    text = (ROOT / "scripts" / "deploy" / name).read_text()
+    assert "10.128.0.0/9 \\" not in text and "--source-ranges=10.128.0.0/9" not in text
+    assert not re.search(r"firewall-rules\s+(create|update)\s+tr-clickhouse-internal", text)
+    assert "tr-clickhouse-deny-internal" in text
+
+
+def test_clickhouse_cluster_refuses_a_wide_internal_rule() -> None:
+    text = (ROOT / "scripts" / "deploy" / "clickhouse_cluster.sh").read_text()
+    body = text[text.index("ensure_network() {") : text.index("provision_nodes() {")]
+    assert "firewall_first_wide_range" in body
+    assert "tr-clickhouse-node-to-node" in body
+
+
+@pytest.mark.parametrize(
+    ("ranges", "wide"),
+    [
+        ("10.128.0.0/20,10.150.0.0/20,10.158.0.0/20,10.164.0.0/20", ""),
+        ("10.128.0.0/9", "10.128.0.0/9"),
+        ("10.128.0.0/20,10.0.0.0/8", "10.0.0.0/8"),
+        ("0.0.0.0/0", "0.0.0.0/0"),
+        ("10.128.0.0/21", ""),
+        ("10.128.0.7", "10.128.0.7"),
+    ],
+)
+def test_clickhouse_cluster_wide_range_check_runs(ranges: str, wide: str) -> None:
+    text = (ROOT / "scripts" / "deploy" / "clickhouse_cluster.sh").read_text()
+    start = text.index("firewall_first_wide_range() {")
+    func = text[start : text.index("\n}\n", start) + 3]
+    # Trusted inputs: the function text comes from this repository's script and
+    # the ranges from the parametrize table above.
+    out = subprocess.run(  # noqa: S603
+        ["bash", "-c", func + f'firewall_first_wide_range "{ranges}"'],  # noqa: S607
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert out == wide
+
+
+def test_clickhouse_node_requires_all_three_rules() -> None:
+    text = (ROOT / "scripts" / "deploy" / "clickhouse_node.sh").read_text()
+    for rule in ("tr-clickhouse-internal", "tr-clickhouse-node-to-node", "tr-clickhouse-deny-internal"):
+        assert f"firewall-rules describe {rule}" in text

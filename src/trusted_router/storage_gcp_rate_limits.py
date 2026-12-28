@@ -7,6 +7,7 @@ from typing import Any
 
 from trusted_router.storage_gcp_io import SpannerIO
 from trusted_router.storage_models import RateLimitHit, utcnow
+from trusted_router.storage_rate_limits import marker_entity_id, marker_row, marker_value
 
 
 class SpannerRateLimits:
@@ -54,3 +55,27 @@ class SpannerRateLimits:
             reset_at=reset_at.isoformat().replace("+00:00", "Z"),
             retry_after_seconds=max(reset_epoch - int(now.timestamp()), 1),
         )
+
+    def put_marker(
+        self,
+        *,
+        namespace: str,
+        subject: str,
+        value: str,
+        ttl_seconds: int,
+        now: dt.datetime | None = None,
+    ) -> None:
+        # One blind keyed write. A marker is a rate_limit row with a numeric
+        # expires_at, so the row deletion policy described in hit() removes
+        # it a day after it expires; no other kind is TTL-eligible.
+        self._io.write_entity(
+            "rate_limit",
+            marker_entity_id(namespace, subject),
+            marker_row(value, ttl_seconds, now or utcnow()),
+        )
+
+    def get_marker(
+        self, *, namespace: str, subject: str, now: dt.datetime | None = None,
+    ) -> str | None:
+        row = self._io.read_entity("rate_limit", marker_entity_id(namespace, subject), dict)
+        return marker_value(row, now or utcnow())

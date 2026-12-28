@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from trusted_router.config import Settings
+from trusted_router.job_exit import run_job
 from trusted_router.storage import create_store
 from trusted_router.storage_gcp_counter_reconcile import audit_typed_invariants
 
@@ -97,4 +98,6 @@ def main(
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # The client's grpc channel can hang Python's own exit after the work is
+    # done (trusted_router.job_exit); run_job bounds it.
+    run_job(main)

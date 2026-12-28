@@ -37,6 +37,7 @@ from trusted_router.config import Settings
 from trusted_router.dashboard import docs_llms_full_txt
 from trusted_router.pricing import resolve_request_rates
 from trusted_router.provider_locations import inference_location_metadata
+from trusted_router.public_catalog_aliases import provider_page_slug
 from trusted_router.routes.catalog import _current_catalog_payload, _endpoint_pricing_payload
 
 MAX_BODY_BYTES = 16_384
@@ -181,7 +182,7 @@ def _call_tool(name: str, raw: Any, settings: Settings) -> dict[str, Any]:
             raise ValueError("Unknown provider")
         return {
             "provider": provider_to_openrouter_shape(provider),
-            "source": f"https://trustedrouter.com/providers/{args.provider}",
+            "source": f"https://trustedrouter.com/providers/{provider_page_slug(args.provider)}",
         }
     if isinstance(args, Docs):
         words = args.query.casefold().split()
@@ -197,7 +198,9 @@ def _call_tool(name: str, raw: Any, settings: Settings) -> dict[str, Any]:
         query = args.query.casefold()
         matches = []
         for model_id, shape in shapes.items():
-            if query not in f"{model_id} {shape.get('name', '')}".casefold():
+            # Also match raw Model.name so host-prefixed IDs like @cf/meta/... still match.
+            raw_name = MODELS[model_id].name if model_id in MODELS else ""
+            if query not in f"{model_id} {shape.get('name', '')} {raw_name}".casefold():
                 continue
             if int(shape.get("context_length") or 0) < args.min_context:
                 continue

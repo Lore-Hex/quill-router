@@ -9,12 +9,23 @@ above 0.1%.
 
 | Class | Sender profile | Purpose |
 | --- | --- | --- |
-| `email_verification` | `default` | User-requested email verification |
+| `email_verification` | `auth` | User-requested email verification |
+| `email_in_use_notice` | `auth` | Sent instead of a code when the address belongs to another account |
 | `budget_alert` | `alerts` | Workspace spend alert |
 | `support_inquiry` | `default` | First-party support form to the support inbox |
 | `partner_inquiry` | `default` | First-party partner form to the operator inbox |
 | `activation_10m` | `default` | Optional first-call reminder; reputation brake keeps this disabled |
 | `activation_24h` | `default` | Optional first-call reminder; reputation brake keeps this disabled |
+
+No profile sends from the bare domain. The `default` profile sends as
+`hello@account.trustedrouter.com` through the `trustedrouter-account`
+configuration set, with a Reply-To of the support inbox when the message has
+none of its own. The `auth` profile sends verification codes and
+address-in-use notices, the only mail addressed to whatever a requester typed,
+as `verify@auth.trustedrouter.com` through `trustedrouter-auth`, so their
+bounces are measured and suppressed apart from account mail. Both are managed
+in Terraform (`infra/ses_auth.tf`) like notices, and like `alerts`, an `auth`
+message never falls back to another sender.
 
 The `alerts` profile sends as `alerts@alerts.trustedrouter.com` through the
 `trustedrouter-alerts` configuration set. It has Easy DKIM, a custom MAIL FROM
@@ -36,10 +47,11 @@ addresses and message content must never be added to logs or metric tags.
 
 ## Immediate response
 
-1. Confirm account and both configuration sets suppress `BOUNCE` and
+1. Confirm the account and every configuration set suppress `BOUNCE` and
    `COMPLAINT` recipients.
-2. Keep `trustedrouter-default` and `trustedrouter-alerts` reputation metrics
-   enabled.
+2. Keep reputation metrics enabled on every configuration set in use
+   (`trustedrouter-account`, `trustedrouter-auth`, `trustedrouter-alerts`,
+   `trustedrouter-notices`).
 3. Do not delete a suppression entry unless the recipient has independently
    confirmed control of the address and requested another send.
    SES adds permanently bouncing and complaining recipients to the
@@ -71,7 +83,7 @@ Do not scale outbound volume until all of these are true:
 - seven complete days below 2% hard bounces;
 - seven complete days below 0.1% complaints;
 - no unexplained or unclassified feedback events;
-- DKIM and custom MAIL FROM remain `SUCCESS` for both active domains;
+- DKIM and custom MAIL FROM remain `SUCCESS` for every sending domain;
 - the suppression webhook is receiving and classifying test events.
 
 At low volume, percentages are noisy. Report both the numerator and denominator

@@ -1,0 +1,19 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SendAccountEmail",
+      "Effect": "Allow",
+      "Action": "ses:SendEmail",
+      "Resource": [
+        "arn:aws:ses:us-east-1:330422590279:identity/account.trustedrouter.com",
+        "arn:aws:ses:us-east-1:330422590279:configuration-set/trustedrouter-account"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "ses:FromAddress": "hello@account.trustedrouter.com"
+        }
+      }
+    }
+  ]
+}

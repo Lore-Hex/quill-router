@@ -4,15 +4,13 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse, Response
 
 from trusted_router.errors import error_response, not_supported
+from trusted_router.rerank_public import RERANK_OPENAPI
+from trusted_router.routes.catalog import public_video_models
 
 
 def register_compat_stub_routes(router: APIRouter) -> None:
     @router.post("/audio/transcriptions")
     def audio_transcriptions() -> JSONResponse:
-        return not_supported()
-
-    @router.post("/rerank")
-    def rerank() -> JSONResponse:
         return not_supported()
 
     @router.get("/private/models/{author}/{slug}")
@@ -35,6 +33,10 @@ def register_compat_stub_routes(router: APIRouter) -> None:
 
 def register_gateway_compat_stub_routes(router: APIRouter) -> None:
     """Control-plane stubs for media operations implemented by the gateway."""
+
+    @router.post("/rerank", openapi_extra=RERANK_OPENAPI)
+    def rerank() -> JSONResponse:
+        return not_supported()
 
     @router.post(
         "/tools/fetch",
@@ -113,7 +115,7 @@ def register_gateway_compat_stub_routes(router: APIRouter) -> None:
 
     @router.get("/videos/models")
     def video_models() -> JSONResponse:
-        return not_supported()
+        return JSONResponse(public_video_models())
 
     @router.get("/videos/{jobId}")
     def video_status(jobId: str) -> JSONResponse:  # noqa: N803
@@ -168,6 +170,9 @@ def _add_current_openrouter_stubs(router: APIRouter) -> None:
     routes = (
         ("/analytics/meta", "GET"),
         ("/analytics/query", "POST"),
+        # Adding members by email created an account and a personal
+        # workspace for any address, unverified. Not offered.
+        ("/workspaces/{id}/members/add", "POST"),
         ("/byok", "GET"),
         ("/byok", "POST"),
         ("/byok/{id}", "DELETE"),
@@ -207,4 +212,19 @@ def _add_current_openrouter_stubs(router: APIRouter) -> None:
         ("/workspaces/{id}/members", "GET"),
     )
     for path, method in routes:
-        router.add_api_route(path, stub, methods=[method])
+        metadata = {}
+        if path.startswith("/byok"):
+            metadata = {
+                "summary": "Unsupported BYOK compatibility endpoint",
+                "description": (
+                    "This compatibility endpoint returns 501 and does not manage keys. "
+                    "Use /v1/byok/providers and /v1/byok/providers/{provider} on "
+                    "https://trustedrouter.com instead. See https://trustedrouter.com/docs/byok."
+                ),
+            }
+        elif path.startswith("/workspaces/"):
+            metadata = {
+                "summary": "Unsupported workspace compatibility endpoint",
+                "description": "This compatibility endpoint returns 501; it does not manage workspace budgets or members.",
+            }
+        router.add_api_route(path, stub, methods=[method], openapi_extra=metadata)

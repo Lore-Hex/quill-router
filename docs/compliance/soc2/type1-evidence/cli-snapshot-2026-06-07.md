@@ -85,13 +85,13 @@ gcloud secrets list
 Observed project:
 
 - Project: `quill-cloud-proxy`
-- Evidence collection account: `josephjavierperla@tt.live`
+- Evidence collection account: the operator's account (address redacted)
 
 Cloud Run services observed:
 
 | Service | Region | URL | Last deployed by | Last deployed at |
 |---|---|---|---|---|
-| quill-cloud | us-central1 | `https://quill-cloud-44325983244.us-central1.run.app` | `josephjavierperla@tt.live` | 2026-06-04T18:10:54Z |
+| quill-cloud | us-central1 | `https://quill-cloud-44325983244.us-central1.run.app` | operator account (redacted) | 2026-06-04T18:10:54Z |
 | trusted-router | asia-northeast1 | `https://trusted-router-44325983244.asia-northeast1.run.app` | `tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com` | 2026-06-07T04:23:11Z |
 | trusted-router | asia-southeast1 | `https://trusted-router-44325983244.asia-southeast1.run.app` | `tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com` | 2026-06-07T04:23:45Z |
 | trusted-router | europe-west4 | `https://trusted-router-44325983244.europe-west4.run.app` | `tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com` | 2026-06-07T04:10:09Z |

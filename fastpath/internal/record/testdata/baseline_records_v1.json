@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "source": "Captured from unmodified record.Encode, HoldsDigest, HoldsHasher, and json.Marshal before PR 1a stage 1 edits.",
+  "records": {
+    "ckpt": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":6,\"kind\":\"ckpt\",\"ckpt\":{\"consumed\":760,\"open\":2,\"open_sum\":800,\"latest_end\":\"2026-10-08T02:20:00Z\",\"ks\":9,\"return\":50}}",
+    "final_ckpt": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":9,\"kind\":\"ckpt\",\"ckpt\":{\"consumed\":760,\"open\":0,\"open_sum\":0,\"ks\":9,\"return\":50,\"final\":true}}",
+    "handoff": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":7,\"kind\":\"handoff\",\"holds\":[{\"a\":\"gwa-5\",\"est\":500,\"deadline\":\"2026-10-08T02:20:00Z\",\"boot\":\"Ym9vdA==\",\"hb\":{\"gseq\":3,\"hash\":\"zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=\",\"usage\":\"eyJvdXQiOjQwfQ==\",\"run\":120,\"deadline\":\"2026-10-08T02:20:00Z\"},\"snap\":1,\"basis\":\"eyJtb2RlbCI6Im0ifQ==\"},{\"a\":\"gwa-6\",\"est\":300,\"deadline\":\"2026-10-08T02:20:00Z\",\"boot\":\"Ym9vdA==\"}]}",
+    "handoff_ceiling_reap_floor": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":7,\"kind\":\"handoff\",\"holds\":[{\"a\":\"gwa-5\",\"est\":500,\"ceil\":800,\"deadline\":\"2026-10-08T02:20:00Z\",\"boot\":\"Ym9vdA==\",\"hb\":{\"gseq\":3,\"hash\":\"zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=\",\"usage\":\"eyJ0b2tlbnMiOjQyfQ==\",\"run\":700,\"deadline\":\"2026-10-08T02:20:00Z\",\"reap_deadline\":\"2026-10-08T02:24:00Z\"},\"snap\":1,\"basis\":\"eyJtb2RlbCI6Im0ifQ==\"},{\"a\":\"gwa-6\",\"est\":300,\"deadline\":\"2026-10-08T02:20:00Z\",\"boot\":\"Ym9vdA==\"}]}",
+    "hb": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":1,\"kind\":\"hb\",\"a\":\"gwa-1\",\"est\":500,\"first\":true,\"basis\":\"eyJtb2RlbCI6Im0ifQ==\",\"hb\":{\"gseq\":3,\"hash\":\"zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=\",\"usage\":\"eyJvdXQiOjQwfQ==\",\"run\":120,\"deadline\":\"2026-10-08T02:20:00Z\"}}",
+    "hb_ceiling_reap_floor": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":1,\"kind\":\"hb\",\"a\":\"gwa-1\",\"est\":500,\"ceil\":800,\"first\":true,\"basis\":\"eyJtb2RlbCI6Im0ifQ==\",\"hb\":{\"gseq\":3,\"hash\":\"zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=\",\"usage\":\"eyJ0b2tlbnMiOjQyfQ==\",\"run\":700,\"deadline\":\"2026-10-08T02:20:00Z\",\"reap_deadline\":\"2026-10-08T02:24:00Z\"}}",
+    "hb_first_boot": "{\"v\":1,\"lease\":\"l\",\"epoch\":1,\"seq\":1,\"kind\":\"hb\",\"a\":\"a\",\"est\":10,\"boot\":\"Ym9vdC0x\",\"first\":true,\"basis\":\"dGVybXM=\",\"hb\":{\"gseq\":1,\"hash\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"usage\":\"eyJ0b2tlbnMiOjF9\",\"run\":1,\"deadline\":\"1970-01-01T00:00:00Z\"}}",
+    "hb_zero_usage": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":1,\"kind\":\"hb\",\"a\":\"gwa-1\",\"est\":500,\"first\":true,\"basis\":\"eyJtb2RlbCI6Im0ifQ==\",\"hb\":{\"gseq\":3,\"hash\":\"zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=\",\"usage\":\"eyJ0b2tlbnMiOjB9\",\"run\":0,\"deadline\":\"2026-10-08T02:20:00Z\"}}",
+    "later_hb": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":2,\"kind\":\"hb\",\"a\":\"gwa-1\",\"est\":500,\"hb\":{\"gseq\":3,\"hash\":\"zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=\",\"usage\":\"eyJvdXQiOjQwfQ==\",\"run\":120,\"deadline\":\"2026-10-08T02:20:00Z\"}}",
+    "manifest": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":8,\"kind\":\"manifest\",\"manifest\":{\"chunks\":1,\"holds_digest\":\"NHimSbLdv7cIqrwXmomrJ4yfs42LWw3s0N6JCRDyTUw=\",\"seqs\":[7]}}",
+    "reap": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":4,\"kind\":\"reap\",\"a\":\"gwa-3\",\"est\":500,\"charge\":120,\"sf\":140,\"digest\":\"q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=\",\"snap\":1}",
+    "refund": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":3,\"kind\":\"refund\",\"a\":\"gwa-2\",\"est\":300,\"sf\":140,\"drain\":\"d-7\",\"boot\":\"Ym9vdA==\"}",
+    "release": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":5,\"kind\":\"release\",\"a\":\"gwa-4\",\"est\":200,\"sf\":140,\"boot\":\"Ym9vdA==\"}",
+    "settle": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"epoch\":2,\"seq\":2,\"kind\":\"settle\",\"a\":\"gwa-1\",\"est\":500,\"charge\":640,\"sf\":140,\"digest\":\"q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=\"}",
+    "tick": "{\"v\":1,\"lease\":\"L0oJBwYFBAMCAQ0ODw4ODw\",\"kind\":\"tick\",\"tick\":1,\"at\":\"2026-10-08T02:20:00Z\"}"
+  },
+  "holds_digests_hex": {
+    "handoff": "3478a649b2ddbfb708aabc179a89ab278c9fb38d8b5b0decd0de890910f24d4c",
+    "handoff_ceiling_reap_floor": "e67f4d6c9822f330df5f03fccc607c3df77f5f12c9f61528c0a69cbb23e0d6b6"
+  },
+  "held_holds": {
+    "handoff_0": "{\"a\":\"gwa-5\",\"est\":500,\"deadline\":\"2026-10-08T02:20:00Z\",\"boot\":\"Ym9vdA==\",\"hb\":{\"gseq\":3,\"hash\":\"zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=\",\"usage\":\"eyJvdXQiOjQwfQ==\",\"run\":120,\"deadline\":\"2026-10-08T02:20:00Z\"},\"snap\":1,\"basis\":\"eyJtb2RlbCI6Im0ifQ==\"}",
+    "handoff_1": "{\"a\":\"gwa-6\",\"est\":300,\"deadline\":\"2026-10-08T02:20:00Z\",\"boot\":\"Ym9vdA==\"}",
+    "handoff_ceiling_0": "{\"a\":\"gwa-5\",\"est\":500,\"ceil\":800,\"deadline\":\"2026-10-08T02:20:00Z\",\"boot\":\"Ym9vdA==\",\"hb\":{\"gseq\":3,\"hash\":\"zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=\",\"usage\":\"eyJ0b2tlbnMiOjQyfQ==\",\"run\":700,\"deadline\":\"2026-10-08T02:20:00Z\",\"reap_deadline\":\"2026-10-08T02:24:00Z\"},\"snap\":1,\"basis\":\"eyJtb2RlbCI6Im0ifQ==\"}"
+  },
+  "snapshots": {
+    "plain": "{\"gseq\":3,\"hash\":\"zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=\",\"usage\":\"eyJvdXQiOjQwfQ==\",\"run\":120,\"deadline\":\"2026-10-08T02:20:00Z\"}",
+    "with_reap_floor": "{\"gseq\":3,\"hash\":\"zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=\",\"usage\":\"eyJ0b2tlbnMiOjQyfQ==\",\"run\":700,\"deadline\":\"2026-10-08T02:20:00Z\",\"reap_deadline\":\"2026-10-08T02:24:00Z\"}"
+  }
+}

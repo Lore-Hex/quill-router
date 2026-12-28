@@ -35,7 +35,7 @@
   const source = figures.length ? figures[0].dataset.series : undefined;
   if (!figures.length || !source) return;
 
-  const NAMES: Record<Key, string> = { ALL: 'NYTE', AAA: 'Frontier', A: 'Advanced', B: 'Professional', C: 'Efficient' };
+  const NAMES: Record<Key, string> = { ALL: 'NYTE', AAA: 'SOTA', A: 'Advanced', B: 'Professional', C: 'Efficient' };
   const GRADES: Key[] = ['AAA', 'A', 'B', 'C'];
   const RANGES: Array<[string, number]> = [['1M', 31], ['3M', 92], ['6M', 183], ['All', 0]];
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

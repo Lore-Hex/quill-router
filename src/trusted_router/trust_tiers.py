@@ -27,7 +27,7 @@ TRUST_EVENT_LIFECYCLE_STATUSES = frozenset(
 )
 TRUST_EVENT_DEBIT_STATUSES = frozenset({"debited", "partial", "unrecovered"})
 _PAYMENT_SOURCES = {
-    "stripe": frozenset({"checkout", "auto_refill"}),
+    "stripe": frozenset({"checkout", "auto_refill", "gift_card"}),
     "paypal": frozenset({"capture"}),
     "adyen": frozenset({"authorisation"}),
     "x402": frozenset({"x402"}),
@@ -231,6 +231,8 @@ def payment_or_grant_event(
         occurred_at=provenance.occurred_at,
     )
     is_payment = provenance.provider in _PAYMENT_SOURCES
+    if provenance.source == "gift_card" and event_id != f"gift_card:{provenance.external_ref}":
+        raise ValueError("Gift card redemption requires its canonical payment event ID")
     credited = int(amount_microdollars)
     payment_amount = (
         int(payment_amount_microdollars)
@@ -300,6 +302,8 @@ def compute_trust_tier(
         event
         for event in events
         if event.kind == "payment"
+        # A gift carries chargeback liability, not the purchaser's trust.
+        and event.provider_subtype != "gift_card"
         and event.provider in qualifying_providers
         and event.lifecycle_status == "succeeded"
     ]

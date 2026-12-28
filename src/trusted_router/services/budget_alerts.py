@@ -15,16 +15,27 @@ alert. Accepted BY DESIGN (Joseph): an occasional extra "heads up" email is
 harmless (no money effect — the enforcement gate is unaffected) and strict
 at-most-once would need a conditional/transactional claim on the hot money-path
 key row, not worth the complexity for an alert.
+
+The marker says that someone went to send, not that it was sent. Once it was, that
+is written in tr_settle_followup too, which settle_followup_drain reads: it tells
+of the settles that a lease's auditor wrote (tell_of_window_total).
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from datetime import UTC, datetime
 
 from trusted_router.config import Settings
 from trusted_router.money import microdollars_to_decimal
-from trusted_router.services.email import EmailMessage, get_email_service
-from trusted_router.spend_windows import key_window_limits, utcnow, window_floors
+from trusted_router.services.email import (
+    EmailAddressRejected,
+    EmailMessage,
+    get_email_service,
+    sendable_address,
+)
+from trusted_router.spend_windows import key_window_limits
 
 log = logging.getLogger(__name__)
 
@@ -48,7 +59,7 @@ def maybe_send_budget_alerts(*, api_key_hash: str, workspace_id: str, settings: 
         return  # no window-usage view (typed off) — nothing to compare against
     windows: dict[str, int] = usage.get("windows") or {}
 
-    floors = window_floors(utcnow())
+    floors: dict[str, datetime] = usage["window_starts"]
     alerted = dict(key.budget_alerted or {})
     crossings: list[tuple[str, int, int]] = []
     for window, limit in limits.items():
@@ -65,7 +76,68 @@ def maybe_send_budget_alerts(*, api_key_hash: str, workspace_id: str, settings: 
     # Mark before sending so a sequential retry doesn't re-notify. Not
     # transactional -> a rare concurrent duplicate is accepted (see module docstring).
     STORE.update_key(api_key_hash, {"budget_alerted": alerted})
-    _deliver(api_key_hash, key.name, workspace_id, crossings, settings)
+    sent = _deliver(api_key_hash, key.name, workspace_id, crossings, settings)
+    if sent and settings.fastpath_settle_followups:
+        # Not told again by the drain, if the key has marked settles too.
+        from trusted_router.storage_gcp_settle_followups import settle_followups
+
+        try:
+            settle_followups().told(workspace_id, api_key_hash, [(window, floors[window], used) for window, used, _ in crossings])
+        except Exception:
+            log.exception("budget_alert.told_write_failed key=%s ws=%s", api_key_hash, workspace_id)
+
+
+def tell_of_window_total(
+    *, api_key_hash: str, workspace_id: str, window: str, start: datetime, used: int, settings: Settings,
+    before_dispatch: Callable[[], bool],
+) -> bool:
+    """As maybe_send_budget_alerts, of a total already read: the key's usage in one
+    instance of a window, by its start. It may have ended since, so the email says
+    when it began (settle_followup_drain).
+
+    Returns whether the key is over its budget in it. Raises what kept its owner from
+    being told of that, if something did, as before_dispatch does if it says, asked
+    just before, not to send: the caller tries again. It also knows what was told
+    before: the key's marker does not say that."""
+    from trusted_router.storage import STORE
+
+    key = STORE.get_key_by_hash(api_key_hash)
+    if key is None or not key.budget_alert_only:
+        return False
+    limit = key_window_limits(key).get(window)
+    if limit is None or used < limit:
+        return False
+    began = start.astimezone(UTC)
+    message = _message(
+        api_key_hash, key.name, workspace_id, [(f"{window} (from {began:%Y-%m-%d} UTC)", used, limit)],
+        late=True)
+    if message is not None:
+        _send(message, settings, before_dispatch)
+    try:
+        # As it is by now, and the window on to this start and never back to an older
+        # one, or that path tells again of the window that is open. Both are UTC
+        # midnights in one form.
+        marker = (STORE.get_key_by_hash(api_key_hash) or key).budget_alerted or {}
+        STORE.update_key(api_key_hash, {"budget_alerted": {
+            **marker, window: max(began.isoformat(), marker.get(window, ""))}})
+    except Exception:  # the email is sent: at worst that path sends its own
+        log.exception("budget_alert.mark_failed key=%s ws=%s", api_key_hash, workspace_id)
+    return True
+
+
+def _send(message: EmailMessage, settings: Settings, before_dispatch: Callable[[], bool]) -> None:
+    """Send it, or raise. An address that can get no mail gets none, which is no
+    reason to try again."""
+    service = get_email_service(settings)
+    try:
+        sent = service.send(message, before_dispatch=before_dispatch)
+    except EmailAddressRejected:
+        # SES says the same of a sender of ours that it cannot read.
+        if sendable_address(message.to) is None:
+            return
+        raise
+    if not sent and service.can_receive_product_email(message.to):
+        raise RuntimeError("a budget alert was not sent")
 
 
 def _deliver(
@@ -74,19 +146,37 @@ def _deliver(
     workspace_id: str,
     crossings: list[tuple[str, int, int]],
     settings: Settings,
-) -> None:
+) -> bool:
+    """Returns whether it was sent."""
+    message = _message(api_key_hash, key_name, workspace_id, crossings)
+    if message is None:
+        return False
+    try:
+        return get_email_service(settings).send(message)
+    except (
+        Exception
+    ):  # best-effort: the window is already marked (at-most-once); make a drop observable
+        log.exception("budget_alert.delivery_failed key=%s ws=%s", api_key_hash, workspace_id)
+        return False
+
+
+def _message(
+    api_key_hash: str, key_name: str, workspace_id: str, crossings: list[tuple[str, int, int]], *,
+    late: bool = False,
+) -> EmailMessage | None:
+    """The email to the workspace's owner, if it has one with an address."""
     from trusted_router.storage import STORE
 
     workspace = STORE.get_workspace(workspace_id)
     if workspace is None:
-        return
+        return None
     owner = STORE.get_user(workspace.owner_user_id)
     if owner is None or not owner.email:
         log.info("budget_alert.no_owner_email key=%s ws=%s", api_key_hash, workspace_id)
-        return
+        return None
     attribution = STORE.get_acquisition_attribution(workspace_id)
     touch = attribution.last_touch if attribution is not None else {}
-    message = build_budget_alert_email(
+    return build_budget_alert_email(
         to=owner.email,
         key_name=key_name,
         workspace_name=workspace.name,
@@ -94,13 +184,8 @@ def _deliver(
         acquisition_source=touch.get("utm_source"),
         acquisition_medium=touch.get("utm_medium"),
         acquisition_campaign=touch.get("utm_campaign"),
+        late=late,
     )
-    try:
-        get_email_service(settings).send(message)
-    except (
-        Exception
-    ):  # best-effort: the window is already marked (at-most-once); make a drop observable
-        log.exception("budget_alert.delivery_failed key=%s ws=%s", api_key_hash, workspace_id)
 
 
 def _usd(micro: int) -> str:
@@ -117,15 +202,18 @@ def build_budget_alert_email(
     acquisition_source: str | None = None,
     acquisition_medium: str | None = None,
     acquisition_campaign: str | None = None,
+    late: bool = False,
 ) -> EmailMessage:
+    """One that is late does not say that the key still works: it can have ended since."""
     windows = ", ".join(w for w, _, _ in crossings)
     subject = f"[{from_name}] Budget alert: key “{key_name}” crossed its {windows} budget"
     lines = [
         f"Heads up — the API key “{key_name}” in workspace “{workspace_name}” has "
         "crossed a spend budget you set as an alert.",
         "",
-        "The key is STILL WORKING (alert mode does not block requests). This is "
-        "just so you know spend is higher than expected:",
+        ("Alert mode does not block requests. This is "
+         if late else "The key is STILL WORKING (alert mode does not block requests). This is ")
+        + "just so you know spend is higher than expected:",
         "",
     ]
     for window, used, limit in crossings:
@@ -143,8 +231,9 @@ def build_budget_alert_email(
     html = (
         f"<p>Heads up — the API key “<strong>{key_name}</strong>” in workspace "
         f"“{workspace_name}” has crossed a spend budget you set as an alert.</p>"
-        "<p>The key is <strong>still working</strong> (alert mode does not block "
-        "requests). This is just so you know spend is higher than expected:</p>"
+        + ("<p>Alert mode does not block requests. This is" if late else
+           "<p>The key is <strong>still working</strong> (alert mode does not block requests). This is")
+        + " just so you know spend is higher than expected:</p>"
         f"<ul>{html_rows}</ul>"
         "<p>To hard-stop this key when a budget is crossed, switch it to Limit mode "
         "in the console (Console → API Keys → uncheck “Alert only”).</p>"

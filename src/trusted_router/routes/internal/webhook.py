@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -34,14 +35,45 @@ from trusted_router.config import Settings
 from trusted_router.errors import api_error
 from trusted_router.money import MICRODOLLARS_PER_CENT
 from trusted_router.routes.helpers import json_body
-from trusted_router.services.auto_refill import AUTO_REFILL_PAYMENT_METHOD_TYPES
+from trusted_router.safe_logging import safe_log
+from trusted_router.services.auto_refill import (
+    AUTO_REFILL_PAYMENT_METHOD_TYPES,
+    recheck_after_owner_saved_card,
+)
+from trusted_router.services.paused_topup import alert_held_topup
 from trusted_router.services.reserved_tokens import KIND, handle_reservation_event
+from trusted_router.services.stripe_outcome_log import (
+    classify_stripe_purpose,
+    log_stripe_event,
+    valid_entity_uuid,
+    valid_stripe_event_id,
+    valid_stripe_payment_intent_id,
+)
+from trusted_router.services.stripe_radar import record_card_block
+from trusted_router.services.topup_failure_notice import (
+    handle_manual_topup_failure,
+    handle_manual_topup_session_expired,
+)
 from trusted_router.services.x402_billing import X402_PAYMENT_METHOD, credit_x402_payment_intent
 from trusted_router.storage import STORE
 from trusted_router.storage_models import AdverseTrustEvent, CreditProvenance
 from trusted_router.types import ErrorType
 
 log = logging.getLogger(__name__)
+
+
+def _safe_acquisition(fn: Any, *args: Any, **kwargs: Any) -> None:
+    """Invoke a post-credit acquisition helper without letting it fail the webhook."""
+    try:
+        fn(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - payment already committed; never fail webhook.
+        try:
+            log.warning(
+                "stripe_webhook.acquisition_log_failed",
+                extra={"error_class": type(exc).__name__},
+            )
+        except Exception:  # noqa: S110 - logging must never fail webhook.
+            pass
 
 
 def register(router: APIRouter) -> None:
@@ -101,10 +133,16 @@ def register(router: APIRouter) -> None:
         return await run_in_threadpool(_handle_stripe_event, event, settings, background)
 
 
+def _no_saved_payment_method(workspace_id: str) -> bool:
+    account = STORE.get_credit_account(workspace_id)
+    return account is not None and not account.stripe_payment_method_id
+
+
 def _handle_stripe_event(
     event: dict[str, Any], settings: Settings, background: BackgroundTasks
 ) -> dict[str, Any]:
     """Apply one verified Stripe event. Runs on a worker thread."""
+    log_stripe_event(event)
     event_id = str(event.get("id") or uuid.uuid4())
     event_type = event.get("type")
 
@@ -142,6 +180,14 @@ def _handle_stripe_event(
                 }
             )
         return {"data": {"event_id": event_id, "adverse": results}}
+
+    # The payment backs an outstanding gift, not a top-up for its buyer.
+    # Refunds/disputes above still reconcile against the recipient's PI.
+    if (obj.get("metadata") or {}).get("kind") == "gift_card":
+        return {"data": {"gift_card": True, "credited": False}}
+
+    if event_type == "charge.failed":
+        record_card_block(obj)
 
     if event_type in {
         "checkout.session.completed",
@@ -186,6 +232,7 @@ def _handle_stripe_event(
                         "trial_credit_granted_microdollars": 0,
                     }
                 }
+            _require_usd_credit(obj)
             amount_microdollars = _checkout_credit_amount_microdollars(
                 metadata=metadata,
                 amount_total_cents=amount_total,
@@ -211,16 +258,24 @@ def _handle_stripe_event(
                 payment_amount_microdollars=(
                     amount_total * MICRODOLLARS_PER_CENT
                 ),
-                currency=str(obj.get("currency") or "usd"),
+                currency="usd",
                 lifetime_topup_user_id=_lifetime_topup_user_id(workspace_id, metadata),
             )
             if credited:
-                record_credit_purchase(
+                _safe_acquisition(
+                    record_credit_purchase,
                     workspace_id,
                     amount_microdollars=amount_microdollars,
                     payment_method=(
                         "stripe_ach" if payment_method == "ach" else "stripe"
                     ),
+                )
+                alert_held_topup(
+                    STORE,
+                    workspace_id=workspace_id,
+                    provider="stripe",
+                    payment_ref=str(obj.get("payment_intent") or credit_event_id),
+                    amount_microdollars=amount_microdollars,
                 )
             # Capture the Stripe customer the first time they pay so
             # auto-refill can use it later. The default payment method
@@ -240,24 +295,56 @@ def _handle_stripe_event(
                 }
             }
 
+    if event_type == "checkout.session.expired":
+        try:
+            obj = event.get("data", {}).get("object", {})
+            raw_meta = obj.get("metadata") if isinstance(obj, dict) else {}
+            metadata = raw_meta if isinstance(raw_meta, dict) else {}
+            mode = (
+                obj.get("mode")
+                if isinstance(obj, dict) and isinstance(obj.get("mode"), str)
+                else None
+            )
+            if classify_stripe_purpose(metadata, mode=mode) == "topup":
+                handle_manual_topup_session_expired(obj, settings=settings, background=background)
+        except Exception:  # noqa: S110 - notification must never fail webhook.
+            pass
+
     if event_type == "setup_intent.succeeded":
         obj = event.get("data", {}).get("object", {})
         metadata = obj.get("metadata") or {}
         workspace_id = metadata.get("workspace_id")
         customer_id = obj.get("customer")
         payment_method = obj.get("payment_method")
+        account = STORE.get_credit_account(workspace_id) if isinstance(workspace_id, str) else None
         if (
             isinstance(workspace_id, str)
             and isinstance(customer_id, str)
             and isinstance(payment_method, str)
-            and STORE.get_credit_account(workspace_id) is not None
+            and account is not None
         ):
+            card_changed = account.stripe_payment_method_id != payment_method
             STORE.set_stripe_customer(
                 workspace_id,
                 customer_id=customer_id,
                 payment_method_id=payment_method,
+                reset_declines="now",
             )
-            record_payment_method_saved(
+            # A card-only save credits nothing, and a spent workspace makes no
+            # new settles: check once now. The check charges only if
+            # auto-refill is on and the balance is below its threshold.
+            # Stripe redelivers events: a redelivery finds the card already
+            # saved and runs no check, and the charge key is the SetupIntent's.
+            setup_intent_id = obj.get("id")
+            if card_changed and isinstance(setup_intent_id, str) and setup_intent_id:
+                recheck_after_owner_saved_card(
+                    workspace_id,
+                    settings=settings,
+                    background=background,
+                    idempotency_key=f"auto-refill:{workspace_id}:setup:{setup_intent_id}",
+                )
+            _safe_acquisition(
+                record_payment_method_saved,
                 workspace_id,
                 payment_method="stripe_card",
             )
@@ -282,14 +369,19 @@ def _handle_stripe_event(
             except HTTPException as exc:
                 if exc.status_code != 404:
                     raise
-                log.error(
-                    "x402.orphan_payment_intent",
-                    extra={
-                        "event_id": event_id,
-                        "payment_intent_id": obj.get("id"),
-                        "workspace_id": metadata.get("workspace_id"),
-                    },
-                )
+                try:
+                    orphan_extra = {
+                        key: value
+                        for key, value in (
+                            ("event_id", valid_stripe_event_id(event.get("id"))),
+                            ("payment_intent_id", valid_stripe_payment_intent_id(obj.get("id"))),
+                            ("workspace_id", valid_entity_uuid(metadata.get("workspace_id"))),
+                        )
+                        if value is not None
+                    }
+                    log.error("x402.orphan_payment_intent", extra=orphan_extra)
+                except Exception:  # noqa: S110 - logging must never fail webhook.
+                    pass
                 return {
                     "data": {
                         "event_id": event_id,
@@ -306,6 +398,7 @@ def _handle_stripe_event(
             and isinstance(workspace_id, str)
             and isinstance(amount_microdollars_raw, str)
         ):
+            _require_usd_credit(obj)
             amount_microdollars = _auto_refill_credit_amount_microdollars(
                 metadata=metadata,
                 payment_intent_amount_cents=obj.get("amount"),
@@ -326,29 +419,49 @@ def _handle_stripe_event(
                     int(obj.get("amount") or amount_microdollars // MICRODOLLARS_PER_CENT)
                     * MICRODOLLARS_PER_CENT
                 ),
-                currency=str(obj.get("currency") or "usd"),
+                currency="usd",
                 lifetime_topup_user_id=_lifetime_topup_user_id(workspace_id, metadata),
             )
             if credited:
-                record_credit_purchase(
+                _safe_acquisition(
+                    record_credit_purchase,
                     workspace_id,
                     amount_microdollars=amount_microdollars,
                     payment_method="stripe_auto_refill",
+                    log_amount=_auto_refill_amount_matches_charge(
+                        metadata=metadata,
+                        amount_microdollars=amount_microdollars,
+                        payment_intent=obj,
+                    ),
                 )
-            STORE.record_auto_refill_outcome(workspace_id, status="succeeded")
+                alert_held_topup(
+                    STORE,
+                    workspace_id=workspace_id,
+                    provider="stripe",
+                    payment_ref=str(obj.get("id") or event_id),
+                    amount_microdollars=amount_microdollars,
+                )
+            STORE.record_auto_refill_outcome(
+                workspace_id, status="succeeded", attempt_key=metadata.get("refill_attempt_key"),
+            )
             # Also persist the payment-method if Stripe surfaced one —
             # first auto-refill after a Checkout that didn't include
             # setup_future_usage might be the first time we see the PM.
+            # Only then: a late or replayed success for an older card must
+            # not replace the card the owner saved since.
             payment_method = obj.get("payment_method")
-            if isinstance(payment_method, str) and _auto_refill_method_still_eligible(
-                payment_method, settings, workspace_id=workspace_id
+            if (
+                isinstance(payment_method, str)
+                and _no_saved_payment_method(workspace_id)
+                and _auto_refill_method_still_eligible(payment_method, settings, workspace_id=workspace_id)
             ):
                 STORE.set_stripe_customer(
                     workspace_id,
                     customer_id=str(obj.get("customer") or ""),
                     payment_method_id=payment_method,
                 )
-                record_payment_method_saved(
+                _safe_acquisition(
+                    record_payment_method_saved,
                     workspace_id,
                     payment_method="stripe_card",
                 )
@@ -363,7 +476,9 @@ def _handle_stripe_event(
             if isinstance(payment_method, str) and isinstance(customer_id, str):
                 method_type = _auto_refill_ineligible_method_type(payment_method, settings)
                 if method_type is not None:
-                    log.info(
+                    safe_log(
+                        log,
+                        logging.INFO,
                         "stripe_webhook.payment_method_not_saved workspace=%s type=%s",
                         workspace_id,
                         method_type,
@@ -376,12 +491,17 @@ def _handle_stripe_event(
                             "trial_credit_granted_microdollars": 0,
                         }
                     }
+                # A purchase saved this card and credits the workspace itself:
+                # lift any decline stop, but run no refill check here, which
+                # could charge again before the purchase is credited.
                 STORE.set_stripe_customer(
                     workspace_id,
                     customer_id=customer_id,
                     payment_method_id=payment_method,
+                    reset_declines="keep_wait",
                 )
-                record_payment_method_saved(
+                _safe_acquisition(
+                    record_payment_method_saved,
                     workspace_id,
                     payment_method="stripe_card",
                 )
@@ -419,8 +539,22 @@ def _handle_stripe_event(
         if metadata.get("auto_refill") == "true" and isinstance(workspace_id, str):
             last_error = obj.get("last_payment_error") or {}
             code = last_error.get("code") or "unknown"
-            STORE.record_auto_refill_outcome(workspace_id, status=f"failed:{code}")
+            STORE.record_auto_refill_outcome(
+                workspace_id, status=f"failed:{code}", attempt_key=metadata.get("refill_attempt_key"),
+            )
             return {"data": {"event_id": event_id, "auto_refill_failed": True, "code": code}}
+        try:
+            meta = metadata if isinstance(metadata, dict) else {}
+            if classify_stripe_purpose(meta) == "topup":
+                handle_manual_topup_failure(
+                    obj,
+                    event_created=event.get("created"),
+                    event_id=event.get("id"),
+                    settings=settings,
+                    background=background,
+                )
+        except Exception:  # noqa: S110 - notice must never fail webhook.
+            pass
 
     # A charge.refunded delivery without any refund objects cannot provide
     # the per-refund dedup key required for order-independent partials.
@@ -430,13 +564,20 @@ def _handle_stripe_event(
         obj = event.get("data", {}).get("object", {})
         metadata = obj.get("metadata") or {}
         if metadata.get("payment_method") == X402_PAYMENT_METHOD:
-            log.warning(
-                "x402.refund_requires_manual_review",
-                extra={
-                    "event_id": event_id,
-                    "payment_intent_id": obj.get("payment_intent"),
-                },
-            )
+            try:
+                raw_pi = obj.get("payment_intent")
+                pi_id = raw_pi.get("id") if isinstance(raw_pi, Mapping) else raw_pi
+                refund_extra = {
+                    key: value
+                    for key, value in (
+                        ("event_id", valid_stripe_event_id(event.get("id"))),
+                        ("payment_intent_id", valid_stripe_payment_intent_id(pi_id)),
+                    )
+                    if value is not None
+                }
+                log.warning("x402.refund_requires_manual_review", extra=refund_extra)
+            except Exception:  # noqa: S110 - logging must never fail webhook.
+                pass
             return {
                 "data": {
                     "event_id": event_id,
@@ -478,7 +619,12 @@ def _auto_refill_method_still_eligible(
     try:
         method_type = _auto_refill_ineligible_method_type(payment_method_id, settings)
     except stripe.StripeError:
-        log.warning("stripe_webhook.auto_refill_pm_lookup_failed workspace=%s", workspace_id)
+        safe_log(
+            log,
+            logging.WARNING,
+            "stripe_webhook.auto_refill_pm_lookup_failed workspace=%s",
+            workspace_id,
+        )
         return False
     return method_type is None
 
@@ -645,6 +791,11 @@ def _checkout_credit_event_id(
     return event_id
 
 
+def _require_usd_credit(obj: dict[str, Any]) -> None:
+    if obj.get("currency") != "usd":
+        raise api_error(400, "Stripe credit requires USD", ErrorType.BAD_REQUEST)
+
+
 def _checkout_credit_amount_microdollars(
     *,
     metadata: dict[str, Any],
@@ -728,3 +879,27 @@ def _auto_refill_credit_amount_microdollars(
     ):
         raise api_error(400, "Invalid Stripe refill amount", ErrorType.BAD_REQUEST)
     return amount_microdollars
+
+
+def _auto_refill_amount_matches_charge(
+    *,
+    metadata: dict[str, Any],
+    amount_microdollars: int,
+    payment_intent: dict[str, Any],
+) -> bool:
+    """Whether principal plus fee equals what Stripe collected.
+
+    Only decides whether the amount may be logged; crediting does not use it. A
+    legacy PaymentIntent is credited from its metadata alone, which the charge
+    may not confirm. One without a recorded fee charged just the principal.
+    """
+    collected = payment_intent.get("amount_received")
+    if collected is None:
+        collected = payment_intent.get("amount")
+    fee_raw = metadata.get("processing_fee_cents", "0")
+    if not (isinstance(fee_raw, str) and len(fee_raw) <= 20 and fee_raw.isascii() and fee_raw.isdigit()):
+        return False
+    return (
+        type(collected) is int
+        and amount_microdollars // MICRODOLLARS_PER_CENT + int(fee_raw) == collected
+    )

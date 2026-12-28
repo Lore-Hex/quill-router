@@ -29,7 +29,8 @@ def test_self_authored_diagnoses_survive(message: str) -> None:
     ("key sk-proj-ABCDEFGHIJKLMNOPQRSTUV rejected", "sk-proj-ABCDEFGHIJKLMNOPQRSTUV"),
     ("opaque " + "A1b2C3d4" * 6, "A1b2C3d4" * 6),
     ("signature=deadbeefcafe&expires=1", "deadbeefcafe"),
-])
+], ids=["query key", "password in a URL", "bearer token", "api_key", "token", "x-goog-api-key",
+        "bare key", "opaque", "signature"])
 def test_secrets_and_url_queries_are_removed(message: str, secret: str) -> None:
     sanitized = safe_exception_message(RuntimeError(message))
     assert sanitized is not None and secret not in sanitized

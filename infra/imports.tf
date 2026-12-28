@@ -115,3 +115,46 @@ import {
   to = aws_iam_role.trustedrouter_github_trust_publisher
   id = "trustedrouter-github-trust-publisher"
 }
+
+# Created by the operator on 2026-11-19 with version 1 (the observer's GitHub
+# token); adopted without recreating it (infra/price_refresh_observer.tf).
+import {
+  to = google_secret_manager_secret.price_refresh_dispatch_token
+  id = "projects/quill-cloud-proxy/secrets/trustedrouter-price-refresh-dispatch-token"
+}
+
+# Created by the operator with gcloud, with the first version of the private
+# reader list, before the change that reads it merged; adopted without
+# recreating it (infra/confidential_secret_readers.tf).
+import {
+  to = google_secret_manager_secret.confidential_secret_readers
+  id = "projects/quill-cloud-proxy/secrets/tr-confidential-secret-readers"
+}
+
+# Created by the operator with gcloud and initial versions before the change
+# that references them merged; adopted without recreating them
+# (infra/deploy_address_secrets.tf).
+import {
+  to = google_secret_manager_secret.operator_identities
+  id = "projects/quill-cloud-proxy/secrets/trustedrouter-operator-identities"
+}
+
+import {
+  to = google_secret_manager_secret.retirement_notices_preview_email
+  id = "projects/quill-cloud-proxy/secrets/trustedrouter-retirement-notices-preview-email"
+}
+
+import {
+  to = google_secret_manager_secret.partner_inquiry_email
+  id = "projects/quill-cloud-proxy/secrets/trustedrouter-partner-inquiry-email"
+}
+
+# Filed by hand on 2026-12-25, to see whether Google takes such a request, under
+# the name that gateway_attestation_quotas.tf has for it. With that file's switch
+# off there is nothing to import to, and a plan would fail.
+import {
+  for_each = local.gateway_attestation_quotas_enabled ? toset(["create_challenge-us-west1"]) : toset([])
+
+  to = google_cloud_quotas_quota_preference.gateway_attestation[each.key]
+  id = "projects/quill-cloud-proxy/locations/global/quotaPreferences/gateway-${each.key}"
+}

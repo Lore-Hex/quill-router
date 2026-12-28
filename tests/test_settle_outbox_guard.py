@@ -324,6 +324,31 @@ def test_probe_falls_back_when_table_missing() -> None:
     assert db.reservations[rid]["terminal_at"] is not None
 
 
+@pytest.mark.parametrize("table", ["present", "missing"])
+def test_the_reaper_takes_the_earliest_expiry_first(table: str) -> None:
+    """A row whose expiry a pass renewed queues behind every hold that
+    expired before it is due again, in either scan form."""
+
+    class NotFound(Exception):
+        pass
+
+    def missing_table(sql: str) -> None:
+        if table == "missing" and "tr_settle_outbox" in sql:
+            raise NotFound("Table not found: tr_settle_outbox")
+        return None
+
+    store, db = make_fake_store()
+    later = _expired_authorization(store, ws="ws_guard_order_later")["reservation_id"]
+    earlier = _expired_authorization(store, ws="ws_guard_order_earlier")["reservation_id"]
+    db.reservations[later]["expires_at"] = "2026-05-31T23:00:00Z"
+    db.reservations[earlier]["expires_at"] = "2026-05-30T00:00:00Z"
+    proxied = _ProxyDatabase(store._database, missing_table)
+
+    assert reap_expired_reservations(proxied, store._param_types, now=_NOW, limit=1) == 1
+    assert db.reservations[earlier]["settled"] is True
+    assert db.reservations[later]["settled"] is False
+
+
 def test_settle_claim_arms_retention_when_outbox_table_missing() -> None:
     class NotFound(Exception):
         pass

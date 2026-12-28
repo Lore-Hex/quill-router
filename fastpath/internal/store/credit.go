@@ -28,6 +28,10 @@ import (
 // payment claims (absorb_unrecovered_recovery_tx). The spike has no claims
 // table, so its release does not; production's port of the store adds it.
 
+// MaxCreditShards caps a workspace's credit shards (0..MaxCreditShards-1),
+// matching MAX_CREDIT_SHARDS in storage_gcp_counters.py.
+const MaxCreditShards = 64
+
 // ErrCreditRowsChanged means a credit row is not what the transaction read:
 // the transaction is to be rolled back.
 var ErrCreditRowsChanged = errors.New("store: a credit row is not what this transaction read")
@@ -35,6 +39,12 @@ var ErrCreditRowsChanged = errors.New("store: a credit row is not what this tran
 // ErrCreditRowsIncomplete means the workspace's credit rows are not shards
 // 0 to n-1.
 var ErrCreditRowsIncomplete = errors.New("store: the workspace's credit rows are not shards 0 to n-1")
+
+// errTooManyCreditShards is returned bare when tr_credit_balance or an
+// idempotent grant read carries a shard at or past MaxCreditShards (or a
+// negative donor shard). readLeaseMoney wraps it in LocalError for per-lease
+// tr_lease_donor rows.
+var errTooManyCreditShards = errors.New("store: too many credit shards")
 
 // creditRows are a workspace's credit rows, in shard order: each row's
 // headroom and mark, and what a grant reads besides, each row's effective
@@ -76,6 +86,7 @@ func (r creditRows) tier() int64 {
 type rowReader interface {
 	QueryWithOptions(context.Context, spanner.Statement, spanner.QueryOptions) *spanner.RowIterator
 	ReadRowWithOptions(context.Context, string, spanner.Key, []string, *spanner.ReadOptions) (*spanner.Row, error)
+	ReadWithOptions(context.Context, string, spanner.KeySet, []string, *spanner.ReadOptions) *spanner.RowIterator
 }
 
 // readCreditRows reads every credit row of the workspace in shard order.
@@ -97,6 +108,9 @@ func readCreditRows(ctx context.Context, txn rowReader, workspace, operation str
 		if shard != int64(len(rows.headroom)) {
 			return ErrCreditRowsIncomplete
 		}
+		if len(rows.headroom) >= MaxCreditShards {
+			return errTooManyCreditShards
+		}
 		rows.headroom = append(rows.headroom, headroom)
 		rows.marks = append(rows.marks, marked)
 		rows.tiers = append(rows.tiers, tier)
@@ -112,6 +126,45 @@ func readCreditRows(ctx context.Context, txn rowReader, workspace, operation str
 		return creditRows{}, ErrCreditRowsIncomplete
 	}
 	return rows, nil
+}
+
+// InDebt reports which of the workspaces are marked in debt, as a grant finds
+// it: a mark on any of a workspace's credit rows counts, and a NULL is none. It
+// is one strong single-use read of their rows by the primary key's first part,
+// and takes no lock. An empty list reads nothing, and a workspace without a
+// row is absent from the map.
+func (s *Store) InDebt(ctx context.Context, workspaces []string) (map[string]bool, error) {
+	if len(workspaces) == 0 {
+		return map[string]bool{}, nil
+	}
+	seen := make(map[string]bool, len(workspaces))
+	set := make([]spanner.KeySet, 0, len(workspaces))
+	for _, ws := range workspaces {
+		if seen[ws] {
+			continue
+		}
+		seen[ws] = true
+		set = append(set, spanner.Key{ws}.AsPrefix())
+	}
+	ro := s.client.Single()
+	defer ro.Close()
+	out := make(map[string]bool, len(set))
+	// Primary key read on tr_credit_balance (workspace_id, shard).
+	err := ro.ReadWithOptions(ctx, "tr_credit_balance", spanner.KeySets(set...),
+		[]string{"workspace_id", "in_debt"}, &spanner.ReadOptions{RequestTag: tag("in-debt")}).Do(
+		func(row *spanner.Row) error {
+			var ws string
+			var marked spanner.NullBool
+			if err := row.Columns(&ws, &marked); err != nil {
+				return err
+			}
+			out[ws] = out[ws] || (marked.Valid && marked.Bool)
+			return nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // writeCreditRows moves credit so each row's headroom goes from before's to

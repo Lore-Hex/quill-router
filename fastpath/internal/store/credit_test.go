@@ -6,10 +6,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/spanner"
+	"cloud.google.com/go/spanner/apiv1/spannerpb"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -398,5 +402,438 @@ func TestAWriteToARowThatChangedStopsTheTransaction(t *testing.T) {
 	}
 	if got := headrooms(readRows(t, ws)); !slices.Equal(got, []int64{10, 10}) {
 		t.Fatalf("the stopped transaction wrote %v", got)
+	}
+}
+
+// TestInDebtIsTheGrantsReading: a mark on any row, the first or not, is the
+// workspace's, as it is a grant's refusal, and a NULL is none.
+func TestInDebtIsTheGrantsReading(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	marked := seedWorkspace(t, 100)
+	setRows(t, marked, map[string]any{"in_debt": true})
+	unmarked := seedWorkspace(t, 100)
+	nullMark := storetest.UniqueID("ws")
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id": nullMark, "shard": int64(0), "total_credits": int64(100), "in_debt": spanner.NullBool{},
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rawRow, err := shared.Single().ReadRow(ctx, "tr_credit_balance", spanner.Key{nullMark, int64(0)}, []string{"in_debt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawNull spanner.NullBool
+	if err := rawRow.Column(0, &rawNull); err != nil || rawNull.Valid {
+		t.Fatalf("nullMark row in_debt = %+v, %v; want NULL", rawNull, err)
+	}
+	twoShard := seedWorkspace(t, 10, 10)
+	if err := inTransaction(t, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		_, err := adjust(ctx, txn, twoShard, 0, 30, 0, "test")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	missing := storetest.UniqueID("ws")
+	// A repair that wrote its first row alone leaves the mark on another.
+	secondOnly, firstOnly := seedWorkspace(t, 10, 10, 10), seedWorkspace(t, 10, 10, 10)
+	for ws, shard := range map[string]int64{secondOnly: 1, firstOnly: 0} {
+		if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.UpdateMap("tr_credit_balance", map[string]any{
+			"workspace_id": ws, "shard": shard, "in_debt": true})}); err != nil {
+			t.Fatal(err)
+		}
+		if refused, err := s.GrantReadiness(ctx, ws); err != nil || refused != RefusedInDebt {
+			t.Fatalf("the grant's reading: %q %v", refused, err)
+		}
+		if got, err := s.InDebt(ctx, []string{ws}); err != nil || !got[ws] {
+			t.Fatalf("a mark on row %d alone: %v %v, want marked", shard, got, err)
+		}
+	}
+
+	got, err := s.InDebt(ctx, []string{marked, unmarked, nullMark, twoShard, missing, marked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("InDebt returned %v, want 4 entries", got)
+	}
+	if v, ok := got[marked]; !ok || !v {
+		t.Errorf("marked workspace: got (%v, %v), want (true, true)", v, ok)
+	}
+	if v, ok := got[unmarked]; !ok || v {
+		t.Errorf("unmarked workspace: got (%v, %v), want (false, true)", v, ok)
+	}
+	if v, ok := got[nullMark]; !ok || v {
+		t.Errorf("NULL in_debt workspace: got (%v, %v), want (false, true)", v, ok)
+	}
+	if v, ok := got[twoShard]; !ok || !v {
+		t.Errorf("two-shard marked workspace: got (%v, %v), want (true, true)", v, ok)
+	}
+	if v, ok := got[missing]; ok {
+		t.Errorf("workspace without rows: got (%v, true), want absent", v)
+	}
+
+	// Strong read sees a mark change committed right before it.
+	setRows(t, marked, map[string]any{"in_debt": false})
+	setRows(t, unmarked, map[string]any{"in_debt": true})
+	got, err = s.InDebt(ctx, []string{marked, unmarked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[marked] || !got[unmarked] {
+		t.Fatalf("after flipping marks: %v, want %s false and %s true", got, marked, unmarked)
+	}
+}
+
+func TestInDebtUsesOneStrongTaggedPrimaryKeyRead(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	marked := seedWorkspace(t, 100)
+	setRows(t, marked, map[string]any{"in_debt": true})
+	unmarked := seedWorkspace(t, 100)
+	twoShard := seedWorkspace(t, 10, 10)
+	setRows(t, twoShard, map[string]any{"in_debt": true})
+
+	var mu sync.Mutex
+	var reads []*spannerpb.ReadRequest
+	var sqlCount, beginCount, commitCount int
+	record := func(m any) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r := m.(type) {
+		case *spannerpb.ReadRequest:
+			reads = append(reads, r)
+		case *spannerpb.ExecuteSqlRequest:
+			sqlCount++
+		case *spannerpb.BeginTransactionRequest:
+			beginCount++
+		case *spannerpb.CommitRequest:
+			commitCount++
+		}
+	}
+	unary := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker,
+		opts ...grpc.CallOption) error {
+		record(req)
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+	stream := storetest.FaultStreamInterceptor(func(_ context.Context, _ string, msg any) error {
+		record(msg)
+		return nil
+	})
+	client, err := emulator.Client(ctx, "spike",
+		option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(unary)),
+		option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(stream)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty lists make no Spanner call.
+	for _, empty := range [][]string{nil, {}} {
+		got, err := s.InDebt(ctx, empty)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("InDebt(%v) = %v, %v; want empty map, nil", empty, got, err)
+		}
+	}
+	mu.Lock()
+	if len(reads) != 0 || sqlCount != 0 || beginCount != 0 || commitCount != 0 {
+		t.Fatalf("empty InDebt made calls: reads=%d sql=%d begin=%d commit=%d",
+			len(reads), sqlCount, beginCount, commitCount)
+	}
+	mu.Unlock()
+
+	got, err := s.InDebt(ctx, []string{marked, twoShard, unmarked, marked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got[marked] || !got[twoShard] || got[unmarked] || len(got) != 3 {
+		t.Fatalf("InDebt = %v", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sqlCount != 0 || beginCount != 0 || commitCount != 0 {
+		t.Fatalf("saw sql=%d begin=%d commit=%d, want all 0", sqlCount, beginCount, commitCount)
+	}
+	if len(reads) != 1 {
+		t.Fatalf("saw %d ReadRequest calls, want 1", len(reads))
+	}
+	req := reads[0]
+	if req.GetTable() != "tr_credit_balance" || req.GetIndex() != "" {
+		t.Fatalf("table=%q index=%q, want tr_credit_balance primary key", req.GetTable(), req.GetIndex())
+	}
+	if tag := req.GetRequestOptions().GetRequestTag(); tag != "fastpath-in-debt" {
+		t.Fatalf("RequestTag = %q, want fastpath-in-debt", tag)
+	}
+	// Matches EnabledWorkspaces, which leaves priority unspecified (Spanner default).
+	if prio := req.GetRequestOptions().GetPriority(); prio != spannerpb.RequestOptions_PRIORITY_UNSPECIFIED {
+		t.Fatalf("Priority = %v, want PRIORITY_UNSPECIFIED", prio)
+	}
+	if !req.GetTransaction().GetSingleUse().GetReadOnly().GetStrong() {
+		t.Fatalf("transaction = %v, want single-use strong read", req.GetTransaction())
+	}
+	if !slices.Equal(req.GetColumns(), []string{"workspace_id", "in_debt"}) {
+		t.Fatalf("columns = %v, want [workspace_id in_debt]", req.GetColumns())
+	}
+	// Each workspace's rows once, by the primary key's first part.
+	ks := req.GetKeySet()
+	if ks.GetAll() || len(ks.GetKeys()) != 0 {
+		t.Fatalf("key set = %v, want a range for each workspace", ks)
+	}
+	var gotKeys []string
+	for _, r := range ks.GetRanges() {
+		first, last := r.GetStartClosed().GetValues(), r.GetEndClosed().GetValues()
+		if len(first) != 1 || len(last) != 1 || first[0].GetStringValue() != last[0].GetStringValue() {
+			t.Fatalf("range = %v, want one workspace's rows", r)
+		}
+		gotKeys = append(gotKeys, first[0].GetStringValue())
+	}
+	slices.Sort(gotKeys)
+	wantKeys := []string{marked, twoShard, unmarked}
+	slices.Sort(wantKeys)
+	if !slices.Equal(gotKeys, wantKeys) {
+		t.Fatalf("key workspaces = %v, want %v", gotKeys, wantKeys)
+	}
+}
+
+func assertNonLocalSentinel(t *testing.T, name string, err, sentinel error) {
+	t.Helper()
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("%s: got %v, want %v", name, err, sentinel)
+	}
+	var local LocalError
+	if errors.As(err, &local) {
+		t.Fatalf("%s: %v unexpectedly wrapped in LocalError", name, err)
+	}
+}
+
+func contiguousShards(n int) []int64 {
+	out := make([]int64, n)
+	for i := range out {
+		out[i] = int64(i)
+	}
+	return out
+}
+
+func TestShardCountInvariantFakeSpanner(t *testing.T) {
+	ctx := context.Background()
+	fake, client := storetest.StartFakeSpanner(t)
+	db := newFakeCommitDB(fake)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.members["node-a"] = 1
+
+	t.Run("readCreditRows", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			shards []int64
+			want   error
+		}{
+			{"0..63 accepted", contiguousShards(MaxCreditShards), nil},
+			{"0..64 rejected", contiguousShards(MaxCreditShards + 1), errTooManyCreditShards},
+			{"negative shard", []int64{-1}, ErrCreditRowsIncomplete},
+			{"sparse 0 and 64", []int64{0, MaxCreditShards}, ErrCreditRowsIncomplete},
+			{"empty", nil, ErrCreditRowsIncomplete},
+		}
+		for _, c := range cases {
+			ws := "ws-credit-" + c.name
+			db.enabled[ws] = true
+			db.setCreditShards(ws, c.shards, 100)
+
+			ro := client.Single()
+			rows, err := readCreditRows(ctx, ro, ws, "test")
+			ro.Close()
+			if c.want == nil {
+				if err != nil || len(rows.headroom) != MaxCreditShards {
+					t.Fatalf("%s: readCreditRows got len=%d err=%v", c.name, len(rows.headroom), err)
+				}
+				if refused, err := s.GrantReadiness(ctx, ws); err != nil || refused != "" {
+					t.Fatalf("%s: GrantReadiness got refused=%q err=%v", c.name, refused, err)
+				}
+			} else {
+				assertNonLocalSentinel(t, c.name+" direct", err, c.want)
+				_, gerr := s.Grant(ctx, grantOf(ws, 10))
+				assertNonLocalSentinel(t, c.name+" via Grant", gerr, c.want)
+			}
+		}
+	})
+
+	t.Run("readLeaseMoney", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			shards []int64
+			reject bool
+		}{
+			{"0..63 accepted", contiguousShards(MaxCreditShards), false},
+			{"0..64 rejected", contiguousShards(MaxCreditShards + 1), true},
+			{"negative shard", []int64{-1}, true},
+			{"sparse 0 and 64", []int64{0, MaxCreditShards}, true},
+			{"sparse 64 only", []int64{MaxCreditShards}, true},
+		}
+		for _, c := range cases {
+			ref := LeaseRef{Workspace: "ws-lm-" + c.name, LeaseID: "l-lm-" + c.name}
+			db.setCreditShards(ref.Workspace, contiguousShards(MaxCreditShards), 1000)
+			db.addLease(ref, "open", c.shards, 10, 0)
+
+			// Book-only Commit exercises readLeaseMoney without reading tr_credit_balance.
+			res, _, err := s.Commit(ctx, []CommitRequest{{Ref: ref, AppliedSeq: 1, Money: []MoneyOp{Book(1, 0)}}})
+			if !c.reject {
+				if err != nil || len(res) != 1 || res[0].Refused != "" {
+					t.Fatalf("%s: Commit got %+v %v", c.name, res, err)
+				}
+				closeRes, cerr := s.CloseLease(ctx, ref, 1, time.Time{}, time.Now().UTC())
+				if cerr != nil || closeRes.Refused != RefusedNotDraining {
+					t.Fatalf("%s: CloseLease got %+v %v", c.name, closeRes, cerr)
+				}
+			} else {
+				assertLocalSentinel(t, c.name+" Commit", err, errTooManyCreditShards)
+				_, cerr := s.CloseLease(ctx, ref, 0, time.Time{}, time.Now().UTC())
+				assertLocalSentinel(t, c.name+" CloseLease", cerr, errTooManyCreditShards)
+			}
+		}
+	})
+
+	t.Run("readGranted", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			shards []int64
+			reject bool
+		}{
+			{"0..63 accepted", contiguousShards(MaxCreditShards), false},
+			{"0..64 rejected", contiguousShards(MaxCreditShards + 1), true},
+			{"negative shard", []int64{-1}, true},
+			{"sparse 0 and 64", []int64{0, MaxCreditShards}, true},
+			{"sparse 64 only", []int64{MaxCreditShards}, true},
+		}
+		for _, c := range cases {
+			ref := LeaseRef{Workspace: "ws-rg-" + c.name, LeaseID: "l-rg-" + c.name}
+			db.addLease(ref, "open", c.shards, 10, 0)
+			req := GrantRequest{
+				Workspace: ref.Workspace,
+				LeaseID:   ref.LeaseID,
+				Region:    "us-central1",
+				Owner:     Owner{Node: "node-a", Epoch: 1},
+				Amount:    int64(len(c.shards)) * 10,
+			}
+			got, err := s.Grant(ctx, req)
+			if !c.reject {
+				if err != nil || got.Refused != "" || len(got.Donors) != MaxCreditShards {
+					t.Fatalf("%s: Grant retry got donors=%d refused=%q err=%v", c.name, len(got.Donors), got.Refused, err)
+				}
+			} else {
+				assertNonLocalSentinel(t, c.name+" Grant retry", err, errTooManyCreditShards)
+			}
+		}
+	})
+}
+
+func TestShardCountInvariantEmulator(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	expiry := time.Now().UTC().Add(time.Hour)
+
+	applyShards := func(ws string, shards []int64) {
+		t.Helper()
+		dropWorkspace(t, ws)
+		muts := []*spanner.Mutation{storetest.Enabled(ws), storetest.Member(owner.Node, owner.Epoch)}
+		for _, sh := range shards {
+			muts = append(muts, spanner.InsertMap("tr_credit_balance", map[string]any{
+				"workspace_id": ws, "shard": sh, "total_credits": int64(100), "trust_tier": int64(3),
+			}))
+		}
+		if _, err := shared.Apply(ctx, muts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedLeaseWithDonors := func(ws, leaseID string, shards []int64) int64 {
+		t.Helper()
+		total := int64(len(shards)) * 10
+		lr := leaseRow(ws, leaseID, expiry)
+		lr["granted"], lr["allocation"] = total, total
+		muts := []*spanner.Mutation{spanner.InsertMap("tr_lease", lr)}
+		for _, sh := range shards {
+			muts = append(muts, spanner.InsertMap("tr_lease_donor", map[string]any{
+				"workspace_id": ws, "lease_id": leaseID, "credit_shard": sh, "allocation": int64(10),
+			}))
+		}
+		if _, err := shared.Apply(ctx, muts); err != nil {
+			t.Fatal(err)
+		}
+		return total
+	}
+
+	// readCreditRows: 0..63 ok, 0..64 bare errTooManyCreditShards, -1 and [0,64] ErrCreditRowsIncomplete.
+	for _, c := range []struct {
+		name   string
+		shards []int64
+		want   error
+	}{
+		{"0..63", contiguousShards(MaxCreditShards), nil},
+		{"0..64", contiguousShards(MaxCreditShards + 1), errTooManyCreditShards},
+		{"-1", []int64{-1}, ErrCreditRowsIncomplete},
+		{"0,64", []int64{0, MaxCreditShards}, ErrCreditRowsIncomplete},
+	} {
+		ws := storetest.UniqueID("ws")
+		applyShards(ws, c.shards)
+		ro := shared.Single()
+		rows, err := readCreditRows(ctx, ro, ws, "test")
+		ro.Close()
+		if c.want == nil {
+			if err != nil || len(rows.headroom) != MaxCreditShards {
+				t.Fatalf("readCreditRows %s: len=%d err=%v", c.name, len(rows.headroom), err)
+			}
+			got, gerr := s.Grant(ctx, grantOf(ws, MaxCreditShards*100))
+			if gerr != nil || got.Refused != "" || len(got.Donors) != MaxCreditShards {
+				t.Fatalf("Grant %s: donors=%d refused=%q err=%v", c.name, len(got.Donors), got.Refused, gerr)
+			}
+		} else {
+			assertNonLocalSentinel(t, "readCreditRows "+c.name, err, c.want)
+			_, gerr := s.Grant(ctx, grantOf(ws, 10))
+			assertNonLocalSentinel(t, "Grant "+c.name, gerr, c.want)
+		}
+	}
+
+	// readLeaseMoney (LocalError wrapping errTooManyCreditShards) and readGranted (bare errTooManyCreditShards).
+	for _, c := range []struct {
+		name   string
+		shards []int64
+		reject bool
+	}{
+		{"0..63", contiguousShards(MaxCreditShards), false},
+		{"0..64", contiguousShards(MaxCreditShards + 1), true},
+		{"-1", []int64{-1}, true},
+		{"0,64", []int64{0, MaxCreditShards}, true},
+	} {
+		ws := storetest.UniqueID("ws")
+		applyShards(ws, contiguousShards(MaxCreditShards))
+		setRows(t, ws, map[string]any{"reserved": int64(10)})
+		leaseID := storetest.UniqueID("l")
+		total := seedLeaseWithDonors(ws, leaseID, c.shards)
+		ref := LeaseRef{Workspace: ws, LeaseID: leaseID}
+		retryReq := GrantRequest{Workspace: ws, LeaseID: leaseID, Region: "us-central1", Owner: owner, Amount: total}
+
+		gotRetry, rerr := s.Grant(ctx, retryReq)
+		gotCommit, _, cerr := s.Commit(ctx, []CommitRequest{{Ref: ref, AppliedSeq: 1, Money: []MoneyOp{Book(1, 0)}}})
+		if !c.reject {
+			if rerr != nil || gotRetry.Refused != "" || len(gotRetry.Donors) != MaxCreditShards {
+				t.Fatalf("readGranted %s: donors=%d refused=%q err=%v", c.name, len(gotRetry.Donors), gotRetry.Refused, rerr)
+			}
+			if cerr != nil || len(gotCommit) != 1 || gotCommit[0].Refused != "" {
+				t.Fatalf("readLeaseMoney %s: %+v %v", c.name, gotCommit, cerr)
+			}
+		} else {
+			assertNonLocalSentinel(t, "readGranted "+c.name, rerr, errTooManyCreditShards)
+			assertLocalSentinel(t, "readLeaseMoney "+c.name, cerr, errTooManyCreditShards)
+		}
 	}
 }

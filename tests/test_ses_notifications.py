@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG, HOLD
 from trusted_router.config import Settings
 from trusted_router.services.email import EmailMessage, EmailService, build_verification_email
 from trusted_router.sns_verify import SnsVerificationError, verify_sns_message
@@ -34,7 +35,8 @@ def _envelope(**overrides: Any) -> dict[str, Any]:
     base = {
         "Type": "Notification",
         "MessageId": "msg-1",
-        "TopicArn": "arn:aws:sns:us-east-1:123:ses-feedback",
+        # The default allowlisted topic (settings.ses_feedback_topic_arns).
+        "TopicArn": "arn:aws:sns:us-east-1:330422590279:ses-feedback",
         "Message": json.dumps({"notificationType": "Bounce"}),
         "Timestamp": "2026-05-02T00:00:00Z",
         "SignatureVersion": "1",
@@ -134,6 +136,23 @@ def test_product_email_checks_local_blocks_without_ses_lookup() -> None:
         assert service.can_receive_product_email("ok@example.com") is True
         assert client_factory.call_count == 1
         assert client_factory.return_value.mock_calls == []
+
+
+def test_ses_client_waits_seconds_not_minutes() -> None:
+    """botocore's defaults, 60 s twice over and five attempts, hold a thread for minutes."""
+    service = EmailService(Settings(
+        environment="test",
+        aws_access_key_id="AKIA_TEST",
+        aws_secret_access_key="test",  # noqa: S106 - test fixture secret.
+        ses_from_email="noreply@example.com",
+    ))
+    assert service._client is not None
+    config = service._client.meta.config
+
+    assert config.connect_timeout == 5
+    assert config.read_timeout == 10
+    assert config.retries["mode"] == "standard"
+    assert config.retries["total_max_attempts"] == 2
 
 
 def test_replayed_message_id_is_idempotent(
@@ -314,15 +333,18 @@ def test_email_service_sends_expected_ses_payload(monkeypatch) -> None:
             aws_access_key_id="AKIA_TEST",
             aws_secret_access_key="secret",  # noqa: S106 - test fixture secret.
             aws_region="us-west-2",
-            ses_from_email="noreply@example.com",
-            ses_from_name="TrustedRouter Test",
+            ses_from_email="hello@account.example.com",
+            ses_from_name="TrustedRouter Account Test",
+            ses_auth_from_email="verify@auth.example.com",
+            ses_auth_from_name="TrustedRouter Test",
+            ses_auth_configuration_set="example-auth",
         )
     )
 
     sent = service.send(
         build_verification_email(
             to="user@example.com",
-            verification_url="https://trustedrouter.com/auth/verify-email?token=tok",
+            code="01234567", ttl_minutes=10,
             from_name="TrustedRouter Test",
         )
     )
@@ -332,19 +354,22 @@ def test_email_service_sends_expected_ses_payload(monkeypatch) -> None:
     call = calls[0]
     # Behaviour assertions: we want a from-address with the configured display
     # name, the recipient in the To line, the right subject, and the message
-    # body to actually carry the verification link. Don't lock in the literal
+    # body to actually carry the verification code. Don't lock in the literal
     # boto3 kwarg shape — that would re-fail every time AWS adds a parameter.
-    assert call["Source"] == "TrustedRouter Test <noreply@example.com>"
+    # Verification codes leave from the auth sender, never the default one.
+    assert call["Source"] == "TrustedRouter Test <verify@auth.example.com>"
     assert call["Destination"]["ToAddresses"] == ["user@example.com"]
-    assert call["Message"]["Subject"]["Data"] == "Confirm your TrustedRouter Test account"
-    assert "https://trustedrouter.com/auth/verify-email?token=tok" in call["Message"]["Body"]["Text"]["Data"]
-    assert "Confirm my email" in call["Message"]["Body"]["Html"]["Data"]
+    assert call["Message"]["Subject"]["Data"] == "Your TrustedRouter Test email verification code"
+    body = call["Message"]["Body"]["Text"]["Data"]
+    assert "01234567" in body and "10 minutes" in body
+    assert "http" not in body and "Html" not in call["Message"]["Body"]
     # Routes the send through the configuration set so SES emits bounce +
     # complaint events to the SNS topic our /internal/ses/notifications owns.
-    assert call.get("ConfigurationSetName") == "trustedrouter-default"
+    assert call.get("ConfigurationSetName") == "example-auth"
+    assert "ReplyToAddresses" not in call
     assert {tag["Name"]: tag["Value"] for tag in call["Tags"]} == {
         "mail_class": "email_verification",
-        "sender_profile": "default",
+        "sender_profile": "auth",
     }
 
 
@@ -656,7 +681,7 @@ def test_sns_certificate_fetch_concurrency_fails_closed_without_waiting_workers(
             calls += 1
             if calls == sns_verify._CERT_FETCH_MAX_CONCURRENT:
                 both_started.set()
-        assert release.wait(timeout=2)
+        assert release.wait(timeout=HOLD)
         return FakeResponse()
 
     monkeypatch.setattr(sns_verify.httpx, "get", get)
@@ -668,12 +693,12 @@ def test_sns_certificate_fetch_concurrency_fails_closed_without_waiting_workers(
     try:
         with ThreadPoolExecutor(max_workers=sns_verify._CERT_FETCH_MAX_CONCURRENT) as pool:
             futures = [pool.submit(sns_verify._httpx_cert_fetcher, url) for url in urls[:-1]]
-            assert both_started.wait(timeout=2)
+            assert both_started.wait(timeout=HANG)
             with pytest.raises(RuntimeError, match="fetch capacity"):
                 sns_verify._httpx_cert_fetcher(urls[-1])
             assert calls == sns_verify._CERT_FETCH_MAX_CONCURRENT
             release.set()
-            assert [future.result(timeout=2) for future in futures] == [
+            assert [future.result(timeout=HANG) for future in futures] == [
                 b"certificate"
             ] * sns_verify._CERT_FETCH_MAX_CONCURRENT
     finally:

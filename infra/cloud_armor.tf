@@ -227,6 +227,76 @@ import {
   id = "projects/quill-cloud-proxy/global/securityPolicies/trusted-router-internal-edge"
 }
 
+# New York Token Exchange's 404, relayed by the public app
+# (google_compute_backend_service.token_exchange_not_found in
+# token_exchange_static.tf). The load balancer fetches it for a missing URL on
+# New York's host, so the public edge's host rule, which admits only
+# TrustedRouter's hosts, would refuse it. This policy admits that one host and
+# keeps a per-source ceiling, so New York's 404s cannot reach the public app
+# faster than the public site itself is allowed to.
+resource "google_compute_security_policy" "token_exchange_not_found" {
+  name        = "token-exchange-not-found-edge"
+  description = "New York Token Exchange 404 relay: its host only, per-source ceiling"
+  type        = "CLOUD_ARMOR"
+
+  adaptive_protection_config {
+    layer_7_ddos_defense_config {
+      enable = true
+    }
+  }
+
+  rule {
+    action      = "deny(403)"
+    priority    = 900
+    description = "Reject any host but New York Token Exchange's"
+    preview     = false
+    match {
+      expr {
+        expression = "!has(request.headers['host']) || request.headers['host'].lower() != 'nytokenexchange.com'"
+      }
+    }
+  }
+
+  rule {
+    action      = "throttle"
+    priority    = 1200
+    description = "Per-source ceiling, as the public website's"
+    preview     = false
+    match {
+      versioned_expr = "SRC_IPS_V1"
+      config {
+        src_ip_ranges = ["*"]
+      }
+    }
+    rate_limit_options {
+      conform_action = "allow"
+      exceed_action  = "deny(429)"
+      enforce_on_key = "IP"
+      rate_limit_threshold {
+        count        = 2400
+        interval_sec = 60
+      }
+    }
+  }
+
+  rule {
+    action      = "allow"
+    priority    = 2147483647
+    description = "default rule"
+    preview     = false
+    match {
+      versioned_expr = "SRC_IPS_V1"
+      config {
+        src_ip_ranges = ["*"]
+      }
+    }
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
 resource "google_compute_security_policy" "internal_edge" {
   name        = "trusted-router-internal-edge"
   description = "Internal machine-to-machine plane edge"
@@ -301,10 +371,14 @@ check "public_backend_uses_public_edge" {
 }
 
 # The direct terminal backend is Terraform-owned; checking the resource avoids
-# a data-source read before its first creation.
+# a data-source read before its first creation. Compared by the policy's name,
+# as the two checks above are: the configuration sets the policy's id
+# (projects/.../securityPolicies/<name>), but once refreshed the attribute
+# holds the API's self link (https://www.googleapis.com/compute/v1/projects/...),
+# so comparing it to the id warned on every plan and apply for the same policy.
 check "terminal_backend_uses_legacy_edge" {
   assert {
-    condition     = google_compute_backend_service.control_terminal_c1.security_policy == google_compute_security_policy.legacy_edge.id
+    condition     = endswith(coalesce(google_compute_backend_service.control_terminal_c1.security_policy, "-"), "/securityPolicies/${google_compute_security_policy.legacy_edge.name}")
     error_message = "The terminal backend must use the control backend's legacy edge policy."
   }
 }

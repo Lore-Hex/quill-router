@@ -16,10 +16,10 @@ from trusted_router.catalog import (
     endpoint_e2ee,
     endpoints_for_model,
 )
+from trusted_router.catalog_data import DEEPSEEK_V4_1_FLASH_1017_MODEL_ID, ModelEndpoint
 
 MODELS = (
-    # Tinfoil's live catalog identifies this stable route as the 1017 revision.
-    ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash 1017"),
+    ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
     ("z-ai/glm-5.3-flash", "GLM 5.3 Flash"),
     ("openai/gpt-oss-120b", "GPT OSS 120B"),
 )
@@ -31,12 +31,16 @@ PROFILES = {
 }
 
 
+def _tinfoil_credit_routes(model: str) -> list[ModelEndpoint]:
+    return [e for e in endpoints_for_model(model)
+            if e.provider == "tinfoil" and e.usage_type == "Credits"
+            and endpoint_confidential_compute(e) and endpoint_e2ee(e)]
+
+
 def confidential_prices() -> list[dict[str, Any]]:
     rows = []
     for model, label in MODELS:
-        routes = [e for e in endpoints_for_model(model)
-                  if e.provider == "tinfoil" and e.usage_type == "Credits"
-                  and endpoint_confidential_compute(e) and endpoint_e2ee(e)]
+        routes = _tinfoil_credit_routes(model)
         # Ambiguity is not permission to average or choose a cheaper route.
         if len(routes) != 1:
             continue
@@ -45,6 +49,10 @@ def confidential_prices() -> list[dict[str, Any]]:
                   route.completion_price_microdollars_per_million_tokens)
         if any(value < 0 for value in prices):
             continue
+        # Only name 1017 while Tinfoil's dated Credits route is published.
+        if (model == "deepseek/deepseek-v4.1-flash"
+                and _tinfoil_credit_routes(DEEPSEEK_V4_1_FLASH_1017_MODEL_ID)):
+            label = "DeepSeek V4.1 Flash 1017"
         rows.append(dict(model=model, label=label, provider="tinfoil", endpoint_id=route.id,
                          input=format(Decimal(prices[0]) / 1_000_000, "f"),
                          output=format(Decimal(prices[1]) / 1_000_000, "f"),

@@ -13,6 +13,7 @@ from scripts.check_price_coverage import (
     _GLM_DISCOVERABLE_PROVIDER_APIS,
     _OPTIONAL_STALE_MANIFEST_PROVIDER_SLUGS,
 )
+from tests import wif_tiers
 from tests.deploy_script_harness import SCRIPT_FIXTURES, DeployScriptHarness, summarise
 from trusted_router.config import Settings
 from trusted_router.enclave_regions import (
@@ -126,7 +127,8 @@ def test_legacy_combined_rollout_requires_and_emits_the_workflow_opt_in() -> Non
         '"TR_ALLOW_DEPLOYED_COMBINED_SURFACE=${ALLOW_DEPLOYED_COMBINED_SURFACE}"'
         in env_vars
     )
-    assert '"TR_RATE_LIMIT_ENABLED=false"' in env_vars
+    assert '"TR_RATE_LIMIT_ENABLED=true"' in env_vars
+    assert '"TR_RATE_LIMIT_CLIENT_IP_MODE=ingress_edge_header"' in env_vars
     assert 'TR_ALLOW_DEPLOYED_COMBINED_SURFACE: "true"' in workflow
     assert "#712" in rollout
     assert "#712" in workflow
@@ -334,7 +336,7 @@ def test_all_attested_control_plane_regions_remain_warm() -> None:
         assert region in {*attested, billing_failover}, (
             f"{region} has a min-instances entry but serves neither an enclave nor billing failover"
         )
-    assert 'TR_CLOUD_RUN_CONCURRENCY="${TR_CLOUD_RUN_CONCURRENCY:-8}"' in library
+    assert 'TR_CLOUD_RUN_CONCURRENCY="${TR_CLOUD_RUN_CONCURRENCY:-16}"' in library
     assert 'TR_SPANNER_POOL_SIZE="${TR_SPANNER_POOL_SIZE:-8}"' in library
     assert '--concurrency "$TR_CLOUD_RUN_CONCURRENCY"' in rollout
     assert '--min "$min_instances"' in rollout
@@ -456,7 +458,7 @@ def test_hourly_cloudflare_discovery_uses_funded_account() -> None:
 
 
 def test_every_authenticated_discovery_feed_is_wired_to_narrow_secret_access() -> None:
-    secrets = (ROOT / "scripts/deploy/secrets.sh").read_text(encoding="utf-8")
+    price_reader_grants = wif_tiers.string_lists(ROOT / "infra/ci_identities.tf")["ci_prices_secret_ids"]
     workflow = (ROOT / ".github/workflows/refresh-prices.yml").read_text(
         encoding="utf-8"
     )
@@ -486,9 +488,8 @@ def test_every_authenticated_discovery_feed_is_wired_to_narrow_secret_access() -
             "workflow loads none of them"
         )
         secret_name = workflow_pairs[wired_env]
-        assert f'grant_tr_deploy_secret_access "{secret_name}"' in secrets, (
-            f"{provider} discovery loads {secret_name}, but secrets.sh does not "
-            "grant the refresh service account narrow access"
+        assert secret_name in price_reader_grants, (
+            f"{provider} discovery loads {secret_name}, but tr-ci-prices lacks its per-secret grant"
         )
 
 

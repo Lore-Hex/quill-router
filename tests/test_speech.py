@@ -8,10 +8,18 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests import lifecycle_clock
+from tests.pinned_manifests import serve_committed_media_routes
 from trusted_router.catalog import MODELS, endpoints_for_model
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.speech import SPEECH_MODELS
 from trusted_router.storage import STORE
+
+
+@pytest.fixture(autouse=True)
+def _committed_media_routes(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """These rules ride each model's one host, whatever the refresh holds."""
+    serve_committed_media_routes(monkeypatch, tmp_path / "media-routes")
+
 
 # Speech routes the catalog clock has not retired (Mistral's Voxtral TTS 26.03
 # retires 2027-04-30; the post-cutover CI clock runs past it).
@@ -32,6 +40,10 @@ ELEVENLABS_VOICES = {
     "pFZP5JQG7iQjIQuC4Bku": "Lily",
 }
 ELEVENLABS_MODELS = (
+    "elevenlabs/eleven-v4",
+    "elevenlabs/eleven-v4-turbo",
+    "elevenlabs/eleven-v3-conversational",
+    "elevenlabs/eleven-flash-v2",
     "elevenlabs/eleven-v3",
     "elevenlabs/eleven-multilingual-v2",
     "elevenlabs/eleven-flash-v2.5",
@@ -48,17 +60,35 @@ EXPECTED_GEMINI_VOICES = (
 @pytest.mark.parametrize("path", ["/v1/models", "/v1/models?output_modalities=speech"])
 def test_speech_catalog_voice_lists(client: TestClient, path: str) -> None:
     expected = {
+        "fish-audio/s2-pro": ["default"],
+        "fish-audio/s2.1-pro": ["default"],
+        "fish-audio/s3-pro": ["default"],
+        "fish-audio/drama-3": ["default"],
+        "google/gemini-2.5-flash-tts": EXPECTED_GEMINI_VOICES,
+        "google/gemini-2.5-pro-tts": EXPECTED_GEMINI_VOICES,
+        "google/gemini-3.1-flash-tts-preview": EXPECTED_GEMINI_VOICES,
+        "minimax/speech-2.8-hd": ["English_expressive_narrator"],
+        "minimax/speech-2.8-turbo": ["English_expressive_narrator"],
+        "hexgrad/kokoro-82m": ["default"],
+        "canopylabs/orpheus-3b-0.1-ft": ["default"],
+        "sesame/csm-1b": ["default"],
+        "resembleai/chatterbox-turbo": ["default"],
+        "resembleai/chatterbox-multilingual": ["default"],
+        "inworld-ai/realtime-tts-2": ["default"],
         "qwen/qwen3-tts": "aiden dylan eric ono_anna ryan serena sohee uncle_fu vivian".split(),
         "mistralai/voxtral-4b-tts-2603": "neutral_female neutral_male casual_female casual_male cheerful_female ar_male de_female de_male es_female es_male fr_female fr_male hi_female hi_male it_female it_male nl_female nl_male pt_female pt_male".split(),
         **{model: list(ELEVENLABS_VOICES) for model in ELEVENLABS_MODELS},
         "x-ai/grok-voice-tts-1.0": ["eve", "ara", "rex", "sal", "leo"],
         "mistralai/voxtral-mini-tts-2603": ["en_paul_neutral"],
+        "mistralai/voxtral-mini-tts-3": ["en_paul_neutral"],
         "google/gemini-3.8-flash-tts": EXPECTED_GEMINI_VOICES,
         "google/gemini-3.8-flash-lite-tts": EXPECTED_GEMINI_VOICES,
         "microsoft/mai-voice-2.1": ["en-US-Harper", "en-US-Grant"],
         "microsoft/mai-voice-2.1-flash": ["en-US-Harper", "en-US-Grant"],
     }
     expected = {mid: voices for mid, voices in expected.items() if mid in LIVE_SPEECH_MODELS}
+    if path == "/v1/models" and "tencent/mureka-music-v9.5" in LIVE_SPEECH_MODELS:
+        expected["tencent/mureka-music-v9.5"] = ["instrumental"]
     response = client.get(path)
     assert response.status_code == 200
     rows = {
@@ -111,6 +141,7 @@ def authorize(client: TestClient, key: str, **changes: Any) -> Any:
             "api_key_hash": key,
             "model": "x-ai/grok-voice-tts-1.0",
             "route_type": "audio.speech",
+            "region": "us-central1",
             "estimated_input_tokens": 0,
             "max_output_tokens": 1,
             "speech_input_characters": 100,
@@ -139,16 +170,25 @@ def test_speech_catalog(client: TestClient) -> None:
     response = client.get("/v1/models?output_modalities=speech")
     assert response.status_code == 200
     rows = {row["id"]: row for row in response.json()["data"]}
-    assert set(rows) == set(LIVE_SPEECH_MODELS)
+    music_id = "tencent/mureka-music-v9.5"
+    assert set(rows) == set(LIVE_SPEECH_MODELS) - {music_id}
+    if music_id in LIVE_SPEECH_MODELS:
+        audio = client.get("/v1/models?output_modalities=audio")
+        assert audio.status_code == 200
+        track = next(row for row in audio.json()["data"] if row["id"] == music_id)
+        assert track["trustedrouter"]["media"]["endpoint"] == "/v1/audio/music"
+        assert track["pricing"] == {"request": "0.15825"}
+        rows[music_id] = track
     for mid in SPEECH_MODELS.keys() - LIVE_SPEECH_MODELS.keys():
         # A retired speech model is gone, not listed with a dead endpoint.
         assert mid not in MODELS
         assert endpoints_for_model(mid) == []
     for mid, spec in LIVE_SPEECH_MODELS.items():
         assert not MODELS[mid].supports_chat
-        assert rows[mid]["architecture"]["modality"] == "text->speech"
+        assert rows[mid]["architecture"]["modality"] == ("text->audio" if mid == music_id else "text->speech")
         assert rows[mid]["trustedrouter"]["speech"]["billing_unit"] == (
-            "tokens" if spec.token_billed else "request" if spec.provider == "tinfoil" else "input_characters"
+            "tokens" if spec.token_billed else "request" if spec.provider == "tinfoil" or mid == music_id
+            else "input_bytes" if spec.provider == "fish-audio" else "input_characters"
         )
         assert ("prompt" in rows[mid]["pricing"]) == spec.token_billed
         assert rows[mid]["supported_voices"] == list(spec.voices)
@@ -180,19 +220,21 @@ def test_tinfoil_speech_admits_confidential_only_route(
 def test_speech_bills_exact_frozen_quote_once(
     client: TestClient, speech_key: str, model: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result = authorize(client, speech_key, model=model)
+    byte_count = 150 if model.startswith("fish-audio/") else None
+    result = authorize(client, speech_key, model=model, speech_input_bytes=byte_count)
     assert result.status_code == 200, result.text
     auth = result.json()["data"]
-    quote = SPEECH_MODELS[model].quote(100)
+    quote = SPEECH_MODELS[model].quote(100, input_bytes=byte_count)
     assert auth["estimated_cost_microdollars"] == quote
     assert auth["additional_cost_reservation_microdollars"] == quote
     monkeypatch.setitem(
         SPEECH_MODELS,
         model,
         replace(SPEECH_MODELS[model], cost_microdollars_per_million_characters=99_000_000,
+                cost_microdollars_per_million_bytes=99_000_000 if byte_count else 0,
                 request_cost_microdollars=99_000 if SPEECH_MODELS[model].request_cost_microdollars else 0),
     )
-    replay = authorize(client, speech_key, model=model)
+    replay = authorize(client, speech_key, model=model, speech_input_bytes=byte_count)
     assert replay.status_code == 200, replay.text
     assert replay.json()["data"]["additional_cost_reservation_microdollars"] == quote
     assert replay.json()["data"]["idempotent_replay"]
@@ -205,6 +247,11 @@ def test_speech_bills_exact_frozen_quote_once(
         assert data["input_tokens"] == data["output_tokens"] == 0
     generation = STORE.get_generation(data["generation_id"])
     assert generation is not None and generation.route_type == "audio.speech"
+
+
+@pytest.mark.parametrize("origin", [None, "aws-eu-west-1", "azure-uaenorth"])
+def test_voxtral_three_speech_rejects_unqualified_gateway(client: TestClient, speech_key: str, origin) -> None:
+    assert authorize(client, speech_key, model="mistralai/voxtral-mini-tts-3", region=origin).status_code == 400
 
 
 @pytest.mark.parametrize(
@@ -288,10 +335,14 @@ def test_elevenlabs_and_microsoft_price_parsers() -> None:
 
     html = "".join(
         f"<section><h3>{name}</h3><p>Text to Speech</p><p>${price}</p><p>Price per 1K characters</p></section>"
-        for name, price in (("v3", "0.08"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
+        for name, price in (("v3", "0.08"), ("v4", "0.08"), ("v4 Turbo", "0.04"),
+                            ("v3 Conversational", "0.04"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
     )
     rates = parse_elevenlabs_prices(html)
     assert rates["elevenlabs/eleven-v3"] == 80_000_000
+    assert rates["elevenlabs/eleven-v4"] == 80_000_000
+    assert rates["elevenlabs/eleven-v4-turbo"] == rates["elevenlabs/eleven-v3-conversational"] == 40_000_000
+    assert rates["elevenlabs/eleven-flash-v2"] == 40_000_000
     assert rates["elevenlabs/eleven-flash-v2.5"] == 40_000_000
     for broken in (
         html.replace("1K characters", "1M tokens"),
@@ -419,7 +470,8 @@ def test_speech_public_prices_use_the_correct_billing_unit(client: TestClient) -
 
     for mid in [mid for mid, spec in LIVE_SPEECH_MODELS.items() if not spec.token_billed]:
         row = _model_view(MODELS[mid], test_mode=True)
-        unit = "/request" if SPEECH_MODELS[mid].request_cost_microdollars else "/M characters"
+        unit = ("/request" if SPEECH_MODELS[mid].request_cost_microdollars else
+                "/M UTF-8 bytes" if mid.startswith("fish-audio/") else "/M characters")
         assert str(row["prompt_price"]).endswith(unit)
         assert row["completion_price"] == "Included"
         detail = _model_detail_view(MODELS[mid], test_mode=True)
@@ -448,6 +500,8 @@ def test_speech_price_refresh_preserves_snapshot_on_failure(
 
     snapshot = tmp_path / "speech.json"
     before = json.dumps({
+        "byte_prices": {},
+        "byte_price_unit": "microdollars_per_million_input_bytes",
         "prices": {key: 16_000_000 for key in speech.SOURCES},
         "token_prices": {},
         "request_prices": {},
@@ -509,11 +563,11 @@ def test_gemini_speech_bills_reported_tokens_not_reserved_maximum(
         assert rejected.status_code == 400, rejected.text
     body = settlement(auth, actual_input_tokens=6, actual_output_tokens=52)
     endpoint = endpoints_for_model(model)[0]
+    # The frozen price contract rounds each metered component independently.
     expected = (
-        6 * endpoint.prompt_price_microdollars_per_million_tokens
-        + 52 * endpoint.completion_price_microdollars_per_million_tokens
-        + 500_000
-    ) // 1_000_000
+        (6 * endpoint.prompt_price_microdollars_per_million_tokens + 500_000) // 1_000_000
+        + (52 * endpoint.completion_price_microdollars_per_million_tokens + 500_000) // 1_000_000
+    )
     monkeypatch.setitem(
         catalog.MODEL_ENDPOINTS,
         endpoint.id,
@@ -548,6 +602,20 @@ def test_gemini_speech_admission_rejects_under_reserved_tokens(
         },
     ):
         assert authorize(client, speech_key, model=model, **changes).status_code == 400
+
+
+def test_fish_requires_byte_meter(client: TestClient, speech_key: str) -> None:
+    from datetime import UTC, datetime
+
+    mid = "fish-audio/s3-pro"
+    for count in (None, 99, 401, True, "150"):
+        assert authorize(client, speech_key, model=mid, speech_input_bytes=count).status_code in {400, 422}
+    assert authorize(client, speech_key, speech_input_bytes=100).status_code == 400
+    assert SPEECH_MODELS[mid].quote(4, input_bytes=len("caf\u00e9".encode())) == 80
+    assert SPEECH_MODELS[mid].non_token_pricing == {"input_byte": "0.000015825"}
+    promo = SPEECH_MODELS["fish-audio/drama-3"]
+    assert promo.byte_rate(datetime(2026, 12, 15, 7, 59, 59, tzinfo=UTC)) == 10_000_000
+    assert promo.byte_rate(datetime(2026, 12, 15, 8, tzinfo=UTC)) == 50_000_000
 
 
 def test_gemini_speech_price_schedule() -> None:

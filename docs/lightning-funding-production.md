@@ -175,7 +175,7 @@ policy handles reusable space without an automatic wallet restart.
    its USD balance and a real inference request. Never simulate settlement in
    production or call an outgoing-payment RPC as part of deployment.
 
-For Greg's first test, use a small USD amount, keep the tab open until the key
+For the Lightning partner's first test, use a small USD amount, keep the tab open until the key
 appears, and retain that key. It is the account credential; there is no email
 recovery. Top up with the same key to keep using the same balance.
 

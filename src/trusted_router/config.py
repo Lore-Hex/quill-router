@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import base64
 import binascii
-import datetime
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import re
 import sys
-import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 from urllib.parse import urlsplit
@@ -23,37 +23,13 @@ from pydantic_settings import (
 
 from trusted_router.enclave_regions import ENCLAVE_REGIONS
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
+from trusted_router.token_auction import GRADE_INDEX_CODES
 from trusted_router.trust_ownership import (
     TRUST_OWNER_MUTATION_BUDGET,
     TRUST_REPLICATED_COLUMN_COUNT,
 )
 
 logger = logging.getLogger(__name__)
-
-# One expiry covers the whole evidence window; renewal deploys are unacceptable.
-# Stop early via the runtime stop marker / CLI (#2053) or an opt-out PR; this
-# upper bound turns a forgotten canary off.
-SHADOW_CANARY_MAX_SECONDS = 14 * 86400
-_LOGGED_SHADOW_EXPIRY_ERRORS: set[str] = set()
-
-
-def parse_shadow_expiry(raw: str, now: float | None = None) -> float:
-    """Strictly parse a shadow canary expiry; raises ValueError when invalid.
-
-    Deploy tests and the activation tool use this directly. Settings instead
-    treat an invalid value as already expired, so a shadow-only typo can never
-    fail a production revision's configuration.
-    """
-    try:
-        instant = datetime.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-    except ValueError as error:
-        raise ValueError("async settle shadow expiry must be an ISO-8601 instant") from error
-    if instant.tzinfo is None:
-        raise ValueError("async settle shadow expiry needs an explicit UTC offset")
-    expiry = instant.timestamp()
-    if expiry - (time.time() if now is None else now) > SHADOW_CANARY_MAX_SECONDS:
-        raise ValueError("async settle shadow expiry exceeds the canary maximum")
-    return expiry
 
 # Target names the synthetic monitor already assigns itself. A configured
 # entry reusing one would quietly merge two different measurements into one
@@ -254,12 +230,209 @@ def _comma_set(raw: str, *, primary: str | None = None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
+# Upper bound for TR_AUCTION_OFFERED_GRANT_MAX_AGE_SECONDS (31 days, matching
+# token_auction.book.MAX_OFFERED_AGE_SECONDS). Kept as a literal here so
+# importing trusted_router.config never imports token_auction.book or psycopg.
+AUCTION_MAX_OFFERED_GRANT_AGE_SECONDS = 31 * 24 * 3600
+
+_AUCTION_SCHEMA_RE = re.compile(r"\A[a-z_][a-z0-9_]*\Z")
+_AUCTION_SCHEMA_MAX_BYTES = 63
+_AUCTION_FORBIDDEN_SCHEMAS = frozenset({"public", "information_schema"})
+_PEM_CERT_BLOCK_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=\s]+?)\n-----END CERTIFICATE-----"
+)
+
+
+def auction_dsn_destinations_are_tcp(params: Mapping[str, Any]) -> bool:
+    """True when every destination of a parsed libpq connection string is TCP.
+
+    libpq takes ``host`` and ``hostaddr`` as comma-separated lists, one entry
+    per destination. A destination is TCP when its ``hostaddr`` is set, or when
+    its ``host`` is set and is not a socket: a ``host`` that begins with ``/``
+    is a Unix socket directory and one that begins with ``@`` is an abstract
+    socket. A destination with neither is libpq's default, which is a Unix
+    socket. On a socket libpq makes no TLS handshake, so ``sslmode`` and the
+    certificate authority are ignored there.
+    """
+    hosts = str(params.get("host") or "").split(",")
+    addrs = str(params.get("hostaddr") or "").split(",")
+    for index in range(max(len(hosts), len(addrs))):
+        host = hosts[index].strip() if index < len(hosts) else ""
+        addr = addrs[index].strip() if index < len(addrs) else ""
+        if addr:
+            continue
+        if not host or host.startswith(("/", "@")):
+            return False
+    return True
+
+
+def validate_auction_ca_pem(raw: str) -> str:
+    """Validate ``TR_AUCTION_DATABASE_CA_PEM`` as one or more X.509 PEM certificates."""
+    if not isinstance(raw, str):
+        raise ValueError("TR_AUCTION_DATABASE_CA_PEM must be a PEM certificate string")
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        raise ValueError("TR_AUCTION_DATABASE_CA_PEM must not be empty")
+    matches = list(_PEM_CERT_BLOCK_RE.finditer(normalized))
+    if not matches:
+        raise ValueError(
+            "TR_AUCTION_DATABASE_CA_PEM must contain one or more PEM certificates "
+            "(-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----)"
+        )
+    # Lazy import so importing trusted_router.config does not pull in cryptography.
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    blocks: list[str] = []
+    pos = 0
+    for match in matches:
+        if normalized[pos : match.start()].strip():
+            raise ValueError(
+                "TR_AUCTION_DATABASE_CA_PEM must contain only PEM certificates "
+                "(no private keys, truncated blocks, or extra text)"
+            )
+        payload = "".join(match.group(1).split())
+        if not payload:
+            raise ValueError("TR_AUCTION_DATABASE_CA_PEM contains an empty certificate block")
+        try:
+            decoded = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(
+                "TR_AUCTION_DATABASE_CA_PEM contains a malformed base64 certificate body"
+            ) from exc
+        if not decoded:
+            raise ValueError("TR_AUCTION_DATABASE_CA_PEM contains an empty certificate block")
+        cert: x509.Certificate | None = None
+        try:
+            cert = x509.load_der_x509_certificate(decoded)
+        except ValueError:
+            cert = None
+        if cert is None:
+            raise ValueError(
+                "TR_AUCTION_DATABASE_CA_PEM contains a block that is not a valid X.509 certificate"
+            )
+        blocks.append(cert.public_bytes(serialization.Encoding.PEM).decode("ascii").rstrip("\n"))
+        pos = match.end()
+    if normalized[pos:].strip():
+        raise ValueError(
+            "TR_AUCTION_DATABASE_CA_PEM must contain only complete PEM certificates "
+            "(no private keys, truncated blocks, or trailing text)"
+        )
+    return "\n".join(blocks) + "\n"
+
+
+def validate_auction_database_schema(raw: str) -> str:
+    """Validate ``TR_AUCTION_DATABASE_SCHEMA`` as a dedicated PostgreSQL schema name."""
+    if not isinstance(raw, str) or not _AUCTION_SCHEMA_RE.fullmatch(raw):
+        raise ValueError(
+            "TR_AUCTION_DATABASE_SCHEMA must be a plain lowercase PostgreSQL identifier "
+            "matching [a-z_][a-z0-9_]*"
+        )
+    if len(raw.encode("utf-8")) > _AUCTION_SCHEMA_MAX_BYTES:
+        raise ValueError(
+            f"TR_AUCTION_DATABASE_SCHEMA must be at most {_AUCTION_SCHEMA_MAX_BYTES} bytes"
+        )
+    if raw in _AUCTION_FORBIDDEN_SCHEMAS or raw.startswith("pg_"):
+        raise ValueError(
+            "TR_AUCTION_DATABASE_SCHEMA must name a dedicated schema (not public, "
+            "information_schema, or a pg_* system schema)"
+        )
+    return raw
+
+
+def parse_auction_grades(raw: str) -> tuple[str, ...]:
+    """Parse ``TR_AUCTION_GRADES`` into an ordered tuple of known grade names.
+
+    Rejects empty strings, empty entries, duplicates, and names outside
+    ``GRADE_INDEX_CODES``.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("TR_AUCTION_GRADES must be a comma-separated string")
+    grades: list[str] = []
+    seen: set[str] = set()
+    for chunk in raw.split(","):
+        name = chunk.strip()
+        if not name:
+            raise ValueError("TR_AUCTION_GRADES must not contain empty grade names")
+        if name not in GRADE_INDEX_CODES:
+            allowed = ", ".join(GRADE_INDEX_CODES)
+            raise ValueError(
+                f"TR_AUCTION_GRADES contains unknown grade {name!r}; expected one of: {allowed}"
+            )
+        if name in seen:
+            raise ValueError(f"TR_AUCTION_GRADES contains duplicate grade {name!r}")
+        seen.add(name)
+        grades.append(name)
+    return tuple(grades)
+
+
+_AUCTION_OVERLOAD_STATUS_ITEM_RE = re.compile(r"\A([0-9]+)(?:\s*-\s*([0-9]+))?\Z")
+
+
+def parse_auction_overload_statuses(raw: str) -> frozenset[int]:
+    """Parse ``TR_AUCTION_OVERLOAD_STATUSES`` into HTTP status codes (100..599).
+
+    Accepts comma-separated whole numbers and inclusive ranges ``A-B`` (spaces
+    around the dash allowed), dropping empty items between commas. Rejects
+    non-numeric items, reversed ranges, out-of-range codes, and values that
+    name no status code at all.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("TR_AUCTION_OVERLOAD_STATUSES must be a comma-separated string")
+    statuses: set[int] = set()
+    for chunk in raw.split(","):
+        item = chunk.strip()
+        if not item:
+            continue
+        match = _AUCTION_OVERLOAD_STATUS_ITEM_RE.fullmatch(item)
+        if match is None:
+            raise ValueError(
+                "TR_AUCTION_OVERLOAD_STATUSES entries must be whole numbers or ranges "
+                f"'A-B'; got {item!r}"
+            )
+        lo = int(match.group(1))
+        hi = lo if match.group(2) is None else int(match.group(2))
+        if not (100 <= lo <= 599 and 100 <= hi <= 599):
+            raise ValueError(
+                f"TR_AUCTION_OVERLOAD_STATUSES codes must be between 100 and 599; got {item!r}"
+            )
+        if lo > hi:
+            raise ValueError(
+                f"TR_AUCTION_OVERLOAD_STATUSES range must have start <= end; got {item!r}"
+            )
+        statuses.update(range(lo, hi + 1))
+    if not statuses:
+        raise ValueError("TR_AUCTION_OVERLOAD_STATUSES must name at least one status code")
+    return frozenset(statuses)
+
+
+def parse_auction_allowed_workspaces(raw: str) -> frozenset[str]:
+    """Parse ``TR_AUCTION_ALLOWED_WORKSPACES`` into a set of workspace ids.
+
+    An empty (or whitespace-only) value returns the empty set, meaning every
+    workspace is allowed. A non-empty value that contains no workspace ids
+    after splitting on commas (for example ``","`` or ``" , "``) raises
+    ``ValueError`` so a misconfiguration cannot silently open Pool to everyone.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("TR_AUCTION_ALLOWED_WORKSPACES must be a comma-separated string")
+    if not raw.strip():
+        return frozenset()
+    workspaces = frozenset(item.strip() for item in raw.split(",") if item.strip())
+    if not workspaces:
+        raise ValueError(
+            "TR_AUCTION_ALLOWED_WORKSPACES must name at least one workspace id when set"
+        )
+    return workspaces
+
+
 # Credential-bearing settings are owned by explicit process surfaces.  This
 # table is intentionally importable by the mutation-sensitive contract test:
 # adding a credential requires naming every process allowed to receive it.
 SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "postgres_dsn": frozenset({"public", "control", "internal", "observer"}),
     "postgres_iam_auth": frozenset({"public", "control", "internal", "observer"}),
+    "auction_database_url": frozenset({"control", "internal"}),
     "clickhouse_url": frozenset({"control", "internal"}),
     "clickhouse_password": frozenset({"control", "internal"}),
     "provider_analytics_clickhouse_url": frozenset({"control"}),
@@ -279,12 +452,14 @@ SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "attribution_cookie_key": frozenset({"public", "control"}),
     "attribution_cookie_secret": frozenset({"public", "control"}),
     "internal_gateway_token": frozenset({"internal"}),
+    "managed_key_funding_token": frozenset({"internal"}),
     "operator_token": frozenset({"internal"}),
     # Internal owns this only for synthetic/Sentry routes; its billing routes
     # still select internal_gateway_token by path.
     "observer_internal_token": frozenset({"internal", "observer"}),
     "stripe_webhook_secret": frozenset({"control"}),
     "stripe_secret_key": frozenset({"control", "actions"}),
+    "gift_card_secret": frozenset({"control"}),
     "paypal_client_id": frozenset({"control"}),
     "paypal_client_secret": frozenset({"control"}),
     "paypal_webhook_id": frozenset({"control"}),
@@ -316,11 +491,11 @@ SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "twilio_account_sid": frozenset({"control"}),
     "twilio_auth_token": frozenset({"control"}),
     "twilio_api_key_secret": frozenset({"control"}),
+    "turnstile_secret_key": frozenset({"control"}),
     "aws_access_key_id": frozenset({"control", "actions"}),
     "aws_secret_access_key": frozenset({"control", "actions"}),
     "synthetic_monitor_api_key": frozenset({"internal", "observer"}),
     "stage_d_probe_api_key": frozenset({"internal"}),
-    "async_settle_shadow_probe_api_key": frozenset({"internal"}),
     "federation_peer_token": frozenset({"internal"}),
     "federation_home_token": frozenset({"internal"}),
     "federation_credit_inbound_token": frozenset({"internal"}),
@@ -350,51 +525,6 @@ def operator_credential_setting_names(settings_type: type[BaseSettings]) -> froz
     )
     discovered.discard("operator_token")
     return frozenset(discovered)
-
-
-def validate_shadow_probe_key(settings: Any, key: str) -> None:
-    """One inventory for startup and mounted credentials, using each structured credential's runtime parser."""
-    if not key:
-        return
-
-    names = set(SERVICE_SURFACE_SECRET_OWNERS) | {"bootstrap_management_key"}
-    names.discard("async_settle_shadow_probe_api_key")
-    credentials = []
-    for name in names:
-        value = getattr(settings, name, None)
-        if not isinstance(value, str) or not value:
-            continue
-        credentials.append(value)
-        if name == "federation_settlement_inbound_tokens":
-            credentials.extend(parse_settlement_inbound_tokens(value))
-        elif name in {"google_alias_credentials_json", "github_alias_credentials_json"}:
-            credentials.extend(secret for pair in _parse_oauth_alias_credentials(value, name).values()
-                               for secret in pair)
-        elif name == "postgres_dsn":
-            from trusted_router.postgres_dsn import dsn_field
-            credentials.append(dsn_field(value, "password"))
-        elif name in {"clickhouse_url", "provider_analytics_clickhouse_url", "operational_analytics_clickhouse_url"}:
-            import httpx
-
-            from trusted_router.clickhouse_endpoints import parse_endpoints
-            for endpoint in parse_endpoints(value):
-                url = httpx.URL(endpoint)
-                credentials.extend((url.username, url.password))
-        elif name == "sentry_dsn":
-            from sentry_sdk.utils import Dsn
-            dsn = Dsn(value)
-            credentials.extend((dsn.public_key, dsn.secret_key or ""))
-        elif name == "byok_envelope_key_b64":
-            # The same URL-safe decoder used by byok_crypto and key_management.
-            from trusted_router.byok_crypto import _unb64
-            credentials.append(_unb64(value).decode("utf-8", errors="replace"))
-        elif name in {"attribution_cookie_key", "adyen_hmac_key"}:
-            decoded = bytes.fromhex(value) if name == "adyen_hmac_key" else base64.b64decode(value, validate=True)
-            credentials.append(decoded.decode("utf-8", errors="replace"))
-    if key and (any(char.isspace() for char in key) or any(
-        secret and hmac.compare_digest(key.encode(), secret.encode()) for secret in credentials
-    )):
-        raise ValueError("TR_ASYNC_SETTLE_SHADOW_PROBE_API_KEY must be distinct and whitespace-free")
 
 
 def _sensitive_setting_is_configured(field_name: str, value: object) -> bool:
@@ -456,6 +586,12 @@ class Settings(BaseSettings):
     )
 
     environment: str = "local"
+    managed_key_generations: dict[str, str] = Field(default_factory=dict)
+    # Arm only after every serving gateway has the exact fal pair loaded.
+    fal_primary_402_enabled: bool = False
+    managed_key_receipt_public_key: str = ""
+    managed_key_receipt_audience: str = ""
+    managed_key_funding_token: str | None = Field(default=None, repr=False)
     release: str = "local"
     source_revision: str = Field(default="", pattern=r"^(?:[0-9a-f]{40})?$")
     service_name: str = "trusted-router"
@@ -522,6 +658,47 @@ class Settings(BaseSettings):
     # Normally inferred from ``<id>.dsql.<region>.on.aws``. This override is
     # available for endpoints whose hostname does not encode the AWS region.
     postgres_iam_region: str = ""
+    # Token auction ("Pool"): exchange database connection and minute-tick
+    # parameters. Disabled by default until an environment opts in.
+    auction_enabled: bool = False
+    auction_docs_enabled: bool = False
+    auction_database_url: str | None = Field(default=None, repr=False)
+    auction_database_auth: Literal["password", "gcp-iam"] = "password"
+    auction_database_schema: str = "auction"
+    auction_database_ca_pem: str | None = None
+    auction_fee_bps: int = Field(default=550, ge=0, le=10_000)
+    auction_grades: str = (
+        "advanced,professional,efficient,"
+        "advanced-open,professional-open,efficient-open"
+    )
+    auction_index_max_age_days: int = Field(default=7, ge=1, le=365)
+    auction_offered_grant_max_age_seconds: int = Field(
+        default=180,
+        ge=60,
+        le=AUCTION_MAX_OFFERED_GRANT_AGE_SECONDS,
+    )
+    auction_pool_max_size: int = Field(default=4, ge=1, le=50)
+    auction_overload_reports: int = Field(default=3, ge=1, le=1000)
+    auction_overload_window_seconds: int = Field(default=300, ge=1, le=86_400)
+    auction_overload_statuses: str = "401,402,403,404,408,429,500-599"
+    # Email a provider's portal contacts when Pool pauses its offer after an
+    # upstream error. Off: the pause ends by itself, the portal shows it, and
+    # operators still get the Sentry error. Turned on, it also sends the
+    # emails owed for pauses of the past day.
+    auction_pause_emails: bool = False
+    auction_allowed_workspaces: str = ""
+    # The providers that may create a Pool offer or turn one on: slugs,
+    # separated by commas. Empty means none. A provider is listed once we pay it
+    # after the work is done, with Pool work left off that bill.
+    auction_selling_providers: str = ""
+    # Hold Pool orders against the placing API key's spend limits (lifetime
+    # and daily/weekly/monthly) as well as the workspace balance, so keys
+    # with limits may place orders. Every running worker understands key
+    # holds (token_auction.book.key_hold_idempotency_key) whatever this says.
+    # Key holds also need the exchange database's release trigger (the schema
+    # job installs it); until it is there, keys with limits are still refused
+    # (403 pool_key_capped). TR_AUCTION_KEY_BUDGETS=false turns them off.
+    auction_key_budgets: bool = True
     gcp_project_id: str = "quill-cloud-proxy"
     spanner_instance_id: str | None = None
     spanner_database_id: str | None = None
@@ -590,8 +767,7 @@ class Settings(BaseSettings):
     # Starter credit granted exactly once with a new email/social OAuth account's
     # first workspace. Wallet-only and secondary workspaces receive no grant.
     # This default is the deployed value in every cloud (rollout.sh does not
-    # override it). It is the base allowance when social rewards do not apply;
-    # enrolled accounts receive $0.15 plus fixed rewards, at most $0.30 total.
+    # override it). Social enrollment never increases the starter amount.
     # The value lives in money.py, which the stores' default grant also reads.
     signup_trial_credit_microdollars: int = DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
     # Enabled explicitly in the primary deployment configuration.
@@ -629,6 +805,60 @@ class Settings(BaseSettings):
     # default. Wallets that already have an account still sign in; this
     # switch and ``new_signups_enabled`` must both be on to create one.
     wallet_signup_enabled: bool = False
+
+    # Advertise the one-command coding-agent login flow (/auth.md, /llms.txt,
+    # homepage block, /docs/agent-setup panel). The command is in the npm package
+    # since 0.14.0. Off hides the texts; the /auth/agent endpoints stay on.
+    agent_login_public: bool = True
+
+    # Hourly abuse tripwires (services/abuse_tripwires.py): shared client
+    # sessions across workspaces and first-week single-model spend. Alert
+    # only unless abuse_tripwire_auto_latch_linked is on. Needs the
+    # ClickHouse reader.
+    abuse_tripwires_enabled: bool = True
+    # When a funded shared-session ring includes an abuse-latched workspace,
+    # also latch its unpaused siblings. Off: the sweep only names them in the
+    # linked_to_latched alert, for an operator to review.
+    abuse_tripwire_auto_latch_linked: bool = False
+
+    # PayPal top-up guard (services/paypal_topup_guard.py). PayPal buyers can
+    # reverse a payment weeks after the credit was spent, so new workspaces
+    # get tighter limits. "enforce" refuses on the enforced rules, "log" only
+    # logs what it would refuse, "off" skips the guard. Rules named in
+    # paypal_topup_guard_log_only_rules are logged instead of enforced.
+    paypal_topup_guard_mode: str = "enforce"
+    paypal_topup_guard_log_only_rules: str = ""
+    # Largest single PayPal top-up (credit amount) for a workspace that is not
+    # yet established.
+    paypal_new_workspace_max_topup_cents: int = 2_500
+    # Per-rule switches for workspaces not yet established; off means the rule
+    # is not evaluated (an unverified phone is still logged). To log a rule
+    # without enforcing it, name it in paypal_topup_guard_log_only_rules.
+    # No PayPal until the workspace has a completed top-up on another rail.
+    paypal_require_prior_topup: bool = True
+    # Refuse a payer PayPal reports UNVERIFIED (checked before capture).
+    paypal_require_verified_payer: bool = True
+    # Refuse when the PayPal payer email is not the owner's or the payer's
+    # account email (checked before capture).
+    paypal_require_payer_email_match: bool = True
+    # Refuse when the owner has not verified a phone number.
+    paypal_require_phone_verified: bool = True
+    # Refuse account or payer emails at a typo TLD or misspelled big-provider
+    # domain (services/email_typos.py).
+    paypal_reject_impossible_email: bool = True
+    # PayPal captures per rolling day for a workspace / owner not established.
+    paypal_new_workspace_daily_captures: int = 2
+    paypal_new_owner_daily_captures: int = 3
+    # Established: the owner is identity-verified, or the owner account is at
+    # least this old AND has topped up at least this much in total.
+    paypal_established_min_owner_age_days: int = 30
+    paypal_established_min_lifetime_topup_cents: int = 5_000
+    # Latch a non-established workspace when PayPal reports a dispute or a
+    # reversal on one of its captures. Established workspaces only alert.
+    paypal_adverse_auto_latch: bool = True
+    # Refuse a never-funded new workspace's request whose client session_id
+    # another never-funded workspace already used (services/starter_session_gate.py).
+    starter_session_gate_enabled: bool = True
 
     sentry_dsn: str | None = None
     sentry_traces_sample_rate: float = 0.05
@@ -735,13 +965,42 @@ class Settings(BaseSettings):
     rate_limit_ip_per_window: int = 240
     rate_limit_key_per_window: int = 1200
     rate_limit_internal_per_window: int = 6000
+    # GET /status.json's own source bucket (middleware.STATUS_DOCUMENT_PATH).
+    # Its readers are the fleet's peer monitors, a few fetches a minute per
+    # cloud, and status-page viewers; the response is cached.
+    rate_limit_status_document_per_window: int = 240
     # A contended Spanner authorize can occupy a worker for the full RPC
     # budget. Keep one API key from filling every worker in a service instance
     # while still allowing ordinary low-latency traffic to scale horizontally.
-    gateway_authorize_max_in_flight_per_key: int = 4
+    # 12 of an instance's 16 request slots (TR_CLOUD_RUN_CONCURRENCY): a heavy
+    # key no longer meets 429s at ordinary batch rates (4 refused about 0.3% of
+    # one customer's ~3.5 req/s), and other keys keep a quarter of the instance.
+    gateway_authorize_max_in_flight_per_key: int = 12
+    # Only synchronous Spanner reserves that bypass their own crowded row gate.
+    gateway_authorize_reserve_backpressure: bool = False
     # Settlement has a wider gate because it closes already-issued holds, but
     # one hot key must not consume every Spanner session in an instance.
     settle_per_key_inflight_limit: int = 16
+    # A workspace with one credit shard writes one tr_credit_balance row on
+    # every synchronous authorize, settle and refund. This many of its
+    # credit-row transactions from one process may be inside Spanner at a
+    # time; the rest wait in the process, settles and refunds ahead of
+    # reserves and otherwise in arrival order, then start ungated. It changes
+    # when a transaction starts, and so how much of its deadline is left, and
+    # nothing else about it (workspace_billing_gate.py). 0 is off.
+    workspace_billing_gate_width: int = Field(default=0, ge=0, le=4)
+    # One wait is at most a quarter of the Spanner budget the caller has
+    # left (five seconds of a reserve's twenty, a second and a quarter of a
+    # one-commit settle's five, half a second of the snapshot settle's two),
+    # and all of one request's waits together are at most this. Not lower:
+    # a reserve that reaches it goes around into Spanner and competes with
+    # the settles for the row, and in the storm model every step below five
+    # seconds cost snapshot settles once the row was saturated
+    # (docs/spanner-reliability.md, "One workspace on one credit row").
+    workspace_billing_gate_wait_ms: int = Field(default=5000, ge=1, le=5000)
+    # Callers of one workspace parked at the gate in one process; one more
+    # starts at once. It bounds the queue, not the instance's request slots.
+    workspace_billing_gate_max_waiters: int = Field(default=8, ge=1, le=8)
     # Only front doors that overwrite X-TrustedRouter-Client-IP may opt into
     # edge_header. Public origins that cannot perform that overwrite must stay
     # on the safe default and aggregate into the untrusted_lb bucket.
@@ -759,6 +1018,15 @@ class Settings(BaseSettings):
     observer_internal_token: str | None = None
     stripe_webhook_secret: str | None = None
     stripe_secret_key: str | None = None
+    # The issuing ledger alone holds the keyring. Stopping sales must not
+    # prevent a buyer from retrieving a paid card or a friend redeeming it.
+    gift_card_secret: str | None = Field(default=None, repr=False, exclude=True)
+    gift_card_sales_enabled: bool = False
+    # Checkout A/B test disabling Stripe Link on dynamic-payment-method sessions
+    # via a Stripe PaymentMethodConfiguration ID. Empty ID or 0% leaves checkout
+    # behavior unchanged.
+    stripe_no_link_payment_method_configuration: str = ""
+    stripe_no_link_test_percent: int = 0
     # Standard US Stripe processing schedules. These are grossed up against
     # the complete charge so the requested credit principal remains intact.
     # They are explicit config because negotiated Stripe pricing can differ.
@@ -850,16 +1118,41 @@ class Settings(BaseSettings):
     # MetaMask uses public-key crypto (no shared secret). The SIWE message
     # carries this domain so wallet UIs show the right hostname.
     siwe_domain: str | None = None
+    # Wallet sign-in runs only where the same origin reaches a control
+    # service's /auth/wallet/*: the GCP load balancer does that for a public
+    # service. A public service with no control service behind it (the Azure
+    # canary) sets this false; its MetaMask button then links to the canonical
+    # site, as an observer's always does. Unset keeps the button on public.
+    wallet_login_available: bool | None = None
 
     # Amazon SES — used for optional wallet email attach/verification.
     aws_access_key_id: str | None = None
     aws_secret_access_key: str | None = None
     aws_region: str = "us-east-1"
+    # The default sender profile: account and form mail. Production sends it
+    # from the account.trustedrouter.com subdomain (infra/ses_auth.tf), never
+    # the bare domain; a message without its own Reply-To gets support_email,
+    # because this address receives no mail.
     ses_from_email: str | None = None
     ses_from_name: str = "TrustedRouter"
     # Configuration set used on every SendEmail call so SES emits bounce +
     # complaint events to our SNS topic (subscribed at /internal/ses/notifications).
-    ses_configuration_set: str | None = "trustedrouter-default"
+    ses_configuration_set: str | None = "trustedrouter-account"
+    # Email verification codes and address-in-use notices: the only mail sent
+    # to addresses a stranger chose, and the mail that bounces most. They send
+    # from their own authenticated subdomain and configuration set so their
+    # bounces never weigh on account mail, and like alerts and notices they
+    # never fall back to the default sender.
+    ses_auth_from_email: str | None = "verify@auth.trustedrouter.com"
+    ses_auth_from_name: str = "TrustedRouter"
+    ses_auth_configuration_set: str | None = "trustedrouter-auth"
+    # The SNS topics whose signed messages /internal/ses/notifications acts on,
+    # comma-separated. A valid signature only proves AWS sent the message; any
+    # AWS account can create a topic and subscribe this endpoint to it. Every
+    # topic actually subscribed must be listed, or its feedback is refused and
+    # bounce suppression silently stops. Default: the ses-feedback topic every
+    # configuration set publishes to (infra/ses_notices.tf).
+    ses_feedback_topic_arns: str = "arn:aws:sns:us-east-1:330422590279:ses-feedback"
     # Operational alerts use a dedicated authenticated subdomain and
     # configuration set. This keeps their mailbox-domain reputation and
     # telemetry distinct from sign-in and support mail. EmailService refuses
@@ -875,9 +1168,50 @@ class Settings(BaseSettings):
     ses_notices_from_name: str = "TrustedRouter"
     ses_notices_configuration_set: str | None = "trustedrouter-notices"
     # Destination for TrustedOS partner-inquiry form submissions (/trustedos).
-    # Falls back to ses_from_email when unset so the lead never silently drops.
+    # Falls back to the enterprise inbox when unset so the lead never drops.
     partner_inquiry_email: str | None = None
+    # Copy enterprise form requests into the private ClickHouse feed, besides the
+    # email they always send (services/enterprise_requests.py). Off until the
+    # feed exists: docs/private-enterprise-requests.md has the order.
     enterprise_request_capture_enabled: bool = False
+    # Email verification sends (routes/email_verify.py and
+    # services/verification_send_guard.py). Every send leaves from the one SES
+    # account, so hard bounces from codes sent to made-up addresses count
+    # against receipts and alerts too.
+    # The service's own mail and product domains, comma-separated. No customer
+    # verifies an address at one of them or at a subdomain of one (support,
+    # alerts and notices mail all lives under them), so a code is never sent
+    # there. Addresses listed in the allowlist below (operator test accounts)
+    # are the only exception.
+    email_verify_own_domains: str = (
+        "trustedrouter.com,quillrouter.com,nytokenexchange.com,allyrouter.com,uptimerouter.com"
+    )
+    email_verify_own_domain_allowlist: str = ""
+    # Code sends per hour per client address and per client network (IPv4 /24,
+    # IPv6 /48). Counted only when the surface knows the client address
+    # (rate_limit_client_ip_mode=edge_header, or the peer in local/test).
+    email_verify_sends_per_ip_per_hour: int = Field(default=5, ge=1)
+    email_verify_sends_per_network_per_hour: int = Field(default=20, ge=1)
+    # Code sends per clock hour across the whole service. Organic volume is a
+    # handful a day, so this only binds during abuse.
+    email_verify_sends_per_hour: int = Field(default=60, ge=1)
+    # Permanent bounces of verification codes in one clock hour that pause
+    # sends for an hour to accounts with no sign of payment or verification.
+    email_verify_bounce_breaker_threshold: int = Field(default=5, ge=1)
+    # Cloudflare Turnstile human check before a wallet session can make the
+    # service send a verification code (services/turnstile.py). Off until a
+    # widget exists. "enforce" needs both keys, or these settings refuse to
+    # load: a missing key never quietly lets requests through. The site key
+    # is public (it is in the page); the secret comes from Secret Manager.
+    turnstile_mode: Literal["off", "enforce"] = "off"
+    turnstile_site_key: str = ""
+    turnstile_secret_key: str | None = Field(default=None, repr=False)
+    # The same check before a sign-in can create a wallet account (wallet
+    # challenges ask the browser to solve it). Its own switch, so it can be
+    # turned on only after the public service serves a client that solves it,
+    # and off without dropping the email-form check. Needs turnstile_mode
+    # "enforce" (for the keys).
+    turnstile_wallet_signup: Literal["off", "enforce"] = "off"
     # Durable post-signup activation reminders. Zero keeps the in-process
     # worker disabled in local/test environments. Production runs one bounded
     # pass per minute; an atomic milestone claim prevents duplicate sends when
@@ -1012,30 +1346,17 @@ class Settings(BaseSettings):
     # Independently provisioned mounted file. Never a receipt/real issuer key.
     speculation_shadow_private_key_file: str = ""
 
-    # Dormant async v1 authorize metadata; activation requires later PR gates.
-    async_settle_shadow_attachment_bucket: str = ""
+    # Reserved names. The settlement shadow that read them was removed on
+    # 2026-12-25, but both are members of the signed edge policy, which every
+    # serving node reads strictly (edge_policy.py, Go's routingsnapshot). A
+    # workspace listed here is kept off the fast path and has no other effect.
     async_settle_shadow_policy: str = ""
-    async_settle_shadow_health_region: str = ""
-    # Optional comma-separated serving-region allowlist for shadow v2 only.
-    # Empty preserves fleet-wide behavior; otherwise TR_SERVING_REGION must
-    # be explicit and listed. The health publisher region must also be listed.
-    async_settle_shadow_regions: str = ""
-    _async_settle_shadow_region_ids: frozenset[str] = PrivateAttr(default=frozenset())
+    async_settle_shadow_workspaces: str = ""
+    _async_settle_shadow_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     # Enclave regions whose settlement router meets the async handoff budget.
     # Empty preserves fleet-wide negotiation; this is not the serving region.
     async_settle_negotiation_regions: str = ""
     _async_settle_negotiation_region_ids: frozenset[str] = PrivateAttr(default=frozenset())
-    async_settle_shadow_workspaces: str = ""
-    _async_settle_shadow_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
-    # Runtime stop for a shadow v2 canary: an ISO-8601 instant with an explicit
-    # UTC offset. Checked on every request and owner tick, so a canary turns
-    # itself off without a deploy. Deployed environments treat an absent value
-    # as already expired; at most SHADOW_CANARY_MAX_SECONDS ahead of start-up.
-    # An invalid value counts as expired (logged once). It gates shadow v2 only:
-    # v1 still installs when workspaces are set and the raw policy is empty.
-    async_settle_shadow_expires_at: str = ""
-    _async_settle_shadow_expiry: float | None = PrivateAttr(default=None)
-    _async_settle_shadow_stopped: bool = PrivateAttr(default=False)
     async_settle_pilot_workspaces: str = ""
     _async_settle_pilot_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     # Async settle takes no request the fast path takes
@@ -1074,6 +1395,13 @@ class Settings(BaseSettings):
     async_settle_accept_regions: str = ""
     _async_settle_accept_region_ids: frozenset[str] = PrivateAttr(default=frozenset())
     async_settle_enabled: bool = False
+    # Permit ordinary decide async eligibility; off preserves the previous answer.
+    async_settle_decide_route: bool = False
+    # A chat or responses request with an image can get a ticket
+    # (docs/design/fast-admission-not-streaming.md section 2, "Images"); the edge
+    # reads it as the policy's async_settle.image_input. Off, any input_modalities
+    # keeps one from a request, as before.
+    async_settle_image_input: bool = False
     async_settle_protection: bool = False
     async_settle_admission_refresh_enabled: bool = False
     async_settle_handoff_mode: Literal["outbox", "memory"] = "outbox"
@@ -1083,6 +1411,12 @@ class Settings(BaseSettings):
     # Independently mounted purpose key. Empty by default; rollout.sh NEVER
     # inherits this path from a previous revision (like the image break-glass).
     async_settle_ticket_private_key_file: str = ""
+    # The public keys whose tickets are taken, beside the signer's own: the key
+    # that comes next, and one that is retired, for 55 hours after it last
+    # signed (docs/design/fast-admission-terminals.md section 5.1). The same text
+    # as the gateway's setting of this name, {"kid":"issuer~base64url_key"}.
+    async_settle_ticket_public_keys: str = ""
+    _async_settle_ticket_public_keys: dict[str, tuple[str, str]] = PrivateAttr(default_factory=dict)
     async_settle_pilot_cap_micro: int = Field(default=0, ge=0)
     async_settle_ticket_ttl_seconds: int = Field(default=300, ge=1, le=300)
     # Operator-owned local settlement epoch, NOT the billing pause epoch or
@@ -1166,6 +1500,14 @@ class Settings(BaseSettings):
     fastpath_pilot_enabled: bool = False
     fastpath_pilot_workspaces: str = ""
     fastpath_pilot_regions: str = "us-central1"
+    # Which cells of nodes this control plane asks (docs/design/
+    # fast-admission-regions.md section 5 rule 7): each a region and the range
+    # of its nodes' addresses, as "us-central1=10.128.0.0/20". Its own region's
+    # is asked first, then the others as listed. A control plane with no cell of
+    # its own region here admits nothing under a lease, and still asks the listed
+    # ones what a lease decides. Empty, there is one cell, and every serving
+    # member is of it.
+    fastpath_cells: str = ""
     # All mode (docs/design/fast-admission-widening.md sections 1, 9 and 11,
     # PR 5): the pilot covers every workspace but those on the exclude list,
     # instead of the explicit list above, which must then be empty. A request
@@ -1191,6 +1533,21 @@ class Settings(BaseSettings):
     # the request let through once headroom is back. Off, no lease is read and
     # every authorize answer is today's. Activation (PR 8) turns it on before WS6.
     fastpath_lease_headroom_503: bool = False
+    # The fast path nodes' floor, in microdollars (infra/fastpath.tf
+    # fastpath_floor, the node's -floor), for the 503 above: it is answered
+    # only for a workspace whose headroom, counting what its live leases
+    # hold, is at least this. Under it no lease can be topped up (a node
+    # refuses one unless the headroom outside leases is at least the floor
+    # plus the amount asked), what the leases hold comes back only when they
+    # close, and the workspace can spend the rest before that, so a retry
+    # cannot help: the answer is the insufficient_credits 402, as with the
+    # 503 off (2026-11-21: after the floor went from $20 to $2, a workspace
+    # within cents of empty was answered the 503 until it bought credit).
+    # It changes which refusal is returned, never whether a request is
+    # refused. 0, the default, compares nothing: every answer is as before
+    # this setting. Not read with the 503 off. rollout.sh carries the value;
+    # tests/test_fastpath_lease_headroom_floor.py holds it to the nodes'.
+    fastpath_lease_headroom_503_floor_micro: int = Field(default=0, ge=0)
     # The enabler (docs/design/fast-admission-widening.md section 5): a
     # Cloud Run job, trusted_router.fastpath_enabler, which turns the
     # switch (tr_fastpath_workspace) on for eligible workspaces and off for
@@ -1221,6 +1578,37 @@ class Settings(BaseSettings):
     # in the edge policy for the Go edge. A lifetime cap or a strict budget
     # still keeps a key out. Any other spelling refuses to start.
     fastpath_pilot_key_windows: Literal["off", "alert", "enforce"] = "off"
+    # Whether the Go edge decides a budget_strict key with no lifetime limit
+    # and no spend window (docs/design/fast-admission-e2-strict-keys.md
+    # section 5): `off` passes every strict key to Python, `shadow` has the
+    # edge compose such a key's answer for its decide shadow to compare and
+    # still pass it, `enforce` has it decide the key as an uncapped one, with
+    # no key hold. Published in the edge policy only when not off. Python's
+    # own pilot keeps every strict key out whatever this says: its leased
+    # branch reads no tr_key_limit row, so it could not keep the strict
+    # path's 402 for a missing one. Any other spelling refuses to start.
+    fastpath_pilot_strict_keys: Literal["off", "shadow", "enforce"] = "off"
+    # Whether the Go edge decides a key with a lifetime cap that is not
+    # budget_strict while the key is far from its cap
+    # (docs/design/fast-admission-e2-soft-caps.md section 5): `off` passes
+    # every capped key to Python, `shadow` has the edge compose and check such
+    # a key's request for its decide shadow to compare and still pass it,
+    # `enforce` has it answer the request when the room under the cap is at
+    # least ten of the request's holds, with no key hold, and pass it
+    # otherwise. Published in the edge policy only when not off. Python's own
+    # pilot keeps every capped key out whatever this says (pilot_key_capped):
+    # its leased branch reads no tr_key_limit row. Any other spelling refuses
+    # to start.
+    fastpath_pilot_soft_caps: Literal["off", "shadow", "enforce"] = "off"
+    # Whether a budget_strict key with no limit at all joins Stage D's cohort
+    # as an uncapped key does (docs/design/fast-admission-e2-strict-keys.md
+    # section 10): its streams freeze their prices and are heartbeated, so the
+    # Go edge may put them on a lease. Read by authorize and published in the
+    # edge policy as `fastpath_strict_streams`. A strict key with any limit
+    # stays out whatever this says. Off by default; it moves only once every
+    # node reads the policy member, since a node from before refuses the whole
+    # policy.
+    fastpath_strict_streams: bool = False
     # Streams on the lease (docs/design/fast-admission-streams.md section
     # 5.4). `fastpath_pilot_streams`: this process's pilot admits a stream the
     # enclave heartbeats under a lease (section 5.1's rule). It moves only
@@ -1231,6 +1619,11 @@ class Settings(BaseSettings):
     # on, and turned on only after gate E. Both off by default.
     fastpath_pilot_streams: bool = False
     fastpath_edge_streams: bool = False
+    # The Go edge may answer exact hosted decision models on route decide.
+    # Published as optional fastpath_edge_hosted_decide and, when Python
+    # supports decide tickets, async_settle.decide_route. Keep off until
+    # every node reads both members; then shadow until agreement, then on.
+    fastpath_edge_hosted_decide: Literal["off", "shadow", "on"] = "off"
     # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
     # section 12.4, PR 4): a stream whose reservation is below its estimate is
     # admitted under a lease with the estimate as its Ceiling, so its owner
@@ -1241,6 +1634,101 @@ class Settings(BaseSettings):
     # node reads the policy member (docs/runbooks/fastpath-streams.md), since
     # a node from before refuses the whole policy.
     fastpath_stream_ceiling: bool = False
+    # A leased stream's heartbeat also tells the lease's owner the request's
+    # token counts so far and the endpoint serving it. Off until every node
+    # runs the release that keeps them and gives them back with a reap
+    # (docs/runbooks/fastpath-deploy.md). The one before it takes them and
+    # drops them, and any older one refuses the heartbeat.
+    fastpath_heartbeat_fields: bool = False
+    # A leased stream's heartbeat asks the lease's owner for its Hold verdict
+    # (Tell) and checks row rule refusals against the owner (Check). Off until
+    # every node runs the release that takes both members, since an older one
+    # refuses a heartbeat carrying a member it does not know. It needs
+    # fastpath_heartbeat_fields, so the owner keeps the counts and endpoint the
+    # rules check.
+    fastpath_heartbeat_rules: bool = False
+    # A leased settle sends its versioned full record (the rows it would have
+    # written) and the origin beside it to the front door. Off until every node
+    # runs the release that takes the origin, since an older front door refuses
+    # a field it does not know.
+    fastpath_full_record: bool = False
+    # An async settle reads its authorization, and a marked one's is asked of its
+    # lease (services/fastpath_marked.py). The older wire reads it already. On in
+    # every router before the first mark, and off only once none is open, none can
+    # still be inserted (the lease census) and no ticket of one is left
+    # (docs/design/fast-admission-terminals.md section 8): a router that does not
+    # read the mark answers such a settle from its own intent, in memory, which a
+    # crash loses. It needs fastpath_full_record, whose record the auditor writes
+    # the settle from. With it on, the calls of every leased row say what the row
+    # was admitted with, so every node first runs the release that takes that: an
+    # older front door refuses a member it does not know, and no call is answered.
+    fastpath_marked_settles: bool = False
+    # The control plane makes the checks that follow the settles a lease's
+    # auditor wrote: refills, budget emails and milestones
+    # (services/settle_followup_drain.py). On before the first mark, and off only
+    # once no marked row is open and tr_settle_followup has no row with a
+    # pending_since: due, claimed or put off.
+    fastpath_settle_followups: bool = False
+    # Whose settles the lease's auditor records, in place of this service
+    # (docs/design/fast-admission-terminals.md section 4.1,
+    # services/fastpath_marks): the workspaces named, and a percent of all
+    # workspaces, by a hash of the id. Read at admission only, by this
+    # process and, through the edge policy, by the Go edge: a row keeps the
+    # mark it was admitted with. Each workspace named is one the pilot covers,
+    # and neither moves without fastpath_marked_settles. They move only once every node runs the release that reads
+    # the policy's members, since an older one refuses the whole policy, and
+    # every auditor the one that writes settles, with its switch on.
+    fastpath_settle_mark_workspaces: str = ""
+    fastpath_settle_mark_percent: int = Field(default=0, ge=0, le=100)
+    # Whether this service reads the second mark (stream heartbeats live in the
+    # lease) and permits the heartbeat mark admission switches
+    # (docs/design/fast-admission-terminals.md section 5.2, step 12). Requires
+    # fastpath_heartbeat_rules and fastpath_marked_settles.
+    fastpath_marked_heartbeats: bool = False
+    # Whose leased stream authorizations also get the second mark at admission
+    # (docs/design/fast-admission-terminals.md section 5.2, step 12): the
+    # workspaces named, and a percent of all workspaces, by a hash of the id at
+    # step 12. Read at admission only, by this process and, through the edge
+    # policy, by the Go edge: a row keeps the mark it was admitted with. They
+    # move only once every node runs the release that reads the policy's
+    # members, since an older one refuses the whole policy.
+    fastpath_heartbeat_mark_workspaces: str = ""
+    fastpath_heartbeat_mark_percent: int = Field(default=0, ge=0, le=100)
+    # Whose leased chat and responses requests that do not stream freeze their
+    # candidates' prices at admission and have their settles marked
+    # (docs/design/fast-admission-not-streaming.md section 4, step 17): a
+    # percent of all workspaces, by a hash of the id at step 17. Read at
+    # admission only, by this process and, through the edge policy, by the Go
+    # edge: a row keeps what it was admitted with. Above 0 requires
+    # fastpath_settle_mark_percent of 100, and moves only once every node runs
+    # the release that reads the policy member.
+    fastpath_not_streaming_percent: int = Field(default=0, ge=0, le=100)
+    # Whether the Go edge works marked async-v1 settles out beside Python, and
+    # whose settles it also answers itself (docs/design/
+    # fast-admission-terminals.md section 5.1, steps 10 and 11). Published in
+    # the edge policy as fastpath_edge_settles only when this switch and async
+    # admission are on and this process holds ticket authority. Both answer
+    # settings require fastpath_edge_settles, which requires
+    # fastpath_marked_settles and async_settle_admission_enabled.
+    fastpath_edge_settles: bool = False
+    fastpath_edge_settle_workspaces: str = ""
+    fastpath_edge_settle_percent: int = Field(default=0, ge=0, le=100)
+    # Whether the Go edge also answers marked async-v1 settles that did not
+    # stream, beside streams (docs/design/fast-admission-not-streaming.md
+    # section 4). Published in the edge policy only as true beside
+    # fastpath_edge_settles with answer_percent 100. Off, the edge still prices
+    # such settles beside Python and compares. Requires fastpath_edge_settles
+    # and fastpath_edge_settle_percent of 100.
+    fastpath_edge_settle_not_streaming: bool = False
+    # Whether the Go edge checks and prices heartbeats beside Python, and whose
+    # second-marked heartbeats it would answer (docs/design/
+    # fast-admission-terminals.md section 5.2, steps 13 and 14). Published in
+    # the edge policy as fastpath_edge_heartbeats only when this switch is on.
+    # Both answer settings require fastpath_edge_heartbeats, which requires
+    # fastpath_marked_heartbeats.
+    fastpath_edge_heartbeats: bool = False
+    fastpath_edge_heartbeat_workspaces: str = ""
+    fastpath_edge_heartbeat_percent: int = Field(default=0, ge=0, le=100)
     # The front door answers an admitted authorize in a few milliseconds, and
     # any call within 1.2 s however slow its owner and peer are (its
     # AnswerWithin), which this budget, the connection's 0.25 s included,
@@ -1250,7 +1738,12 @@ class Settings(BaseSettings):
     fastpath_front_door_timeout_seconds: float = 1.5
     _fastpath_pilot_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_pilot_region_ids: frozenset[str] = PrivateAttr(default=frozenset({"us-central1"}))
+    _fastpath_cell_ranges: dict[str, ipaddress.IPv4Network] = PrivateAttr(default_factory=dict)
     _fastpath_pilot_exclude_ids: frozenset[str] = PrivateAttr(default=frozenset())
+    _fastpath_settle_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
+    _fastpath_heartbeat_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
+    _fastpath_edge_settle_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
+    _fastpath_edge_heartbeat_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     stage_d_policy_refresh_seconds: int = 60
     stage_d_policy_cert_identity: str = (
         "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/"
@@ -1338,9 +1831,6 @@ class Settings(BaseSettings):
     # Second internal probe credential, used by the enclave rollout gate
     # for the Stage D cohort. Empty leaves only the synthetic monitor key.
     stage_d_probe_api_key: str = ""
-    async_settle_shadow_probe_api_key: str = Field(default="", repr=False)
-    async_settle_shadow_probe_repetitions: int = Field(default=1, ge=1, le=8)
-    async_settle_shadow_probe_cadence_minutes: int = Field(default=4, ge=1, le=30)
     synthetic_monitor_model: str = "trustedrouter/monitor"
     # Exact HTTPS control-plane origin synthetic canaries exercise. None falls
     # back to the canonical GCP plane. Observer-authenticated requests cannot
@@ -1354,6 +1844,9 @@ class Settings(BaseSettings):
     # federation serving entirely (403), so a plane cannot become a user
     # directory by accident.
     federation_peer_token: str = ""
+    # Expose writes only after every inference/edge plane enforces the policy.
+    workspace_origin_controls_enabled: bool = False
+    workspace_origin_peer_checks_enabled: bool = False
     # PEER side: the home plane this deployment resolves unknown keys from,
     # and the token it presents. Both empty = no federation, unknown key is
     # simply unknown.
@@ -1515,11 +2008,19 @@ class Settings(BaseSettings):
     # the general synthetic pass budget so an unavailable analytics replica
     # cannot occupy control-plane request capacity for minutes.
     synthetic_remediator_deadline_seconds: float = 15.0
+    # Ceiling on each analytics read inside one remediator pass. A healthy
+    # pass makes ~13 small ClickHouse reads of ~0.1 s each (whole pass
+    # 1.6-2.0 s). The reads run concurrently in at most two dependent rounds,
+    # so a pass whose reads all hit this cap still ends near 2x it, inside the
+    # request deadline above. Without it each read kept the client's 20 s
+    # default and one slow answer outlived the whole 15 s deadline.
+    synthetic_remediator_read_timeout_seconds: float = 5.0
     # Monthly self-funding for the monitor workspace, applied lazily on its
     # own gateway-authorize path (synthetic/funding.py). Each deployment has
     # its own database, so each cloud's monitor funds itself from config —
-    # no cron, no per-cloud manual grant to forget. 0 disables.
-    synthetic_monitor_monthly_grant_dollars: float = 200.0
+    # no cron, no per-cloud manual grant to forget. 0 disables. It has to
+    # cover the paid media checks too (costs in scripts/deploy/synthetic.sh).
+    synthetic_monitor_monthly_grant_dollars: float = 300.0
     synthetic_status_sample_limit: int = 5000
     synthetic_status_raw_retention_days: int = 14
     synthetic_status_rollup_retention_months: int = 24
@@ -1605,6 +2106,23 @@ class Settings(BaseSettings):
             raise ValueError("TR_RESALE_FEE_BPS must equal 500; a fee change needs a new terms version")
         return value
 
+    @field_validator("ses_feedback_topic_arns")
+    @classmethod
+    def ses_feedback_topics_are_sns_arns(cls, value: str) -> str:
+        # An empty or malformed list would refuse every SES feedback message
+        # and silently stop bounce suppression; refuse to start instead.
+        topics = [item.strip() for item in value.split(",") if item.strip()]
+        if not topics or any(
+            re.fullmatch(r"arn:aws[a-z-]*:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]{1,256}", topic) is None
+            for topic in topics
+        ):
+            raise ValueError("TR_SES_FEEDBACK_TOPIC_ARNS must list one or more SNS topic ARNs")
+        return value
+
+    @property
+    def ses_feedback_topic_arn_set(self) -> frozenset[str]:
+        return frozenset(item.strip() for item in self.ses_feedback_topic_arns.split(",") if item.strip())
+
     @field_validator("remediator_mode")
     @classmethod
     def remediator_mode_is_known(cls, value: str) -> str:
@@ -1618,6 +2136,30 @@ class Settings(BaseSettings):
         if mode not in {"off", "observe", "act"}:
             raise ValueError("TR_REMEDIATOR_MODE must be one of: off, observe, act")
         return mode
+
+    @field_validator("stripe_no_link_payment_method_configuration")
+    @classmethod
+    def strip_stripe_no_link_payment_method_configuration(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("stripe_no_link_test_percent")
+    @classmethod
+    def clamp_stripe_no_link_test_percent(cls, value: int) -> int:
+        return max(0, min(100, value))
+
+    @model_validator(mode="after")
+    def turnstile_enforce_has_keys(self) -> Settings:
+        # Refuse to start rather than serve a check that cannot pass or,
+        # worse, one that is skipped because a key is missing.
+        if self.turnstile_mode == "enforce" and not (
+            self.turnstile_site_key.strip() and (self.turnstile_secret_key or "").strip()
+        ):
+            raise ValueError(
+                "TR_TURNSTILE_MODE=enforce requires TR_TURNSTILE_SITE_KEY and TR_TURNSTILE_SECRET_KEY"
+            )
+        if self.turnstile_wallet_signup == "enforce" and self.turnstile_mode != "enforce":
+            raise ValueError("TR_TURNSTILE_WALLET_SIGNUP=enforce requires TR_TURNSTILE_MODE=enforce")
+        return self
 
     @model_validator(mode="after")
     def drain_budget_within_lease(self) -> Settings:
@@ -1646,18 +2188,6 @@ class Settings(BaseSettings):
         return self._async_settle_shadow_workspace_ids
 
     @model_validator(mode="after")
-    def parse_shadow_regions(self) -> Settings:
-        regions = frozenset(part.strip() for part in self.async_settle_shadow_regions.split(",") if part.strip())
-        if any(re.fullmatch(r"[a-z0-9\-]{1,32}", value) is None for value in regions):
-            raise ValueError("invalid async settle shadow region set")
-        if (regions and self.async_settle_shadow_health_region
-                and self.async_settle_shadow_health_region not in regions):
-            raise ValueError("TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION must be in TR_ASYNC_SETTLE_SHADOW_REGIONS "
-                             "so the shadow health publisher is not excluded")
-        self._async_settle_shadow_region_ids = regions
-        return self
-
-    @model_validator(mode="after")
     def parse_negotiation_regions(self) -> Settings:
         regions = frozenset(part.strip() for part in self.async_settle_negotiation_regions.split(",") if part.strip())
         if any(re.fullmatch(r"[a-z0-9\-]{1,32}", value) is None for value in regions):
@@ -1669,58 +2199,6 @@ class Settings(BaseSettings):
         return not self._async_settle_negotiation_region_ids or (
             bool(region) and region in self._async_settle_negotiation_region_ids)
 
-    @property
-    def async_settle_shadow_region_ids(self) -> frozenset[str]:
-        return self._async_settle_shadow_region_ids
-
-    def async_settle_shadow_region_allowed(self) -> bool:
-        # Fastpath uses this same process-region resolver. Require the explicit
-        # serving pin here: its primary_region fallback must not opt a boot in.
-        return not self._async_settle_shadow_region_ids or (
-            bool(self.serving_region) and self.effective_serving_region in self._async_settle_shadow_region_ids)
-
-    def regional_async_settle_shadow_policy(self) -> str:
-        """Region-filtered raw pin; preserve existing expiry checks at each layer."""
-        return self.async_settle_shadow_policy if self.async_settle_shadow_region_allowed() else ""
-
-    @model_validator(mode="after")
-    def parse_shadow_expiry(self) -> Settings:
-        raw = self.async_settle_shadow_expires_at.strip()
-        if not raw:
-            self._async_settle_shadow_expiry = None
-            return self
-        try:
-            self._async_settle_shadow_expiry = parse_shadow_expiry(raw)
-        except ValueError as error:
-            # Fail closed, never fail the revision: an invalid expiry is expired.
-            self._async_settle_shadow_expiry = float("-inf")
-            reason = str(error)
-            if reason not in _LOGGED_SHADOW_EXPIRY_ERRORS:
-                _LOGGED_SHADOW_EXPIRY_ERRORS.add(reason)
-                logger.warning("async settle shadow expiry invalid; shadow pins are off reason=%s", reason)
-        return self
-
-    def stop_async_settle_shadow(self) -> None:
-        """Process-local terminal latch shared by every shadow entry point."""
-        self._async_settle_shadow_stopped = True
-
-    def async_settle_shadow_live(self, now: float | None = None) -> bool:
-        """Whether shadow pins may act now. Monotone: once False, never True again.
-
-        Local and test environments without an expiry run unbounded; every
-        deployed environment needs an unexpired ``async_settle_shadow_expires_at``.
-        """
-        if self._async_settle_shadow_stopped or not self.async_settle_shadow_region_allowed():
-            return False
-        expiry = self._async_settle_shadow_expiry
-        if expiry is None:
-            return self.environment.lower() in {"local", "test"}
-        return (time.time() if now is None else now) < expiry
-
-    def effective_async_settle_shadow_policy(self, now: float | None = None) -> str:
-        """The shadow policy pin, or "" outside its region, expiry or stop gates."""
-        return self.async_settle_shadow_policy if self.async_settle_shadow_live(now) else ""
-
     @model_validator(mode="after")
     def parse_fastpath_pilot(self) -> Settings:
         ids = frozenset(part.strip() for part in self.fastpath_pilot_workspaces.split(",") if part.strip())
@@ -1729,6 +2207,22 @@ class Settings(BaseSettings):
         regions = frozenset(part.strip() for part in self.fastpath_pilot_regions.split(",") if part.strip())
         if any(re.fullmatch(r"[a-z0-9\-]{1,32}", value) is None for value in regions):
             raise ValueError("invalid fast path pilot region set")
+        cells: dict[str, ipaddress.IPv4Network] = {}
+        for part in filter(None, (part.strip(" ") for part in self.fastpath_cells.split(","))):
+            region, _, addresses = part.partition("=")
+            try:
+                found = ipaddress.IPv4Network(addresses)
+            except ValueError as exc:
+                raise ValueError("a fast path cell is a region and the range of its nodes' addresses") from exc
+            # As the nodes' own -region-range is written, and not as a mask.
+            if re.fullmatch(r"[a-z0-9\-]{1,32}", region) is None or str(found) != addresses:
+                raise ValueError("a fast path cell is a region and the range of its nodes' addresses")
+            if not found.prefixlen or region in cells or any(found.overlaps(other) for other in cells.values()):
+                raise ValueError("a fast path cell of every address, or two of one region or with one address")
+            cells[region] = found
+        if self.fastpath_pilot_enabled and len(regions) > 1 and not cells:
+            raise ValueError("a fast path pilot in several regions requires fastpath_cells")
+        self._fastpath_cell_ranges = cells
         if not 0 < self.fastpath_front_door_timeout_seconds <= 5:
             raise ValueError("fast path front door timeout must be within (0, 5] seconds")
         # The edge policy's fastpath_pilot_exclude bound (edge_policy
@@ -1739,6 +2233,61 @@ class Settings(BaseSettings):
         self._fastpath_pilot_workspace_ids = ids
         self._fastpath_pilot_region_ids = regions
         self._fastpath_pilot_exclude_ids = exclude
+        marked = frozenset(part.strip() for part in self.fastpath_settle_mark_workspaces.split(",") if part.strip())
+        if len(marked) > 32 or any(re.fullmatch(r"[A-Za-z0-9_./:@+\-]{1,64}", value) is None for value in marked):
+            raise ValueError("invalid fast path settle mark workspace set")
+        # The settle drain's worker admits nothing and publishes no policy. It has
+        # the marks of the router's revision that it was deployed from
+        # (scripts/deploy/settle_drain_config.py), which passed this, only to count
+        # whose settle was left with Python (fastpath_marks.held_back_of), and has
+        # not the pilot's lists to check them by.
+        if self.service_surface != "settle-drain" and not all(self.fastpath_covers(value) for value in marked):
+            raise ValueError("a fast path settle mark workspace is one the pilot covers")
+        if marked.intersection(self._async_settle_shadow_workspace_ids):
+            raise ValueError("a fast path settle mark workspace is not one async settle shadows")
+        if self.fastpath_heartbeat_rules and not self.fastpath_heartbeat_fields:
+            raise ValueError("fast path heartbeat rules require fastpath_heartbeat_fields")
+        if self.fastpath_marked_settles and not self.fastpath_full_record:
+            raise ValueError("fast path marked settles require fastpath_full_record")
+        if marked or self.fastpath_settle_mark_percent:
+            if not self.fastpath_marked_settles:
+                raise ValueError("fast path settle marks require fastpath_marked_settles")
+            if not self.fastpath_settle_followups:
+                raise ValueError("fast path settle marks require fastpath_settle_followups")
+            # A percent marks the settles of whoever the pilot leases. The probes
+            # wait for a row that this service settles (section 5.2), so the pilot
+            # leases none of theirs, and, where it names its workspaces, none on
+            # the exclude list, which it does not read there. The enabler turns a
+            # probe's workspace off too, but later, and not on every pass.
+            if any(self.fastpath_covers(value) for value in exclude.union(self.client_events_synthetic_workspace_ids)):
+                raise ValueError("with settles marked, the fast path covers no probe's workspace and none it excludes")
+        self._fastpath_settle_mark_workspace_ids = marked
+        heartbeat_marked = frozenset(
+            part.strip() for part in self.fastpath_heartbeat_mark_workspaces.split(",") if part.strip()
+        )
+        if len(heartbeat_marked) > 32 or any(
+            re.fullmatch(r"[A-Za-z0-9_./:@+\-]{1,64}", value) is None for value in heartbeat_marked
+        ):
+            raise ValueError("invalid fast path heartbeat mark workspace set")
+        if not all(self.fastpath_covers(value) for value in heartbeat_marked):
+            raise ValueError("a fast path heartbeat mark workspace is one the pilot covers")
+        if heartbeat_marked.intersection(self._async_settle_shadow_workspace_ids):
+            raise ValueError("a fast path heartbeat mark workspace is not one async settle shadows")
+        if not all(self.fastpath_marks_settles_of(value) for value in heartbeat_marked):
+            raise ValueError("a fast path heartbeat mark workspace is one whose settles are marked")
+        if self.fastpath_marked_heartbeats:
+            if not self.fastpath_heartbeat_rules:
+                raise ValueError("fast path marked heartbeats require fastpath_heartbeat_rules")
+            if not self.fastpath_marked_settles:
+                raise ValueError("fast path marked heartbeats require fastpath_marked_settles")
+        if heartbeat_marked or self.fastpath_heartbeat_mark_percent:
+            if not self.fastpath_marked_heartbeats:
+                raise ValueError("fast path heartbeat marks require fastpath_marked_heartbeats")
+            if self.fastpath_heartbeat_mark_percent and self.fastpath_settle_mark_percent != 100:
+                raise ValueError("fast path heartbeat mark percent requires fastpath_settle_mark_percent of 100")
+        if self.fastpath_not_streaming_percent and self.fastpath_settle_mark_percent != 100:
+            raise ValueError("fast path not-streaming percent requires fastpath_settle_mark_percent of 100")
+        self._fastpath_heartbeat_mark_workspace_ids = heartbeat_marked
         return self
 
     @property
@@ -1750,8 +2299,58 @@ class Settings(BaseSettings):
         return self._fastpath_pilot_region_ids
 
     @property
+    def fastpath_admission_region_ids(self) -> frozenset[str]:
+        """The pilot regions whose control plane may have a request admitted under
+        a lease: those with a cell of their own to ask."""
+        cells = self._fastpath_cell_ranges
+        return self._fastpath_pilot_region_ids.intersection(cells) if cells else self._fastpath_pilot_region_ids
+
+    @property
+    def fastpath_cells_to_ask(self) -> tuple[ipaddress.IPv4Network, ...]:
+        """The cells' ranges, this control plane's own region's first. None with
+        fastpath_cells empty: every serving member is asked."""
+        ranges = self._fastpath_cell_ranges
+        return tuple(ranges[region] for region in sorted(ranges, key=self.effective_serving_region.__ne__))
+
+    @property
     def fastpath_pilot_exclude_ids(self) -> frozenset[str]:
         return self._fastpath_pilot_exclude_ids
+
+    @property
+    def fastpath_settle_mark_workspace_ids(self) -> frozenset[str]:
+        return self._fastpath_settle_mark_workspace_ids
+
+    @property
+    def fastpath_heartbeat_mark_workspace_ids(self) -> frozenset[str]:
+        return self._fastpath_heartbeat_mark_workspace_ids
+
+    def fastpath_marks_settles_of(self, workspace_id: str) -> bool:
+        """Whether a leased settle of the workspace is to be marked
+        (services/fastpath_shares), as the edge's EdgePolicy.MarksSettles."""
+        from trusted_router.services.fastpath_shares import marks_settles_of
+
+        return marks_settles_of(
+            workspace_id, workspaces=self._fastpath_settle_mark_workspace_ids,
+            percent=self.fastpath_settle_mark_percent,
+        )
+
+    def fastpath_freezes_not_streaming_of(self, workspace_id: str) -> bool:
+        """Whether a leased request of the workspace that does not stream
+        freezes its prices and has its settle marked (services/fastpath_shares),
+        as the edge's EdgePolicy.FreezesNotStreaming."""
+        from trusted_router.services.fastpath_shares import freezes_not_streaming_of
+
+        return freezes_not_streaming_of(workspace_id, percent=self.fastpath_not_streaming_percent)
+
+    def fastpath_marks_heartbeats_of(self, workspace_id: str) -> bool:
+        """Whether a leased stream of the workspace is to get the second mark
+        (services/fastpath_shares), as the edge's EdgePolicy.MarksHeartbeats."""
+        from trusted_router.services.fastpath_shares import marks_heartbeats_of
+
+        return marks_heartbeats_of(
+            workspace_id, workspaces=self._fastpath_heartbeat_mark_workspace_ids,
+            percent=self.fastpath_heartbeat_mark_percent,
+        )
 
     def fastpath_covers(self, workspace_id: str) -> bool:
         """Whether the pilot's policy covers the workspace (fast-admission-
@@ -1807,6 +2406,36 @@ class Settings(BaseSettings):
             and ("*" in self._fastpath_edge_async_ticket_workspace_ids
                  or workspace_id in self._fastpath_edge_async_ticket_workspace_ids)
         )
+
+    @model_validator(mode="after")
+    def parse_async_settle_ticket_public_keys(self) -> Settings:
+        """By kid, the issuer and the key, as the gateway reads them
+        (qcp:enclave-go/internal/trustedrouter/async_settlement.go,
+        parseAsyncPublicKeys). One bad entry refuses the whole setting."""
+        from trusted_router.detached_jws import b64decode
+
+        def once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            if len(dict(pairs)) != len(pairs):
+                raise ValueError("duplicate kid")
+            return dict(pairs)
+
+        keys: dict[str, tuple[str, str]] = {}
+        if self.async_settle_ticket_public_keys:
+            identity = re.compile(r"[A-Za-z0-9_./:@+\-]{1,512}")
+            try:
+                for kid, entry in json.loads(self.async_settle_ticket_public_keys, object_pairs_hook=once).items():
+                    issuer, _, key = entry.partition("~")
+                    if not (identity.fullmatch(kid) and identity.fullmatch(issuer) and len(b64decode(key)) == 32):
+                        raise ValueError("entry")
+                    keys[kid] = (issuer, key)
+            except (ValueError, AttributeError) as exc:
+                raise ValueError("invalid async settle ticket public keys") from exc
+        self._async_settle_ticket_public_keys = keys
+        return self
+
+    @property
+    def async_settle_ticket_public_keys_by_kid(self) -> dict[str, tuple[str, str]]:
+        return self._async_settle_ticket_public_keys
 
     @model_validator(mode="after")
     def parse_fastpath_overlap_workspaces(self) -> Settings:
@@ -1969,7 +2598,9 @@ class Settings(BaseSettings):
         fastpath_edge_async_ticket_allows. The settle's acceptance has only
         the ticket's claims and checks the workspace, and a ticketed leased
         authorization (the overlap list's, or one the edge got a ticket for)
-        finishes through its lease in the drain."""
+        finishes through its lease in the drain. A marked one does not wait for
+        it: with fastpath_marked_settles the acceptance reads the authorization
+        and asks the lease itself, and a settle that won leaves no intent."""
         if leased and workspace_id not in self._async_settle_fastpath_overlap_workspace_ids:
             return False
         return self.async_settle_pilot_allows(workspace_id)
@@ -2004,6 +2635,120 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def parse_fastpath_edge_settles(self) -> Settings:
+        workspaces = frozenset(part.strip() for part in self.fastpath_edge_settle_workspaces.split(",") if part.strip())
+        if len(workspaces) > 32 or any(re.fullmatch(r"[A-Za-z0-9_./:@+\-]{1,64}", value) is None for value in workspaces):
+            raise ValueError("invalid fast path edge settle workspace set")
+        if workspaces or self.fastpath_edge_settle_percent:
+            if not self.fastpath_edge_settles:
+                raise ValueError("fast path edge settle answers require fastpath_edge_settles")
+        if self.fastpath_edge_settle_not_streaming and (
+            not self.fastpath_edge_settles or self.fastpath_edge_settle_percent != 100
+        ):
+            raise ValueError(
+                "fastpath_edge_settle_not_streaming requires fastpath_edge_settles "
+                "and fastpath_edge_settle_percent of 100"
+            )
+        if self.fastpath_edge_settles:
+            if not self.fastpath_marked_settles:
+                raise ValueError("fast path edge settles require fastpath_marked_settles")
+            if not self.async_settle_admission_enabled:
+                raise ValueError("fast path edge settles require async_settle_admission_enabled")
+            # The policy caps fastpath_edge_settles.keys at 4, so refuse more
+            # distinct ticket keys at startup rather than at policy publish.
+            kids = set(self._async_settle_ticket_public_keys)
+            if self.async_settle_ticket_kid:
+                kids.add(self.async_settle_ticket_kid)
+            if len(kids) > 4:
+                raise ValueError(
+                    "TR_FASTPATH_EDGE_SETTLES allows at most 4 ticket keys "
+                    "(TR_ASYNC_SETTLE_TICKET_KID and TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS)"
+                )
+            # EdgeSettles.epoch is a signed 64-bit positive integer (edge_policy.py),
+            # so refuse an epoch past 2**63 - 1 at startup rather than at policy publish.
+            if self.async_settle_authority_epoch > (1 << 63) - 1:
+                raise ValueError(
+                    "TR_FASTPATH_EDGE_SETTLES requires TR_ASYNC_SETTLE_AUTHORITY_EPOCH "
+                    f"to be at most {(1 << 63) - 1}"
+                )
+        if not all(self.fastpath_covers(value) for value in workspaces):
+            raise ValueError("a fast path edge settle workspace is one the pilot covers")
+        if workspaces.intersection(self._async_settle_shadow_workspace_ids):
+            raise ValueError("a fast path edge settle workspace is not one async settle shadows")
+        if workspaces or self.fastpath_edge_settle_percent:
+            if any(
+                self.fastpath_covers(value)
+                for value in self._fastpath_pilot_exclude_ids.union(self.client_events_synthetic_workspace_ids)
+            ):
+                raise ValueError("with edge settles answered, the fast path covers no probe's workspace and none it excludes")
+        self._fastpath_edge_settle_workspace_ids = workspaces
+        return self
+
+    @property
+    def fastpath_edge_settle_workspace_ids(self) -> frozenset[str]:
+        return self._fastpath_edge_settle_workspace_ids
+
+    def fastpath_answers_settles_of(self, workspace_id: str) -> bool:
+        """Whether the edge answers the workspace's settles itself
+        (services/fastpath_shares), as the edge's EdgePolicy.AnswersSettles. None
+        are while the router is read-only (services/edge_policy_publisher)."""
+        if not self.fastpath_edge_settles or self.read_only:
+            return False
+        from trusted_router.services.fastpath_shares import answers_settles_of
+
+        return answers_settles_of(
+            workspace_id, workspaces=self._fastpath_edge_settle_workspace_ids,
+            percent=self.fastpath_edge_settle_percent,
+        )
+
+    @model_validator(mode="after")
+    def parse_fastpath_edge_heartbeats(self) -> Settings:
+        workspaces = frozenset(
+            part.strip() for part in self.fastpath_edge_heartbeat_workspaces.split(",") if part.strip()
+        )
+        if len(workspaces) > 32 or any(re.fullmatch(r"[A-Za-z0-9_./:@+\-]{1,64}", value) is None for value in workspaces):
+            raise ValueError("invalid fast path edge heartbeat workspace set")
+        if workspaces or self.fastpath_edge_heartbeat_percent:
+            if not self.fastpath_edge_heartbeats:
+                raise ValueError("fast path edge heartbeat answers require fastpath_edge_heartbeats")
+        if self.fastpath_edge_heartbeats:
+            if not self.fastpath_marked_heartbeats:
+                raise ValueError("fast path edge heartbeats require fastpath_marked_heartbeats")
+        if not all(self.fastpath_covers(value) for value in workspaces):
+            raise ValueError("a fast path edge heartbeat workspace is one the pilot covers")
+        if workspaces.intersection(self._async_settle_shadow_workspace_ids):
+            raise ValueError("a fast path edge heartbeat workspace is not one async settle shadows")
+        if workspaces or self.fastpath_edge_heartbeat_percent:
+            if any(
+                self.fastpath_covers(value)
+                for value in self._fastpath_pilot_exclude_ids.union(self.client_events_synthetic_workspace_ids)
+            ):
+                raise ValueError(
+                    "with edge heartbeats answered, the fast path covers no probe's workspace and none it excludes"
+                )
+        self._fastpath_edge_heartbeat_workspace_ids = workspaces
+        return self
+
+    @property
+    def fastpath_edge_heartbeat_workspace_ids(self) -> frozenset[str]:
+        return self._fastpath_edge_heartbeat_workspace_ids
+
+    def fastpath_answers_heartbeats_of(self, workspace_id: str) -> bool:
+        """Whether the edge answers the workspace's second-marked heartbeats
+        itself (services/fastpath_shares), as the edge's
+        EdgePolicy.AnswersHeartbeats, going by what is configured: the
+        publisher withholds the answers while the router is read-only or the
+        body limits are not the edge's (services/edge_policy_publisher)."""
+        if not self.fastpath_edge_heartbeats:
+            return False
+        from trusted_router.services.fastpath_shares import answers_heartbeats_of
+
+        return answers_heartbeats_of(
+            workspace_id, workspaces=self._fastpath_edge_heartbeat_workspace_ids,
+            percent=self.fastpath_edge_heartbeat_percent,
+        )
+
+    @model_validator(mode="after")
     def record_reads_require_clickhouse(self) -> Settings:
         if self.record_read_backend not in {"postgres", "clickhouse"}:
             raise ValueError("TR_RECORD_READ_BACKEND must be 'postgres' or 'clickhouse'")
@@ -2020,12 +2765,85 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def validate_auction_settings(self) -> Settings:
+        validate_auction_database_schema(self.auction_database_schema)
+        parse_auction_grades(self.auction_grades)
+        parse_auction_overload_statuses(self.auction_overload_statuses)
+        parse_auction_allowed_workspaces(self.auction_allowed_workspaces)
+        has_ca_pem = False
+        if self.auction_database_ca_pem is not None and self.auction_database_ca_pem.strip():
+            self.auction_database_ca_pem = validate_auction_ca_pem(self.auction_database_ca_pem)
+            has_ca_pem = True
+        dsn = (self.auction_database_url or "").strip()
+        if self.auction_enabled and not dsn:
+            raise ValueError("TR_AUCTION_ENABLED requires TR_AUCTION_DATABASE_URL")
+        if dsn:
+            import psycopg
+            from psycopg.conninfo import conninfo_to_dict
+
+            parse_failed = False
+            params: dict[str, Any] = {}
+            try:
+                params = conninfo_to_dict(dsn)
+            except (psycopg.ProgrammingError, UnicodeError):
+                parse_failed = True
+            if parse_failed:
+                raise ValueError(
+                    "TR_AUCTION_DATABASE_URL must be a valid libpq connection string or URI"
+                )
+            if self.auction_database_auth == "gcp-iam" and "password" in params:
+                raise ValueError(
+                    "TR_AUCTION_DATABASE_URL must not include a static password when "
+                    "TR_AUCTION_DATABASE_AUTH=gcp-iam"
+                )
+            dsn_sslrootcert = str(params.get("sslrootcert") or "").strip()
+            sslmode = str(params.get("sslmode") or "")
+            if dsn_sslrootcert == "system" and sslmode != "verify-full":
+                raise ValueError(
+                    "TR_AUCTION_DATABASE_URL sslrootcert=system requires sslmode=verify-full"
+                )
+            if dsn_sslrootcert and has_ca_pem:
+                raise ValueError(
+                    "TR_AUCTION_DATABASE_URL sslrootcert and TR_AUCTION_DATABASE_CA_PEM "
+                    "must not both be set"
+                )
+            if self.environment.lower() not in {"local", "test"}:
+                if sslmode not in {"verify-ca", "verify-full"}:
+                    raise ValueError(
+                        "TR_AUCTION_DATABASE_URL must set sslmode=verify-ca or "
+                        "sslmode=verify-full outside local/test so the server certificate "
+                        "is authenticated, not only the channel encrypted"
+                    )
+                if not dsn_sslrootcert and not has_ca_pem:
+                    raise ValueError(
+                        "outside local/test, TR_AUCTION_DATABASE_URL requires a server "
+                        "certificate authority via sslrootcert or TR_AUCTION_DATABASE_CA_PEM"
+                    )
+                if not auction_dsn_destinations_are_tcp(params):
+                    raise ValueError(
+                        "outside local/test, TR_AUCTION_DATABASE_URL must name a TCP host "
+                        "for every destination: libpq ignores sslmode on a Unix socket, "
+                        "and a connection string with no host uses one"
+                    )
+        return self
+
+    @model_validator(mode="after")
     def production_is_fail_closed(self) -> Settings:
-        if 60 % self.async_settle_shadow_probe_cadence_minutes:
-            raise ValueError("TR_ASYNC_SETTLE_SHADOW_PROBE_CADENCE_MINUTES must divide 60")
-        validate_shadow_probe_key(self, self.async_settle_shadow_probe_api_key)
         environment = self.environment.lower()
         surface = self.service_surface
+        if self.gift_card_secret and not re.fullmatch(
+            r"[0-9a-f]{64}(?:,[0-9a-f]{64})*", self.gift_card_secret
+        ):
+            raise ValueError("TR_GIFT_CARD_SECRET requires comma-separated 32-byte hex keys")
+        if self.gift_card_sales_enabled and surface in {"combined", "control"}:
+            if not self.gift_card_secret or not self.stripe_secret_key:
+                raise ValueError("Gift sales require TR_GIFT_CARD_SECRET and TR_STRIPE_SECRET_KEY")
+            if environment not in {"test", "local"} and (
+                self.storage_backend != "spanner-clickhouse" or not self.stripe_webhook_secret
+            ):
+                raise ValueError("Gift sales require the issuing Spanner ledger and Stripe webhooks")
+            if environment in {"test", "local"} and not self.stripe_secret_key.startswith(("sk_test_", "rk_test_")):
+                raise ValueError("Local gift sales require a Stripe test key")
         public_probe_types = {
             value.strip() for value in self.synthetic_status_probe_types.split(",") if value.strip()
         }
@@ -2036,6 +2854,8 @@ class Settings(BaseSettings):
             "provider_fallback",
             "openai_sdk_pong",
             "responses_pong",
+            "confidential_alias_pong",
+            "trusted_alias_pong",
         }:
             raise ValueError(
                 "TR_SYNTHETIC_STATUS_PROBE_TYPES contains an unknown transaction probe"
@@ -2076,11 +2896,19 @@ class Settings(BaseSettings):
                 "temporary TR_ALLOW_DEPLOYED_COMBINED_SURFACE=true migration bridge "
                 "is explicitly enabled"
             )
-        if deployed_combined_bridge and self.rate_limit_enabled:
+        ingress_edge = self.rate_limit_client_ip_mode == "ingress_edge_header"
+        if ingress_edge and not (
+            deployed_combined_bridge and environment == "production" and self.rate_limit_enabled
+        ):
+            raise ValueError(
+                "TR_RATE_LIMIT_CLIENT_IP_MODE=ingress_edge_header requires the production "
+                "combined bridge with its ingress limiter enabled"
+            )
+        if deployed_combined_bridge and self.rate_limit_enabled and not ingress_edge:
             raise ValueError(
                 "the temporary deployed combined bridge requires "
-                "TR_RATE_LIMIT_ENABLED=false until #712 installs trusted per-client "
-                "edge identity"
+                "TR_RATE_LIMIT_ENABLED=false unless the ingress_edge_header contract "
+                "is verified"
             )
         if self.synthetic_control_plane_base_url:
             parsed_control_plane = urlsplit(self.synthetic_control_plane_base_url)
@@ -2102,6 +2930,8 @@ class Settings(BaseSettings):
             raise ValueError("TR_SYNTHETIC_RUN_DEADLINE_SECONDS must be positive")
         if self.synthetic_remediator_deadline_seconds <= 0:
             raise ValueError("TR_SYNTHETIC_REMEDIATOR_DEADLINE_SECONDS must be positive")
+        if self.synthetic_remediator_read_timeout_seconds <= 0:
+            raise ValueError("TR_SYNTHETIC_REMEDIATOR_READ_TIMEOUT_SECONDS must be positive")
         if self.max_in_flight_request_body_bytes < self.max_request_body_bytes:
             raise ValueError(
                 "TR_MAX_IN_FLIGHT_REQUEST_BODY_BYTES must be at least TR_MAX_REQUEST_BODY_BYTES"
@@ -2117,6 +2947,10 @@ class Settings(BaseSettings):
             ("TR_RATE_LIMIT_KEY_PER_WINDOW", self.rate_limit_key_per_window),
             ("TR_RATE_LIMIT_INTERNAL_PER_WINDOW", self.rate_limit_internal_per_window),
             (
+                "TR_RATE_LIMIT_STATUS_DOCUMENT_PER_WINDOW",
+                self.rate_limit_status_document_per_window,
+            ),
+            (
                 "TR_GATEWAY_AUTHORIZE_MAX_IN_FLIGHT_PER_KEY",
                 self.gateway_authorize_max_in_flight_per_key,
             ),
@@ -2124,12 +2958,26 @@ class Settings(BaseSettings):
         ):
             if value <= 0:
                 raise ValueError(f"{name} must be positive")
-        if self.rate_limit_client_ip_mode not in {"untrusted", "edge_header"}:
-            raise ValueError("TR_RATE_LIMIT_CLIENT_IP_MODE must be 'untrusted' or 'edge_header'")
+        if self.rate_limit_client_ip_mode not in {"untrusted", "edge_header", "ingress_edge_header"}:
+            raise ValueError("invalid TR_RATE_LIMIT_CLIENT_IP_MODE")
         if self.signup_trial_credit_microdollars < 0:
             raise ValueError("TR_SIGNUP_TRIAL_CREDIT_MICRODOLLARS cannot be negative")
         if self.stripe_paypal_fee_multiplier_basis_points < 10_000:
             raise ValueError("TR_STRIPE_PAYPAL_FEE_MULTIPLIER_BASIS_POINTS must be at least 10000")
+        if self.paypal_topup_guard_mode not in {"off", "log", "enforce"}:
+            raise ValueError("TR_PAYPAL_TOPUP_GUARD_MODE must be 'off', 'log' or 'enforce'")
+        for name, value in (
+            ("TR_PAYPAL_NEW_WORKSPACE_MAX_TOPUP_CENTS", self.paypal_new_workspace_max_topup_cents),
+            ("TR_PAYPAL_NEW_WORKSPACE_DAILY_CAPTURES", self.paypal_new_workspace_daily_captures),
+            ("TR_PAYPAL_NEW_OWNER_DAILY_CAPTURES", self.paypal_new_owner_daily_captures),
+        ):
+            if value <= 0:
+                raise ValueError(f"{name} must be positive")
+        if (
+            self.paypal_established_min_owner_age_days < 0
+            or self.paypal_established_min_lifetime_topup_cents < 0
+        ):
+            raise ValueError("TR_PAYPAL_ESTABLISHED_* thresholds cannot be negative")
         for name, value in (
             ("TR_STRIPE_CARD_FEE_BASIS_POINTS", self.stripe_card_fee_basis_points),
             (
@@ -2230,7 +3078,7 @@ class Settings(BaseSettings):
         settlement_tokens = parse_settlement_inbound_tokens(
             self.federation_settlement_inbound_tokens
         )
-        if self.operator_token:
+        if self.operator_token or self.managed_key_funding_token:
             for field_name in sorted(operator_credential_setting_names(type(self))):
                 raw_value = getattr(self, field_name)
                 values: tuple[str, ...]
@@ -2240,11 +3088,16 @@ class Settings(BaseSettings):
                     values = (raw_value,) if raw_value else ()
                 else:
                     values = ()
-                if any(value and hmac.compare_digest(self.operator_token, value) for value in values):
+                if self.operator_token and any(value and hmac.compare_digest(self.operator_token, value) for value in values):
                     raise ValueError(
                         "TR_OPERATOR_TOKEN must differ from "
                         f"TR_{field_name.upper()}"
                     )
+                if (
+                    self.managed_key_funding_token and field_name != "managed_key_funding_token"
+                    and any(value and hmac.compare_digest(self.managed_key_funding_token, value) for value in values)
+                ):
+                    raise ValueError(f"TR_MANAGED_KEY_FUNDING_TOKEN must differ from TR_{field_name.upper()}")
         if self.federation_settlement_home_token and not self.federation_home_base_url:
             raise ValueError(
                 "TR_FEDERATION_SETTLEMENT_HOME_TOKEN is set but "
@@ -2532,6 +3385,16 @@ class Settings(BaseSettings):
                 missing.append("TR_AWS_SECRET_ACCESS_KEY")
             if surface in email_surfaces and not self.ses_from_email:
                 missing.append("TR_SES_FROM_EMAIL")
+        if self.fastpath_settle_followups and surface in account_surfaces and not (
+            self.storage_backend == "spanner-clickhouse" and all(
+                (value or "").strip() for value in (
+                    self.stripe_secret_key, self.aws_access_key_id, self.aws_secret_access_key,
+                    self.ses_from_email, self.ses_alert_from_email, self.ses_alert_configuration_set))
+        ):
+            # A process that takes a check must be able to read it, to charge, and
+            # to mail as the sender of the budget alerts.
+            missing.append(
+                "Spanner, the Stripe key and SES with its alert sender, for TR_FASTPATH_SETTLE_FOLLOWUPS")
 
         for field_name, owners in SERVICE_SURFACE_SECRET_OWNERS.items():
             configured_value = getattr(self, field_name)
@@ -2689,6 +3552,21 @@ class Settings(BaseSettings):
         return self.github_oauth_credentials_configured
 
     @property
+    def wallet_signin_href(self) -> str | None:
+        """Where the MetaMask button goes instead of signing in on this origin.
+
+        ``None`` means this origin serves the wallet endpoints (GCP), so the
+        button runs the SIWE handshake here. The AWS and Azure observers
+        register no wallet route, so wallet sign-in and sign-up happen only on
+        the canonical site, and the button links there.
+        """
+        if self.service_surface == "observer" or (
+            self.service_surface == "public" and self.wallet_login_available is False
+        ):
+            return f"https://{self.trusted_domain}/?reason=signin"
+        return None
+
+    @property
     def google_oauth_credentials_configured(self) -> bool:
         return bool(self.google_client_id and self.google_client_secret)
 
@@ -2785,6 +3663,14 @@ class Settings(BaseSettings):
         )
 
     @property
+    def paypal_topup_guard_log_only_rule_set(self) -> frozenset[str]:
+        return frozenset(
+            rule.strip().lower()
+            for rule in self.paypal_topup_guard_log_only_rules.split(",")
+            if rule.strip()
+        )
+
+    @property
     def trust_qualifying_provider_set(self) -> frozenset[str]:
         return frozenset(
             provider.strip().lower()
@@ -2815,6 +3701,27 @@ class Settings(BaseSettings):
             for workspace_id in self.stage_d_pilot_workspace_ids.split(",")
             if workspace_id.strip()
         )
+
+    @property
+    def auction_grade_list(self) -> tuple[str, ...]:
+        return parse_auction_grades(self.auction_grades)
+
+    @property
+    def auction_overload_status_set(self) -> frozenset[int]:
+        return parse_auction_overload_statuses(self.auction_overload_statuses)
+
+    @property
+    def auction_allowed_workspace_ids(self) -> frozenset[str]:
+        return parse_auction_allowed_workspaces(self.auction_allowed_workspaces)
+
+    @property
+    def auction_selling_provider_slugs(self) -> frozenset[str]:
+        slugs = (slug.strip() for slug in self.auction_selling_providers.split(","))
+        return frozenset(slug for slug in slugs if slug)
+
+    @property
+    def auction_docs_visible(self) -> bool:
+        return self.auction_enabled or self.auction_docs_enabled
 
     @property
     def ses_enabled(self) -> bool:
@@ -2872,11 +3779,15 @@ _LOCAL_KEY_FALLBACKS: tuple[str, ...] = (
     "ses_notices_from_email",
     "ses_notices_from_name",
     "ses_notices_configuration_set",
+    "ses_auth_from_email",
+    "ses_auth_from_name",
+    "ses_auth_configuration_set",
     "attribution_cookie_key",
     "attribution_cookie_secret",
     "internal_gateway_token",
     "stripe_webhook_secret",
     "stripe_secret_key",
+    "gift_card_secret",
     "veriff_enabled",
     "veriff_api_key",
     "veriff_shared_secret_key",
@@ -2904,7 +3815,6 @@ _LOCAL_KEY_FALLBACKS: tuple[str, ...] = (
     "byok_envelope_key_b64",
     "byok_envelope_key_ref",
     "synthetic_monitor_api_key",
-    "async_settle_shadow_probe_api_key",
 )
 
 
@@ -2950,8 +3860,3 @@ def get_settings() -> Settings:
     `_settings_customise_sources` on Settings itself, so this is now a
     pure factory with no side effects."""
     return Settings()
-
-
-def in_v2_cohort(pin: str, workspace: str, money_flag: bool, cohort: frozenset[str] | set[str]) -> bool:
-    """The only v2 request dormancy gate; capability is a separate protocol fact."""
-    return pin == "shadow-v2" and workspace in cohort and not money_flag

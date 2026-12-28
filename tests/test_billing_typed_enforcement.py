@@ -22,12 +22,14 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.spanner_races import run_threads
 from trusted_router.spend_windows import utcnow, window_floors
 from trusted_router.storage import CreditAccount
 from trusted_router.storage_gcp_counter_dml import release_credit, reserve_credit
 from trusted_router.storage_gcp_counter_reconcile import audit_typed_invariants
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
-from trusted_router.storage_models import Generation
+from trusted_router.storage_models import GatewayAuthorization, Generation
+from trusted_router.types import UsageType
 
 
 def _floors() -> dict:
@@ -53,18 +55,6 @@ def _typed(db, ws: str) -> dict:
     return db.typed[CREDIT_BALANCE_TABLE][(ws, 0)]
 
 
-def _run_workers(workers: list[threading.Thread], barrier: threading.Barrier) -> None:
-    for t in workers:
-        t.start()
-    try:
-        barrier.wait(timeout=10)
-    except threading.BrokenBarrierError:
-        pass
-    for t in workers:
-        t.join(timeout=10)
-    assert all(not t.is_alive() for t in workers), "worker hang"
-
-
 def test_conditional_reserve_accepts_until_exhausted() -> None:
     store, db = make_fake_store()
     ws = "ws_seq"
@@ -88,8 +78,7 @@ def test_conditional_reserve_no_overspend_under_concurrency() -> None:
     ws = "ws_hot"
     n = 8
     amount = 250_000  # 4 of 8 fit in 1_000_000
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 1_000_000)
     pt = store._param_types
 
@@ -101,7 +90,7 @@ def test_conditional_reserve_no_overspend_under_concurrency() -> None:
         with lock:
             results.append(ok)
 
-    _run_workers([threading.Thread(target=reserve_once, daemon=True) for _ in range(n)], barrier)
+    run_threads([reserve_once for _ in range(n)], db=db)
 
     assert results.count(True) == 4, results
     assert results.count(False) == 4, results
@@ -396,8 +385,7 @@ def test_reserve_key_capped_no_overcap_under_concurrency() -> None:
     ws = "ws_keyhot"
     n = 8
     amount = 250_000  # 4 of 8 fit in a 1_000_000 cap
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     key = _make_key(store, ws, limit=1_000_000)
     pt = store._param_types
 
@@ -411,7 +399,7 @@ def test_reserve_key_capped_no_overcap_under_concurrency() -> None:
         with lock:
             results.append(r)
 
-    _run_workers([threading.Thread(target=reserve_once, daemon=True) for _ in range(n)], barrier)
+    run_threads([reserve_once for _ in range(n)], db=db)
     assert results.count(KEY_ACCEPTED) == 4, results
     assert results.count(KEY_INSUFFICIENT) == 4, results
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["reserved"] == 1_000_000
@@ -747,8 +735,7 @@ def test_reserve_key_uncapped_concurrent_no_aborts() -> None:
     """Concurrent reservers on an UNCAPPED key all get no-hold and the 0-row
     classification path does not introduce lock-upgrade contention."""
     n = 6
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     key = _make_key(store, "ws_uncc", limit=None)
     pt = store._param_types
     results: list[str] = []
@@ -761,7 +748,7 @@ def test_reserve_key_uncapped_concurrent_no_aborts() -> None:
         with lock:
             results.append(r)
 
-    _run_workers([threading.Thread(target=once, daemon=True) for _ in range(n)], barrier)
+    run_threads([once for _ in range(n)], db=db)
     assert results == [KEY_NO_HOLD] * n, results
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["reserved"] == 0
 
@@ -832,8 +819,7 @@ def test_reservation_concurrent_same_scope_one_wins() -> None:
     """Two concurrent first-calls with the same idempotency scope: exactly one
     INSERT commits, the other raises ALREADY_EXISTS (codex Step-3 #4) — the loser
     is NOT silently retried into a second debit."""
-    barrier = threading.Barrier(3)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     outcomes: list[str] = []
     lock = threading.Lock()
 
@@ -846,10 +832,7 @@ def test_reservation_concurrent_same_scope_one_wins() -> None:
             with lock:
                 outcomes.append("already_exists")
 
-    _run_workers(
-        [threading.Thread(target=insert, args=(f"r{i}",), daemon=True) for i in range(2)],
-        barrier,
-    )
+    run_threads([lambda i=i: insert(f"r{i}") for i in range(2)], db=db)
     assert outcomes.count("ok") == 1, outcomes
     assert outcomes.count("already_exists") == 1, outcomes
     assert len(db.reservation_idemp) == 1
@@ -881,8 +864,7 @@ def test_reservation_duplicate_id_raises_already_exists() -> None:
 
 
 def test_reservation_claim_race_settles_once() -> None:
-    barrier = threading.Barrier(7)
-    store, _db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _insert_res(store, rid="rr", credit_hold=100_000)
     pt = store._param_types
     wins: list[bool] = []
@@ -897,8 +879,9 @@ def test_reservation_claim_race_settles_once() -> None:
         with lock:
             wins.append(w)
 
-    _run_workers([threading.Thread(target=claim, daemon=True) for _ in range(6)], barrier)
+    run_threads([claim for _ in range(6)], db=db)
     assert wins.count(True) == 1, wins  # exactly one claim wins
+    assert wins.count(False) == 5, wins
 
 
 # ── 3b-3: the atomic authorize transaction (keystone) ───────────────────────
@@ -1028,8 +1011,7 @@ def test_authorize_atomic_concurrent_same_scope_one_debit() -> None:
     """Two concurrent first-calls, same idempotency scope: exactly one debits,
     the other replays (ALREADY_EXISTS -> replay) — never a double reservation."""
     ws = "ws_auth_race"
-    barrier = threading.Barrier(3)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 5_000_000)
     key = _make_key(store, ws, limit=5_000_000)
     outcomes: list[str] = []
@@ -1040,7 +1022,7 @@ def test_authorize_atomic_concurrent_same_scope_one_debit() -> None:
         with lock:
             outcomes.append(r["outcome"])
 
-    _run_workers([threading.Thread(target=go, daemon=True) for _ in range(2)], barrier)
+    run_threads([go for _ in range(2)], db=db)
     assert outcomes.count(AuthorizeOutcome.ACCEPTED) == 1, outcomes
     assert outcomes.count(AuthorizeOutcome.REPLAY) == 1, outcomes
     assert len(db.reservations) == 1  # exactly one reservation
@@ -1110,8 +1092,7 @@ def test_settle_replay_does_not_double_apply() -> None:
 
 def test_settle_race_settles_once() -> None:
     ws = "ws_settle_race"
-    barrier = threading.Barrier(7)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 5_000_000)
     key = _make_key(store, ws, limit=5_000_000)
     auth = _authorize(store, ws=ws, key_hash=key.hash, estimate=1_000_000)
@@ -1124,8 +1105,9 @@ def test_settle_race_settles_once() -> None:
         with lock:
             outcomes.append(r["outcome"])
 
-    _run_workers([threading.Thread(target=go, daemon=True) for _ in range(6)], barrier)
+    run_threads([go for _ in range(6)], db=db)
     assert outcomes.count(SettleOutcome.SETTLED) == 1, outcomes
+    assert outcomes.count(SettleOutcome.ALREADY_SETTLED) == 5, outcomes
     assert _typed(db, ws)["total_usage"] == 900_000  # charged exactly once
     assert _typed(db, ws)["reserved"] == 0
 
@@ -1200,13 +1182,13 @@ def test_reaper_vs_late_settle_one_wins() -> None:
     """A real settle landing as the reaper runs must not double-apply: the claim
     makes exactly one of {settle, reap} win."""
     ws = "ws_reap_race"
-    barrier = threading.Barrier(3)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 5_000_000)
     key = _make_key(store, ws, limit=5_000_000)
     auth = _authorize(store, ws=ws, key_hash=key.hash, estimate=1_000_000)
     rid = auth["reservation_id"]
-    results: list[str] = []
+    results: list[tuple[str, str]] = []
+    reaped: list[int] = []
     lock = threading.Lock()
 
     def settler() -> None:
@@ -1215,27 +1197,19 @@ def test_reaper_vs_late_settle_one_wins() -> None:
             results.append(("settle", r["outcome"]))
 
     def reaper() -> None:
-        try:
-            barrier.wait(timeout=10)
-        except threading.BrokenBarrierError:
-            pass
-        reap_expired_reservations(store._database, store._param_types, now=_NOW)
+        count = reap_expired_reservations(store._database, store._param_types, now=_NOW)
+        with lock:
+            reaped.append(count)
 
-    t_settle = threading.Thread(target=settler, daemon=True)
-    t_reap = threading.Thread(target=reaper, daemon=True)
-    t_settle.start()
-    t_reap.start()
-    try:
-        barrier.wait(timeout=10)
-    except threading.BrokenBarrierError:
-        pass
-    t_settle.join(timeout=10)
-    t_reap.join(timeout=10)
+    run_threads([settler, reaper], db=db)
 
     # The reservation is settled exactly once; usage is either the real charge
     # (settle won) or 0 (reaper won) — never both, never negative.
+    assert (reaped, results, _typed(db, ws)["total_usage"]) in (
+        ([0], [("settle", SettleOutcome.SETTLED)], 900_000),
+        ([1], [("settle", SettleOutcome.ALREADY_SETTLED)], 0),
+    )
     assert _typed(db, ws)["reserved"] == 0
-    assert _typed(db, ws)["total_usage"] in (0, 900_000)
     assert db.reservations[rid]["settled"] is True
 
 
@@ -1244,8 +1218,7 @@ def test_authorize_atomic_concurrent_same_scope_different_fingerprint() -> None:
     loser hits the unique-index conflict and must get IDEMPOTENCY_MISMATCH (NOT a
     replay of the winner's authorization) — codex keystone review."""
     ws = "ws_auth_race_mm"
-    barrier = threading.Barrier(3)
-    store, _db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 5_000_000)
     key = _make_key(store, ws, limit=5_000_000)
     outcomes: list[str] = []
@@ -1256,10 +1229,7 @@ def test_authorize_atomic_concurrent_same_scope_different_fingerprint() -> None:
         with lock:
             outcomes.append(r["outcome"])
 
-    _run_workers(
-        [threading.Thread(target=go, args=(f"fp{i}",), daemon=True) for i in range(2)],
-        barrier,
-    )
+    run_threads([lambda i=i: go(f"fp{i}") for i in range(2)], db=db)
     assert outcomes.count(AuthorizeOutcome.ACCEPTED) == 1, outcomes
     assert outcomes.count(AuthorizeOutcome.IDEMPOTENCY_MISMATCH) == 1, outcomes
 
@@ -1462,8 +1432,7 @@ def test_typed_finalize_replay_books_once() -> None:
 
 def test_typed_finalize_race_books_once() -> None:
     ws = "ws_tf_race"
-    barrier = threading.Barrier(7)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, ws, 5_000_000)
     key = _make_key(store, ws, limit=5_000_000)
     auth = _authorize(store, ws=ws, key_hash=key.hash, estimate=1_000_000)
@@ -1476,8 +1445,9 @@ def test_typed_finalize_race_books_once() -> None:
         with lock:
             outcomes.append(r["outcome"])
 
-    _run_workers([threading.Thread(target=go, daemon=True) for _ in range(6)], barrier)
+    run_threads([go for _ in range(6)], db=db)
     assert outcomes.count(SettleOutcome.SETTLED) == 1, outcomes
+    assert outcomes.count(SettleOutcome.ALREADY_SETTLED) == 5, outcomes
     assert _typed(db, ws)["total_usage"] == 900_000  # charged exactly once
 
 
@@ -1660,3 +1630,296 @@ def test_typed_idempotency_lookup_survives_gate_changes() -> None:
     assert found is not None
     assert found.id == res[1].id  # same authorization, regardless of cohort flag
     assert store.get_typed_authorization_by_idempotency(ws, key.hash, "other") is None
+
+
+def _seed_credit_shard(db: Any, ws: str, shard: int, total: int, *, reserved: int = 0) -> None:
+    db.typed.setdefault(CREDIT_BALANCE_TABLE, {})[(ws, shard)] = {
+        "workspace_id": ws,
+        "shard": shard,
+        "total_credits": total,
+        "total_usage": 0,
+        "reserved": reserved,
+        "source_updated_at": None,
+        "updated_at": None,
+    }
+
+
+def _settle_via(
+    store: Any,
+    entry: str,
+    *,
+    rid: str,
+    aid: str,
+    actual: int,
+    settled_ut: str = "Credits",
+    success: bool = True,
+) -> dict[str, Any]:
+    if entry == "settle_atomic":
+        return _settle(store, rid=rid, actual=actual, settled_ut=settled_ut, success=success)
+    return _typed_finalize(
+        store, rid=rid, aid=aid, actual=actual, settled_ut=settled_ut, success=success
+    )
+
+
+@pytest.mark.parametrize("entry", ["settle_atomic", "typed_finalize"])
+def test_zero_credit_hold_books_usage_with_control_and_replay(entry: str) -> None:
+    store, db = make_fake_store()
+    ws = f"ws_zero_hold_{entry}"
+    _seed_credit(store, ws, 5_000_000)
+    key = _make_key(store, ws, limit=5_000_000)
+    auth = _authorize(store, ws=ws, key_hash=key.hash, estimate=0)
+    assert auth["outcome"] == AuthorizeOutcome.ACCEPTED
+    rid, aid = auth["reservation_id"], auth["authorization_id"]
+    assert db.reservations[rid]["credit_reserved_micro"] == 0
+
+    first = _settle_via(store, entry, rid=rid, aid=aid, actual=250_000)
+    assert first["outcome"] == SettleOutcome.SETTLED
+    assert _typed(db, ws)["reserved"] == 0
+    assert _typed(db, ws)["total_usage"] == 250_000
+    assert db.typed[_KLT][(key.hash, 0)]["usage"] == 250_000
+    assert db.typed[_KLT][(key.hash, 0)]["reserved"] == 0
+
+    replay = _settle_via(store, entry, rid=rid, aid=aid, actual=250_000)
+    assert replay["outcome"] == SettleOutcome.ALREADY_SETTLED
+    assert _typed(db, ws)["total_usage"] == 250_000
+    assert db.typed[_KLT][(key.hash, 0)]["usage"] == 250_000
+
+    # Positive-hold overrun control.
+    ws_ctrl = f"ws_pos_ctrl_{entry}"
+    _seed_credit(store, ws_ctrl, 5_000_000)
+    key_ctrl = _make_key(store, ws_ctrl, limit=5_000_000)
+    ctrl_auth = _authorize(store, ws=ws_ctrl, key_hash=key_ctrl.hash, estimate=100)
+    ctrl_res = _settle_via(
+        store, entry,
+        rid=ctrl_auth["reservation_id"], aid=ctrl_auth["authorization_id"], actual=250_000,
+    )
+    assert ctrl_res["outcome"] == SettleOutcome.SETTLED
+    assert _typed(db, ws_ctrl)["reserved"] == 0
+    assert _typed(db, ws_ctrl)["total_usage"] == 250_000
+
+    # Zero-hold refund, zero-actual settle, ordinary BYOK, and mixed-candidate Credits
+    # reservations settling as ordinary BYOK still book zero credit usage.
+    for suffix, has_credit, settled_ut, success, actual in [
+        ("refund", True, "Credits", False, 250_000),
+        ("free", True, "Credits", True, 0),
+        ("byok", False, "BYOK", True, 250_000),
+        ("mixed_byok", True, "BYOK", True, 250_000),
+    ]:
+        ws_u = f"ws_zero_unchanged_{entry}_{suffix}"
+        _seed_credit(store, ws_u, 5_000_000)
+        key_u = _make_key(store, ws_u, limit=5_000_000, include_byok=True)
+        u_auth = _authorize(store, ws=ws_u, key_hash=key_u.hash, estimate=0, has_credit=has_credit)
+        u_rid = u_auth["reservation_id"]
+        assert db.reservations[u_rid]["credit_reserved_micro"] == 0
+        assert db.reservations[u_rid]["hold_usage_type"] == ("Credits" if has_credit else "BYOK")
+        u_res = _settle_via(
+            store, entry,
+            rid=u_rid, aid=u_auth["authorization_id"],
+            actual=actual, settled_ut=settled_ut, success=success,
+        )
+        assert u_res["outcome"] == SettleOutcome.SETTLED
+        assert _typed(db, ws_u)["reserved"] == 0
+        assert _typed(db, ws_u)["total_usage"] == 0
+        expected_byok = actual if (success and settled_ut == "BYOK") else 0
+        assert db.typed[_KLT][(key_u.hash, 0)]["byok_usage"] == expected_byok
+        assert db.typed[_KLT][(key_u.hash, 0)]["usage"] == 0
+
+    if entry == "settle_atomic":
+        ws_reg = "ws_zero_hold_regional"
+        _seed_credit(store, ws_reg, 5_000_000)
+        key_reg = _make_key(store, ws_reg, limit=5_000_000)
+        reg_auth = _authorize(store, ws=ws_reg, key_hash=key_reg.hash, estimate=0)
+        db.reservations[reg_auth["reservation_id"]]["hold_usage_type"] = "RegionalCredits"
+        reg_res = _settle(store, rid=reg_auth["reservation_id"], actual=250_000)
+        assert reg_res["outcome"] == SettleOutcome.SETTLED
+        assert _typed(db, ws_reg)["total_usage"] == 0
+
+
+@pytest.mark.parametrize("entry", ["settle_atomic", "typed_finalize"])
+def test_zero_credit_hold_missing_credit_row_rolls_back(entry: str) -> None:
+    store, db = make_fake_store()
+    ws = f"ws_zero_missing_{entry}"
+    _seed_credit(store, ws, 5_000_000)
+    key = _make_key(store, ws, limit=5_000_000)
+    auth = _authorize(store, ws=ws, key_hash=key.hash, estimate=0)
+    rid, aid = auth["reservation_id"], auth["authorization_id"]
+    assert db.reservations[rid]["credit_reserved_micro"] == 0
+    del db.typed[CREDIT_BALANCE_TABLE][(ws, 0)]
+
+    res = _settle_via(store, entry, rid=rid, aid=aid, actual=250_000)
+    assert res["outcome"] == SettleOutcome.ERROR
+    assert db.reservations[rid]["settled"] is False
+    assert db.typed[_KLT][(key.hash, 0)]["usage"] == 0
+    if entry == "typed_finalize":
+        assert _json.loads(db.rows[("gateway_authorization", aid)].body).get("settled") is not True
+        assert ("generation", f"gen-{rid}") not in db.rows
+
+
+@pytest.mark.parametrize("entry", ["settle_atomic", "typed_finalize"])
+@pytest.mark.parametrize("shard_case", ["nonzero", "null_to_ws", "null_to_zero"])
+def test_zero_credit_hold_preserves_unrelated_hold_and_handles_shards(
+    entry: str, shard_case: str,
+) -> None:
+    store, db = make_fake_store()
+    ws = f"ws_zero_shard_{entry}_{shard_case}"
+    _seed_credit(store, ws, 5_000_000)
+    _seed_credit_shard(db, ws, 2, 5_000_000)
+    target_shard = 2 if shard_case in ("nonzero", "null_to_ws") else 0
+    other_shard = 0 if target_shard == 2 else 2
+    db.typed[CREDIT_BALANCE_TABLE][(ws, target_shard)]["reserved"] = 400_000
+    key = _make_key(store, ws, limit=5_000_000)
+
+    auth = authorize_atomic(
+        store._database,
+        store._param_types,
+        workspace_id=ws,
+        key_hash=key.hash,
+        estimate=0,
+        has_credit_candidate=True,
+        reservation_usage_type="Credits",
+        idempotency_scope=None,
+        idempotency_fingerprint=None,
+        expires_at="2026-01-01T00:00:00Z",
+        credit_shard=(2 if shard_case == "nonzero" else 0),
+        build_auth_body=_auth_body,
+    )
+    assert auth["outcome"] == AuthorizeOutcome.ACCEPTED
+    rid, aid = auth["reservation_id"], auth["authorization_id"]
+    if shard_case == "null_to_ws":
+        db.reservations[rid]["credit_shard"] = None
+        db.reservations[rid]["ws_shard"] = 2
+    elif shard_case == "null_to_zero":
+        db.reservations[rid]["credit_shard"] = None
+        db.reservations[rid]["ws_shard"] = None
+
+    res = _settle_via(store, entry, rid=rid, aid=aid, actual=250_000)
+    assert res["outcome"] == SettleOutcome.SETTLED
+    target_row = db.typed[CREDIT_BALANCE_TABLE][(ws, target_shard)]
+    other_row = db.typed[CREDIT_BALANCE_TABLE][(ws, other_shard)]
+    assert target_row["reserved"] == 400_000
+    assert target_row["total_usage"] == 250_000
+    assert other_row["reserved"] == 0
+    assert other_row["total_usage"] == 0
+
+
+def test_typed_finalize_zero_credit_hold_uses_wallet_usage_type() -> None:
+    store, db = make_fake_store(request_record_write_mode="typed")
+    ws = "ws_zero_rampart"
+    _seed_credit(store, ws, 5_000_000)
+    key = _make_key(store, ws, limit=5_000_000, include_byok=True)
+    created_at = "2026-02-01T00:00:00Z"
+
+    def run_case(
+        label: str,
+        *,
+        hold: int,
+        rampart_bps: int,
+        reference_micro: int | None,
+        credit_endpoint: bool = False,
+    ) -> None:
+        # Match routes/internal/gateway.py: Rampart or any Credits candidate records a Credits hold.
+        has_credit_candidate = bool(rampart_bps) or credit_endpoint
+        reservation_usage_type = UsageType.CREDITS if has_credit_candidate else UsageType.BYOK
+        built: dict[str, GatewayAuthorization] = {}
+
+        def build(aid: str, rid: str) -> GatewayAuthorization:
+            row = GatewayAuthorization(
+                id=aid,
+                workspace_id=ws,
+                key_hash=key.hash,
+                model_id="m",
+                provider="anthropic",
+                usage_type=reservation_usage_type,
+                estimated_microdollars=hold,
+                credit_reservation_id=rid,
+                created_at=created_at,
+                rampart_fee_basis_points=rampart_bps,
+            )
+            built["auth"] = row
+            return row
+
+        accepted = authorize_atomic(
+            store._database,
+            store._param_types,
+            workspace_id=ws,
+            key_hash=key.hash,
+            estimate=hold,
+            has_credit_candidate=has_credit_candidate,
+            reservation_usage_type=reservation_usage_type.value,
+            idempotency_scope=None,
+            idempotency_fingerprint=None,
+            expires_at="2026-01-01T00:00:00Z",
+            request_record_write_mode="typed",
+            build_authorization=build,
+        )
+        assert accepted["outcome"] == AuthorizeOutcome.ACCEPTED
+        rid, aid = accepted["reservation_id"], accepted["authorization_id"]
+        assert db.reservations[rid]["credit_reserved_micro"] == (hold if has_credit_candidate else 0)
+        assert db.reservations[rid]["hold_usage_type"] == reservation_usage_type.value
+        generation = Generation(
+            id=f"gen-{label}",
+            request_id=f"req-{label}",
+            workspace_id=ws,
+            key_hash=key.hash,
+            model="m",
+            provider_name="Anthropic",
+            app="test",
+            tokens_prompt=10,
+            tokens_completion=5,
+            total_cost_microdollars=550,
+            usage_type="BYOK",
+            speed_tokens_per_second=1.0,
+            finish_reason="stop",
+            status="success",
+            streamed=False,
+            rampart_byok_reference_microdollars=reference_micro,
+        )
+        auth_settled = copy.deepcopy(built["auth"])
+        auth_settled.record_finalization(
+            success=True,
+            actual_microdollars=550,
+            selected_usage_type=UsageType.BYOK,
+            generation=generation,
+        )
+        res = typed_finalize_atomic(
+            store._database,
+            store._param_types,
+            reservation_id=rid,
+            authorization_id=aid,
+            success=True,
+            actual_micro=550,
+            settled_usage_type="BYOK",
+            now=created_at,
+            authorization=auth_settled,
+            auth_body_settled=_json.dumps({"id": aid, "settled": True}),
+            generation=generation,
+        )
+        assert res["outcome"] == SettleOutcome.SETTLED
+
+    # Ordinary zero-hold BYOK does not touch credit usage.
+    run_case("plain_byok", hold=0, rampart_bps=0, reference_micro=None)
+    assert _typed(db, ws)["total_usage"] == 0
+    assert _typed(db, ws)["reserved"] == 0
+    assert db.typed[_KLT][(key.hash, 0)]["usage"] == 0
+    assert db.typed[_KLT][(key.hash, 0)]["byok_usage"] == 550
+
+    # Mixed-candidate reservation recorded as Credits that settles as ordinary BYOK books zero credits.
+    run_case("mixed_plain_byok", hold=0, rampart_bps=0, reference_micro=None, credit_endpoint=True)
+    assert _typed(db, ws)["total_usage"] == 0
+    assert _typed(db, ws)["reserved"] == 0
+    assert db.typed[_KLT][(key.hash, 0)]["usage"] == 0
+    assert db.typed[_KLT][(key.hash, 0)]["byok_usage"] == 1_100
+
+    # Zero-hold scanned BYOK has wallet_usage_type == Credits, so the Rampart fee books to credits.
+    run_case("scanned_byok_zero_hold", hold=0, rampart_bps=550, reference_micro=10_000)
+    assert _typed(db, ws)["total_usage"] == 550
+    assert _typed(db, ws)["reserved"] == 0
+    assert db.typed[_KLT][(key.hash, 0)]["usage"] == 550
+    assert db.typed[_KLT][(key.hash, 0)]["byok_usage"] == 11_100
+
+    # Positive-hold scanned BYOK control releases the hold and books the fee once.
+    run_case("scanned_byok_pos_hold", hold=550, rampart_bps=550, reference_micro=10_000)
+    assert _typed(db, ws)["total_usage"] == 1_100
+    assert _typed(db, ws)["reserved"] == 0
+    assert db.typed[_KLT][(key.hash, 0)]["usage"] == 1_100
+    assert db.typed[_KLT][(key.hash, 0)]["byok_usage"] == 21_100

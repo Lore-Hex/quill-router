@@ -6,6 +6,16 @@ import re
 from decimal import Decimal
 
 MODEL_LABELS = {
+    "Rune 26B-A4B": "fireworks/rune",
+    "Kimi K3.1 Pro Ultra-fast (Preview)": "moonshotai/kimi-k3.1-pro-ultrafast",
+    "DeepSeek V4.1 Flash 1017 Flex": "deepseek/deepseek-v4p1-flash-1017-flex",
+    "DeepSeek V4.1 Flash 1214": "deepseek/deepseek-v4.1-flash-1214",
+    "DeepSeek V4.1 Flash 1214 Ultra-fast": "deepseek/deepseek-v4.1-flash-1214-ultrafast",
+    "DeepSeek V4.1 Flash 1214 (US)": "deepseek/deepseek-v4.1-flash-1214-us",
+    "Inkling 2 Small": "thinkingmachines/inkling-2-small",
+    "Inkling 2 Mini": "thinkingmachines/inkling-2-mini",
+    "Muse Spark Open": "meta-models/muse-spark-open",
+    "HY4 Flash": "tencent/hy4-flash",
     # Match Fast labels before their standard prefixes. These are distinct
     # Fireworks routers with different prices and lifecycle dates.
     "Kimi K3 Fast": "moonshotai/kimi-k3-fast",
@@ -13,6 +23,14 @@ MODEL_LABELS = {
     "Kimi K2.6 Fast": "moonshotai/kimi-k2.6-fast",
     "GLM 5.2 Fast": "z-ai/glm-5.2-fast",
     "GLM 5.3 Fast": "z-ai/glm-5.3-fast",
+    # Flex and Spot are Fireworks model ids of their own, billed at half the
+    # Standard rate (docs.fireworks.ai/serverless/serverless-modes). Their rows
+    # link to the standard model's page, so they are named here.
+    "GLM 5.3 Flash Flex": "z-ai/glm-5.3-flash-flex",
+    "GLM 5.3 Flash Ultra-fast": "z-ai/glm-5.3-flash-ultrafast",
+    "GLM 5.3 Flash Ultra-fast (Preview)": "z-ai/glm-5.3-flash-ultrafast",
+    "GLM 5.3 Flex": "z-ai/glm-5.3-flex",
+    "GLM 5.3 Spot": "z-ai/glm-5.3-spot",
     "GLM 5.3 Flash": "z-ai/glm-5.3-flash",
     "GLM 5.3": "z-ai/glm-5.3",
     "Kimi K3": "moonshotai/kimi-k3",
@@ -21,6 +39,8 @@ MODEL_LABELS = {
     "Kimi K2.5": "moonshotai/kimi-k2.5",
     "DeepSeek V4 Pro": "deepseek/deepseek-v4-pro",
     "DeepSeek V4 Pro 0813": "deepseek/deepseek-v4-pro-0813",
+    # The Ultra-fast row links to the standard 1017 page but bills at its own rate.
+    "DeepSeek V4.1 Flash 1017 Ultra-fast": "deepseek/deepseek-v4-1-flash-1017-ultrafast",
     "DeepSeek V4 Flash (0731)": "deepseek/deepseek-v4-flash-0731",
     "DeepSeek V4 Flash": "deepseek/deepseek-v4-flash",
     "GLM 5.2": "z-ai/glm-5.2",
@@ -59,20 +79,6 @@ _LINKED_PRICE_ROW = re.compile(
     flags=re.I,
 )
 
-# Fallback pricing for Fireworks-native models not itemized in the pricing
-# table (they fall under the "More than 16B parameters" size-based rate).
-_SIZE_BASED_FALLBACK = {
-    "fireworks/ember-1": {
-        "prompt_micro_per_m": 900_000,
-        "completion_micro_per_m": 900_000,
-    },
-    "meta/muse-spark-open": {
-        "prompt_micro_per_m": 900_000,
-        "completion_micro_per_m": 900_000,
-    },
-}
-
-
 def _money_to_micro(raw: str) -> int:
     return int((Decimal(raw) * Decimal(1_000_000)).to_integral_value())
 
@@ -84,10 +90,14 @@ def _canonical_linked_model(label: str, href: str) -> str | None:
     slug = re.sub(r"qwen(\d+)p(\d+)(?=$|-)", r"qwen\1.\2", slug)
     label_words = set(re.findall(r"[a-z0-9]+", label.casefold()))
     slug_words = set(slug.split("-"))
-    # Fireworks sometimes gives a Fast or US row the standard model's link.
-    # Auto-aliasing that row would overwrite the standard price, so require
-    # those modifiers to be present in the provider-native slug as well.
-    if any(modifier in label_words and modifier not in slug_words for modifier in ("fast", "us")):
+    # Fireworks gives a Fast, US, Flex or Spot row the standard model's link.
+    # Auto-aliasing that row would publish its price as the standard model's
+    # (a Flex or Spot row is half the Standard rate), so require those
+    # modifiers to be present in the provider-native slug as well.
+    if any(
+        modifier in label_words and modifier not in slug_words
+        for modifier in ("fast", "us", "flex", "spot")
+    ):
         return None
     for prefix, author in _FAMILY_AUTHORS:
         if slug.startswith(prefix):
@@ -129,11 +139,30 @@ def parse(html: str) -> dict:
             "prompt_cached_micro_per_m": _money_to_micro(match.group("cached")),
             "completion_micro_per_m": _money_to_micro(match.group("completion")),
         }
-    # Apply size-based fallback pricing for Fireworks-native models that
-    # aren't listed in the itemized pricing table but are documented as
-    # falling under the "$0.90 per 1M tokens" tier for >16B dense models.
-    for model_id, prices in _SIZE_BASED_FALLBACK.items():
-        if model_id in out:
+    # A price for a Spot ID must come from the Spot column, not Priority
+    # or an assumed discount. Regional and Flex rows can have their own Spot rate.
+    columns = []
+    for line in html.splitlines():
+        if not line.strip().startswith("|"):
+            columns = []
             continue
-        out[model_id] = dict(prices)
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if cells[0] == "Model":
+            columns = cells
+            continue
+        if "Spot" not in columns or len(cells) != len(columns):
+            continue
+        linked = re.fullmatch(r"\[([^]]+)\]\((https://app\.fireworks\.ai/models/fireworks/[^)]+)\)", cells[0])
+        rate = re.fullmatch(r"\$([0-9.]+)\s*/\s*\$([0-9.]+)\s*/\s*\$([0-9.]+)", cells[columns.index("Spot")])
+        if not linked or not rate:
+            continue
+        label, href = linked.groups()
+        base_label = label.removesuffix(" (US)")
+        base_id = MODEL_LABELS.get(base_label) or _canonical_linked_model(base_label, href)
+        if base_id and not base_id.endswith("-spot"):
+            spot = base_id + ("-us-spot" if label != base_label else "-spot")
+            prompt, cached, output = rate.groups()
+            out[spot] = {"prompt_micro_per_m": _money_to_micro(prompt),
+                         "prompt_cached_micro_per_m": _money_to_micro(cached),
+                         "completion_micro_per_m": _money_to_micro(output)}
     return out

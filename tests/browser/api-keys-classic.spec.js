@@ -43,9 +43,12 @@ for (const width of [320, 390, 1440]) {
     await page.setViewportSize({width,height:1000});
     await load(page, true);
     await expect(page.locator('#created-agent-message')).toBeVisible();
+    await expect(page.getByRole('link',{name:'disable the key'})).toHaveAttribute('href','/console/api-keys#existing-keys');
+    await expect(page.locator('#existing-keys')).toContainText('Existing keys');
     await page.getByRole('button',{name:'Copy complete agent message'}).click();
     await expect.poll(() => page.evaluate(() => window.copied)).toContain(secret);
     await expect.poll(() => page.evaluate(() => window.copied)).toContain('ask DeepSeek Flash');
+    expect(await page.evaluate(() => window.copied)).not.toContain('disable the key');
     await page.getByRole('button',{name:'Copy API key',exact:true}).click();
     await expect.poll(() => page.evaluate(() => window.copied)).toBe(secret);
     await expect(page.locator('[data-key-onboarding]')).toHaveCount(0);

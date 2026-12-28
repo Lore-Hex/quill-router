@@ -59,3 +59,36 @@ def test_api_key_auth_context_returns_workspace_and_rejects_unknown_lookup(
     # This is the backend-neutral unknown-lookup law.  The forced-collision
     # tests exercise the distinct, security-critical secret-verification step.
     assert store.api_key_auth_context(f"{raw_key}-tampered") is None
+
+
+def test_api_key_auth_context_says_whether_the_keys_creator_is_disabled(
+    store: Store,
+    user_id: str,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    theirs, _ = store.create_api_key(
+        workspace_id=workspace_id, name=f"theirs-{unique}", creator_user_id=user_id
+    )
+    other = store.ensure_user(f"teammate-{unique}@example.com")
+    teammates, _ = store.create_api_key(
+        workspace_id=workspace_id, name=f"teammates-{unique}", creator_user_id=other.id
+    )
+    ownerless, _ = store.create_api_key(
+        workspace_id=workspace_id, name=f"ownerless-{unique}", creator_user_id=None
+    )
+    missing, _ = store.create_api_key(
+        workspace_id=workspace_id, name=f"missing-{unique}", creator_user_id=f"absent-{unique}"
+    )
+
+    def disabled() -> list[bool]:
+        keys = (theirs, teammates, ownerless, missing)
+        contexts = [store.api_key_auth_context(raw) for raw in keys]
+        return [context.creator_disabled for context in contexts if context is not None]
+
+    assert disabled() == [False, False, False, False]
+    for blocked in (True, False):
+        assert store.set_user_blocked(
+            user_id, blocked=blocked, operator_identity="ops@example.com", reason="test"
+        )
+        assert disabled() == [blocked, False, False, False]

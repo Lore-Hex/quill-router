@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import UTC, datetime
-from pathlib import Path
+from decimal import Decimal
 from typing import Any
 
 import httpx
+from bs4 import BeautifulSoup
 
 from scripts.pricing.base import (
     PROVIDER_FETCH_TIMEOUT,
@@ -23,29 +25,37 @@ from scripts.pricing.base import (
     ModelPrice,
     PriceTier,
     ProviderPricingResult,
+    fetch_html,
     guard_manifest_prune,
     reconcile_manifest_tombstones,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
+from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from scripts.pricing.model_ids import remember_upstream_id
+from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
+from trusted_router.image_generation import ALIBABA_IMAGES
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 from trusted_router.provider_lifecycle import (
+    ALIBABA_FLASH_1214_PRICES,
     ALIBABA_OCTOBER_2026_RETIREMENT_AT,
     provider_model_retired,
 )
 
 SLUG = "alibaba"
-URL = (
-    os.environ.get("ALIBABA_BASE_URL")
-    or "https://ws-el6e4bpnggpx7g88.eu-central-1.maas.aliyuncs.com/compatible-mode/v1"
-) + "/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "alibaba.json"
-)
+TURBO_ID = "qwen/qwen-image-2.1-turbo"
+TURBO_URL = "https://www.alibabacloud.com/help/en/model-studio/qwen-image-2-1-turbo.md"
+OMNI_ID = "qwen/qwen3.8-omni-flash"
+OMNI_URL = "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md"
+CACHE_URL = "https://www.alibabacloud.com/help/en/model-studio/context-cache.md"
+FLASH_NATIVE = DEEPSEEK_FLASH_1214.removeprefix("deepseek/")
+FRANKFURT = "https://ws-el6e4bpnggpx7g88.eu-central-1.maas.aliyuncs.com/compatible-mode/v1"
+URL = (os.environ.get("ALIBABA_BASE_URL") or FRANKFURT) + "/models"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "alibaba.json"
+# Several older families have hand-verified prices by prompt length in the
+# manifest, while _price() has only the first of them.
+TIERS_KEPT_BY_HAND = True
 
 EXPECTED_MODELS = [
     "z-ai/glm-5.2",
@@ -79,6 +89,9 @@ def _canonical_model_id(native_id: str) -> str | None:
     if not value:
         return None
     lowered = value.lower()
+    for public, (native, _) in ALIBABA_IMAGES.items():
+        if lowered == native:
+            return public
     if lowered.startswith("glm-"):
         return f"z-ai/{lowered}"
     if lowered.startswith("kimi-"):
@@ -147,6 +160,9 @@ def _price(native_id: str) -> ModelPrice | None:
         # one rate through 1M input tokens; cached is a hit, not cache creation.
         # https://www.alibabacloud.com/help/en/model-studio/model-pricing
         prompt, completion, cached = 1.413, 4.24, 0.071
+    elif model == "qwen4-35b-a3b":
+        # Germany (Frankfurt), Global: https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b
+        prompt, completion, cached = 0.057, 0.339, 0.003
     elif model.startswith("glm-5."):
         prompt, completion, cached = 1.40, 4.40, 0.26
     elif model == "kimi-k2.7-code":
@@ -251,6 +267,12 @@ def _manifest_row(
         row["created"] = created
     if native_id.startswith("qwen3.7-"):
         row["context_length"] = 1_048_576
+    if native_id == "qwen4-35b-a3b":
+        row.update(context_length=1_000_000, max_output_tokens=131_072,
+                   input_modalities=["text", "image"], output_modalities=["text"])
+    if model_id == OMNI_ID:
+        row.update(context_length=1_000_000, max_output_tokens=131_072,
+                   input_modalities=["text"], output_modalities=["text"])
     if native_id.startswith("qwen3.7-flash"):
         row["input_modalities"] = ["text", "image"]
         row["output_modalities"] = ["text"]
@@ -265,6 +287,93 @@ def _manifest_row(
         )
         row["replacement_model_id"] = replacement
     return row
+
+
+def _verify_turbo_tariff(source: str) -> None:
+    # The billed unit is compiled into the gateway. A different region or
+    # unit cannot be substituted by an automatic price refresh.
+    section = re.search(r"(?ms)^## Pricing\b(.*?)(?:^## |\Z)", source)
+    tabs = re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', section[1] if section else "")
+    if (not re.search(r"(?m)^# qwen-image-2\.1-turbo\s*$", source)
+            or len(tabs) != 1 or "Scope: Global" not in tabs[0]):
+        raise ValueError("alibaba: missing Frankfurt Turbo pricing")
+    rows = [[cell.get_text(strip=True) for cell in row.find_all(["th", "td"])]
+            for row in BeautifulSoup(tabs[0], "html.parser").select("table tr")]
+    rate = f"{ALIBABA_IMAGES[TURBO_ID][1] / 1_000_000:.6f}"
+    if rows != [["Billing Item", "Price (USD)", "Unit"], ["Image Generation", rate, "Per image"]]:
+        raise ValueError("alibaba: Frankfurt Turbo tariff differs from gateway")
+
+
+def _omni_price(source: str) -> ModelPrice:
+    header = ["Model ID", "Service Deployment Scope", "Input unit price (per million tokens)",
+              "Cache hit input unit price (per million tokens)", "Output unit price (per million tokens)"]
+    rates: list[list[str]] = []
+    for tab in re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', source):
+        fields: list[str] = []
+        for line in tab.splitlines():
+            if not line.strip().startswith("|"):
+                continue
+            cells = [cell.strip().strip("*`") for cell in line.strip().strip("|").split("|")]
+            if cells[0] == "Model ID":
+                fields = cells
+            if cells[:2] == ["qwen3.8-omni-flash", "Global"]:
+                if fields != header or len(cells) != 5:
+                    raise ValueError("alibaba: unrecognized Frankfurt Omni units")
+                rates.append([cell.replace(r"\$", "$") for cell in cells[2:]])
+    if len(rates) != 1 or not all(re.fullmatch(r"\$\d+(?:\.\d{1,6})?", rate) for rate in rates[0]):
+        raise ValueError("alibaba: missing or ambiguous Frankfurt Omni pricing")
+    prompt, cached, completion = [int(Decimal(rate[1:]) * 1_000_000) for rate in rates[0]]
+    if not (0 < cached <= prompt and completion > 0):
+        raise ValueError("alibaba: invalid Frankfurt Omni prices")
+    return ModelPrice(prompt_micro_per_m=prompt, prompt_cached_micro_per_m=cached, completion_micro_per_m=completion)
+
+
+# The hours that provider_lifecycle bills by (_tencent_period), as Model Studio
+# states them. It keeps no calendar of the public holidays.
+_FLASH_PEAK_HOURS = (
+    "Peak hours are 9:00\u201312:00 and 14:00\u201318:00, Monday to Friday (UTC+8); all other times are off-peak "
+    "hours. Weekends (including makeup workdays) and Chinese public holidays are off-peak all day."
+)
+
+
+def _flash_tariff(source: str, cache: str) -> ModelPrice:
+    """Verify both sides of the runtime schedule; snapshot the off-peak base."""
+    section = re.search(r"(?ms)^### DeepSeek\b(.*?)(?:^#{1,3} |\Z)", source)
+    if not section or _FLASH_PEAK_HOURS not in section[1]:
+        raise ValueError("alibaba: unexpected Flash 1214 price schedule")
+    header = ["Model ID", "Service Deployment Scope", "Input unit price (per million tokens)",
+              "Output unit price (per million tokens)"]
+    matches = []
+    for tab in re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', section[1]):
+        for table in BeautifulSoup(tab, "html.parser").select("table"):
+            rows = [[" ".join(c.get_text(" ", strip=True).split()).replace(r"\$", "$")
+                     for c in tr.select("td, th")] for tr in table.select("tr")]
+            for cells in rows:
+                if cells and cells[0].split(" >", 1)[0] == FLASH_NATIVE:
+                    if rows[0] != header or len(cells) != 4 or cells[1] != "Global":
+                        raise ValueError("alibaba: unexpected Frankfurt Flash 1214 scope or units")
+                    matches.append(cells[2:])
+    peak = ALIBABA_FLASH_1214_PRICES["peak"]
+    base = ALIBABA_FLASH_1214_PRICES["off_peak"]
+
+    def rates(high: int, low: int) -> str:
+        return f"Peak ${Decimal(high) / 1_000_000} Off-peak ${Decimal(low) / 1_000_000}"
+
+    if matches != [[rates(peak.prompt_microdollars_per_million_tokens, base.prompt_microdollars_per_million_tokens),
+                    rates(peak.completion_microdollars_per_million_tokens, base.completion_microdollars_per_million_tokens)]]:
+        raise ValueError("alibaba: missing, changed or ambiguous Frankfurt Flash 1214 tariff")
+    hits = [rate.replace(r"\$", "$") for models, rate in re.findall(
+        r"(?m)^\s*- ([\w.-]+(?:, [\w.-]+)*): (.*)$", cache,
+    ) if FLASH_NATIVE in models.split(", ")]
+    low, high = base.prompt_cached_microdollars_per_million_tokens, peak.prompt_cached_microdollars_per_million_tokens
+    if low is None or high is None or hits != [
+        f"`cached_token` is billed at a fixed unit price, which is ${Decimal(low) / 1_000_000} (off-peak) "
+        f"and ${Decimal(high) / 1_000_000} (peak) per million tokens in all regions."
+    ]:
+        raise ValueError("alibaba: unexpected Flash 1214 cache tariff")
+    return ModelPrice(prompt_micro_per_m=base.prompt_microdollars_per_million_tokens,
+                      completion_micro_per_m=base.completion_microdollars_per_million_tokens,
+                      prompt_cached_micro_per_m=low)
 
 
 def fetch() -> ProviderPricingResult:
@@ -284,7 +393,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(URL, headers=headers)
+        response = catalog_get(client, URL, headers=headers)
         response.raise_for_status()
         payload = response.json()
 
@@ -306,6 +415,13 @@ def fetch() -> ProviderPricingResult:
             continue
         if provider_model_retired(SLUG, model_id, native_id):
             continue
+        if model_id == DEEPSEEK_FLASH_1214:
+            if native_id != FLASH_NATIVE or model_id in manifest_rows or URL != FRANKFURT + "/models":
+                raise ValueError("alibaba: ambiguous Flash 1214 identity or region")
+            # /models currently exposes identity only. Never override a new
+            # upstream rate shape with a document from another billing scope.
+            if any(k in row for k in ("pricing", "price", "billing")):
+                raise ValueError("alibaba: review new Flash 1214 API rates before using document fallback")
         manifest_rows[model_id] = _manifest_row(
             model_id=model_id,
             native_id=native_id,
@@ -317,13 +433,45 @@ def fetch() -> ProviderPricingResult:
         remember_upstream_id(UPSTREAM_ID_MAP, model_id, native_id)
         prices[model_id] = price
 
-    _DISCOVERED_MANIFEST_ROWS = manifest_rows
     errors = validate(prices, EXPECTED_MODELS)
     if errors:
         raise RuntimeError("; ".join(errors))
+    # The compatible-mode listing omits two directly qualified Frankfurt
+    # SKUs. A public price alone must not introduce an unreviewed route.
+    known = {r["id"]: r for r in json.loads(MANIFEST_PATH.read_text())["models"]}
+    pricing_doc = None
+    for mid in (TURBO_ID, OMNI_ID):
+        native = mid.removeprefix("qwen/")
+        if mid not in manifest_rows and known.get(mid, {}).get("upstream_id") != native:
+            continue
+        if provider_model_retired(SLUG, mid, native):
+            continue
+        if mid == TURBO_ID:
+            _verify_turbo_tariff(fetch_html(TURBO_URL))
+        else:
+            pricing_doc = fetch_html(OMNI_URL)
+            prices[mid] = _omni_price(pricing_doc)
+            remember_upstream_id(UPSTREAM_ID_MAP, mid, native)
+        manifest_rows.setdefault(mid, _manifest_row(model_id=mid, native_id=native, source_row={}))
+    holds = {}
+    if DEEPSEEK_FLASH_1214 in manifest_rows:
+        prices[DEEPSEEK_FLASH_1214] = _flash_tariff(pricing_doc or fetch_html(OMNI_URL), fetch_html(CACHE_URL))
+        remember_upstream_id(UPSTREAM_ID_MAP, DEEPSEEK_FLASH_1214, FLASH_NATIVE)
+        checked = models_requiring_canary(MANIFEST_PATH, {DEEPSEEK_FLASH_1214})
+        if checked:
+            healthy = probe_openai_chat(
+                base_url=FRANKFURT, api_key=api_key, model=FLASH_NATIVE, max_tokens=128,
+                extra_body={"enable_thinking": False}, require_model_match=True,
+                require_visible_content=True, require_usage=True,
+            )
+            apply_canary_results(manifest_rows, checked_model_ids=checked, healthy_model_ids=checked if healthy else set())
+            if not healthy:
+                holds[DEEPSEEK_FLASH_1214] = "provider-canary-failed"
+    _DISCOVERED_MANIFEST_ROWS = manifest_rows
     return ProviderPricingResult(
         slug=SLUG,
         prices=prices,
+        price_holds=holds,
         source="api",
         fetched_url=URL,
         notes=["Alibaba /models does not include prices; family rates come from published Model Studio pricing."],
@@ -340,9 +488,7 @@ def _apply_price(row: dict[str, Any], price: ModelPrice) -> None:
         row.pop("cached_input_token_price_per_m", None)
 
     if len(price.tiers) == 1:
-        # Several older Alibaba families have hand-verified context tiers in
-        # the committed manifest while the public source parser currently
-        # exposes only the headline rate. Do not erase those safer tiers.
+        row.pop("price_tiers", None)
         return
     row["price_tiers"] = [
         {
@@ -392,6 +538,18 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
             row["upstream_id"] = discovered["upstream_id"]
             if "created" in discovered:
                 row["created"] = discovered["created"]
+        if model_id in ALIBABA_IMAGES and discovered["upstream_id"] == ALIBABA_IMAGES[model_id][0]:
+            row.update(model_type="image", endpoints=["images"], input_modalities=["text"],
+                       output_modalities=["image"], supported_features=["image-generation"],
+                       fixed_output_price_microdollars={"1k": ALIBABA_IMAGES[model_id][1]},
+                       input_token_price_per_m=0, output_token_price_per_m=0)
+        if model_id == DEEPSEEK_FLASH_1214:
+            row.update(context_length=1_000_000, max_output_tokens=384_000, input_modalities=["text"],
+                       output_modalities=["text"], pricing_source=OMNI_URL, cache_pricing_source=CACHE_URL)
+            if "routable" in discovered:
+                row.pop("routable_reason", None)
+                row.pop("unresolved_since", None)
+                row.update(discovered)
         price = result.prices.get(model_id)
         if price is not None:
             _apply_price(row, price)
@@ -401,7 +559,8 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     refreshed_rows = reconcile_manifest_tombstones(
         rows,
         present_rows,
-        priced_ids=set(result.prices),
+        priced_ids=set(result.prices) | {mid for mid in ALIBABA_IMAGES if mid in present_rows
+                                         and present_rows[mid].get("upstream_id") == ALIBABA_IMAGES[mid][0]},
         source=result.source,
     )
     guarded = guard_manifest_prune(rows, refreshed_rows, provider_slug=SLUG)

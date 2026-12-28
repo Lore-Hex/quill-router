@@ -1,14 +1,20 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"maps"
+	"math"
+	"math/big"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
 
@@ -118,6 +124,17 @@ func TestGrantRefusesWhatTheDesignRefuses(t *testing.T) {
 		if err != nil || got.Refused != c.refused {
 			t.Errorf("%s: %+v %v, want refused %q", c.name, got, err, c.refused)
 			continue
+		}
+		// The floor's and the allowance's refusals say the headroom they
+		// read, which the owner weighs against the request (owner/starved.go).
+		var headroom int64
+		if c.refused == RefusedFloor || c.refused == RefusedAllowance {
+			for _, credit := range c.credits {
+				headroom += credit
+			}
+		}
+		if got.Headroom != headroom {
+			t.Errorf("%s: headroom %d, want %d", c.name, got.Headroom, headroom)
 		}
 		if after := readRows(t, ws); !slices.Equal(after, before) || leaseCount(t, ws) != 0 {
 			t.Errorf("%s: the refused grant wrote rows %+v, leases %d", c.name, after, leaseCount(t, ws))
@@ -401,4 +418,93 @@ func TestGrantReadinessSaysWhyAGrantWouldBeRefused(t *testing.T) {
 		t.Fatalf("the grant above the floor: %+v %v", got, err)
 	}
 	readyAt(above, RefusedFloor, "headroom at the floor once a lease holds the rest")
+}
+
+// TestSaturatedKeepsWhatFitsAndClampsTheRest: a refusal's headroom is the
+// signed sum as an int64 when it fits, else the nearest bound, so the
+// owner never reads a huge headroom as small or a deep debt as large.
+func TestSaturatedKeepsWhatFitsAndClampsTheRest(t *testing.T) {
+	huge := new(big.Int).Lsh(big.NewInt(1), 70)
+	for _, c := range []struct {
+		v    *big.Int
+		want int64
+	}{
+		{big.NewInt(0), 0}, {big.NewInt(-5), -5}, {big.NewInt(math.MaxInt64), math.MaxInt64},
+		{big.NewInt(math.MinInt64), math.MinInt64}, {huge, math.MaxInt64}, {new(big.Int).Neg(huge), math.MinInt64},
+	} {
+		if got := saturated(c.v); got != c.want {
+			t.Errorf("saturated(%v) = %d, want %d", c.v, got, c.want)
+		}
+	}
+}
+
+// TestCheckHolds: each bad hold is a good one with one thing about it changed.
+func TestCheckHolds(t *testing.T) {
+	ctx := context.Background()
+	s := spikeStore(t)
+	ws := seedWorkspace(t, 1000)
+	usage, err := record.EncodeHoldUsage(&record.Snapshot{Usage: []byte(`{"tokens":10}`),
+		Counts: &record.Counts{InputTokens: 4, OutputTokens: 6}, Endpoint: "<a&b>"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := map[string]any{"snapshot_seq": int64(1), "running_charge": int64(10), "snapshot_owner_seq": int64(2),
+		"snapshot_hash": bytes.Repeat([]byte{1}, 32), "snapshot_usage": usage, "reap_basis": []byte("basis")}
+	with := func(column string, v any) map[string]any {
+		row := maps.Clone(good)
+		row[column] = v
+		return row
+	}
+	const part, empty = "has part of a snapshot", "has empty snapshot bytes"
+	const bounds = "has an estimate below 0 or a ceiling not above it"
+	other := seedWorkspace(t, 1000)
+	want := map[string]string{} // each bad hold's lease, and what is said of it
+	for i, tc := range []struct {
+		workspace string
+		hold      map[string]any
+		told      string
+	}{
+		{ws, good, ""},
+		{ws, with("ceiling", int64(41)), ""},
+		{ws, map[string]any{"listed": true}, ""},
+		{ws, nil, "has no snapshot, and no hand-off listed it"},
+		{ws, with("ceiling", int64(40)), bounds},
+		{ws, with("estimate", int64(-1)), bounds},
+		{ws, with("running_charge", int64(-1)), "has a running charge below 0"},
+		{ws, map[string]any{"listed": true, "authorization_id": ""}, "has no authorization"},
+		{ws, with("authorization_id", strings.Repeat("a", 59)), ""},
+		{ws, with("authorization_id", strings.Repeat("a", 60)), "has an authorization too long for its reap's record"},
+		{ws, with("snapshot_hash", []byte{}), empty},
+		{ws, with("snapshot_usage", []byte{}), empty},
+		{ws, with("reap_basis", []byte{}), empty},
+		{ws, with("snapshot_usage", []byte("u")), "has snapshot usage that does not decode: "},
+		{ws, with("snapshot_owner_seq", nil), part},
+		{ws, with("snapshot_owner_seq", int64(0)), part},
+		{ws, map[string]any{"listed": true, "reap_basis": []byte("basis")}, part},
+		{other, with("snapshot_owner_seq", nil), ""},
+	} {
+		req := grantOf(tc.workspace, 10)
+		if got, err := s.Grant(ctx, req); err != nil || got.Refused != "" {
+			t.Fatalf("grant %d: %+v %v", i, got, err)
+		}
+		hold := map[string]any{"workspace_id": tc.workspace, "lease_id": req.LeaseID, "authorization_id": "a1",
+			"estimate": int64(40), "deadline": time.Now()}
+		maps.Copy(hold, tc.hold)
+		if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.InsertMap("tr_lease_hold", hold)}); err != nil {
+			t.Fatalf("hold %d: %v", i, err)
+		}
+		if tc.told != "" {
+			want["lease "+req.LeaseID+"'s hold "+hold["authorization_id"].(string)+" "] = tc.told
+		}
+	}
+	got, err := s.CheckHolds(ctx, ws)
+	if err != nil || len(got) != len(want) {
+		t.Fatalf("%d holds told, want %d: %q %v", len(got), len(want), got, err)
+	}
+	for _, line := range got {
+		at := strings.Index(line, "has ")
+		if told := want[line[:at]]; told == "" || !strings.HasPrefix(line[at:], told) {
+			t.Errorf("told %q, want %q", line, told)
+		}
+	}
 }

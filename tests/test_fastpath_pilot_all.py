@@ -17,8 +17,11 @@ from pydantic import ValidationError
 from starlette.requests import Request
 
 from tests.fakes import spanner as spanner_fake
+from tests.patience import HANG
+from tests.terminal_corpus.async_v1_answers import _SyncFrontDoorClient
 from tests.test_async_settle_ticket import runtime as async_runtime
 from tests.test_edge_policy_publish import VECTORS
+from tests.test_fastpath_cells import HERE, THERE
 from tests.test_fastpath_frontdoor import _Door, _transport
 from tests.test_fastpath_pilot_route import (
     ADMIT,
@@ -258,7 +261,7 @@ def test_the_refresh_thread_logs_once_by_class_when_it_exits(caplog: pytest.LogC
     with caplog.at_level(logging.ERROR, logger="trusted_router.fastpath"):
         copy.start()
         assert copy._thread is not None
-        copy._thread.join(timeout=5)
+        copy._thread.join(timeout=HANG)
     assert not copy._thread.is_alive()
     exits = [r for r in caplog.records if "refresh thread exited" in r.getMessage()]
     assert len(exits) == 1 and exits[0].levelno == logging.ERROR
@@ -355,8 +358,9 @@ def test_the_explicit_list_ignores_the_switch_copy_and_the_exclude_list() -> Non
 def door(monkeypatch: pytest.MonkeyPatch) -> _Door:
     monkeypatch.setattr(gateway, "verify_boot_auth", lambda **_kwargs: True)
     door = _Door({"/v1/authorize": ADMIT, "/v1/settle": dict(WON)})
-    client = fd.FrontDoorClient(lambda _budget: ("10.0.0.1:8080",), timeout_seconds=1.5, clock=lambda: 0.0,
-                                transport=_transport({"10.0.0.1:8080": door}))
+    # Its calls run in the test's own thread, by a clock that stands still.
+    client = _SyncFrontDoorClient(lambda _budget: ("10.0.0.1:8080",), timeout_seconds=1.5, clock=lambda: 0.0,
+                                  transport=_transport({"10.0.0.1:8080": door}))
     monkeypatch.setattr(gateway, "_fastpath_client", client)
     return door
 
@@ -501,10 +505,15 @@ def test_a_federated_key_keeps_a_pilot_workspace_on_todays_path(
 ) -> None:
     caplog.set_level(logging.INFO)
     store, _database, key = _seed()
+    settings = _pilot().model_copy(update={
+        "federation_home_base_url": "https://home.example",
+        "federation_home_token": "test-directory",
+    })
+    monkeypatch.setattr(gateway, "get_settings", lambda: settings)
     federated = dataclasses.replace(key, federated_home="home-1")
     monkeypatch.setattr(type(store), "get_key_by_hash", lambda _self, key_hash: (
         federated if key_hash == key.hash else None))
-    data = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    data = gateway._authorize_gateway_sync(_request(), _body(key.hash), settings)["data"]
     assert store.get_gateway_authorization(data["authorization_id"]).fastpath_envelope is None
     assert door.seen == []
     assert _passed_over(caplog) == [f"fastpath pilot passed over reason=federated workspace_id={WORKSPACE}"]
@@ -527,7 +536,13 @@ def copy_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         return original(self, sql, **kwargs)
 
     monkeypatch.setattr(spanner_fake._FakeSnapshot, "execute_sql", execute_sql)
-    monkeypatch.setattr(fd.EnabledWorkspaceCopy, "start", lambda self: self.refresh())
+
+    def start(copy: fd.EnabledWorkspaceCopy) -> None:
+        # Read once, in the test's own thread, and never older than that.
+        copy._clock = lambda: 0.0
+        copy.refresh()
+
+    monkeypatch.setattr(fd.EnabledWorkspaceCopy, "start", start)
     monkeypatch.setattr(gateway, "_fastpath_switch", None)
     return reads
 
@@ -559,6 +574,26 @@ def test_all_mode_in_a_pilot_region_reads_the_copy_once_and_keeps_it(door: _Door
         assert store.get_gateway_authorization(data["authorization_id"]).fastpath_envelope == "sealed-pilot"
     assert copy_reads == [fd.FAST_PATH_ENABLED_WORKSPACES]
     assert isinstance(gateway._fastpath_switch, fd.EnabledWorkspaceCopy)
+
+
+@pytest.mark.parametrize(("cells", "region", "leased"), [
+    (HERE, "us-central1", True), (HERE, "us-east4", False),
+    (f"{HERE},{THERE}", "us-east4", True), (f"{HERE},{THERE}", "us-central1", True),
+])
+def test_all_mode_leases_nothing_in_a_region_whose_cell_is_on_trial(
+    door: _Door, copy_reads: list[str], cells: str, region: str, leased: bool,
+) -> None:
+    """A pilot region that has no cell in the list reserves as today, asks no front
+    door to admit, and does not read who is enabled."""
+    store, database, key = _seed()
+    settings = _all_pilot(serving_region=region, fastpath_pilot_regions="us-central1,us-east4", fastpath_cells=cells)
+    data = gateway._authorize_gateway_sync(_request(), _body(key.hash), settings)["data"]
+    authorization = store.get_gateway_authorization(data["authorization_id"])
+    assert authorization.fastpath_envelope == ("sealed-pilot" if leased else None)
+    assert [path for path, _sent in door.seen] == ["/v1/authorize"] * leased
+    assert copy_reads == [fd.FAST_PATH_ENABLED_WORKSPACES] * leased
+    assert _credit(database)["reserved"] == (0 if leased else authorization.estimated_microdollars)
+    assert authorization.estimated_microdollars > 0
 
 
 # -- async admission ------------------------------------------------------------

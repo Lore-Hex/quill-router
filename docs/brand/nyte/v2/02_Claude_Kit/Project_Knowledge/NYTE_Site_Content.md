@@ -3,7 +3,7 @@
 Source of truth for copy, figures and claims. Anything not here is a placeholder: put it in [brackets] until a person confirms it. Re-check the live site before publishing figures.
 
 ## Navigation
-Buy: Confidential API (/confidential) · Trusted Cowork (/trusted-cowork) · Reserved tokens (/buy). Sell: Suppliers (/suppliers) · Providers (/providers) · Neocloud accelerator (/neocloud-accelerator). Exchange: Token Index (/index) · Buyer deck (/#deck). CTA: Start building. Footer: Media kit, Privacy, Terms, Exchange overview, Email us (help@trustedrouter.com); regional exchange links (Global, Chicago, SF, Texas, US, Europe, London, Dubai, Riyadh, Hong Kong, Shanghai, Tokyo).
+Buy: Confidential API (/confidential) · Trusted Cowork (/trusted-cowork) · Reserved tokens (/buy). Sell: Suppliers (/suppliers) · Providers (/providers) · Neocloud accelerator (/neocloud-accelerator). Exchange: Token Index (/index) · Buyer deck (/#deck). CTA: Start building. Footer: Media kit, Privacy, Terms, Exchange overview, Contact support (https://trustedrouter.com/support); regional exchange links (Global, Chicago, SF, Texas, US, Europe, London, Dubai, Riyadh, Hong Kong, Shanghai, Tokyo).
 
 ## Home
 - H1: Frontier AI your security, legal and finance teams will all agree on.
@@ -13,7 +13,7 @@ Buy: Confidential API (/confidential) · Trusted Cowork (/trusted-cowork) · Res
 - Case study: 170,974 privileged legal documents processed. In production in three weeks. "Trust us, we won't peek" was never an acceptable answer to give a client. — Robot, Robot & Human.
 - Three layers of protection, each checkable: Confidential compute (prompt runs inside verified hardware the provider can't see into) · End-to-end encryption (request stays encrypted until it reaches that hardware) · Zero data retention (prompts and outputs discarded once the response is sent). CTA: See the evidence.
 - Routing demo: nyte/auto · "Summarize the attached credit memo" · Rules: CONFIDENTIAL, ZDR, US, ≤ $5 / 1M · ✕ Claude Opus 5 (Anthropic) no confidential compute · ✕ GPT-5 mini (OpenAI) no confidential compute · ✓ DeepSeek V4.1 Flash (Tinfoil) $1.53 / 1M, Attested, build sha256:3d126321…72e2e3f0.
-- Stats: 675 models through one API, powered by TrustedRouter · 100 providers competing on price · 5.5% fee, wholesale pricing as low as 0.1% at scale · Zero: provably zero data retained on Confidential routes, plus E2EE options.
+- Stats: 1,000+ models through one API, powered by TrustedRouter · 100 providers competing on price · 5.5% fee, wholesale pricing as low as 0.1% at scale · Zero: provably zero data retained on Confidential routes, plus E2EE options.
 - Provider names (type only, never logos): OpenAI, Anthropic, Mistral, Google Vertex AI, DeepSeek, xAI.
 - Built for teams that answer to a security review: Legal "Flag privileged passages in 2,400 discovery documents." (CONFIDENTIAL ZDR US) · Investment research "Compare the covenants in these 40 loan agreements." (CONFIDENTIAL ZDR) · Financial platforms "Explain this transaction to the account holder." (ZDR US ≤ $2 / 1M).
 - Close: Start with one workload. A 30-day pilot on your own tasks. Start building · Get the buyer deck.
@@ -49,7 +49,7 @@ A desktop agent for sensitive work. Frontier models on local files in an open-so
 Pre-sell tokens. Build your neocloud. Two planned facilities (targets, not live): Solar Powered Datacenter — 20 kW, targeted Feb 2027, 1,000 lots · Underwater Datacenter — 1 MW, targeted Aug 2027, 50,000 lots. A lot = 1B tokens over the facility's first 12 months.
 
 ## Naming and legal (media kit)
-Name: NY Token Exchange; short name NYTE; category Enterprise AI inference; powered by TrustedRouter; operator Lore Hex Corp (Delaware); Founder & CEO Joseph Perla; press help@trustedrouter.com. First mention "NY Token Exchange", then NYTE; never "NY Token Exchange (NYTE)". Logos are not certifications. Badge name to confirm: "Verified Secure" (brand system) vs "Privacy Secured seal" (media kit).
+Name: NY Token Exchange; short name NYTE; category Enterprise AI inference; powered by TrustedRouter; operator Lore Hex Corp (Delaware); Founder & CEO Joseph Perla; press https://trustedrouter.com/support. First mention "NY Token Exchange", then NYTE; never "NY Token Exchange (NYTE)". Logos are not certifications. Badge name to confirm: "Verified Secure" (brand system) vs "Privacy Secured seal" (media kit).
 
 ## Claims discipline
 The index is provisional, not for trading · capacity futures and derivatives are planned, not live · utilization and revenue benefits are targets, not guarantees · supplier listing figures are illustrative · location is not proven by attestation · provider logos are not licensed (name them in type).

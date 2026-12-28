@@ -22,7 +22,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/pubsub/v2"
@@ -38,10 +40,44 @@ import (
 // region's.
 func Endpoint(region string) string { return region + "-pubsub.googleapis.com:443" }
 
+// FirstRegion is the first cell's, whose topics and subscriptions keep the
+// names that they were made with (docs/design/fast-admission-regions.md,
+// section 5).
+const FirstRegion = "us-central1"
+
+// Names are a region's own: the settle log's topic and the record topic,
+// and the auditor's subscription to each, in that order. Those of any region
+// but the first end in the region's name, so that no node of one publishes
+// to the other's log by a setting left out.
+func Names(region string) (topics, subscriptions []string) {
+	end := nameEnd(region)
+	return []string{"settle-log" + end, "records" + end}, []string{"auditor" + end, "stager" + end}
+}
+
+// Archive is a region's own archive of its settle log: the subscription that
+// writes it, and its bucket in project. The bucket of any region but the first
+// has a shorter name, since one with the region in it would be longer than the
+// 63 characters that Cloud Storage takes.
+func Archive(region, project string) (subscription, bucket string) {
+	if region == FirstRegion {
+		return "settle-log-archive", "tr-fastpath-archive-settle-log-" + project
+	}
+	return "settle-log-archive" + nameEnd(region), "tr-fp-settle-log" + nameEnd(region) + "-" + project
+}
+
+func nameEnd(region string) string {
+	if region == FirstRegion {
+		return ""
+	}
+	return "-" + region
+}
+
 // Errors a publish can end with besides Pub/Sub's own.
 var (
 	// ErrDeadline: the record's deadline passed before it could be sent.
 	ErrDeadline = errors.New("settlelog: the record's publish deadline passed")
+	// ErrTooLarge: the record by itself is past what a request may carry.
+	ErrTooLarge = errors.New("settlelog: the record is too large for a request")
 	// ErrPaused: the lease's key is paused by an earlier failure.
 	ErrPaused = errors.New("settlelog: the lease's key is paused by an earlier failure; resume it")
 	// ErrStopped: the publisher is stopped.
@@ -84,12 +120,30 @@ const maxHedges = 3
 //     one, so hedges stay within about a tenth of calls beyond a burst. A
 //     log starts with the burst banked.
 //
-// A hedge either bound withholds is counted (Calls.Withheld), and that
-// batch is sent no more copies.
+// The burst is for a stall on one node: its calls are held together, so
+// the lease keys with a batch under way ask for hedges at about the same
+// time, and a batch the bank cannot hedge gets no copy and, if its call
+// stays held, fails at its deadline. On 2026-12-11 one owner node's
+// records waited seconds to be acknowledged, over hours, while the other
+// node's did not (the owner's minute line times the wait from hand-over,
+// not each call). The hedges it sent nearly all won, nearly every publish
+// failure of the week before came in a minute in which a hedge was
+// withheld (a first hedge or a later one), and its busiest minute asked for
+// about ten times the hedges a bank of ten holds. Minute totals do not show
+// the order within a minute; they fit a bank of ten spent early in a
+// stall. The bank's hundred hedges carry at most
+// 6.25 MiB of messages beyond the first calls (each hedge spends one, a
+// batch's second and third included; the client library's own retries
+// within a call are apart); past the bank, the tenth of calls holds as
+// before. Every node starts with the bank full.
+//
+// A hedge either bound withholds is counted (Calls.Withheld; one withheld
+// for its size also in Calls.WithheldSize), and that batch is sent no more
+// copies.
 const (
 	maxHedgeBytes = 64 << 10
 	hedgeShare    = 10
-	hedgeBurst    = 10
+	hedgeBurst    = 100
 )
 
 // Pub/Sub's limits on one Publish call: its messages, and its request's
@@ -166,14 +220,15 @@ type Log struct {
 	senders sync.WaitGroup
 
 	calls hedgeBudget
+	reach atomic.Pointer[reach] // while someone watches (Watch)
 }
 
 // Calls are a Log's Publish calls over a period: the batches sent (each
 // batch's first call), the calls a batch was sent again in, the batches a
 // hedge's answer acknowledged, and the batches a hedge was withheld from by
-// its size or the budget.
+// its size or the budget, and of those, the ones withheld for their size.
 type Calls struct {
-	Batches, Hedges, Won, Withheld int64
+	Batches, Hedges, Won, Withheld, WithheldSize int64
 }
 
 // hedgeBudget is the Log's hedge budget, in tenths of a hedge, and its
@@ -203,14 +258,29 @@ func (b *hedgeBudget) take() bool {
 		return false
 	}
 	b.tenths -= hedgeShare
-	b.c.Hedges++
 	return true
 }
 
-func (b *hedgeBudget) withheld() {
+// hedged counts a hedge's call, which take has let through.
+func (b *hedgeBudget) hedged() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.c.Hedges++
+}
+
+// unmade gives back a hedge that found no time left for its call.
+func (b *hedgeBudget) unmade() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tenths = min(b.tenths+hedgeShare, hedgeBurst*hedgeShare)
+}
+
+// tooLarge counts a hedge withheld for its batch's size.
+func (b *hedgeBudget) tooLarge() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.c.Withheld++
+	b.c.WithheldSize++
 }
 
 func (b *hedgeBudget) won() {
@@ -327,7 +397,9 @@ func (l *Log) send(lease string, k *key) {
 		}
 		batch := takeBatch(&k.queue)
 		l.mu.Unlock()
-		ids, err := l.sendBatch(batch)
+		reach := l.reach.Load()
+		ids, began, err := l.sendBatch(reach, batch)
+		reach.ended(lease, began, err)
 		if err == nil {
 			for i, p := range batch {
 				p.finish(ids[i], nil)
@@ -352,9 +424,30 @@ func (l *Log) send(lease string, k *key) {
 	}
 }
 
+// publishBy makes a call with ctx, which ends at deadline, and returns a message
+// ID for each of its records, or its error. A deadline that has passed, while
+// they were queued or in a pause of this process, leaves it unmade
+// (ErrDeadline): the topic has said nothing then. begins runs right before the
+// call, and only if it is made.
+func publishBy(ctx context.Context, publish publishFunc, req *pubsubpb.PublishRequest, deadline time.Time,
+	clock func() time.Time, begins func()) ([]string, error) {
+	if !clock().Before(deadline) || ctx.Err() != nil {
+		return nil, ErrDeadline
+	}
+	begins()
+	resp, err := publish(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	ids := resp.GetMessageIds()
+	if len(ids) != len(req.Messages) {
+		return nil, fmt.Errorf("settlelog: %d message IDs for %d records", len(ids), len(req.Messages))
+	}
+	return ids, nil
+}
+
 // takeBatch takes records from the front of queue, within Pub/Sub's limits.
-// A record too large for a request by itself goes alone, and Pub/Sub's
-// refusal fails it like any other.
+// A record too large for a request by itself goes alone, and fails unsent.
 func takeBatch(queue *[]*Pending) []*Pending {
 	n, size := 0, 0
 	for n < len(*queue) && n < maxBatchMessages {
@@ -370,10 +463,12 @@ func takeBatch(queue *[]*Pending) []*Pending {
 }
 
 // sendBatch sends one batch and returns its message IDs, or its error, all
-// within its first record's deadline, the earliest.
+// within its first record's deadline, the earliest, and what reach had for
+// the first of its calls as that began.
 //
-// With Hedge, a call not answered by then is joined by another sending the
-// same batch, and again at three and seven times Hedge (maxHedges), each
+// With Hedge, a call not answered that long after it began is joined by
+// another sending the same batch, and again at three and seven times Hedge
+// (maxHedges), each
 // only before the deadline and within the hedge's bounds (maxHedgeBytes,
 // the budget); the first call answered with the batch's
 // message IDs is the batch's answer, and the rest are cancelled. Every call
@@ -385,16 +480,16 @@ func takeBatch(queue *[]*Pending) []*Pending {
 // A call that fails ends the batch only once no other is under way: the
 // client library retries within a call what can be retried, so a hedge
 // answers a slow call, never an error.
-func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
+func (l *Log) sendBatch(reach *reach, batch []*Pending) ([]string, int, error) {
 	deadline := batch[0].deadline
-	if !l.clock().Before(deadline) {
-		return nil, ErrDeadline
-	}
 	msgs := make([]*pubsubpb.PubsubMessage, len(batch))
 	size := 0
 	for i, p := range batch {
 		msgs[i] = p.msg
 		size += p.size
+	}
+	if size > maxBatchBytes {
+		return nil, 0, ErrTooLarge
 	}
 	req := &pubsubpb.PublishRequest{Topic: l.topic, Messages: msgs}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
@@ -407,6 +502,10 @@ func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 	// Room for every call's answer, so a call that ends after the batch's
 	// answer never blocks.
 	answers := make(chan answer, 1+maxHedges)
+	// Written as the first call is made, and then made is closed: no hedge is
+	// sent, or asked of the budget, before the call that it joins.
+	made := make(chan struct{})
+	var began int
 	call := func(hedge bool) {
 		r := req
 		if hedge {
@@ -414,23 +513,29 @@ func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 			// request while its call runs, and the first call may still.
 			r = proto.CloneOf(req)
 		}
-		resp, err := l.publish(ctx, r)
-		if err == nil && len(resp.GetMessageIds()) != len(batch) {
-			err = fmt.Errorf("settlelog: %d message IDs for %d records", len(resp.GetMessageIds()), len(batch))
+		ids, err := publishBy(ctx, l.publish, r, deadline, l.clock, func() {
+			if hedge {
+				l.calls.hedged()
+				return
+			}
+			began = reach.begin()
+			l.calls.sent()
+			close(made)
+		})
+		if hedge && errors.Is(err, ErrDeadline) {
+			l.calls.unmade()
 		}
-		answers <- answer{ids: resp.GetMessageIds(), err: err, hedge: hedge}
+		answers <- answer{ids: ids, err: err, hedge: hedge}
 	}
-	l.calls.sent()
 	go call(false)
 	under, hedged := 1, 0
+	var start <-chan struct{}
+	if l.hedge > 0 {
+		start = made
+	}
 	var next <-chan time.Time
 	wait := l.hedge
 	var timer *time.Timer
-	if wait > 0 {
-		timer = time.NewTimer(wait)
-		defer timer.Stop()
-		next = timer.C
-	}
 	var failed error
 	for {
 		select {
@@ -440,21 +545,26 @@ func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 				if a.hedge {
 					l.calls.won()
 				}
-				return a.ids, nil
+				return a.ids, began, nil
 			}
-			if failed == nil {
+			if failed == nil || errors.Is(failed, ErrDeadline) { // a call that was made says more
 				failed = a.err
 			}
 			if under == 0 {
-				return nil, failed
+				return nil, began, failed
 			}
+		case <-start:
+			start = nil
+			timer = time.NewTimer(wait)
+			defer timer.Stop()
+			next = timer.C
 		case <-next:
-			if !l.clock().Before(deadline) {
+			if !l.clock().Before(deadline) { // nothing is withheld: no time is left
 				next = nil
 				continue
 			}
 			if size > maxHedgeBytes {
-				l.calls.withheld()
+				l.calls.tooLarge()
 				next = nil
 				continue
 			}
@@ -486,6 +596,7 @@ type Records struct {
 	mu      sync.Mutex
 	stopped bool
 	calls   sync.WaitGroup
+	reach   atomic.Pointer[reach] // while someone watches (Watch)
 }
 
 // OpenRecords opens the record topic for publishing.
@@ -501,19 +612,31 @@ func openRecords(publish publishFunc, topic string, s Settings, clock func() tim
 }
 
 // The record topic's attributes: the authorization a message is keyed by,
-// and its kind, which the staging consumer and the export's reader both
-// read (§4.9).
+// its kind, which the staging consumer and the export's reader both read
+// (§4.9), and OriginAttr, set on a settle's full record when the settle
+// states an origin (ignored by stagers of the release before).
 const (
 	AuthorizationAttr = "authorization"
 	KindAttr          = "kind"
+	OriginAttr        = "origin"
 	FullRecord        = "record"
 	Outcome           = "outcome"
 )
 
-// Publish hands a full record or an outcome to the record topic.
+// Publish hands a full record or an outcome to the record topic with no origin
+// attribute.
 func (r *Records) Publish(authorization, kind string, data []byte) *Pending {
-	p := newPending(&pubsubpb.PubsubMessage{Data: data,
-		Attributes: map[string]string{AuthorizationAttr: authorization, KindAttr: kind}}, r.clock().Add(r.deadline))
+	return r.PublishWithOrigin(authorization, kind, "", data)
+}
+
+// PublishWithOrigin hands a full record or an outcome to the record topic,
+// attaching OriginAttr when origin is non-empty.
+func (r *Records) PublishWithOrigin(authorization, kind, origin string, data []byte) *Pending {
+	attrs := map[string]string{AuthorizationAttr: authorization, KindAttr: kind}
+	if origin != "" {
+		attrs[OriginAttr] = origin
+	}
+	p := newPending(&pubsubpb.PubsubMessage{Data: data, Attributes: attrs}, r.clock().Add(r.deadline))
 	if authorization == "" || (kind != FullRecord && kind != Outcome) {
 		p.finish("", fmt.Errorf("settlelog: a record topic message keyed %q, of kind %q", authorization, kind))
 		return p
@@ -527,17 +650,23 @@ func (r *Records) Publish(authorization, kind string, data []byte) *Pending {
 	r.calls.Add(1)
 	go func() {
 		defer r.calls.Done()
+		if p.size > maxBatchBytes {
+			p.finish("", ErrTooLarge)
+			return
+		}
 		ctx, cancel := context.WithDeadline(context.Background(), p.deadline)
 		defer cancel()
-		resp, err := r.publish(ctx, &pubsubpb.PublishRequest{Topic: r.topic, Messages: []*pubsubpb.PubsubMessage{p.msg}})
-		if err == nil && len(resp.GetMessageIds()) != 1 {
-			err = fmt.Errorf("settlelog: %d message IDs for one record", len(resp.GetMessageIds()))
-		}
+		reach := r.reach.Load()
+		var began int
+		ids, err := publishBy(ctx, r.publish,
+			&pubsubpb.PublishRequest{Topic: r.topic, Messages: []*pubsubpb.PubsubMessage{p.msg}}, p.deadline, r.clock,
+			func() { began = reach.begin() })
+		reach.ended(authorization, began, err)
 		if err != nil {
 			p.finish("", err)
 			return
 		}
-		p.finish(resp.GetMessageIds()[0], nil)
+		p.finish(ids[0], nil)
 	}()
 	return p
 }
@@ -575,18 +704,20 @@ const ackExtension = 10 * time.Second
 
 // maxExtension is how long the client library goes on extending a record's
 // deadline for a member that holds it unacknowledged; then the record lapses
-// and the log delivers it again (the library's default is an hour). A
-// healthy auditor acknowledges a record at the first commit of its lease
-// that lands after it: within a round, each of whose commits is bounded at
-// 15 s (auditor.StoreDeadline); the runtime fails a member any of whose
-// calls is under way a minute (auditor.CommitStall). Even a backlog of a
-// thousand dirty leases, ten batches at most 15 s each, is acknowledged
-// within three minutes, so only a member stuck past its own watchdog, or a
-// Spanner outage, holds a record five minutes; a redelivery is then
-// harmless, since a member skips what it has applied, and lets another
-// member take the lease's key. It is the backstop behind the watchdog, not
-// the cure: a lapsed record may come back to the same member. A test
-// shortens it.
+// and the log delivers it again (the library's default is an hour). It is a
+// redelivery backstop behind auditor.CommitStall (60 s), not a guarantee that
+// every delivery finishes before lapse: a delivery can remain retained past
+// 300 s while the member is healthy, across byte- or mutation-split batches,
+// solo fallbacks after request-local failures, paused prefixes, synchronous
+// rollbacks past auditor.StoreDeadline (15 s), drain reads and reaping, or an
+// inline gap-stop commit. maxOutstanding (MaxOutstandingMessages) bounds only
+// unacknowledged, unexpired messages inside the Pub/Sub client; once a
+// delivery lapses, the client drops extension tracking and stops counting it,
+// while Subscription and the auditor keep the retained delivery until
+// acknowledged or shutdown, so fresh deliveries and redeliveries can continue
+// arriving. Redelivery skips already-applied records or is refused on
+// conditional commit version, and lets another member take the lease's key,
+// though a lapsed record may come back to the same member. A test shortens it.
 var maxExtension = 5 * time.Minute
 
 // Subscription is the auditor's subscription to a region's settle log,
@@ -597,10 +728,39 @@ type Subscription struct {
 	mu          sync.Mutex
 	active      map[string]bool
 	outstanding map[*pubsub.Message]bool
+	// left are the outstanding records that were left to the log, each until it
+	// comes again or by, when the client library has let go of it.
+	left []leftRecord
 }
 
-// Subscribe opens it. maxOutstanding bounds the records delivered and not
-// yet acknowledged; a negative one is no bound. When Receive ends, the
+type leftRecord struct {
+	msg *pubsub.Message
+	by  time.Time
+}
+
+// Reads returns an error unless subscription reads topic, both by their full
+// names, and in order if ordered. A subscription keeps the topic it was made on,
+// and whether it has message ordering, for good.
+func Reads(ctx context.Context, client *pubsub.Client, subscription, topic string, ordered bool) error {
+	got, err := client.SubscriptionAdminClient.GetSubscription(ctx, &pubsubpb.GetSubscriptionRequest{Subscription: subscription})
+	if err != nil {
+		return fmt.Errorf("settlelog: what %s reads: %w", subscription, err)
+	}
+	if got.GetTopic() != topic {
+		return fmt.Errorf("settlelog: %s reads %s, not %s", subscription, got.GetTopic(), topic)
+	}
+	if ordered && !got.GetEnableMessageOrdering() {
+		return fmt.Errorf("settlelog: %s reads %s in no order", subscription, topic)
+	}
+	return nil
+}
+
+// Subscribe opens it. maxOutstanding sets the client library's
+// MaxOutstandingMessages, which bounds only delivered, unacknowledged,
+// unexpired records inside the client; once maxExtension lapses while retained,
+// the client stops counting them even though Subscription and the caller still
+// retain them until acknowledged or shutdown (see maxExtension above). A
+// negative one is no bound. When Receive ends, the
 // records it delivered and was not asked to acknowledge are asked for again
 // at once, so another member can get them (assumption A1). One the log sends
 // back on this member's closing stream is held until its deadline,
@@ -637,6 +797,35 @@ func (d *Delivery) Ack() { d.sub.settle(d.msg, true) }
 
 // Nack asks for the record again now.
 func (d *Delivery) Nack() { d.sub.settle(d.msg, false) }
+
+// Leave leaves the record to the log, neither acknowledged nor asked for: it
+// is delivered again, to any member, once the client library has let go of it
+// (maxExtension) or Receive has stopped. It is outstanding until then, so that
+// a stop gives it back at once. A record left each time that it comes is kept
+// once, and not once for each time.
+func (d *Delivery) Leave() {
+	s := d.sub
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.outstanding[d.msg] {
+		s.left = append(s.left, leftRecord{msg: d.msg, by: time.Now().Add(maxExtension)})
+	}
+}
+
+// dropLapsed forgets the records left to the log that the client library has
+// let go of: the one that comes again now, which the log sends only once it is
+// let go, and any whose time is over, which another member may have. s.mu is
+// held.
+func (s *Subscription) dropLapsed(again string) {
+	now := time.Now()
+	s.left = slices.DeleteFunc(s.left, func(r leftRecord) bool {
+		lapsed := r.msg.ID == again || !now.Before(r.by)
+		if lapsed {
+			delete(s.outstanding, r.msg)
+		}
+		return lapsed
+	})
+}
 
 // settle acknowledges a delivered record, or asks for it again, once. A
 // record its member's stop has asked for again already stays so: its
@@ -681,7 +870,7 @@ func (s *Subscription) Receive(ctx context.Context, handle func(context.Context,
 		s.mu.Lock()
 		done = true
 		left := s.outstanding
-		s.outstanding = map[*pubsub.Message]bool{}
+		s.outstanding, s.left = map[*pubsub.Message]bool{}, nil
 		s.mu.Unlock()
 		for m := range left {
 			m.Nack()
@@ -693,6 +882,10 @@ func (s *Subscription) Receive(ctx context.Context, handle func(context.Context,
 		if beforeKeeping != nil {
 			beforeKeeping()
 		}
+		if m.Attributes[ProbeAttr] != "" {
+			m.Ack()
+			return
+		}
 		lease := m.OrderingKey
 		s.mu.Lock()
 		if done || ctx.Err() != nil || cctx.Err() != nil || s.active[lease] {
@@ -700,6 +893,7 @@ func (s *Subscription) Receive(ctx context.Context, handle func(context.Context,
 			m.Nack()
 			return
 		}
+		s.dropLapsed(m.ID)
 		s.active[lease] = true
 		s.outstanding[m] = true
 		s.mu.Unlock()
@@ -725,8 +919,10 @@ type RecordSubscription struct {
 	outstanding map[*pubsub.Message]bool
 }
 
-// SubscribeRecords opens it. maxOutstanding bounds the messages delivered
-// and not yet settled; a negative one is no bound.
+// SubscribeRecords opens it. maxOutstanding sets the client library's
+// MaxOutstandingMessages, bounding only delivered, unsettled, unexpired
+// messages inside the client; messages retained past maxExtension are no longer
+// counted against it. A negative one is no bound.
 func SubscribeRecords(client *pubsub.Client, subscription string, maxOutstanding int) *RecordSubscription {
 	sub := client.Subscriber(subscription)
 	sub.ReceiveSettings.MaxOutstandingMessages = maxOutstanding
@@ -739,10 +935,11 @@ func SubscribeRecords(client *pubsub.Client, subscription string, maxOutstanding
 }
 
 // RecordDelivery is one message of the record topic as it was delivered:
-// its authorization and kind, from its attributes.
+// its authorization, kind and optional origin, from its attributes.
 type RecordDelivery struct {
 	Authorization string
 	Kind          string
+	Origin        string
 	Data          []byte
 	ID            string
 	PublishTime   time.Time
@@ -804,6 +1001,10 @@ func (s *RecordSubscription) Receive(ctx context.Context, handle func(context.Co
 		if beforeKeeping != nil {
 			beforeKeeping()
 		}
+		if m.Attributes[ProbeAttr] != "" {
+			m.Ack()
+			return
+		}
 		s.mu.Lock()
 		if done || ctx.Err() != nil || cctx.Err() != nil {
 			s.mu.Unlock()
@@ -813,7 +1014,7 @@ func (s *RecordSubscription) Receive(ctx context.Context, handle func(context.Co
 		s.outstanding[m] = true
 		s.mu.Unlock()
 		handle(cctx, &RecordDelivery{Authorization: m.Attributes[AuthorizationAttr], Kind: m.Attributes[KindAttr],
-			Data: m.Data, ID: m.ID, PublishTime: m.PublishTime, msg: m, sub: s})
+			Origin: m.Attributes[OriginAttr], Data: m.Data, ID: m.ID, PublishTime: m.PublishTime, msg: m, sub: s})
 	})
 	release()
 	return err

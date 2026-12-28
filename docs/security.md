@@ -13,7 +13,9 @@ callback, scopes, state, and PKCE values come from the record. Stripe URLs
 carry only the consent id and checkout result—never callback or PKCE material.
 
 `/v1/oauth/token` and legacy `/v1/auth/keys` share a dedicated process-local
-per-IP 30/minute bucket. A limited request returns 429 with `Retry-After`.
+per-IP 30/minute bucket. A `/v1/auth/keys` request without `code` (an agent's
+program asking with its `code_verifier`) counts in a second bucket of the same
+size. A limited request returns 429 with `Retry-After`.
 Conformant token errors use RFC 6749 envelopes and no-store headers; the legacy
 endpoint preserves its historical envelope and statuses.
 
@@ -112,6 +114,13 @@ contract. AWS App Runner and direct Azure Container Apps cannot provide the
 same overwrite and must remain in `untrusted` mode unless their topology is
 changed.
 
+The production GCP combined service uses `ingress_edge_header`. Deployment
+checks the normal and terminal backends' client-IP overwrite and Cloud Armor
+policy before staging, and checks restricted Cloud Run ingress before traffic.
+Only the in-process ingress limiter uses the header in this mode. Other
+consumers still see the untrusted identity. A missing, duplicate, or invalid
+header shares the conservative fallback bucket; forwarded-for is never used.
+
 The application always ignores `X-Forwarded-For`, `CF-Connecting-IP`,
 `X-TrustedRouter-User`, and Host when deriving limiter identity. In
 `edge_header` mode, a missing, duplicated, or malformed trusted header also
@@ -208,7 +217,14 @@ an incident, set
 ## Cloudflare
 
 `trustedrouter.com` can be Cloudflare proxied. `api.trustedrouter.com` must be
-DNS-only so TLS reaches the attested Confidential Space workload.
+DNS-only (not Cloudflare proxied) so TLS ends inside the attested Confidential
+Space workload. It can resolve to the gateway load balancer
+([design](design/gateway-load-balancer.md)), a TCP proxy that cannot read or
+change request contents. The proxy sees the client's IP address (which it
+passes to the gateway in a PROXY protocol header), the TLS ClientHello with
+its server name, and the connection's timing and byte counts.
+Attestation still binds the TLS session to the measured image. The
+confidential, trusted and NYTE confidential names never go through it.
 
 `trust.trustedrouter.com` is hosted on **GitHub Pages**, independently of the
 control plane and the enclave API. Its custom domain is declared in

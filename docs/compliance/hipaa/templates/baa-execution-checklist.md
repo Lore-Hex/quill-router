@@ -18,7 +18,7 @@ Owner:
 - [ ] BAA signed by customer.
 - [ ] BAA signed by Joseph Perla, CEO, for Lore Hex Corp.
 - [ ] Subprocessors reviewed.
-- [ ] Downstream model provider route policy approved, defaulting to `trustedrouter/zdr`.
+- [ ] Downstream model provider route policy approved, defaulting to `trustedrouter/trusted`.
 - [ ] Content export disabled or approved in writing.
 - [ ] Customer incident contact recorded.
 - [ ] TrustedRouter security contact recorded as security@trustedrouter.com.

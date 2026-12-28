@@ -1,20 +1,26 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
 import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.fakes.spanner import make_fake_store
+from tests.fakes.spanner import _ParamTypes, make_fake_store
 from trusted_router.config import Settings
 from trusted_router.main import create_app
+from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
 from trusted_router.storage import STORE, InMemoryStore, configure_store
 from trusted_router.storage_gcp_codec import json_body
-from trusted_router.storage_gcp_request_records import authorization_typed_columns
+from trusted_router.storage_gcp_request_records import (
+    authorization_typed_columns,
+    insert_gateway_authorization,
+)
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
 
@@ -162,3 +168,97 @@ def test_evidence_lookup_rejects_invalid_gateway_request_id(
 
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "bad_request"
+
+
+@pytest.mark.parametrize(
+    ("lease_mark", "expect_lag"),
+    [
+        ("settle,hb", True),
+        ("settle", False),
+    ],
+    ids=["second_marked", "first_marked"],
+)
+def test_evidence_lookup_reports_heartbeats_lag_only_for_second_marked_rows(
+    evidence_client: TestClient,
+    lease_mark: str,
+    expect_lag: bool,
+) -> None:
+    """Second-marked rows keep heartbeats in the lease rather than on the row,
+    so the lookup returns heartbeat_seq=None and heartbeats_lag=True even when
+    fastpath_marked_heartbeats is off. First-marked rows stay unchanged."""
+    now = dt.datetime(2026, 9, 2, tzinfo=dt.UTC)
+    model_id = "fixture-lab/model-v1"
+    provider = "fixture-provider"
+    endpoint_id = f"{model_id}@{provider}/prepaid"
+    pricing = canonical_pricing_snapshot(
+        endpoint_pricing_document(
+            [
+                SimpleNamespace(
+                    id=endpoint_id,
+                    provider=provider,
+                    prompt_price_microdollars_per_million_tokens=1_000,
+                    completion_price_microdollars_per_million_tokens=2_000,
+                    request_price_microdollars=0,
+                )
+            ]
+        )
+    )
+    trace_id = (
+        "rlog_11223344556677889900aabbccddeeff"
+        if expect_lag
+        else "rlog_22334455667788990011aabbccddeeff"
+    )
+    auth_id = (
+        "gwa-11223344556677889900aabbccddeeff"
+        if expect_lag
+        else "gwa-22334455667788990011aabbccddeeff"
+    )
+    authorization = GatewayAuthorization(
+        id=auth_id,
+        workspace_id="ws-made-up",
+        key_hash="kh-made-up",
+        model_id=model_id,
+        provider=provider,
+        usage_type=UsageType.CREDITS,
+        estimated_microdollars=300,
+        credit_reservation_id=f"res-{auth_id}",
+        settled=False,
+        settlement="local",
+        endpoint_id=endpoint_id,
+        candidate_model_ids=[model_id],
+        candidate_endpoint_ids=[endpoint_id],
+        pricing_snapshot=pricing,
+        gateway_request_id=trace_id,
+        stage_d_reason="ok",
+        stage_d_prompt_tokens=100,
+        stage_d_max_output_tokens=100,
+        stage_d_boot_kid="boot-made-up",
+        heartbeat_seq=0,
+        fastpath_envelope="sealed-made-up",
+        fastpath_end_of_life="2026-09-02T02:20:30Z",
+        lease_mark=lease_mark,
+        created_at=now.isoformat().replace("+00:00", "Z"),
+    )
+    database = STORE._database
+    database.run_in_transaction(
+        lambda txn: insert_gateway_authorization(
+            txn, _ParamTypes, authorization, created_at=now, lease_id="lease-made-up"
+        )
+    )
+
+    response = evidence_client.get(_path(trace_id), headers=_headers())
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["authorization_id"] == auth_id
+    assert data["gateway_request_id"] == trace_id
+    if expect_lag:
+        assert data["heartbeat_seq"] is None
+        assert data["heartbeats_lag"] is True
+    else:
+        assert data["heartbeat_seq"] == 0
+        assert "heartbeats_lag" not in data
+
+    # The unmarked fixture row still matches its literal fixture byte for byte.
+    unmarked = evidence_client.get(_path(), headers=_headers())
+    assert unmarked.status_code == 200
+    assert unmarked.json() == json.loads(FIXTURE.read_text())

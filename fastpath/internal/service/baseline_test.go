@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -127,6 +129,9 @@ var baseline = map[string]float64{
 	// (auditor.DefaultDropEvery): at most one in the window.
 	"ExecuteStreamingSql fastpath-pending-packs": 0.3,
 	"ExecuteStreamingSql fastpath-staging":       0.06,
+	// The auditor's retirement sweep for closed leases not yet retired, once
+	// a minute (auditor.DefaultRetireEvery): at most one in the window.
+	"ExecuteStreamingSql fastpath-scan-unretired": 0.06,
 	// The client's sessions, kept up now and then.
 	"BatchCreateSessions": 0.5,
 	"CreateSession":       0.5,
@@ -140,19 +145,24 @@ var baseline = map[string]float64{
 // a minute, may not fall in the window; the node must have made it since
 // it started (observedSinceStart).
 var observed = map[string]float64{
-	"Commit fastpath-heartbeat":                  0.5,
-	"ExecuteSql fastpath-heartbeat":              0.5,
-	"ExecuteStreamingSql fastpath-members":       0.5,
-	"ExecuteStreamingSql fastpath-switch":        0.5,
-	"ExecuteStreamingSql fastpath-scan-expired":  0.5,
-	"ExecuteStreamingSql fastpath-scan-draining": 0.5,
-	"ExecuteStreamingSql fastpath-pending-packs": 0.1,
+	"Commit fastpath-heartbeat":                   0.5,
+	"ExecuteSql fastpath-heartbeat":               0.5,
+	"ExecuteStreamingSql fastpath-members":        0.5,
+	"ExecuteStreamingSql fastpath-switch":         0.5,
+	"ExecuteStreamingSql fastpath-scan-expired":   0.5,
+	"ExecuteStreamingSql fastpath-scan-draining":  0.5,
+	"ExecuteStreamingSql fastpath-pending-packs":  0.1,
+	"ExecuteStreamingSql fastpath-scan-unretired": 0.025,
 }
 
 // observedSinceStart are the calls an idle node must have made at least
 // once since it started: the pending work's first sweep scans for retired
-// leases' staged records.
-var observedSinceStart = []string{"ExecuteStreamingSql fastpath-staging"}
+// leases' staged records, and the retirement sweep scans for closed leases
+// not yet retired once its interval elapses.
+var observedSinceStart = []string{
+	"ExecuteStreamingSql fastpath-staging",
+	"ExecuteStreamingSql fastpath-scan-unretired",
+}
 
 // TestAnIdleNodesLoadIsTheBaseline: a node with both roles, its front door
 // and owner and its auditor, idle and with no workspace enabled, makes the
@@ -176,17 +186,62 @@ func TestAnIdleNodesLoadIsTheBaseline(t *testing.T) {
 	}
 	t.Cleanup(db.Close)
 	ln := listen(t)
-	start(t, config(ln), Clients{Spanner: db, PubSub: pubSub(t)})
+	retireStart := time.Now().UTC()
+	var retireClock atomic.Int64
+	retireClock.Store(retireStart.UnixNano())
+	retireClockRead := make(chan time.Time, 8)
+	retireTick := make(chan time.Time)
+	cfg := config(ln)
+	cfg.Runtime.RetireClock = func() time.Time {
+		now := time.Unix(0, retireClock.Load()).UTC()
+		select {
+		case retireClockRead <- now:
+		default:
+		}
+		return now
+	}
+	cfg.Runtime.RetireTick = retireTick
+	start(t, cfg, Clients{Spanner: db, PubSub: pubSub(t)})
 	gw := frontdoor.Gateway{Client: &http.Client{Timeout: 10 * time.Second}, Base: "http://" + ln.Addr().String()}
 	eventually(t, 20*time.Second, "the node serving", func() (bool, error) {
 		_, err := gw.Authorize(ctx, frontdoor.AuthorizeOf{Workspace: "nobody", Request: "r", Estimate: 1,
 			Boot: []byte("boot")})
 		return err == nil, nil
 	})
+	select {
+	case <-retireClockRead:
+	case <-time.After(10 * time.Second):
+		t.Fatal("auditor retirement loop did not read its initial clock")
+	}
+	sendRetireTick := func(at time.Time) {
+		t.Helper()
+		select {
+		case retireTick <- at:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("auditor retirement loop did not receive tick at %v", at)
+		}
+		select {
+		case <-retireClockRead:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("auditor retirement loop did not read clock after tick at %v", at)
+		}
+	}
 	// Past its start, a window of its idle running.
 	time.Sleep(3 * time.Second)
 	before, window := c.snapshot(), 20*time.Second
-	time.Sleep(window)
+	windowStart := time.Now()
+	// Advance the retirement sweep's injected clock by one full default
+	// interval so the once-a-minute scan runs deterministically inside the
+	// measurement window without extending the wall-clock wait. A second tick
+	// at the same instant completes only once the first sweep finishes and is
+	// not due again.
+	dueAt := retireStart.Add(auditor.DefaultRetireEvery)
+	retireClock.Store(dueAt.UnixNano())
+	sendRetireTick(dueAt)
+	sendRetireTick(dueAt)
+	if rem := window - time.Since(windowStart); rem > 0 {
+		time.Sleep(rem)
+	}
 	rates := c.since(before, window)
 	keys := make([]string, 0, len(rates))
 	for k := range rates {

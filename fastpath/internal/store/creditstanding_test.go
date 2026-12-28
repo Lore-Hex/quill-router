@@ -130,6 +130,7 @@ func TestReadCreditStandingAtReadsTheRowsAsOfItsTimestamp(t *testing.T) {
 		{"at the hold", held, []int64{20, 50}, false},
 		{"just before the release", released.Add(-time.Microsecond), []int64{20, 50}, false},
 		{"at the release", released, []int64{100, 50}, false},
+		{"just before the mark", marked.Add(-time.Microsecond), []int64{100, 50}, false},
 		{"at the mark", marked, []int64{100, 50}, true},
 	} {
 		got, err := s.ReadCreditStandingAt(ctx, ws, x.at)

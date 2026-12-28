@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
 
@@ -85,29 +88,35 @@ var errPaused = errors.New("the key is paused")
 
 func (f *fakeLog) Publish(lease string, data []byte) Waiter {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.now != nil {
 		f.attempts = append(f.attempts, attempt{at: f.now(), data: string(data)})
 	}
-	if f.published[string(data)]++; f.published[string(data)] > 1 && f.onRepublish != nil {
-		f.onRepublish()
+	var onRepublish func()
+	if f.published[string(data)]++; f.published[string(data)] > 1 {
+		onRepublish = f.onRepublish
 	}
 	if f.onPublish != nil {
 		f.onPublish(data)
 	}
-	if f.paused[lease] {
-		return waiter{err: errPaused}
-	}
-	if f.failNext[lease] > 0 {
+	var w Waiter = waiter{}
+	switch {
+	case f.paused[lease]:
+		w = waiter{err: errPaused}
+	case f.failNext[lease] > 0:
 		f.failNext[lease]--
 		f.paused[lease] = true
-		return waiter{err: errors.New("refused")}
+		w = waiter{err: errors.New("refused")}
+	default:
+		f.stored[lease] = append(f.stored[lease], append([]byte(nil), data...))
+		if f.holding {
+			w = waiter{hold: f.release, held: f.heldOutcome}
+		}
 	}
-	f.stored[lease] = append(f.stored[lease], append([]byte(nil), data...))
-	if f.holding {
-		return waiter{hold: f.release, held: f.heldOutcome}
+	f.mu.Unlock()
+	if onRepublish != nil {
+		onRepublish()
 	}
-	return waiter{}
+	return w
 }
 
 func (f *fakeLog) Resume(lease string) {
@@ -167,10 +176,9 @@ func (f *fakeLog) records(t *testing.T, lease string) []record.Record {
 }
 
 type clock struct {
-	mu    sync.Mutex
-	now   time.Time
-	step  time.Duration
-	reads int
+	mu   sync.Mutex
+	now  time.Time
+	step time.Duration
 	// gate, when set, holds every reading until it closes; the first
 	// reading it holds closes waiting.
 	gate, waiting chan struct{}
@@ -192,15 +200,7 @@ func (c *clock) Now() time.Time {
 	defer c.mu.Unlock()
 	now := c.now
 	c.now = c.now.Add(c.step)
-	c.reads++
 	return now
-}
-
-// readings is how many times the clock was read.
-func (c *clock) readings() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.reads
 }
 
 func (c *clock) stepping(d time.Duration) {
@@ -242,7 +242,7 @@ func newFixture(t *testing.T, allocation int64, overrun func(int64) int64, chang
 	f.log.now = f.clock.Now
 	n := 0
 	var mu sync.Mutex
-	cfg := Config{Epoch: 3, Skew: 2 * time.Second, AnswerWait: time.Second, HoldLife: time.Hour,
+	cfg := Config{Epoch: 3, Skew: 2 * time.Second, AnswerWait: time.Minute, HoldLife: time.Hour,
 		HeartbeatEvery: 30 * time.Second, Overrun: overrun, Clock: f.clock.Now, Enabled: everyWorkspace,
 		NewAuthorization: func(lease string) (string, error) {
 			mu.Lock()
@@ -299,55 +299,71 @@ func TestAdmissionNeedsRoomAndTheCutoff(t *testing.T) {
 }
 
 func TestASettleMovesTheBooks(t *testing.T) {
-	f := newFixture(t, 1000, nil)
-	ctx := context.Background()
-	under, over, refunded, past := f.admit(t, 400, false), f.admit(t, 300, false), f.admit(t, 200, false), f.admit(t, 100, false)
-	f.log.hold()
-	done := make(chan Outcome, 1)
-	go func() {
-		out, err := f.lease.Settle(ctx, under, 250, sum("d1"))
-		if err != nil {
-			t.Error(err)
+	bubble.Test(t, func(t *testing.T) {
+		f := newFixture(t, 1000, nil)
+		ctx := context.Background()
+		under, over, refunded, past := f.admit(t, 400, false), f.admit(t, 300, false), f.admit(t, 200, false), f.admit(t, 100, false)
+		f.log.hold()
+		done := make(chan Outcome, 1)
+		go func() {
+			out, err := f.lease.Settle(ctx, under, 250, sum("d1"))
+			if err != nil {
+				t.Error(err)
+			}
+			done <- out
+		}()
+		synctest.Wait()
+		if len(f.log.records(t, "lease-1")) != 1 {
+			t.Fatal("the settle's record did not happen")
 		}
-		done <- out
-	}()
-	waitFor(t, "the settle's record", func() bool { return len(f.log.records(t, "lease-1")) == 1 })
-	if b := f.lease.Books(); b.Held != 600 || b.Consumed != 250 || b.Pending != 150 || b.Free() != 0 {
-		t.Fatalf("books with a settle's record not acknowledged: %+v", b)
-	}
-	f.log.letGo()
-	if out := <-done; out != (Outcome{Kind: record.Settle, Charge: 250}) {
-		t.Fatalf("the settle: %+v", out)
-	}
-	if b := f.lease.Books(); b.Pending != 0 || b.Free() != 150 {
-		t.Fatalf("books once acknowledged: %+v", b)
-	}
-	// An overrun beyond the lease's room: its charge exceeds what the lease
-	// has, so the shortfall total and the allocation rise by the excess.
-	if _, err := f.lease.Settle(ctx, over, 600, sum("d2")); err != nil {
-		t.Fatal(err)
-	}
-	if b := f.lease.Books(); b.Shortfall != 150 || b.Allocation != 1150 || b.Remaining() != 0 {
-		t.Fatalf("books after an overrun: %+v", b)
-	}
-	if _, err := f.lease.Refund(ctx, refunded); err != nil {
-		t.Fatal(err)
-	}
-	if b := f.lease.Books(); b.Held != 100 || b.Consumed != 850 || b.Free() != 200 {
-		t.Fatalf("books after a refund: %+v", b)
-	}
-	recs := f.log.records(t, "lease-1")
-	if len(recs) != 3 || recs[1].Shortfall != 150 || recs[2].Shortfall != 150 || recs[0].Shortfall != 0 ||
-		recs[2].Kind != record.Refund || recs[2].Charge != 0 || !bytes.Equal(recs[2].Boot, boot) ||
-		!bytes.Equal(recs[0].Digest, sum("d1")) || recs[0].Boot != nil {
-		t.Fatalf("the records: %+v", recs)
-	}
-	_ = past
+		if b := f.lease.Books(); b.Held != 600 || b.Consumed != 250 || b.Pending != 150 || b.Free() != 0 {
+			t.Fatalf("books with a settle's record not acknowledged: %+v", b)
+		}
+		f.log.letGo()
+		synctest.Wait()
+		select {
+		case out := <-done:
+			if !reflect.DeepEqual(out, Outcome{Kind: record.Settle, Charge: 250, Digest: sum("d1")}) {
+				t.Fatalf("the settle: %+v", out)
+			}
+		default:
+			t.Fatal("the settle did not return after acknowledgement")
+		}
+		if b := f.lease.Books(); b.Pending != 0 || b.Free() != 150 {
+			t.Fatalf("books once acknowledged: %+v", b)
+		}
+		// An overrun beyond the lease's room: its charge exceeds what the lease
+		// has, so the shortfall total and the allocation rise by the excess.
+		if _, err := f.lease.Settle(ctx, over, 600, sum("d2")); err != nil {
+			t.Fatal(err)
+		}
+		if b := f.lease.Books(); b.Shortfall != 150 || b.Allocation != 1150 || b.Remaining() != 0 {
+			t.Fatalf("books after an overrun: %+v", b)
+		}
+		if _, err := f.lease.Refund(ctx, refunded); err != nil {
+			t.Fatal(err)
+		}
+		if b := f.lease.Books(); b.Held != 100 || b.Consumed != 850 || b.Free() != 200 {
+			t.Fatalf("books after a refund: %+v", b)
+		}
+		recs := f.log.records(t, "lease-1")
+		if len(recs) != 3 || recs[1].Shortfall != 150 || recs[2].Shortfall != 150 || recs[0].Shortfall != 0 ||
+			recs[2].Kind != record.Refund || recs[2].Charge != 0 || !bytes.Equal(recs[2].Boot, boot) ||
+			!bytes.Equal(recs[0].Digest, sum("d1")) || recs[0].Boot != nil {
+			t.Fatalf("the records: %+v", recs)
+		}
+		_ = past
+	})
+}
+
+func endsWithinAMinute(t *testing.T) {
+	guard := time.AfterFunc(time.Minute, func() { panic(t.Name() + " is not over after a minute") })
+	t.Cleanup(func() { guard.Stop() })
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("%s did not happen", what)
@@ -366,10 +382,10 @@ func TestTheFirstTerminalWins(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := f.lease.Refund(ctx, a)
-	if err != nil || out != (Outcome{Kind: record.Settle, Charge: 300}) {
+	if err != nil || !reflect.DeepEqual(out, Outcome{Kind: record.Settle, Charge: 300, Digest: sum("d")}) {
 		t.Fatalf("a refund after the settle: %+v %v", out, err)
 	}
-	if again, err := f.lease.Settle(ctx, a, 900, sum("other")); err != nil || again != out {
+	if again, err := f.lease.Settle(ctx, a, 900, sum("other")); err != nil || !reflect.DeepEqual(again, out) {
 		t.Fatalf("a second settle: %+v %v", again, err)
 	}
 	if n := len(f.log.records(t, "lease-1")); n != 1 {
@@ -479,151 +495,189 @@ func TestHeartbeatValidity(t *testing.T) {
 // TestAHeartbeatAckedAfterItsDeadline: the record is acknowledged after the
 // deadline the heartbeat echoed, so it is answered deadline_passed.
 func TestAHeartbeatAckedAfterItsDeadline(t *testing.T) {
-	f := newFixture(t, 1000, nil)
-	ctx := context.Background()
-	a := f.admit(t, 500, true)
-	first, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
-		Basis: []byte("terms")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.log.hold()
-	got := make(chan error, 1)
-	go func() {
-		_, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2, Echoed: first})
-		got <- err
-	}()
-	waitFor(t, "the second record", func() bool { return len(f.log.records(t, "lease-1")) == 2 })
-	f.clock.advance(31 * time.Second)
-	f.log.letGo()
-	if err := <-got; !errors.Is(err, ErrDeadlinePassed) {
-		t.Fatalf("a heartbeat acknowledged past its deadline: %v", err)
-	}
-	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2,
-		Echoed: first}); !errors.Is(err, ErrDeadlinePassed) {
-		t.Fatalf("its replay: %v", err)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := newFixture(t, 1000, nil)
+		ctx := context.Background()
+		a := f.admit(t, 500, true)
+		first, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
+			Basis: []byte("terms")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.log.hold()
+		got := make(chan error, 1)
+		go func() {
+			_, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2, Echoed: first})
+			got <- err
+		}()
+		synctest.Wait()
+		if len(f.log.records(t, "lease-1")) != 2 {
+			t.Fatal("the second record did not happen")
+		}
+		f.clock.advance(31 * time.Second)
+		f.log.letGo()
+		synctest.Wait()
+		select {
+		case err := <-got:
+			if !errors.Is(err, ErrDeadlinePassed) {
+				t.Fatalf("a heartbeat acknowledged past its deadline: %v", err)
+			}
+		default:
+			t.Fatal("the second heartbeat did not return after acknowledgement")
+		}
+		if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2,
+			Echoed: first}); !errors.Is(err, ErrDeadlinePassed) {
+			t.Fatalf("its replay: %v", err)
+		}
+	})
 }
 
 // TestAFailedPublishIsRepublishedInOrder: a failure pauses the lease's key;
 // the flusher resumes it and republishes the same records, numbers and all,
 // before anything new, and admits nothing meanwhile.
 func TestAFailedPublishIsRepublishedInOrder(t *testing.T) {
-	f := newFixture(t, 10000, nil)
-	ctx := context.Background()
-	var auths []string
-	for range 4 {
-		auths = append(auths, f.admit(t, 100, false))
-	}
-	if _, err := f.lease.Settle(ctx, auths[0], 50, sum("d0")); err != nil {
-		t.Fatal(err)
-	}
-	f.log.fail("lease-1", 1)
-	var wg sync.WaitGroup
-	for _, a := range auths[1:] {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if _, err := f.lease.Settle(ctx, a, 50, sum("d")); err != nil {
-				t.Errorf("a settle while publishes fail: %v", err)
-			}
-		}()
-		waitFor(t, "the settle's hand-over", func() bool { return f.lease.Books().NextSeq > 2 })
-	}
-	wg.Wait()
-	recs := f.log.records(t, "lease-1")
-	if len(recs) != 4 {
-		t.Fatalf("the log holds %d records", len(recs))
-	}
-	for i, r := range recs {
-		if r.Seq != int64(i+1) {
-			t.Fatalf("record %d has sequence number %d: %+v", i, r.Seq, recs)
+	bubble.Test(t, func(t *testing.T) {
+		f := newFixture(t, 10000, nil)
+		ctx := context.Background()
+		var auths []string
+		for range 4 {
+			auths = append(auths, f.admit(t, 100, false))
 		}
-	}
-	// The same records: each stored as its first publish carried it, and
-	// their charges the books'.
-	first := map[int64]string{}
-	for _, a := range f.log.attemptsFrom(time.Time{}) {
-		r, err := record.Decode([]byte(a.data))
-		if err != nil {
+		if _, err := f.lease.Settle(ctx, auths[0], 50, sum("d0")); err != nil {
 			t.Fatal(err)
 		}
-		if _, ok := first[r.Seq]; !ok {
-			first[r.Seq] = a.data
+		began := time.Now()
+		f.log.fail("lease-1", 1)
+		var wg sync.WaitGroup
+		for _, a := range auths[1:] {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, err := f.lease.Settle(ctx, a, 50, sum("d")); err != nil {
+					t.Errorf("a settle while publishes fail: %v", err)
+				}
+			}()
+			synctest.Wait()
+			if f.lease.Books().NextSeq <= 2 {
+				t.Fatal("the settle's hand-over did not happen")
+			}
 		}
-	}
-	var charged int64
-	f.log.mu.Lock()
-	for i, b := range f.log.stored["lease-1"] {
-		if string(b) != first[int64(i+1)] {
-			t.Errorf("record %d is stored as %s, and was first published as %s", i+1, b, first[int64(i+1)])
+		wg.Wait()
+		if took := time.Since(began); took != firstBackoff || took > time.Second {
+			t.Fatalf("republish settled after %v, want %v, and no more than a second", took, firstBackoff)
 		}
-	}
-	f.log.mu.Unlock()
-	for _, r := range recs {
-		charged += r.Charge
-	}
-	if b := f.lease.Books(); b.Consumed != charged {
-		t.Fatalf("the records charge %d, and the books consumed %d", charged, b.Consumed)
-	}
-	if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); err != nil {
-		t.Fatalf("an admission once republished: %v", err)
-	}
+		recs := f.log.records(t, "lease-1")
+		if len(recs) != 4 {
+			t.Fatalf("the log holds %d records", len(recs))
+		}
+		for i, r := range recs {
+			if r.Seq != int64(i+1) {
+				t.Fatalf("record %d has sequence number %d: %+v", i, r.Seq, recs)
+			}
+		}
+		// The same records: each stored as its first publish carried it, and
+		// their charges the books'.
+		first := map[int64]string{}
+		for _, a := range f.log.attemptsFrom(time.Time{}) {
+			r, err := record.Decode([]byte(a.data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := first[r.Seq]; !ok {
+				first[r.Seq] = a.data
+			}
+		}
+		var charged int64
+		f.log.mu.Lock()
+		for i, b := range f.log.stored["lease-1"] {
+			if string(b) != first[int64(i+1)] {
+				t.Errorf("record %d is stored as %s, and was first published as %s", i+1, b, first[int64(i+1)])
+			}
+		}
+		f.log.mu.Unlock()
+		for _, r := range recs {
+			charged += r.Charge
+		}
+		if b := f.lease.Books(); b.Consumed != charged {
+			t.Fatalf("the records charge %d, and the books consumed %d", charged, b.Consumed)
+		}
+		if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); err != nil {
+			t.Fatalf("an admission once republished: %v", err)
+		}
+	})
 }
 
 // TestNothingIsAdmittedWhilePublishesFailOrRepublishedPastTheCutoff: while
 // publishes fail nothing is admitted, and no publish is attempted past the
 // cutoff; a settle whose record waits there goes to the drain log.
 func TestNothingIsAdmittedWhilePublishesFailOrRepublishedPastTheCutoff(t *testing.T) {
-	f := newFixture(t, 10000, nil)
-	ctx := context.Background()
-	a := f.admit(t, 100, false)
-	f.log.fail("lease-1", 1000)
-	got := make(chan error, 1)
-	go func() {
-		_, err := f.lease.Settle(ctx, a, 50, sum("d"))
-		got <- err
-	}()
-	waitFor(t, "the failure", func() bool {
-		_, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot})
-		return errors.Is(err, ErrPublishing)
+	bubble.Test(t, func(t *testing.T) {
+		f := newFixture(t, 10000, nil)
+		ctx := context.Background()
+		a := f.admit(t, 100, false)
+		f.log.fail("lease-1", 1000)
+		got := make(chan error, 1)
+		go func() {
+			_, err := f.lease.Settle(ctx, a, 50, sum("d"))
+			got <- err
+		}()
+		synctest.Wait()
+		if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrPublishing) {
+			t.Fatalf("an admission while publishes fail: %v", err)
+		}
+		began := time.Now()
+		f.clock.advance(time.Hour)
+		if err := <-got; !errors.Is(err, ErrPastCutoff) {
+			t.Fatalf("a settle whose record could not be published: %v", err)
+		}
+		if took := time.Since(began); took != f.owner.cfg.AnswerWait {
+			t.Fatalf("settle returned after %v, want %v", took, f.owner.cfg.AnswerWait)
+		}
+		f.log.fail("lease-1", 0)
+		f.log.Resume("lease-1")
+		time.Sleep(3 * lastBackoff)
+		synctest.Wait()
+		if n := len(f.log.records(t, "lease-1")); n != 0 {
+			t.Fatalf("%d records published past the cutoff", n)
+		}
+		if late := f.log.attemptsFrom(start.Add(58 * time.Second)); len(late) != 0 {
+			t.Fatalf("%d publishes attempted past the cutoff", len(late))
+		}
 	})
-	f.clock.advance(time.Hour)
-	if err := <-got; !errors.Is(err, ErrPastCutoff) {
-		t.Fatalf("a settle whose record could not be published: %v", err)
-	}
-	f.log.fail("lease-1", 0)
-	f.log.Resume("lease-1")
-	time.Sleep(3 * lastBackoff)
-	if n := len(f.log.records(t, "lease-1")); n != 0 {
-		t.Fatalf("%d records published past the cutoff", n)
-	}
-	if late := f.log.attemptsFrom(start.Add(58 * time.Second)); len(late) != 0 {
-		t.Fatalf("%d publishes attempted past the cutoff", len(late))
-	}
 }
 
 // TestAnAnswerAfterTheCutoffIsRecorded: a settle handed over before the
 // cutoff and acknowledged after it is answered recorded (§4.5).
 func TestAnAnswerAfterTheCutoffIsRecorded(t *testing.T) {
-	f := newFixture(t, 1000, nil)
-	ctx := context.Background()
-	a := f.admit(t, 100, false)
-	f.log.hold()
-	got := make(chan Outcome, 1)
-	go func() {
-		out, err := f.lease.Settle(ctx, a, 80, sum("d"))
-		if err != nil {
-			t.Error(err)
+	bubble.Test(t, func(t *testing.T) {
+		f := newFixture(t, 1000, nil)
+		ctx := context.Background()
+		a := f.admit(t, 100, false)
+		f.log.hold()
+		got := make(chan Outcome, 1)
+		go func() {
+			out, err := f.lease.Settle(ctx, a, 80, sum("d"))
+			if err != nil {
+				t.Error(err)
+			}
+			got <- out
+		}()
+		synctest.Wait()
+		if len(f.log.records(t, "lease-1")) != 1 {
+			t.Fatal("the record did not happen")
 		}
-		got <- out
-	}()
-	waitFor(t, "the record", func() bool { return len(f.log.records(t, "lease-1")) == 1 })
-	f.clock.advance(59 * time.Second)
-	f.log.letGo()
-	if out := <-got; out != (Outcome{Kind: record.Settle, Charge: 80, Recorded: true}) {
-		t.Fatalf("a settle acknowledged past the cutoff: %+v", out)
-	}
+		f.clock.advance(59 * time.Second)
+		f.log.letGo()
+		synctest.Wait()
+		select {
+		case out := <-got:
+			if !reflect.DeepEqual(out, Outcome{Kind: record.Settle, Charge: 80, Digest: sum("d"), Recorded: true}) {
+				t.Fatalf("a settle acknowledged past the cutoff: %+v", out)
+			}
+		default:
+			t.Fatal("the settle did not return after acknowledgement")
+		}
+	})
 }
 
 // TestTheBooksKeepTheirIdentities: on random admissions, heartbeats and
@@ -857,46 +911,61 @@ func TestAnOwnerMintsOnlyWhatItCanRecord(t *testing.T) {
 // cutoff. A renewal that moves the cutoff republishes it first, with its
 // number, before anything new, so the lease's order has no gap.
 func TestARecordPastTheCutoffWaitsForARenewal(t *testing.T) {
-	f := newFixture(t, 1000, nil)
-	ctx := context.Background()
-	a, b := f.admit(t, 100, false), f.admit(t, 100, false)
-	f.log.fail("lease-1", 1000)
-	got := make(chan error, 1)
-	go func() {
-		_, err := f.lease.Settle(ctx, a, 50, sum("a"))
-		got <- err
-	}()
-	waitFor(t, "the failure", func() bool {
-		_, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot})
-		return errors.Is(err, ErrPublishing)
+	bubble.Test(t, func(t *testing.T) {
+		f := newFixture(t, 1000, nil)
+		ctx := context.Background()
+		a, b := f.admit(t, 100, false), f.admit(t, 100, false)
+		f.log.fail("lease-1", 1000)
+		got := make(chan error, 1)
+		go func() {
+			_, err := f.lease.Settle(ctx, a, 50, sum("a"))
+			got <- err
+		}()
+		synctest.Wait()
+		if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrPublishing) {
+			t.Fatalf("an admission while publishes fail: %v", err)
+		}
+		began := time.Now()
+		f.clock.advance(58 * time.Second) // the cutoff
+		if err := <-got; !errors.Is(err, ErrPastCutoff) {
+			t.Fatalf("a settle whose record waits past the cutoff: %v", err)
+		}
+		if took := time.Since(began); took != f.owner.cfg.AnswerWait {
+			t.Fatalf("settle returned after %v, want %v", took, f.owner.cfg.AnswerWait)
+		}
+		began = time.Now()
+		if _, err := f.lease.Settle(ctx, a, 50, sum("a")); !errors.Is(err, ErrPastCutoff) {
+			t.Fatalf("its retry: %v", err)
+		}
+		if _, err := f.lease.Settle(ctx, b, 60, sum("b")); !errors.Is(err, ErrPastCutoff) {
+			t.Fatalf("a settle past the cutoff: %v", err)
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("a retry and a settle past the cutoff waited %v, want no wait", took)
+		}
+		f.log.fail("lease-1", 0)
+		time.Sleep(3 * lastBackoff)
+		synctest.Wait()
+		if late := f.log.attemptsFrom(start.Add(58 * time.Second)); len(late) != 0 {
+			t.Fatalf("%d publishes attempted past the cutoff", len(late))
+		}
+		f.lease.Renewed(start.Add(5 * time.Minute))
+		time.Sleep(firstBackoff)
+		synctest.Wait()
+		if len(f.log.records(t, "lease-1")) != 1 {
+			t.Fatal("the republish did not happen")
+		}
+		if _, err := f.lease.Settle(ctx, b, 60, sum("b")); err != nil {
+			t.Fatalf("a settle after the renewal: %v", err)
+		}
+		recs := f.log.records(t, "lease-1")
+		if len(recs) != 2 || recs[0].Seq != 1 || recs[0].Auth != a || recs[1].Seq != 2 || recs[1].Auth != b {
+			t.Fatalf("the log after the renewal: %+v", recs)
+		}
+		if out, err := f.lease.Settle(ctx, a, 50, sum("a")); err != nil || !reflect.DeepEqual(out, Outcome{Kind: record.Settle, Charge: 50, Digest: sum("a")}) {
+			t.Fatalf("a retry of the first settle: %+v %v", out, err)
+		}
 	})
-	f.clock.advance(58 * time.Second) // the cutoff
-	if err := <-got; !errors.Is(err, ErrPastCutoff) {
-		t.Fatalf("a settle whose record waits past the cutoff: %v", err)
-	}
-	if _, err := f.lease.Settle(ctx, a, 50, sum("a")); !errors.Is(err, ErrPastCutoff) {
-		t.Fatalf("its retry: %v", err)
-	}
-	if _, err := f.lease.Settle(ctx, b, 60, sum("b")); !errors.Is(err, ErrPastCutoff) {
-		t.Fatalf("a settle past the cutoff: %v", err)
-	}
-	f.log.fail("lease-1", 0)
-	time.Sleep(3 * lastBackoff)
-	if late := f.log.attemptsFrom(start.Add(58 * time.Second)); len(late) != 0 {
-		t.Fatalf("%d publishes attempted past the cutoff", len(late))
-	}
-	f.lease.Renewed(start.Add(5 * time.Minute))
-	waitFor(t, "the republish", func() bool { return len(f.log.records(t, "lease-1")) == 1 })
-	if _, err := f.lease.Settle(ctx, b, 60, sum("b")); err != nil {
-		t.Fatalf("a settle after the renewal: %v", err)
-	}
-	recs := f.log.records(t, "lease-1")
-	if len(recs) != 2 || recs[0].Seq != 1 || recs[0].Auth != a || recs[1].Seq != 2 || recs[1].Auth != b {
-		t.Fatalf("the log after the renewal: %+v", recs)
-	}
-	if out, err := f.lease.Settle(ctx, a, 50, sum("a")); err != nil || out != (Outcome{Kind: record.Settle, Charge: 50}) {
-		t.Fatalf("a retry of the first settle: %+v %v", out, err)
-	}
 }
 
 // TestEachRepublishIsBeforeTheCutoff: the cutoff is read before each record
@@ -905,60 +974,69 @@ func TestARecordPastTheCutoffWaitsForARenewal(t *testing.T) {
 // settles go to the drain log. After a renewal, a new record follows them:
 // though the key was resumed, it is not published before them.
 func TestEachRepublishIsBeforeTheCutoff(t *testing.T) {
-	f := newFixture(t, 1000, nil)
-	ctx := context.Background()
-	var auths []string
-	for range 3 {
-		auths = append(auths, f.admit(t, 100, false))
-	}
-	later := f.admit(t, 100, false)
-	f.clock.advance(57*time.Second + 500*time.Millisecond) // the cutoff is at 58 s
-	f.log.mu.Lock()
-	f.log.failNext["lease-1"] = 1
-	f.log.onRepublish = func() { f.clock.advance(time.Second) } // each republish takes a second
-	f.log.mu.Unlock()
-	answers := make([]chan error, len(auths))
-	outcomes := make([]Outcome, len(auths))
-	for i, a := range auths {
-		answers[i] = make(chan error, 1)
-		go func() {
-			out, err := f.lease.Settle(ctx, a, 10, sum(a))
-			outcomes[i] = out
-			answers[i] <- err
-		}()
-		waitFor(t, "the settle's hand-over", func() bool { return f.lease.Books().NextSeq > int64(i+1) })
-	}
-	for i := range auths {
-		err := <-answers[i]
-		switch {
-		case i == 0 && (err != nil || outcomes[0] != (Outcome{Kind: record.Settle, Charge: 10, Recorded: true})):
-			t.Errorf("the settle republished at 57.5 s and acknowledged at 58.5 s: %+v %v", outcomes[0], err)
-		case i > 0 && !errors.Is(err, ErrPastCutoff):
-			t.Errorf("settle %d, not republished by the cutoff: %v", i, err)
+	bubble.Test(t, func(t *testing.T) {
+		f := newFixture(t, 1000, nil)
+		ctx := context.Background()
+		var auths []string
+		for range 3 {
+			auths = append(auths, f.admit(t, 100, false))
 		}
-	}
-	if late := f.log.attemptsFrom(start.Add(58 * time.Second)); len(late) != 0 {
-		t.Fatalf("%d publishes attempted past the cutoff", len(late))
-	}
-	if recs := f.log.records(t, "lease-1"); len(recs) != 1 || recs[0].Seq != 1 {
-		t.Fatalf("the log: %+v", recs)
-	}
-	f.log.mu.Lock()
-	f.log.onRepublish = nil
-	f.log.mu.Unlock()
-	f.lease.Renewed(start.Add(5 * time.Minute))
-	if _, err := f.lease.Settle(ctx, later, 10, sum(later)); err != nil {
-		t.Fatalf("a settle after the renewal: %v", err)
-	}
-	recs := f.log.records(t, "lease-1")
-	if len(recs) != 4 {
-		t.Fatalf("the log after the renewal: %+v", recs)
-	}
-	for i, r := range recs {
-		if r.Seq != int64(i+1) {
-			t.Fatalf("record %d of the log is number %d", i, r.Seq)
+		later := f.admit(t, 100, false)
+		f.clock.advance(57*time.Second + 500*time.Millisecond) // the cutoff is at 58 s
+		f.log.mu.Lock()
+		f.log.failNext["lease-1"] = 1
+		f.log.onRepublish = func() { f.clock.advance(time.Second) } // each republish takes a second
+		f.log.mu.Unlock()
+		answers := make([]chan error, len(auths))
+		outcomes := make([]Outcome, len(auths))
+		for i, a := range auths {
+			answers[i] = make(chan error, 1)
+			go func() {
+				out, err := f.lease.Settle(ctx, a, 10, sum(a))
+				outcomes[i] = out
+				answers[i] <- err
+			}()
+			synctest.Wait()
+			if f.lease.Books().NextSeq <= int64(i+1) {
+				t.Fatal("the settle's hand-over did not happen")
+			}
 		}
-	}
+		began := time.Now()
+		for i := range auths {
+			err := <-answers[i]
+			switch {
+			case i == 0 && (err != nil || !reflect.DeepEqual(outcomes[0], Outcome{Kind: record.Settle, Charge: 10, Digest: sum(auths[0]), Recorded: true})):
+				t.Errorf("the settle republished at 57.5 s and acknowledged at 58.5 s: %+v %v", outcomes[0], err)
+			case i > 0 && !errors.Is(err, ErrPastCutoff):
+				t.Errorf("settle %d, not republished by the cutoff: %v", i, err)
+			}
+		}
+		if took := time.Since(began); took != f.owner.cfg.AnswerWait {
+			t.Fatalf("settles finished after %v, want %v", took, f.owner.cfg.AnswerWait)
+		}
+		if late := f.log.attemptsFrom(start.Add(58 * time.Second)); len(late) != 0 {
+			t.Fatalf("%d publishes attempted past the cutoff", len(late))
+		}
+		if recs := f.log.records(t, "lease-1"); len(recs) != 1 || recs[0].Seq != 1 {
+			t.Fatalf("the log: %+v", recs)
+		}
+		f.log.mu.Lock()
+		f.log.onRepublish = nil
+		f.log.mu.Unlock()
+		f.lease.Renewed(start.Add(5 * time.Minute))
+		if _, err := f.lease.Settle(ctx, later, 10, sum(later)); err != nil {
+			t.Fatalf("a settle after the renewal: %v", err)
+		}
+		recs := f.log.records(t, "lease-1")
+		if len(recs) != 4 {
+			t.Fatalf("the log after the renewal: %+v", recs)
+		}
+		for i, r := range recs {
+			if r.Seq != int64(i+1) {
+				t.Fatalf("record %d of the log is number %d", i, r.Seq)
+			}
+		}
+	})
 }
 
 // TestALetLeaseAnswersAsPastItsCutoff: once the owner lets a lease go, a
@@ -988,7 +1066,7 @@ func TestALetLeaseAnswersAsPastItsCutoff(t *testing.T) {
 	if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrPastCutoff) {
 		t.Fatalf("an admission after a renewal: %v", err)
 	}
-	if out, err := f.lease.Settle(ctx, settled, 10, sum("s")); err != nil || out != (Outcome{Kind: record.Settle, Charge: 10}) {
+	if out, err := f.lease.Settle(ctx, settled, 10, sum("s")); err != nil || !reflect.DeepEqual(out, Outcome{Kind: record.Settle, Charge: 10, Digest: sum("s")}) {
 		t.Fatalf("the settle decided before: %+v %v", out, err)
 	}
 	if n := len(f.log.records(t, "lease-1")); n != 1 {
@@ -1000,26 +1078,37 @@ func TestALetLeaseAnswersAsPastItsCutoff(t *testing.T) {
 // on the owner's decision, so it is given only for a record acknowledged
 // before the cutoff; after it, the heartbeat and its replay get retry.
 func TestAHeartbeatAckedAfterTheCutoffIsRetried(t *testing.T) {
-	f := newFixture(t, 1000, nil)
-	ctx := context.Background()
-	a := f.admit(t, 500, true)
-	f.clock.advance(57 * time.Second)
-	f.log.hold()
-	hb := HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1, Basis: []byte("terms")}
-	got := make(chan error, 1)
-	go func() {
-		_, err := f.lease.Heartbeat(ctx, a, hb)
-		got <- err
-	}()
-	waitFor(t, "the record", func() bool { return len(f.log.records(t, "lease-1")) == 1 })
-	f.clock.advance(2 * time.Second)
-	f.log.letGo()
-	if err := <-got; !errors.Is(err, ErrRetry) {
-		t.Fatalf("a heartbeat acknowledged after the cutoff: %v", err)
-	}
-	if _, err := f.lease.Heartbeat(ctx, a, hb); !errors.Is(err, ErrRetry) {
-		t.Fatalf("its replay: %v", err)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := newFixture(t, 1000, nil)
+		ctx := context.Background()
+		a := f.admit(t, 500, true)
+		f.clock.advance(57 * time.Second)
+		f.log.hold()
+		hb := HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1, Basis: []byte("terms")}
+		got := make(chan error, 1)
+		go func() {
+			_, err := f.lease.Heartbeat(ctx, a, hb)
+			got <- err
+		}()
+		synctest.Wait()
+		if len(f.log.records(t, "lease-1")) != 1 {
+			t.Fatal("the record did not happen")
+		}
+		f.clock.advance(2 * time.Second)
+		f.log.letGo()
+		synctest.Wait()
+		select {
+		case err := <-got:
+			if !errors.Is(err, ErrRetry) {
+				t.Fatalf("a heartbeat acknowledged after the cutoff: %v", err)
+			}
+		default:
+			t.Fatal("the heartbeat did not return after acknowledgement")
+		}
+		if _, err := f.lease.Heartbeat(ctx, a, hb); !errors.Is(err, ErrRetry) {
+			t.Fatalf("its replay: %v", err)
+		}
+	})
 }
 
 // TestTheBooksRefuseWhatTheyCannotHold: an admission or a terminal whose
@@ -1124,35 +1213,46 @@ func TestTheBufferNeverWraps(t *testing.T) {
 // TestAReplayAnswersAsTheHeartbeatItRepeats: by the deadline the original
 // echoed, whatever the replay echoes.
 func TestAReplayAnswersAsTheHeartbeatItRepeats(t *testing.T) {
-	f := newFixture(t, 1000, nil)
-	ctx := context.Background()
-	a := f.admit(t, 500, true)
-	first, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
-		Basis: []byte("terms")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.log.hold()
-	got := make(chan error, 1)
-	second := HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2, Echoed: first}
-	go func() {
-		_, err := f.lease.Heartbeat(ctx, a, second)
-		got <- err
-	}()
-	waitFor(t, "the second record", func() bool { return len(f.log.records(t, "lease-1")) == 2 })
-	f.clock.advance(31 * time.Second)
-	f.log.letGo()
-	if err := <-got; !errors.Is(err, ErrDeadlinePassed) {
-		t.Fatalf("the second heartbeat: %v", err)
-	}
-	second.Echoed = time.Time{}
-	if _, err := f.lease.Heartbeat(ctx, a, second); !errors.Is(err, ErrDeadlinePassed) {
-		t.Fatalf("its replay echoing nothing: %v", err)
-	}
-	second.Echoed = start.Add(time.Hour)
-	if _, err := f.lease.Heartbeat(ctx, a, second); !errors.Is(err, ErrDeadlinePassed) {
-		t.Fatalf("its replay echoing a later deadline: %v", err)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := newFixture(t, 1000, nil)
+		ctx := context.Background()
+		a := f.admit(t, 500, true)
+		first, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
+			Basis: []byte("terms")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.log.hold()
+		got := make(chan error, 1)
+		second := HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2, Echoed: first}
+		go func() {
+			_, err := f.lease.Heartbeat(ctx, a, second)
+			got <- err
+		}()
+		synctest.Wait()
+		if len(f.log.records(t, "lease-1")) != 2 {
+			t.Fatal("the second record did not happen")
+		}
+		f.clock.advance(31 * time.Second)
+		f.log.letGo()
+		synctest.Wait()
+		select {
+		case err := <-got:
+			if !errors.Is(err, ErrDeadlinePassed) {
+				t.Fatalf("the second heartbeat: %v", err)
+			}
+		default:
+			t.Fatal("the second heartbeat did not return after acknowledgement")
+		}
+		second.Echoed = time.Time{}
+		if _, err := f.lease.Heartbeat(ctx, a, second); !errors.Is(err, ErrDeadlinePassed) {
+			t.Fatalf("its replay echoing nothing: %v", err)
+		}
+		second.Echoed = start.Add(time.Hour)
+		if _, err := f.lease.Heartbeat(ctx, a, second); !errors.Is(err, ErrDeadlinePassed) {
+			t.Fatalf("its replay echoing a later deadline: %v", err)
+		}
+	})
 }
 
 // TestAResendOfAHeartbeatAddsNoRecord: the control plane sends a heartbeat
@@ -1164,91 +1264,120 @@ func TestAReplayAnswersAsTheHeartbeatItRepeats(t *testing.T) {
 // while its publishes were failing is taken by the resend as the first.
 // Each heartbeat is one record, however many times it is sent.
 func TestAResendOfAHeartbeatAddsNoRecord(t *testing.T) {
-	f := newFixture(t, 1000, nil)
-	ctx := context.Background()
-	a := f.admit(t, 500, true)
-	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
-		Basis: []byte("terms")}); err != nil {
-		t.Fatal(err)
-	}
-	type answer struct {
-		deadline time.Time
-		err      error
-	}
-	second := HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2, EchoGranted: true}
-	f.log.hold()
-	// The front door's owner wait ends before the acknowledgement.
-	ownerWait, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	defer cancel()
-	if _, err := f.lease.Heartbeat(ownerWait, a, second); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("a heartbeat whose record is not acknowledged within the owner wait: %v", err)
-	}
-	resent := make(chan answer, 1)
-	go func() {
-		d, err := f.lease.Heartbeat(ctx, a, second)
-		resent <- answer{d, err}
-	}()
-	select {
-	case got := <-resent:
-		t.Fatalf("the resend was answered before the record's acknowledgement: %+v", got)
-	case <-time.After(50 * time.Millisecond):
-	}
-	if n := len(f.log.records(t, "lease-1")); n != 2 {
-		t.Fatalf("%d records after a heartbeat and its resend, want 2", n)
-	}
-	f.log.letGo()
-	got := <-resent
-	if got.err != nil || !got.deadline.Equal(start.Add(30*time.Second)) {
-		t.Fatalf("the resend once acknowledged: %+v", got)
-	}
-	if d, err := f.lease.Heartbeat(ctx, a, second); err != nil || !d.Equal(got.deadline) {
-		t.Fatalf("a resend after the acknowledgement: %v, %v", d, err)
-	}
-
-	// A publish fails: until one succeeds again the lease refuses a new
-	// heartbeat at once, with no record.
-	failed := func() bool {
-		f.lease.mu.Lock()
-		defer f.lease.mu.Unlock()
-		return f.lease.failed
-	}
-	f.log.fail("lease-1", 1000)
-	refund := f.admit(t, 1, false)
-	go func() { _, _ = f.lease.Refund(ctx, refund) }()
-	waitFor(t, "the lease's failing publishes", failed)
-	third := HeartbeatOf{GatewaySeq: 3, Hash: sum("h3"), Usage: 3, Running: 3, EchoGranted: true}
-	f.lease.mu.Lock()
-	numbered := f.lease.nextSeq
-	f.lease.mu.Unlock()
-	if _, err := f.lease.Heartbeat(ctx, a, third); !errors.Is(err, ErrRetry) {
-		t.Fatalf("a heartbeat while the lease's publishes fail: %v", err)
-	}
-	f.lease.mu.Lock()
-	if f.lease.nextSeq != numbered {
-		t.Error("a refused heartbeat took a record's number")
-	}
-	f.lease.mu.Unlock()
-	f.log.fail("lease-1", 0)
-	waitFor(t, "the lease's publishes succeeding again", func() bool { return !failed() })
-	if _, err := f.lease.Heartbeat(ctx, a, third); err != nil {
-		t.Fatalf("the resend once the lease publishes again: %v", err)
-	}
-	seqs := map[int64]int{}
-	for _, r := range f.log.records(t, "lease-1") {
-		if r.Kind == record.Heartbeat {
-			seqs[r.Snapshot.GatewaySeq]++
+	bubble.Test(t, func(t *testing.T) {
+		f := newFixture(t, 1000, nil)
+		ctx := context.Background()
+		a := f.admit(t, 500, true)
+		if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
+			Basis: []byte("terms")}); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if len(seqs) != 3 || seqs[1] != 1 || seqs[2] != 1 || seqs[3] != 1 {
-		t.Fatalf("heartbeat records by seq: %v, want one each of 1, 2 and 3", seqs)
-	}
+		type answer struct {
+			deadline time.Time
+			err      error
+		}
+		second := HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2, EchoGranted: true}
+		f.log.hold()
+		// The front door's owner wait ends before the acknowledgement.
+		ownerWait, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		defer cancel()
+		if _, err := f.lease.Heartbeat(ownerWait, a, second); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a heartbeat whose record is not acknowledged within the owner wait: %v", err)
+		}
+		resent := make(chan answer, 1)
+		go func() {
+			d, err := f.lease.Heartbeat(ctx, a, second)
+			resent <- answer{d, err}
+		}()
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case got := <-resent:
+			t.Fatalf("the resend was answered before the record's acknowledgement: %+v", got)
+		default:
+		}
+		if n := len(f.log.records(t, "lease-1")); n != 2 {
+			t.Fatalf("%d records after a heartbeat and its resend, want 2", n)
+		}
+		f.log.letGo()
+		synctest.Wait()
+		var got answer
+		select {
+		case got = <-resent:
+		default:
+			t.Fatal("the resend did not return after acknowledgement")
+		}
+		if got.err != nil || !got.deadline.Equal(start.Add(30*time.Second)) {
+			t.Fatalf("the resend once acknowledged: %+v", got)
+		}
+		if d, err := f.lease.Heartbeat(ctx, a, second); err != nil || !d.Equal(got.deadline) {
+			t.Fatalf("a resend after the acknowledgement: %v, %v", d, err)
+		}
+
+		// A publish fails: until one succeeds again the lease refuses a new
+		// heartbeat at once, with no record.
+		failed := func() bool {
+			f.lease.mu.Lock()
+			defer f.lease.mu.Unlock()
+			return f.lease.failed
+		}
+		f.log.fail("lease-1", 1000)
+		refund := f.admit(t, 1, false)
+		refundDone := make(chan struct{})
+		go func() {
+			defer close(refundDone)
+			_, _ = f.lease.Refund(ctx, refund)
+		}()
+		synctest.Wait()
+		if !failed() {
+			t.Fatal("the lease's failing publishes did not happen")
+		}
+		third := HeartbeatOf{GatewaySeq: 3, Hash: sum("h3"), Usage: 3, Running: 3, EchoGranted: true}
+		f.lease.mu.Lock()
+		numbered := f.lease.nextSeq
+		f.lease.mu.Unlock()
+		if _, err := f.lease.Heartbeat(ctx, a, third); !errors.Is(err, ErrRetry) {
+			t.Fatalf("a heartbeat while the lease's publishes fail: %v", err)
+		}
+		f.lease.mu.Lock()
+		if f.lease.nextSeq != numbered {
+			t.Error("a refused heartbeat took a record's number")
+		}
+		f.lease.mu.Unlock()
+		f.log.fail("lease-1", 0)
+		time.Sleep(firstBackoff)
+		synctest.Wait()
+		if failed() {
+			t.Fatal("the lease's publishes did not succeed again")
+		}
+		select {
+		case <-refundDone:
+		default:
+			t.Fatal("the refund did not return after republish")
+		}
+		if _, err := f.lease.Heartbeat(ctx, a, third); err != nil {
+			t.Fatalf("the resend once the lease publishes again: %v", err)
+		}
+		seqs := map[int64]int{}
+		for _, r := range f.log.records(t, "lease-1") {
+			if r.Kind == record.Heartbeat {
+				seqs[r.Snapshot.GatewaySeq]++
+			}
+		}
+		if len(seqs) != 3 || seqs[1] != 1 || seqs[2] != 1 || seqs[3] != 1 {
+			t.Fatalf("heartbeat records by seq: %v, want one each of 1, 2 and 3", seqs)
+		}
+	})
 }
 
 // TestEveryLetWaitsForTheLeaseToStop: a second Let while the first is under
 // way returns only once the flusher has stopped, as the first does.
 func TestEveryLetWaitsForTheLeaseToStop(t *testing.T) {
+	endsWithinAMinute(t)
 	f := newFixture(t, 1000, nil)
 	f.lease.mu.Lock() // a Let waits for the lease's lock, to mark it let go
+	unlock := sync.OnceFunc(f.lease.mu.Unlock)
+	defer unlock()
 	firstDone, secondDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		f.owner.Let("lease-1")
@@ -1258,23 +1387,25 @@ func TestEveryLetWaitsForTheLeaseToStop(t *testing.T) {
 		f.owner.Let("lease-1")
 		close(secondDone)
 	}()
-	select {
-	case <-firstDone:
-		t.Fatal("a Let returned while the lease's lock was held")
-	case <-secondDone:
-		t.Fatal("a second Let returned while the first is under way")
-	case <-time.After(50 * time.Millisecond):
-	}
+	waitBlocked(t, "(*Owner).release", 2, func() {
+		select {
+		case <-firstDone:
+			t.Fatal("a Let returned while the lease's lock was held")
+		case <-secondDone:
+			t.Fatal("a second Let returned while the first is under way")
+		default:
+		}
+	})
 	// The lease leaves the owner's leases only once it is let go, so a
 	// hand-off that does not find it there leaves no lease deciding.
 	if _, held := f.owner.Lease("lease-1"); !held {
 		t.Fatal("the lease left the owner's leases before it was let go")
 	}
-	f.lease.mu.Unlock()
+	unlock()
 	for _, done := range []chan struct{}{firstDone, secondDone} {
 		select {
 		case <-done:
-		case <-time.After(time.Second):
+		case <-time.After(time.Minute):
 			t.Fatal("a Let did not return")
 		}
 	}

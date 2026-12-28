@@ -179,7 +179,8 @@ func ResetsAt(w Window, at time.Time) time.Time {
 	panic("keywindow: unknown window " + string(w))
 }
 
-func floor(w Window, at time.Time) time.Time {
+// Floor is the start of the window that at is in: Floors' of w.
+func Floor(w Window, at time.Time) time.Time {
 	day, week, month := Floors(at)
 	switch w {
 	case Daily:
@@ -203,7 +204,7 @@ func resetSeconds(reset, at time.Time) int64 {
 // nearBoundary reports that at is within BoundaryGuard after the window's
 // floor or before its next reset, both ends inclusive.
 func nearBoundary(w Window, at time.Time) bool {
-	return at.Sub(floor(w, at)) <= BoundaryGuard || ResetsAt(w, at).Sub(at) <= BoundaryGuard
+	return at.Sub(Floor(w, at)) <= BoundaryGuard || ResetsAt(w, at).Sub(at) <= BoundaryGuard
 }
 
 func addInt64(a, b int64) (int64, bool) {
@@ -270,7 +271,7 @@ func Evaluate(l Limits, shards int, rows []Row, estimate int64, at time.Time) Ve
 		if overflow {
 			continue
 		}
-		fl := floor(w, at)
+		fl := Floor(w, at)
 		var used int64
 		ok := true
 		for _, r := range rows {

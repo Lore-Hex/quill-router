@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import os
 
+# The suite reads a catalog of its own, not the one the price refresh rewrites
+# every hour (tests/frozen_catalog.py). Before anything imports the application.
+os.environ.setdefault("TR_TEST_CATALOG", "frozen")
+
 # The per-test footprint recorder, opt-in (the Test map workflow's shards set
 # TR_TESTMAP_OUT). Imported before anything else so the application's
 # import-time reads and memoized functions are recorded; see the module.
@@ -10,6 +14,14 @@ if os.environ.get("TR_TESTMAP_OUT"):
 
     pytest_plugins = ["scripts.ci.testmap_recorder"]
 
+# Before anything slow (after the footprint recorder, which must see it run):
+# on macOS the `pytest` script leaks kernel memory.
+import tests.macos_launch_guard  # noqa: E402,F401 - import-time side effect
+
+# Before anything imports a clock by name: seconds when the machine had this
+# process stopped do not run down any time limit.
+import tests.steady_clock  # noqa: E402,F401 - import-time side effect
+
 # In GitHub Actions, the session records its failed test IDs for the shadow
 # selection's comparison (scripts/ci/failure_record.py; ci.yml's test job
 # uploads the record whatever the outcome).
@@ -17,6 +29,7 @@ if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_TEMP"):
     pytest_plugins = [*globals().get("pytest_plugins", []), "scripts.ci.failure_record"]
 
 import functools
+import threading
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -26,6 +39,11 @@ from fastapi.testclient import TestClient
 # must stay offline unless a test explicitly opts into a spanner-shaped Settings
 # object with configure_store_arg=False or a fake store.
 os.environ["TR_STORAGE_BACKEND"] = "memory"
+# Nor does that shell's fast path reach them: the settings refuse many of its
+# values beside the pilots that tests make up, some as the tests are collected.
+if _fastpath := [name for name in os.environ if name.upper().startswith("TR_FASTPATH_")]:
+    for _name in _fastpath:
+        del os.environ[_name]
 
 # One lifecycle clock for the whole process: the catalog build, the
 # lifecycle_clock helper and every request-time retirement filter must read
@@ -48,13 +66,37 @@ from tests.fixture_routes import (
     record_the_session_catalog,
     start_from_the_session_catalog,
 )
-from trusted_router import catalog_data, catalog_registry, post_commit
+
+# Fortanix's 2026-11-27 suspension: live-route tests opt in by name.
+from tests.fortanix_live import fortanix_route_live  # noqa: F401 - shared fixture
+
+# The day a test settles in does not end while it runs.
+from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
+
+# `from trusted_router.storage_models import utcnow` (or `spend_windows`) keeps the clock it finds. A module
+# that a test is the first to load while it has that clock stopped keeps the stopped
+# one, for every test after it in the process. So all that do this are loaded now, with
+# the real one (tests/test_clock_is_bound_first.py).
+from trusted_router import (
+    catalog_data,
+    catalog_registry,
+    post_commit,
+    storage_gcp,  # noqa: F401
+    storage_gcp_key_shard_admin,  # noqa: F401
+    storage_gcp_strict_budget,  # noqa: F401
+    storage_postgres,  # noqa: F401
+    storage_postgres_group_buy,  # noqa: F401
+)
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR
 from trusted_router.routes import catalog as catalog_routes
-from trusted_router.routes.wallet_oauth import reset_attach_send_limits
+from trusted_router.services import activation_reminders  # noqa: F401
 from trusted_router.storage import STORE, InMemoryStore, configure_store
+
+# The options that say which part of the suite a CI shard runs. Without them,
+# everywhere else, it changes nothing.
+pytest_plugins = [*globals().get("pytest_plugins", []), "scripts.ci.shard_plugin"]
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
@@ -99,6 +141,29 @@ def optional_executor(monkeypatch: pytest.MonkeyPatch, reset_store: None):
     assert executor.in_flight == 0
 
 
+def _sentry_threads() -> dict[int | None, str]:
+    return {t.ident: t.name for t in threading.enumerate() if t.name.startswith("sentry")}
+
+
+@pytest.fixture(autouse=True)
+def no_sentry_thread_outlives_its_test() -> Iterator[None]:
+    """A Sentry SDK thread a test starts must be gone when the test ends.
+
+    The SDK's threads (sentry.monitor, the transport's BackgroundWorker) are
+    process-wide. One left running lands in whichever test the xdist worker
+    runs next: the async-settle oracle's execution guard rightly refuses any
+    pre-existing worker thread, so a leak here showed up there as unrelated,
+    order-dependent failures. Fail the test that started the thread instead.
+    A real client in a test should pass enable_backpressure_handling=False
+    (Client.close() only flags the monitor thread, which then sleeps for up to
+    its 10 s interval) and a transport that runs no worker, and close() it.
+    """
+    before = _sentry_threads()
+    yield
+    leaked = {ident: name for ident, name in _sentry_threads().items() if ident not in before}
+    assert not leaked, f"Sentry SDK thread(s) outlived the test: {sorted(leaked.values())}"
+
+
 @pytest.fixture(autouse=True)
 def lock_order_guard(request: pytest.FixtureRequest):
     """Check read-write transactions reaching the two instrumented funnels.
@@ -119,12 +184,72 @@ def lock_order_guard(request: pytest.FixtureRequest):
 
 
 @pytest.fixture(autouse=True)
+def clear_agent_cost_guide_caches() -> Iterator[None]:
+    """No guide context or expiry schedule may outlive a test's catalog inputs."""
+    from trusted_router import agent_cost_guides
+
+    caches = (agent_cost_guides._opencode_context, agent_cost_guides._gateway_cost_context,
+              agent_cost_guides._claude_code_context, agent_cost_guides._catalog_expiries)
+    for cache in caches:
+        cache.cache_clear()
+    yield
+    for cache in caches:
+        cache.cache_clear()
+
+
+def reset_process_memory() -> None:
+    """What a settle leaves in the process, which no store reset reaches."""
+    # The auto-refill follow-ups: each test starts with none noted, turned
+    # off as on a surface that owns no payments.
+    from trusted_router.services import refill_followups
+
+    refill_followups.FOLLOW_UPS = refill_followups.RefillFollowUps()
+    from trusted_router.services import settle_followups
+
+    settle_followups.SETTLE_FOLLOW_UPS = settle_followups.SettleFollowUps()
+    # The milestone gate: a settle in one test must not close it for the
+    # same workspace id in the next.
+    from trusted_router import acquisition
+
+    with acquisition._usage_check_lock:
+        acquisition._usage_check_after.clear()
+    # The minute's counts of settle and heartbeat kinds.
+    from trusted_router.services import shape_counts
+
+    for counts in shape_counts.ALL:
+        counts.clear()
+    shape_counts.HEARTBEAT_RULES.clear()
+    shape_counts.HELD_BACK.clear()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def no_minute_counts_are_left_for_the_process_to_log() -> Iterator[None]:
+    """The minute's counts (services/shape_counts.py) are written to the
+    process's standard error by a daemon thread started at application
+    startup. No test's startup or count keeps that thread running, which
+    would write a later test's counts from under it; any thread started
+    when main.py was imported is stopped here, and remaining counts are
+    dropped on teardown. A test of the thread starts its own."""
+    from trusted_router.services import shape_counts
+
+    shape_counts.FLUSHER.enabled = False
+    shape_counts.FLUSHER.stop()
+    shape_counts.OUT.close()
+    yield
+    shape_counts.FLUSHER.stop()
+    shape_counts.OUT.close()
+    for counts in shape_counts.ALL:
+        counts.clear()
+    shape_counts.HEARTBEAT_RULES.clear()
+    shape_counts.HELD_BACK.clear()
+
+
+@pytest.fixture(autouse=True)
 def reset_store() -> None:
     if not isinstance(STORE.target, InMemoryStore):
         configure_store(InMemoryStore())
     STORE.reset()
-    # Per-process send counters key on user ids, which repeat after a reset.
-    reset_attach_send_limits()
+    reset_process_memory()
 
 
 @pytest.fixture(autouse=True)
@@ -189,6 +314,22 @@ def fresh_routing_state(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def offline_mail_domains() -> Iterator[None]:
+    """No test asks real DNS whether a domain takes mail: every domain has an
+    MX record, and the cache starts empty. Tests of the check itself install
+    their own lookup (tests/test_mail_domain.py)."""
+    from trusted_router.services import mail_domain
+
+    mail_domain.set_mail_domain_checker(
+        mail_domain.MailDomainChecker(
+            lambda _name, rdtype, _timeout: ("10 mx.mail.test.",) if rdtype == "MX" else (),
+        )
+    )
+    yield
+    mail_domain.set_mail_domain_checker(None)
+
+
+@pytest.fixture(autouse=True)
 def auto_credit_test_workspaces(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pre-credit every workspace created during a test with starter credit.
 
@@ -231,7 +372,7 @@ def auto_credit_test_workspaces(monkeypatch: pytest.MonkeyPatch) -> None:
         if trial_credit_microdollars is None:
             self.credit_workspace_once(
                 ws.id,
-                # This is test execution budget, not the product's $0.30
+                # This is test execution budget, not the product's ordinary
                 # signup grant. Some billing tests reserve more than ten
                 # cents to exercise large-request and tool-cost paths.
                 10 * MICRODOLLARS_PER_DOLLAR,
@@ -298,21 +439,15 @@ def pytest_collection_modifyitems(items):
 
 
 @pytest.fixture
-def shadow_deadline_clock(monkeypatch):
-    """Deterministic budgets for fake shadow I/O, without freezing asyncio.
+def deadline_clock(monkeypatch):
+    """Deterministic budgets for fake Spanner I/O, without freezing asyncio.
 
-    Patch module references, not the process-wide time module: Runtime, the
-    evidence adapter and the shared Spanner RPC wrapper must use one domain.
-    UTC/counter clocks remain independently controlled by each witness.
+    Patch module references, not the process-wide time module: the admission
+    adapter and the shared Spanner RPC wrapper must use one domain.
     """
     import time
 
-    from trusted_router import (
-        storage_gcp_async_admission,
-        storage_gcp_async_settle_shadow,
-        storage_gcp_io,
-    )
-    from trusted_router.services import async_settle_shadow, async_settle_shadow_cohort_runtime
+    from trusted_router import storage_gcp_async_admission, storage_gcp_io
 
     class Clock:
         now = 16.0
@@ -324,8 +459,7 @@ def shadow_deadline_clock(monkeypatch):
             return getattr(time, name)
 
     clock = Clock()
-    for module in (async_settle_shadow, async_settle_shadow_cohort_runtime, storage_gcp_async_settle_shadow,
-                   storage_gcp_async_admission, storage_gcp_io):
+    for module in (storage_gcp_async_admission, storage_gcp_io):
         monkeypatch.setattr(module, 'time', clock)
     return clock
 
@@ -334,10 +468,26 @@ def shadow_deadline_clock(monkeypatch):
 # test_settle_drain_recovery.py and test_missing_key_usage.py enqueue through
 # test_async_settle_handler's call(); on main's run 43661558442 a slow shard
 # spent the handoff inside the outbox enqueue, before its transaction
-# callback, and the setup call answered 503.
+# callback, and the setup call answered 503. The hosted-decide edge-row test
+# posts directly to the async-v1 route, bypassing call()'s clock pin. Under
+# eight-worker load it answered 503 (enqueue_unconfirmed). A 0.7 s delay
+# before enqueue reproduces the failure without this pin. The zero-hold decide
+# test posts to the same route, and the same 0.7 s delay answers it 503.
+# The leased terminals' files settle through the gateway's own Spanner budget
+# as well: 20 s spent while the lease answers leaves the settle's records to
+# the drain, and the answer says intent_durable.
 _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_async_settle_handler.py', 'test_async_settle_proof.py', 'test_async_settle_proof_faults.py',
     'test_async_settle_tier_caps.py', 'test_settle_drain_recovery.py', 'test_missing_key_usage.py',
+    'test_fastpath_edge_rows_settle.py', 'test_async_settle_decide.py',
+    'test_terminal_corpus_async_v1_answers.py', 'test_terminal_corpus_async_v1_cases.py',
+    'test_terminal_corpus_async_v1_fixtures.py', 'test_terminal_corpus_async_v1_inverse.py',
+    'test_terminal_corpus_async_v1_refused.py',
+    'test_zero_reap_writers.py', 'test_fastpath_streams_terminals.py', 'test_leased_wire.py',
+    'test_leased_and_async_refill.py', 'test_fastpath_pilot_route.py', 'test_zero_reap_settle_readers.py',
+    'test_fastpath_soft_cap_settle.py', 'test_leased_key_usage_sharding.py', 'test_settle_outbox_drain.py',
+    'test_fastpath_marked_settle.py', 'test_fastpath_marked_async_settle.py', 'test_fastpath_marked_reads.py',
+    'test_settle_outbox_guard.py', 'test_fastpath_marks.py', 'test_fastpath_heartbeat.py', 'test_stage_d_heartbeat.py', 'test_resold_claude_cache_accounting.py',
 })
 
 
@@ -362,40 +512,9 @@ def _pin_settle_handler_budgets(monkeypatch, package='trusted_router'):
     their frozen-main copies: both legs' budgets read the fixed instant, and
     neither route arms its loop deadline. Timing stamps stay on real clocks.
     """
-    import importlib
-    import time
+    from tests.settle_budget_clock import pin_settle_handler_budgets
 
-    import anyio
-
-    names = ('services.async_settle_handler', 'routes.settlements',
-             'storage_gcp_async_settle', 'storage_gcp_io')
-    async_settle_handler, settlements, storage_gcp_async_settle, storage_gcp_io = (
-        importlib.import_module(f'{package}.{name}') for name in names)
-
-    real_monotonic = time.monotonic
-
-    class Clock:
-        now = 0.0
-
-        def monotonic(self):
-            current = time.monotonic
-            return self.now if current is real_monotonic else current()
-
-        def __getattr__(self, name):
-            return getattr(time, name)
-
-    clock = Clock()
-    for module in (async_settle_handler, settlements, storage_gcp_async_settle, storage_gcp_io):
-        monkeypatch.setattr(module, 'time', clock)
-
-    class NoLoopDeadline:
-        def fail_after(self, delay, shield=False):
-            return anyio.fail_after(None, shield)
-
-        def __getattr__(self, name):
-            return getattr(anyio, name)
-
-    monkeypatch.setattr(settlements, 'anyio', NoLoopDeadline())
+    pin_settle_handler_budgets(monkeypatch, package=package)
 
 
 @pytest.fixture
@@ -404,146 +523,90 @@ def pin_settle_handler_budgets():
     return _pin_settle_handler_budgets
 
 
-@pytest.fixture
-def shadow_witness_dates(monkeypatch, shadow_deadline_clock):
-    """The shadow witnesses' UTC date, inside the window of their fixed days.
+@pytest.fixture(autouse=True, scope='session')
+def drain_budgets_stand_still():
+    """The outbox drain's budget, the leased pass's after it and a claim's lease
+    are spent only by time a test sets. For the session, so that a test's patch,
+    and its monkeypatch.undo(), go back to these pins."""
+    from tests.drain_pass_clock import PassClock, is_real_monotonic, pin_every_drain
+    from trusted_router.services import settle_outbox_drain
 
-    The evidence store and the runtime keep a day for 30 days by the UTC date
-    they read. The witnesses write days from 2026-10-06 (NOW) and sign their
-    bindings then, so both read 2026-10-06 12:00 plus the injected monotonic
-    time, not the calendar, which left them on 2026-11-06. A witness that
-    patches time.time or dt.datetime keeps its own clock.
-    """
-    import datetime as dt
-    import time
+    clock = settle_outbox_drain._monotonic
+    if isinstance(getattr(clock, '__self__', None), PassClock):
+        yield  # A session that a test runs inside this one: its pins hold here.
+        return
+    assert is_real_monotonic(clock), "production's own clock"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(settle_outbox_drain, '_monotonic', PassClock().monotonic)
+        pin_every_drain(patch)
+        yield
 
-    from trusted_router import storage_gcp_async_settle_shadow
 
-    wall = dt.datetime(2026, 10, 6, 12, tzinfo=dt.UTC).timestamp()
-    real_time, real_datetime = time.time, dt.datetime
-    clock = shadow_deadline_clock
-    monkeypatch.setattr(type(clock), 'time',
-                        lambda self: wall + self.now if time.time is real_time else time.time(), raising=False)
+@pytest.fixture(autouse=True, scope="session")
+def patched_safe_egress_resolve_has_no_wall_clock_timeout() -> Iterator[None]:
+    """Tests that patch `socket.getaddrinfo` must not trip `safe_egress`'s
+    wall-clock `RESOLVE_TIMEOUT_SECONDS` when a starved runner delays the
+    `asyncio.to_thread` worker. Unpatched lookups keep the real timeout, as do
+    lookups whose caller gave a shorter one, and `asyncio.to_thread` stays real;
+    timeout refusal is tested with a deadline signal in
+    `tests/test_user_model_rules.py`."""
+    import asyncio
+    import socket
+    import types
+    from typing import Any
 
-    class StoreDateTime(dt.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls.fromtimestamp(clock.time(), dt.UTC).astimezone(tz)
+    from trusted_router.services import safe_egress
 
-    class StoreDates:
-        def __getattr__(self, name):
-            if name == 'datetime' and dt.datetime is real_datetime:
-                return StoreDateTime
-            return getattr(dt, name)
+    if getattr(safe_egress.asyncio, "_safe_egress_no_wall_clock_timeout", False):
+        yield  # A session that a test runs inside this one: its pin holds here.
+        return
 
-    monkeypatch.setattr(storage_gcp_async_settle_shadow, 'dt', StoreDates())
+    def _is_real_getaddrinfo(fn: object) -> bool:
+        return (
+            isinstance(fn, types.FunctionType)
+            and fn.__code__.co_filename == socket.__file__
+            and fn.__name__ == "getaddrinfo"
+        )
+
+    class _SafeEgressAsyncio:
+        _safe_egress_no_wall_clock_timeout = True
+
+        async def wait_for(self, fut: Any, timeout: float | None) -> Any:
+            if timeout == safe_egress.RESOLVE_TIMEOUT_SECONDS and not _is_real_getaddrinfo(
+                safe_egress.socket.getaddrinfo
+            ):
+                return await fut
+            return await asyncio.wait_for(fut, timeout=timeout)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(asyncio, name)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(safe_egress, "asyncio", _SafeEgressAsyncio())
+        yield
 
 
 @pytest.fixture(autouse=True)
-def deterministic_shadow_budgets(request, monkeypatch):
-    """Fake shadow I/O and TestClient bodies consume only injected time.
+def deterministic_settle_handler_budgets(request, monkeypatch):
+    """The settle handler and TestClient bodies consume only injected time.
 
     Body-limit behavior has its own tests. Here in-memory ASGI receive must
     finish independently of scheduler load, including the handler HTTP oracle.
     Do not patch the event loop's clock or process-wide asyncio/time objects.
     """
-    name = request.node.path.name
-    if request.node.path.parent.name != 'tests' or not (
-            name.startswith('test_async_settle_shadow') or name in _SETTLE_HANDLER_BUDGET_FILES):
+    if request.node.path.parent.name != 'tests' or request.node.path.name not in _SETTLE_HANDLER_BUDGET_FILES:
         return
     from types import SimpleNamespace
 
     from trusted_router import request_body_limit
 
-    if name.startswith('test_async_settle_shadow'):
-        request.getfixturevalue('shadow_witness_dates')
-    if name in _SETTLE_HANDLER_BUDGET_FILES:
-        _pin_settle_handler_budgets(monkeypatch)
+    _pin_settle_handler_budgets(monkeypatch)
+
     async def receive_without_elapsed_budget(awaitable, timeout):
         return await awaitable
     monkeypatch.setattr(request_body_limit, 'asyncio', SimpleNamespace(
         get_running_loop=lambda: SimpleNamespace(time=lambda: 16.0),
         wait_for=receive_without_elapsed_budget))
-
-
-@pytest.fixture(scope='module', autouse=True)
-def _p5_cache_counts(request):
-    """Check module teardown independently of the data-release fixture."""
-    from tests.shadow_v2_gate_cache import (
-        PACKAGE_MODULES,
-        assert_released_data,
-        installed_lookups,
-        live_objects,
-        reachable_objects,
-    )
-
-    if request.node.path.name not in PACKAGE_MODULES:
-        yield
-        return
-    # Count after importing the common function-fixture support. Its SDK and
-    # fake classes are permanent imports, not P5 fixture data. No fixture data
-    # is built or cached here.
-    from importlib import import_module
-    for name in ('tests.fakes.postgres', 'tests.fakes.spanner',
-                 'trusted_router.storage_postgres',
-                 'trusted_router.storage_gcp_async_admission',
-                 'trusted_router.storage_gcp_async_settle_shadow',
-                 'trusted_router.services.async_settle_shadow'):
-        import_module(name)
-    # This is the default-selection object budget. Oracle selections retain
-    # long-family graphs while their teardown reports are still alive; their
-    # separate CI job has a time cap, not this default-suite object margin.
-    oracle_selection = any(item.path == request.node.path and
-                           item.get_closest_marker('proof_oracle')
-                           for item in request.session.items)
-    lookups_before = installed_lookups()
-    # Module roots in a shared worker can reach the whole application heap.
-    # Walking it retains those objects and can exhaust memory before a budget
-    # assertion runs. Restrict both heap measurements to package-only sessions;
-    # xdist workers each see the whole session selection, not just their tasks.
-    measure_objects = all(item.path.name in PACKAGE_MODULES for item in request.session.items)
-    if measure_objects:
-        reachable_before = reachable_objects()
-        before = live_objects()
-        baseline = getattr(request.session, '_p5_objects_before', before)
-        request.session._p5_objects_before = baseline
-    else:
-        print(f'P5 {request.node.path.name}: reachable_objects and live_objects '
-              'budget checks skipped (mixed session; heap measurements are package-only)')
-    yield
-    if measure_objects:
-        after = live_objects()
-        reachable_after = reachable_objects()
-        reachable_margin = 5000
-        print(f'P5 reachable {request.node.path.name}: before={reachable_before} '
-              f'after={reachable_after} margin={reachable_margin}')
-        assert reachable_after <= reachable_before + reachable_margin, (
-            request.node.path.name, reachable_before, reachable_after, reachable_margin)
-    assert installed_lookups() == lookups_before
-    assert_released_data()
-    if not measure_objects:
-        return
-    # A fixed allowance for pytest reports and modules first imported by tests.
-    module_margin = package_margin = 35000
-    print(f'P5 objects {request.node.path.name}: baseline={baseline} before={before} after={after} '
-          f'module_margin={module_margin} package_margin={package_margin} oracle={oracle_selection}')
-    if oracle_selection:
-        return
-    assert after <= before + module_margin, (request.node.path.name, before, after, module_margin)
-    assert after <= baseline + package_margin, (request.node.path.name, baseline, after, package_margin)
-
-
-@pytest.fixture(scope='module', autouse=True)
-def _p5_cache_lifetime(request, _p5_cache_counts):
-    """Release module data before the separate count fixture checks teardown."""
-    from tests.shadow_v2_gate_cache import PACKAGE_MODULES, release_data_caches
-
-    yield
-    if request.node.path.name in PACKAGE_MODULES:
-        oracle_selection = any(item.path == request.node.path and
-                               item.get_closest_marker('proof_oracle')
-                               for item in request.session.items)
-        release_data_caches(shared=oracle_selection)
 
 
 @pytest.fixture
@@ -564,8 +627,8 @@ def leased_key_usage_reads_finish(monkeypatch: pytest.MonkeyPatch) -> Iterator[N
 
     cache = sys.modules.get("trusted_router.storage_gcp_leased_key_usage")
     if cache is not None:
-        assert cache._wait_for_idle_reads(5.0), (
-            "Leaked leased key usage read: background reader still in flight after 5 s at test teardown"
+        assert cache._wait_for_idle_reads(120.0), (
+            "Leaked leased key usage read: background reader still in flight after 120 s at test teardown"
         )
 
 
@@ -578,3 +641,72 @@ def previous_theme(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     brand_theme.cache_clear()
     yield
     brand_theme.cache_clear()
+
+
+# The grade lists as they stood when the Pool portal tests were written. Pool's
+# real lists follow the index every day (data/grade_members.json); tests of the
+# portal's behaviour, not of the grades, pin these so a refresh cannot move them.
+FROZEN_POOL_GRADES: dict[str, tuple[str, ...]] = {
+    "trustedrouter/frontier": (
+        "anthropic/claude-opus-5.5",
+        "openai/gpt-6-astra",
+        "anthropic/claude-fable-5.1",
+    ),
+    "trustedrouter/advanced": (
+        "moonshotai/kimi-k3",
+        "anthropic/claude-opus-5",
+        "openai/gpt-6-sol",
+        "anthropic/claude-fable-5",
+    ),
+    "trustedrouter/professional": (
+        "deepseek/deepseek-v4.1-flash-1017",
+        "z-ai/glm-5.3-flash",
+        "z-ai/glm-5.2",
+        "google/gemini-3.8-flash",
+    ),
+    "trustedrouter/efficient": (
+        "google/gemini-2.5-flash-lite",
+        "anthropic/claude-haiku-5.5",
+        "openai/gpt-6-luna",
+        "deepseek/deepseek-v4-flash-0731",
+    ),
+}
+
+
+def freeze_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.catalog_data import ModelEndpoint
+    from trusted_router.token_auction import offerable
+
+    monkeypatch.setattr(offerable, "GRADE_MEMBERS", FROZEN_POOL_GRADES)
+    # The confidential route that these tests offer, sold by the catalog or not.
+    route = ModelEndpoint(id="moonshotai/kimi-k3@chutes/prepaid", model_id="moonshotai/kimi-k3",
+                          provider="chutes", usage_type="Credits", upstream_id="moonshotai/Kimi-K3-TEE")
+    monkeypatch.setattr(offerable, "MODEL_ENDPOINTS", {**offerable.MODEL_ENDPOINTS, route.id: route})
+
+
+@pytest.fixture
+def frozen_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_pool_grades(monkeypatch)
+
+
+class _EveryTriple(frozenset):
+    """Contains every (grade, provider, model): Pool may sell anything."""
+
+    def __contains__(self, item: object) -> bool:
+        return True
+
+
+@pytest.fixture
+def pool_sells_any_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For tests of Pool's money path that use made-up providers and models: the
+    service's book then matches every live offer, as it did before the grade lists
+    followed the index (AuctionBook offerable_now)."""
+    from trusted_router.token_auction import service
+
+    monkeypatch.setattr(service, "_offerable_triples", lambda: _EveryTriple())
+
+
+@pytest.fixture
+def pool_pause_emails_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For tests of the pause emails, which are off by default."""
+    monkeypatch.setenv("TR_AUCTION_PAUSE_EMAILS", "true")

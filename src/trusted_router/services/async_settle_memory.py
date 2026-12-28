@@ -19,11 +19,13 @@ from trusted_router.config import Settings
 from trusted_router.services import async_settle_handler as handler
 from trusted_router.services.async_settle import Runtime
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
+from trusted_router.storage_gcp_async_settle import admit_zero_reap_settle
 from trusted_router.storage_gcp_io import spanner_rpc_deadline
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import SettleOutboxRow
 
 logger = logging.getLogger("trusted_router.async_settle_timing")
+_ops_logger = logging.getLogger(__name__)
 ITEM_CAP = 64
 AMOUNT_CAP_MICRO = 1_000_000
 MAX_AGE_SECONDS = 10.0
@@ -122,11 +124,38 @@ class MemoryHandoff:
             entry.attempts += 1
             deadline = min(now + ATTEMPT_SECONDS, budget)
         started = self.clock()
+        zero_reap_outstanding = False
         try:
             with spanner_rpc_deadline(deadline):
-                outcome, _ = handler.enqueue_outcome(self.outbox(), replace(entry.row), deadline)
+                outbox = self.outbox()
+                get_with_state = getattr(outbox, "get_with_zero_reap_state", None)
+
+                def lookup_settle(authorization_id: str, intent_kind: str) -> SettleOutboxRow | None:
+                    nonlocal zero_reap_outstanding
+                    assert callable(get_with_state)
+                    row_out, zero_reap_outstanding = get_with_state(authorization_id, intent_kind)
+                    return row_out
+
+                is_settle = entry.row.intent_kind == "settle"
+                with admit_zero_reap_settle(is_settle):
+                    outcome, existing = handler.enqueue_outcome(
+                        outbox,
+                        replace(entry.row),
+                        deadline,
+                        lookup=lookup_settle if (is_settle and callable(get_with_state)) else None,
+                    )
+                if (
+                    outcome == "duplicate"
+                    and existing is not None
+                    and existing.status == "dead"
+                    and is_settle
+                    and zero_reap_outstanding
+                ):
+                    outcome = self._finish_zero_reap(
+                        replace(existing, lease_owner=None, leased_until=None)
+                    )
         except Exception:
-            # Includes unknown commit results and duplicate reconciliation reads.
+            # Includes outbox construction, unknown commit results and duplicate reconciliation reads.
             # No exception text or request identifiers enter logs.
             outcome = "retry"
         with self.condition:
@@ -138,6 +167,27 @@ class MemoryHandoff:
             else:
                 entry.next_at = self.clock() + min(2.0, 0.1 * 2 ** min(entry.attempts - 1, 5))
         return True
+
+    def _finish_zero_reap(self, row: SettleOutboxRow) -> str:
+        from trusted_router.services.settle_outbox_apply import ApplyOutcome, apply_frozen_settle
+        from trusted_router.storage_errors import ZeroReapIntentConflict
+
+        try:
+            applied = apply_frozen_settle(row)
+        except ZeroReapIntentConflict:
+            return "conflict"
+        if applied in {ApplyOutcome.PARK_TYPED_UNAVAILABLE, ApplyOutcome.ERROR}:
+            return "retry"
+        if applied == ApplyOutcome.INVALID_ROW:
+            _ops_logger.warning(
+                "async_settle_memory.dead_malformed_zero_reap_intent "
+                "intent_id=%s.%s authorization_id=%s intent_kind=%s",
+                row.authorization_id,
+                row.intent_kind,
+                row.authorization_id,
+                row.intent_kind,
+            )
+        return "duplicate"
 
     def _run(self) -> None:
         while True:

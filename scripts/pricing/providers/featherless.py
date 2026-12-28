@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+from collections.abc import Iterator
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -29,18 +30,18 @@ from scripts.pricing.providers._direct_openai import (
     DirectOpenAIProvider,
     DirectOpenAIProviderSpec,
 )
+from trusted_router import refreshed_data
 
 SLUG = "featherless"
 BASE_URL = "https://api.featherless.ai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://featherless.ai/docs/request-pricing-and-credits"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/featherless.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "featherless.json"
 MANIFEST_STALE_FALLBACK = True
 
 CURATED_NATIVE_MODELS = (
     "deepseek-ai/DeepSeek-V4.1-Flash",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "deepseek-ai/DeepSeek-V4-Flash-0731",
     "moonshotai/Kimi-K3",
     "Qwen/Qwen3.8-Flash-Next",
@@ -49,9 +50,9 @@ CURATED_NATIVE_MODELS = (
     "zai-org/GLM-5.3-Flash",
 )
 
-# Featherless serves tens of thousands of community fine-tunes. Scan a bounded
-# release window, but only admit first-party model publishers we route elsewhere.
-# Recheck committed routes independently of this window. Required models above
+# Featherless serves tens of thousands of community fine-tunes. Only admit
+# first-party model publishers we route elsewhere, across the complete listing.
+# Recheck committed routes independently of the listing. Required models above
 # remain fail-closed; other committed routes use the normal delisting policy.
 DISCOVERY_NATIVE_OWNERS = frozenset(
     {
@@ -65,19 +66,186 @@ DISCOVERY_NATIVE_OWNERS = frozenset(
     }
 )
 DISCOVERY_PAGE_SIZE = 1000
+DISCOVERY_EXACT_IDS = frozenset({
+    "dphn/Dolphin-Mistral-24B-Venice-Edition",
+    "google/gemma-4-E4B-it",
+    "microsoft/Phi-4-mini-instruct",
+    "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
+    "NousResearch/Hermes-4-14B",
+    "nvidia/AceMath-7B-Instruct",
+    "swiss-ai/Apertus-8B-Instruct-2509",
+    "google/gemma-2-27b-it",
+    "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+    "inclusionAI/Ling-3.2-air",
+    "meta-llama/Meta-Llama-3.1-70B-Instruct",
+    "Sao10K/L3-8B-Lunaris-v1",
+    "TheDrummer/UnslopNemo-12B-v4.1",
+    "tngtech/DeepSeek-TNG-R1T2-Chimera",
+})
+_MAX_DISCOVERY_PAGES = 128
 _PRESERVED_NATIVE_IDS: set[str] = set()
+
+# Text instruction families, not every upload or re-quantization by a publisher.
+# Use full matches on native IDs; a similarly named community fork is not eligible.
+_CHAT_FAMILIES = tuple(re.compile(pattern) for pattern in (
+    r"google/(?:gemma(?:-\d+)?-(?:[Ee]?\d+(?:[BbMm])?)(?:-[Aa]\d+[Bb])?|translategemma-\d+b)-it",
+    r"microsoft/Phi-[\d.]+-(?:mini|small|medium)(?:-\d+k)?-instruct",
+    r"mistralai/Mistral-(?:\d+B-Instruct-v[\d.]+|Small-[\d.]+-\d+B-Instruct-\d{4})",
+    r"nvidia/AceMath-[\d.]+B-Instruct",
+    r"nvidia/Llama-3\.1-Nemotron-8B-UltraLong-[124]M-Instruct",
+    r"ibm-granite/granite-[\d.]+(?:-\d+b|b)-instruct",
+    r"upstage/SOLAR-[\d.]+B-Instruct-v[\d.]+",
+))
+
+# These families publish their effective prices on model cards, including
+# any cache discount. Require an exact match with authenticated token rates.
+# Match only the publisher's conversational checkpoints, never arbitrary forks.
+_CARD_CHAT_FAMILIES = tuple(re.compile(pattern) for pattern in (
+    r"NousResearch/DeepHermes-3-(?:Llama-3-\d+B|Mistral-\d+B)-Preview",
+    r"NousResearch/Hermes-2-(?:Pro|Theta)-Llama-3-\d+B",
+    r"NousResearch/Hermes-3-Llama-3\.\d+-\d+B",
+    r"NousResearch/Hermes-4-70B",
+    r"NousResearch/Nous-Hermes-2-Mistral-7B-DPO",
+    r"allenai/Llama-3\.1-Tulu-3(?:\.\d+)?-\d+B",
+    r"allenai/Llama-3\.1-Tulu-3-(?:8|70)B-(?:DPO|SFT)",
+    r"allenai/llama-3-tulu-2-(?:dpo-)?(?:8|70)b",
+    r"allenai/tulu-2-(?:dpo-)?\d+b",
+    r"allenai/tulu-v2\.5-(?:ppo|dpo)-13b-uf-mean",
+    r"arcee-ai/(?:Arcee-Blitz|Arcee-VyLinh|Virtuoso-Medium-v2|Llama-3\.1-SuperNova-Lite)",
+    r"microsoft/(?:phi-4|Phi-4-mini-reasoning)",
+    # The 14B cards currently round $0.4312/M to $0.431/M.
+    r"microsoft/NextCoder-(?:7|32)B",
+    r"nvidia/OpenCodeReasoning-Nemotron-1\.1-(?:7|32)B",
+    r"nvidia/OpenMath-Nemotron-(?:1\.5|7|32)B",
+    r"nvidia/Nemotron-Terminal-(?:8|14|32)B",
+    r"nvidia/Nemotron-Cascade-8B",
+    r"nvidia/AceInstruct-(?:1\.5|7|72)B",
+    r"nvidia/Llama-3\.1-Nemotron-(?:70B-Instruct-HF|Nano-8B-v1)",
+    r"TinyLlama/TinyLlama-1\.1B-Chat-v1\.0",
+    r"codellama/CodeLlama-(?:7|13)b-Instruct-hf",
+    r"abacusai/(?:Llama-3-Smaug-8B|Smaug-Llama-3-70B-Instruct)",
+    r"tokyotech-llm/Llama-3(?:\.1)?-Swallow-8B-Instruct-v0\.[15]",
+    r"VAGOsolutions/(?:Llama-3(?:\.1)?-SauerkrautLM-8b-Instruct|SauerkrautLM-Nemo-12b-Instruct)",
+    r"Skywork/Skywork-SWE-32B",
+    r"SeaLLMs/SeaLLMs-v3-(?:1\.5|7)B-Chat",
+))
+
+
+# These four report an empty task list even on authenticated detail reads.
+# Only the exact checkpoints passed the native chat and usage canaries.
+_EMPTY_TASK_CHAT_CARDS = frozenset({
+    "mistralai/Devstral-Small-2505",
+    "mistralai/Devstral-Small-2507",
+    "mistralai/Magistral-Small-2506",
+    "mistralai/Magistral-Small-2507",
+})
+_REVIEWED_CHAT_CARDS = _EMPTY_TASK_CHAT_CARDS | {
+    "HuggingFaceH4/zephyr-7b-beta",
+    "Unbabel/Tower-Plus-2B",
+    "Unbabel/Tower-Plus-72B",
+    "aisingapore/Llama-SEA-LION-v3.5-8B-R",
+    "aisingapore/Qwen-SEA-LION-v4-32B-IT",
+    "arcee-ai/Arcee-Maestro-7B-Preview",
+    "deepcogito/cogito-v1-preview-llama-3B",
+    "deepcogito/cogito-v1-preview-llama-8B",
+    "microsoft/FrogBoss-32B-2510",
+    "nvidia/Llama3-ChatQA-1.5-8B",
+    "nvidia/OpenMath2-Llama3.1-8B",
+    "sarvamai/sarvam-m",
+    "swiss-ai/Apertus-70B-Instruct-2509",
+    "tokyotech-llm/Qwen3-Swallow-8B-RL-v0.2",
+}
+
+
+def _uses_chat_card(native: str) -> bool:
+    return native in _REVIEWED_CHAT_CARDS or any(pattern.fullmatch(native) for pattern in _CARD_CHAT_FAMILIES)
+
 
 # Shared serving is 256K; the API currently reports the base model's 1M.
 # Full 1M is a separate dedicated offering. Do not raise a lower API limit.
 # https://featherless.ai/blog/minimax-m3-1-flash-is-live-on-featherless
 _SHARED_CONTEXT_CAPS = {"MiniMaxAI/MiniMax-M3.1-Flash": 262_144}
 
+# These native detail responses omit the cached price from their model cards.
+_EXACT_PRICE_CARDS = {
+    "Qwen/Qwen1.5-1.8B-Chat",
+    "Qwen/Qwen2.5-1.5B",
+    "Qwen/Qwen3-4B-SafeRL",
+    "XiaomiMiMo/MiMo-V2-Flash",
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+    "google/gemma-2-27b-it",
+    "google/gemma-2b-it",
+    "google/gemma-3-1b-it",
+    "google/translategemma-27b-it",
+    "ibm-granite/granite-7b-instruct",
+    "Qwen/Qwen3-0.6B",
+    "microsoft/Phi-4-mini-instruct",
+    "Qwen/Qwen1.5-0.5B-Chat",
+    "Qwen/Qwen2-Math-1.5B-Instruct",
+    "Qwen/Qwen2-Math-7B",
+    "Qwen/Qwen2.5-Coder-3B-Instruct",
+    "Qwen/Qwen2.5-VL-3B-Instruct",
+    "dphn/Dolphin-Mistral-24B-Venice-Edition",
+    "tngtech/DeepSeek-TNG-R1T2-Chimera",
+}
+
+
+def _card_price(native: str, html: str) -> ModelPrice:
+    soup = BeautifulSoup(html, "html.parser")
+    heading = soup.find("h1")
+    if heading is None or heading.get_text(strip=True) != native:
+        raise RuntimeError(f"featherless: wrong price card for {native}")
+    labels = soup.find_all(string=lambda text: isinstance(text, str) and text.strip() == "Pricing:")
+    if len(labels) != 1 or labels[0].parent is None or labels[0].parent.parent is None:
+        raise RuntimeError(f"featherless: missing or ambiguous price card for {native}")
+    label = labels[0].parent.parent.get_text(" ", strip=True)
+    usd = r"(\$[0-9]+(?:\.[0-9]+)?)"
+    match = re.fullmatch(rf"Pricing:\s*Input {usd} / (?:Cached {usd} / )?Output {usd}", label)
+    if not match:
+        raise RuntimeError(f"featherless: malformed price card for {native}")
+    prompt, completion = _table_price(match[1]), _table_price(match[3])
+    if match[2] is None:
+        if native in _EXACT_PRICE_CARDS:
+            raise RuntimeError(f"featherless: missing cache price for {native}")
+        return ModelPrice(prompt, completion)
+    cached = _table_price(match[2])
+    if cached > prompt:
+        raise RuntimeError(f"featherless: invalid cache price for {native}")
+    return ModelPrice(prompt, completion, prompt_cached_micro_per_m=cached)
+
+
+def _priced_chat_family(native_id: str, row: dict[str, Any]) -> bool:
+    if _uses_chat_card(native_id):
+        # The paginated inventory can omit tasks; reject explicit non-chat listings.
+        tasks = row.get("tasks")
+        if tasks == [] and native_id in _EMPTY_TASK_CHAT_CARDS:
+            tasks = None
+        if tasks is not None and (not isinstance(tasks, list) or "conversational" not in tasks):
+            return False
+    elif not any(pattern.fullmatch(native_id) for pattern in _CHAT_FAMILIES):
+        return False
+    pricing = row.get("pricing")
+    if not isinstance(pricing, dict) or positive_int(row.get("context_length")) is None:
+        return False
+    # Featherless's input/output fields are USD per MILLION, not USD/token.
+    return all((dollars_per_token_to_micro_per_m(pricing.get(k)) or 0) > 0
+               for k in ("prompt", "completion"))
+
 
 def _is_discovery_candidate(row: dict[str, Any]) -> bool:
     native_id = row.get("id")
+    features = row.get("features")
+    if isinstance(features, dict) and features.get("audio_output") is True:
+        return False
+    if isinstance(native_id, str) and re.fullmatch(r"Qwen/Qwen3-[\d.]+B-MLX-bf16", native_id):
+        return False
     return (
         isinstance(native_id, str)
-        and native_id.partition("/")[0] in DISCOVERY_NATIVE_OWNERS
+        and (
+            native_id.partition("/")[0] in DISCOVERY_NATIVE_OWNERS
+            or native_id in DISCOVERY_EXACT_IDS
+            or _priced_chat_family(native_id, row)
+        )
         and row.get("available_on_current_plan") is True
     )
 
@@ -102,34 +270,76 @@ def _committed_native_models() -> list[str]:
     return native_ids
 
 
-def _load_rows(api_key: str) -> list[dict[str, Any]]:
-    _PRESERVED_NATIVE_IDS.clear()
-    query = urlencode(
-        {
+def active_plan_pages(api_key: str) -> Iterator[tuple[int, list[dict[str, Any]]]]:
+    """Walk the authenticated active inventory without enabling automatic routing."""
+    expected_shape: tuple[int, int] | None = None
+    for page in range(1, _MAX_DISCOVERY_PAGES + 1):
+        query = urlencode({
             "available_on_current_plan": "true",
             "status": "active",
             "sort": "-hf_created_at",
-            "page": "1",
+            "page": str(page),
             "per_page": str(DISCOVERY_PAGE_SIZE),
-        }
-    )
-    listing = fetch_json(
-        f"{URL}?{query}",
-        extra_headers={"Authorization": f"Bearer {api_key}"},
-    )
-    if not isinstance(listing, dict) or not isinstance(listing.get("data"), list):
-        raise RuntimeError("featherless: invalid paginated model catalog")
+        })
+        listing = fetch_json(
+            f"{URL}?{query}", extra_headers={"Authorization": f"Bearer {api_key}"},
+            follow_redirects=False,
+        )
+        if not isinstance(listing, dict) or not isinstance(listing.get("data"), list):
+            raise RuntimeError("featherless: invalid paginated model catalog")
+        meta = listing.get("pagination")
+        if not isinstance(meta, dict) or not all(
+            type(meta.get(field)) is int and meta[field] > 0
+            for field in ("current_page", "total_pages", "total_items", "per_page")
+        ):
+            raise RuntimeError("featherless: missing or invalid pagination metadata")
+        total, size, pages = meta["total_items"], meta["per_page"], meta["total_pages"]
+        if (meta["current_page"] != page or pages != (total + size - 1) // size
+                or not page <= pages <= _MAX_DISCOVERY_PAGES or size > DISCOVERY_PAGE_SIZE
+                or (expected_shape is not None and (pages, size) != expected_shape)
+                or not 0 < len(listing["data"]) <= size):
+            raise RuntimeError("featherless: inconsistent or oversized catalog pagination")
+        expected_shape = (pages, size)
+        yield total, listing["data"]
+        # Some intermediate pages are shorter than per_page.
+        if page == pages:
+            return
+    raise RuntimeError("featherless: incomplete paginated model catalog")
 
-    rows_by_id = {
-        str(row["id"]): row
-        for row in listing["data"]
-        if isinstance(row, dict) and _is_discovery_candidate(row)
-    }
+
+def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
+    candidates: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    for _, rows in active_plan_pages(api_key):
+        before = len(seen)
+        for row in rows:
+            native_id = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(native_id, str) or not native_id:
+                raise RuntimeError("featherless: missing paginated model id")
+            eligible = _is_discovery_candidate(row)
+            if native_id in seen:
+                if (native_id in candidates) != eligible or (eligible and candidates[native_id] != row):
+                    raise RuntimeError("featherless: conflicting duplicate paginated model")
+                continue
+            seen.add(native_id)
+            if eligible:
+                candidates[native_id] = row
+        if len(seen) == before:
+            raise RuntimeError("featherless: catalog page made no progress")
+    return candidates
+
+
+def _load_rows(api_key: str) -> list[dict[str, Any]]:
+    _PRESERVED_NATIVE_IDS.clear()
+    # Hourly pricing only needs qualified routes. The weekly community
+    # directory runs separately and cannot promote routes into this catalog.
+    rows_by_id = _listed_candidates(api_key) if os.getenv("TR_FEATHERLESS_DISCOVER") == "1" else {}
     for native_id in dict.fromkeys((*CURATED_NATIVE_MODELS, *_committed_native_models())):
         try:
             payload = fetch_json(
                 f"{URL}/{quote(native_id, safe='')}",
                 extra_headers={"Authorization": f"Bearer {api_key}"},
+                follow_redirects=False,
             )
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 404 or native_id in CURATED_NATIVE_MODELS:
@@ -221,7 +431,7 @@ def _published_prices(html: str) -> tuple[dict[str, ModelPrice], dict[str, Model
 
 
 def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    classes, models = _published_prices(fetch_html(PRICING_URL))
+    tables = None
     normalized: list[dict[str, Any]] = []
     for source in rows:
         row = dict(source)
@@ -254,18 +464,27 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         row["pricing"] = pricing
         current = openai_model_price(row)
         if current is None:
-            continue
-        if any(
-            pricing.get(key) is not None
+            raise RuntimeError(f"featherless: invalid API prices for {row.get('id')}")
+        cache_rates = {
+            dollars_per_token_to_micro_per_m(pricing[key])
             for key in ("input_cache_read", "input_cache_reads", "cache_read")
-        ):
+            if pricing.get(key) is not None
+        }
+        if cache_rates:
             cached = current.tiers[0].prompt_cached_micro_per_m
-            if cached is None or cached > current.prompt_micro_per_m:
+            if cached is None or cache_rates != {cached} or cached > current.prompt_micro_per_m:
                 raise RuntimeError(f"featherless: invalid API cache price for {row.get('id')}")
             continue
-        published = models.get(str(row.get("id")), classes.get(str(row.get("model_class"))))
-        if published is None or published.tiers[0].prompt_cached_micro_per_m is None:
-            continue
+        native = str(row["id"])
+        if native in _EXACT_PRICE_CARDS or _uses_chat_card(native):
+            published = _card_price(native, fetch_html(f"https://featherless.ai/models/{native}"))
+        else:
+            if tables is None:
+                tables = _published_prices(fetch_html(PRICING_URL))
+            classes, models = tables
+            published = models.get(native, classes.get(str(row.get("model_class"))))
+            if published is None or published.tiers[0].prompt_cached_micro_per_m is None:
+                continue
         if (current.prompt_micro_per_m, current.completion_micro_per_m) != (
             published.prompt_micro_per_m,
             published.completion_micro_per_m,
@@ -273,9 +492,9 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             raise RuntimeError(
                 f"featherless: authenticated/published price mismatch for {row.get('id')}"
             )
-        pricing["input_cache_read"] = str(
-            Decimal(published.tiers[0].prompt_cached_micro_per_m) / Decimal(1_000_000_000_000)
-        )
+        cached = published.tiers[0].prompt_cached_micro_per_m
+        if cached is not None:
+            pricing["input_cache_read"] = str(Decimal(cached) / Decimal(1_000_000_000_000))
     return normalized
 
 
@@ -284,9 +503,16 @@ CATALOG = DirectOpenAIProvider(
         slug=SLUG,
         base_url=BASE_URL,
         api_key_env="FEATHERLESS_API_KEY",
-        explicit_model_map={},
+        explicit_model_map={
+            "dphn/Dolphin-Mistral-24B-Venice-Edition": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+            "meta-llama/Meta-Llama-3.1-70B-Instruct": "meta-llama/llama-3.1-70b-instruct",
+            "Sao10K/L3-8B-Lunaris-v1": "sao10k/l3-lunaris-8b",
+            "TheDrummer/UnslopNemo-12B-v4.1": "thedrummer/unslopnemo-12b",
+            "tngtech/DeepSeek-TNG-R1T2-Chimera": "tngtech/deepseek-r1t2-chimera",
+        },
         expected_models=(
             "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1214",
             "deepseek/deepseek-v4-flash-0731",
             "moonshotai/kimi-k3",
             "qwen/qwen3.8-flash-next",
@@ -299,6 +525,33 @@ CATALOG = DirectOpenAIProvider(
         normalize_rows=_normalize_rows,
         pricing_source_url=PRICING_URL,
         canary_max_tokens=32,
+        canary_model_max_tokens={
+            "tngtech/deepseek-r1t2-chimera": 256,
+            "qwen/qwen3-0.6b": 160,
+            "nousresearch/deephermes-3-mistral-24b-preview": 256,
+            "microsoft/phi-4-mini-reasoning": 512,
+            "nvidia/nemotron-terminal-32b": 256,
+            "nvidia/nemotron-terminal-14b": 256,
+            "nvidia/nemotron-terminal-8b": 256,
+            "nvidia/nemotron-cascade-8b": 256,
+            "nvidia/opencodereasoning-nemotron-1.1-32b": 256,
+            "nvidia/openmath-nemotron-1.5b": 256,
+            "aisingapore/llama-sea-lion-v3.5-8b-r": 192,
+            "deepcogito/cogito-v1-preview-llama-3b": 192,
+            "deepcogito/cogito-v1-preview-llama-8b": 192,
+            "mistralai/magistral-small-2506": 192,
+            "mistralai/magistral-small-2507": 192,
+            "nvidia/openmath2-llama3.1-8b": 192,
+            "sarvamai/sarvam-m": 192,
+            "tokyotech-llm/qwen3-swallow-8b-rl-v0.2": 192,
+        },
+        canary_require_message=True,
+        canary_require_usage=True,
+        canary_require_model_match=True,
+        canary_batch_limit=12,
+        # https://featherless.ai/docs/api-reference-error-codes
+        canary_model_busy_code="capacity_exhausted",
+        canary_require_visible_content=True,
     ),
     manifest_path=MANIFEST_PATH,
 )

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline gh double for ci.yml's scope step. Answers the API reads the step
 # makes (a comparison of two commits, a commit's ci.yml runs, the latest
-# successful runs, and a pull request's labels) from the scenario and the
+# successful runs, a pull request's labels and draft state) from the scenario and the
 # fixture's origin repository; fails closed on anything else.
 set -euo pipefail
 
@@ -50,6 +50,10 @@ case "${endpoint}" in
     jq -r --arg sha "${merge_base}" --arg status "${status}" \
       '{merge_base_commit: {sha: $sha}, status: $status} | '"${filter}" <<<'{}'
     ;;
+  repos/*/commits/*)
+    parent=$("${REAL_GIT}" --git-dir="${TMPDIR}/origin.git" rev-parse -q --verify "${endpoint##*/}^") || parent=""
+    jq -r --arg sha "${parent}" '{parents: [{sha: $sha} | select(.sha != "")]} | '"${filter}" <<<'{}'
+    ;;
   repos/*/actions/workflows/ci.yml/runs\?status=success\&per_page=*)
     # Newest first, as the API lists them. The API keeps successful runs;
     # the step's jq applies its own selection too.
@@ -62,6 +66,14 @@ case "${endpoint}" in
       exit 1
     fi
     jq -r '[(.labels // [])[] | {name: .}] | '"${filter}" "${scenario}"
+    ;;
+  repos/*/pulls/[0-9]*)
+    # The pull request as it is when the step runs; draft_error fails the read.
+    if [ "$(jq -r '.draft_error // false' "${scenario}")" = true ]; then
+      echo "HTTP 502: Bad Gateway" >&2
+      exit 1
+    fi
+    jq -r '{draft: (.draft // false)} | '"${filter}" "${scenario}"
     ;;
   repos/*/actions/workflows/ci.yml/runs\?head_sha=*)
     query=${endpoint##*\?}

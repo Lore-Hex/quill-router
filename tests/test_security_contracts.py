@@ -181,6 +181,7 @@ def test_stripe_webhook_signature_is_required_when_secret_configured(monkeypatch
         "data": {
             "object": {
                 "amount_total": 321,
+                "currency": "usd",
                 "payment_intent": "pi_signed",
                 "payment_status": "paid",
                 "metadata": {"workspace_id": workspace_id},
@@ -868,13 +869,7 @@ def test_plain_workspace_member_cannot_manage_org_resources(
     user_headers: dict[str, str],
 ) -> None:
     org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
-    owner_org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
-    add = client.post(
-        f"/v1/workspaces/{org['id']}/members/add",
-        headers=owner_org_headers,
-        json={"emails": ["bob@example.com"], "role": "member"},
-    )
-    assert add.status_code == 200
+    STORE.add_members(org['id'], ["bob@example.com"], role="member")
     bob_org_headers = {"x-trustedrouter-user": "bob@example.com", "x-trustedrouter-workspace": org["id"]}
 
     cases = [
@@ -895,12 +890,7 @@ def _console_org_session(client: TestClient, user_headers: dict[str, str], role:
     console on it. Returns (workspace id, that user's id)."""
     org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
     email = f"console-{role}@example.com"
-    add = client.post(
-        f"/v1/workspaces/{org['id']}/members/add",
-        headers={**user_headers, "x-trustedrouter-workspace": org["id"]},
-        json={"emails": [email], "role": role},
-    )
-    assert add.status_code == 200
+    STORE.add_members(org['id'], [email], role=role)
     user = STORE.find_user_by_email(email)
     assert user is not None
     raw_session, _ = STORE.create_auth_session(
@@ -935,7 +925,9 @@ def test_plain_workspace_member_cannot_manage_org_resources_in_the_console(
     org_id, _ = _console_org_session(client, user_headers, "member")
     STORE.set_stripe_customer(org_id, customer_id="cus_org", payment_method_id="pm_org")
     for method, path, data in CONSOLE_MANAGER_ONLY:
-        response = client.request(method, path, data=data, follow_redirects=False)
+        response = client.request(
+            method, path, data=data, follow_redirects=False, headers={"Origin": "http://testserver"}
+        )
         assert response.status_code == 403, (method, path, response.text)
         assert "Requires workspace manager role" in response.text, (method, path)
     account = STORE.get_credit_account(org_id)
@@ -952,7 +944,9 @@ def test_workspace_admin_can_manage_org_resources_in_the_console(
 ) -> None:
     org_id, _ = _console_org_session(client, user_headers, "admin")
     for method, path, data in CONSOLE_MANAGER_ONLY:
-        response = client.request(method, path, data=data, follow_redirects=False)
+        response = client.request(
+            method, path, data=data, follow_redirects=False, headers={"Origin": "http://testserver"}
+        )
         assert response.status_code != 403, (method, path, response.text)
     assert len(STORE.list_broadcast_destinations(org_id)) == 1
     assert [provider.provider for provider in STORE.list_byok_providers(org_id)] == ["mistral"]
@@ -976,13 +970,7 @@ def test_workspace_admin_can_manage_org_resources(
     user_headers: dict[str, str],
 ) -> None:
     org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
-    owner_org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
-    add = client.post(
-        f"/v1/workspaces/{org['id']}/members/add",
-        headers=owner_org_headers,
-        json={"emails": ["admin@example.com"], "role": "admin"},
-    )
-    assert add.status_code == 200
+    STORE.add_members(org['id'], ["admin@example.com"], role="admin")
     admin_org_headers = {
         "x-trustedrouter-user": "admin@example.com",
         "x-trustedrouter-workspace": org["id"],

@@ -298,6 +298,27 @@ def test_snapshot_includes_retirements_without_a_named_date_constant(monkeypatch
     assert result["rows"] == []
 
 
+def test_snapshot_at_a_peak_hour_publishes_independent_off_peak_rates(monkeypatch):
+    from dataclasses import asdict
+
+    from scripts.model_change_snapshot import snapshot
+    from trusted_router import catalog, catalog_data, provider_lifecycle
+
+    monkeypatch.setattr(provider_lifecycle, "_utc_now", provider_lifecycle._utc_now)
+    monkeypatch.setattr(catalog_data, "_utc_now", catalog_data._utc_now)
+    flash = provider_lifecycle.DEEPSEEK_FLASH_1214
+    monkeypatch.setattr(catalog, "MODELS", {flash: catalog.MODELS[flash]})
+    # Friday 09:00 Beijing time: Alibaba's peak tariff, which is not a multiple of
+    # its off-peak one, so the published off-peak rate must be read directly.
+    at = datetime(2026, 12, 25, 1, 0, tzinfo=UTC)
+    assert provider_lifecycle.provider_pricing_schedule("alibaba", flash, at=at)["current_period"] == "peak"
+    (row,) = snapshot(at, at)["rows"]
+    published = row["trustedrouter"]["pricing_schedules"]["alibaba"]
+    assert published["off_peak_microdollars_per_million_tokens"] == asdict(
+        provider_lifecycle.ALIBABA_FLASH_1214_PRICES["off_peak"]
+    )
+
+
 def test_real_control_plane_feed_is_public_and_openapi_documents_it(client):
     response = client.get("/v1/models/changes", params={
         "model": "deepseek/deepseek-v4-flash", "type": "confidential_route_lost",
@@ -331,3 +352,46 @@ def test_same_second_reinstatement_has_a_new_active_id(tmp_path, monkeypatch):
     active = history.active_history(rows)
     assert sorted(e["type"] for e in active) == ["retirement_scheduled", "schedule_cancelled"]
     assert len({e["recorded_at"] for e in rows}) == 1
+
+
+def test_grade_pool_ids_are_the_routing_pools_that_follow_the_grades():
+    from trusted_router.catalog_data import CHEAP_MODEL_ID, GRADE_MEMBERS, TIER_MODEL_ORDERS
+
+    assert set(GRADE_MEMBERS) == set(TIER_MODEL_ORDERS)
+    assert history.GRADE_POOL_IDS == {*GRADE_MEMBERS, CHEAP_MODEL_ID}
+
+
+def test_check_leaves_grade_pools_to_the_hourly_refresh(tmp_path, monkeypatch, capsys):
+    # The index refresh rewrites data/grade_members.json, which moves a grade
+    # routing pool; the check passes and the next update (the hourly refresh)
+    # records the change. Any other model's drift still fails the check.
+    pool = "trustedrouter/professional"
+    state_path, history_path = tmp_path / "state.json", tmp_path / "history.jsonl"
+    current = {**state(), pool: state(tier=3)[MODEL]}
+    planned: list = []
+    monkeypatch.setattr(recorder, "projection", lambda at: (copy.deepcopy(current), copy.deepcopy(planned)))
+    args = ["update_model_changes.py", "--state", str(state_path), "--history", str(history_path), "--at", AT]
+    monkeypatch.setattr("sys.argv", args)
+    assert recorder.main() == 0
+
+    current[pool]["privacy_tier"] = 4
+    monkeypatch.setattr("sys.argv", [*args, "--check"])
+    assert recorder.main() == 0
+
+    # Any other model's drift, and any schedule change (a pool's included: a
+    # dropped forecast must be cancelled before its time), still fails.
+    current[MODEL]["privacy_tier"] = 2
+    assert recorder.main() == 1
+    current[MODEL]["privacy_tier"] = 1
+    planned.append(history.change(pool, "retirement_scheduled", None, {"provider": "p"}, FUTURE,
+                                  source="scheduled"))
+    assert recorder.main() == 1
+    assert "Catalog change history is stale" in capsys.readouterr().err
+
+    monkeypatch.setattr("sys.argv", [*args[:-1], "2026-10-04T01:00:00Z"])
+    assert recorder.main() == 0
+    recorded = [json.loads(line) for line in history_path.read_text().splitlines()]
+    assert {(e["model"], e["type"]) for e in recorded} >= {
+        (pool, "privacy_tier_changed"), (pool, "retirement_scheduled"),
+    }
+    assert json.loads(state_path.read_text())["models"][pool]["privacy_tier"] == 4

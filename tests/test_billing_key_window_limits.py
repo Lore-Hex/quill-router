@@ -12,8 +12,12 @@ Covers the money semantics end to end on the fake Spanner store:
 from __future__ import annotations
 
 import datetime as dt
+import types
+
+import pytest
 
 from tests.fakes.spanner import make_fake_store
+from trusted_router import spend_windows
 from trusted_router.spend_windows import utcnow, window_floors, window_resets_at
 from trusted_router.storage import Workspace
 from trusted_router.storage_gcp_authorize import (
@@ -24,6 +28,8 @@ from trusted_router.storage_gcp_authorize import (
     settle_atomic,
 )
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
+from trusted_router.storage_models import Generation
+from trusted_router.types import UsageType
 
 
 def _floors() -> dict:
@@ -316,3 +322,121 @@ def test_window_check_passes_through_idempotent_replay() -> None:
         key_hash=key.hash, estimate=900, window_limits={"daily": 1_000},
         idempotency_scope="scope-1", idempotency_fingerprint="fp-1",
     ) is None
+
+
+@pytest.mark.parametrize("path", ["unleased", "leased"])
+@pytest.mark.parametrize(
+    ("before_iso", "after_iso", "turned"),
+    [
+        ("2026-12-16T23:59:59+00:00", "2026-12-17T00:00:00+00:00", {"daily"}),
+        ("2026-12-20T23:59:59+00:00", "2026-12-21T00:00:00+00:00", {"daily", "weekly"}),
+        ("2026-11-30T23:59:59+00:00", "2026-12-01T00:00:00+00:00", {"daily", "monthly"}),
+    ],
+    ids=["day", "week", "month"],
+)
+def test_open_hold_settled_after_window_turn_books_in_new_window(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    before_iso: str,
+    after_iso: str,
+    turned: set[str],
+) -> None:
+    """A hold admitted before a daily, weekly, or monthly turn and settled after
+    it books in the booking time's window, leaves the old window untouched, and
+    turns stale counters without summing old usage."""
+    before = dt.datetime.fromisoformat(before_iso)
+    after = dt.datetime.fromisoformat(after_iso)
+    now = [before]
+
+    class InjectedDatetime(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:  # type: ignore[override]
+            return now[0].astimezone(tz) if tz is not None else now[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(
+        spend_windows,
+        "dt",
+        types.SimpleNamespace(**{**vars(dt), "datetime": InjectedDatetime}),
+    )
+    store, db = make_fake_store(
+        request_record_write_mode="typed",
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=True,
+    )
+    ws = f"ws_turn_{path}"
+    key = _seed(store, db, ws, limit_daily_microdollars=10_000, limit_weekly_microdollars=10_000,
+                limit_monthly_microdollars=10_000)
+    old_floors = window_floors(before)
+    new_floors = window_floors(after)
+
+    def admit_and_settle_leased(auth_id: str, charge: int, *, settle_now: bool) -> object:
+        outcome, auth = store.authorize_gateway_typed(
+            workspace_id=ws, key_hash=key.hash, estimate=charge, has_credit_candidate=True,
+            reservation_usage_type="Credits", model_id="m", provider="p", requested_model_id=None,
+            candidate_model_ids=["m"], region="us-central1", endpoint_id="m@p/prepaid",
+            candidate_endpoint_ids=["m@p/prepaid"], idempotency_key=None, idempotency_fingerprint=None,
+            authorization_id=auth_id, fastpath_envelope=f"env-{auth_id}",
+            expires_at=(before + dt.timedelta(hours=2)).isoformat(),
+        )
+        assert outcome == AuthorizeOutcome.ACCEPTED and auth is not None
+        if settle_now:
+            finish_leased(auth, charge)
+        return auth
+
+    def finish_leased(auth: object, charge: int) -> None:
+        gen = Generation(
+            id=f"gen-{auth.id}", request_id=auth.id, workspace_id=ws, key_hash=key.hash,
+            model="m", provider_name="p", app="", tokens_prompt=10, tokens_completion=10,
+            total_cost_microdollars=charge, usage_type=UsageType.CREDITS,
+            speed_tokens_per_second=1.0, finish_reason="stop", status="success",
+            streamed=False, provider="p", region="us-central1",
+        )
+        finalized = store.typed_finalize_leased_result(
+            auth.id, success=True, actual_microdollars=charge, selected_usage_type="Credits",
+            generation=gen, authorization_snapshot=auth, mark_intent=None,
+        )
+        assert finalized is not None and finalized[0].finalized
+
+    # Seed old-window usage and open the in-flight hold before the turn.
+    if path == "unleased":
+        first = _auth(store, ws, key.hash, 600)
+        assert first["outcome"] == AuthorizeOutcome.ACCEPTED
+        out1 = settle_atomic(
+            store._database, store._param_types, reservation_id=first["reservation_id"],
+            actual_micro=600, settled_usage_type="Credits", success=True,
+        )
+        assert out1["outcome"] == "settled"
+        second = _auth(store, ws, key.hash, 400)
+        assert second["outcome"] == AuthorizeOutcome.ACCEPTED
+    else:
+        admit_and_settle_leased("auth-before-1", 600, settle_now=True)
+        second_auth = admit_and_settle_leased("auth-before-2", 400, settle_now=False)
+
+    row_before = db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]
+    for col, window in (("day", "daily"), ("week", "weekly"), ("month", "monthly")):
+        assert row_before[f"{col}_start"] == old_floors[window]
+        assert row_before[f"{col}_usage"] == 600
+
+    # Advance across the turn while the second hold is open, then settle it.
+    now[0] = after
+    if path == "unleased":
+        out2 = settle_atomic(
+            store._database, store._param_types, reservation_id=second["reservation_id"],
+            actual_micro=400, settled_usage_type="Credits", success=True,
+        )
+        assert out2["outcome"] == "settled"
+    else:
+        finish_leased(second_auth, 400)
+
+    row_after = db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]
+    assert row_after["usage"] == 1_000
+    for col, window in (("day", "daily"), ("week", "weekly"), ("month", "monthly")):
+        expected_usage = 400 if window in turned else 1_000
+        assert row_after[f"{col}_start"] == new_floors[window]
+        assert row_after[f"{col}_usage"] == expected_usage
+
+    viewed = store.typed_key_usage(key.hash)
+    assert viewed is not None
+    assert viewed["window_starts"] == new_floors
+    for window in ("daily", "weekly", "monthly"):
+        assert viewed["windows"][window] == (400 if window in turned else 1_000)

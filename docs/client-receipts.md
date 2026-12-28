@@ -28,16 +28,29 @@ signing key. The same byte and page ceilings apply; follow its `next_cursor` as
 `verified=true` currently means the GCP Confidential Space JWT signature,
 issuer, validity window, audience, and non-debug state were checked against
 Google's issuer JWKS, in addition to checking the receipt-key commitment.
-AWS Nitro and Azure MAA entries are retained only after their evidence contains
-the correct key commitment, but are published as `verified=false` until their
-full in-package chain verifiers are implemented. Consumers must not silently
-treat `verified=false` as hardware-anchored trust.
+For Google Cloud, the commitment check requires the exact `rkv1` followed by
+the 64-character lowercase hex commitment in the token's top-level `eat_nonce`
+list; rows observed before the labelled entry existed stay listed for the
+record but do not satisfy this rule. AWS Nitro and Azure MAA entries
+are retained only after their evidence contains the correct key commitment, but
+are published as `verified=false` until their full in-package chain verifiers
+are implemented. Consumers must not silently treat `verified=false` as
+hardware-anchored trust.
 
 The scheduled internal collector resolves every configured gateway endpoint to
 its A records, connects to each IP with the gateway hostname as TLS SNI and
-`Host`, and reads `/receipt-key`. Cloud Scheduler invokes
+`Host`, and reads `/receipt-key`. On GCP the gateway addresses come from
+`_gateway-vms.api.trustedrouter.com`, which the DNS reconciler publishes with
+the instances it attested in its last pass (docs/design/gateway-load-balancer.md),
+rather than from the API name, which can resolve to the gateway load balancer.
+A pass that cannot read that record, or whose freshness marker (a TXT value
+the reconciler refreshes beside it) is missing, more than 15 minutes old, or
+names another set of addresses than the record holds, is incomplete, as is a
+pass with a configured target that does not resolve.
+Cloud Scheduler invokes
 `POST /v1/internal/gateway/receipt-keys/collect` with the internal gateway
-token; successful passes record the `job:receipt-key-collector` heartbeat. A
+token; only complete passes record the `job:receipt-key-collector`
+heartbeat: a target that fails makes the pass answer 503. A
 malformed `kid`, absent key commitment, or failed GCP chain check is skipped.
 Re-observing the same document advances only `last_seen`; a newly re-minted
 document for the same `kid` appends another row, and a `kid` collision never

@@ -177,14 +177,13 @@ def remaining_rpc_budget(max_seconds: float) -> float:
     return remaining
 
 
-def shared_rpc_budget_spent() -> bool:
-    """True once the caller's shared Spanner deadline has passed.
+def shared_rpc_budget_remaining() -> float | None:
+    """Seconds left of the caller's shared Spanner deadline; None without one.
 
-    Every bounded RPC's timeout is the remaining shared budget, so an RPC that
-    fails after this point failed because the caller ran out of time.
+    Never raises: a spent budget reads as zero, and the next RPC reports it.
     """
     deadline = _SPANNER_RPC_DEADLINE.get()
-    return deadline is not None and time.monotonic() >= deadline
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
 
 
 def configure_spanner_rpc_deadlines(
@@ -204,8 +203,8 @@ def configure_spanner_rpc_deadlines(
     The API wrappers cap each RPC and its generated retry policy to the
     remaining budget. A ContextVar isolates concurrent request threads and also
     stops Transaction.commit's private RST_STREAM retry loop from receiving a
-    fresh budget on every attempt. Shadow's per-RPC-capped contexts fail
-    closed on a transport reset instead of taking the SDK's two-second backoff.
+    fresh budget on every attempt. Under a per-RPC cap a transport reset is an
+    error at once, instead of the SDK's two-second backoff.
     """
     if max_seconds <= 0:
         raise ValueError("Spanner RPC deadline must be positive")
@@ -278,16 +277,13 @@ def configure_spanner_rpc_deadlines(
                 cast(Any, error).tr_spanner_rpc_method = _method_name
                 cast(Any, error).tr_spanner_rpc_elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
                 deadline = _SPANNER_RPC_DEADLINE.get()
-                # Only shadow sets the per-RPC cap. Billing keeps the SDK's
-                # reset retries, including its private, unbounded sleep. The
-                # shadow never takes that sleep, whatever its horizon has room
-                # for: it is a background observer with one worker, and a
-                # dropped, counted observation costs less than a two-second
-                # stall (its transaction budget is four seconds since
-                # docs/incidents/2026-10-11-spanner-commit-latency-minute.md,
-                # so room is the common case). Match _helpers._retry's exact
-                # class and _check_rst_stream_error's two markers; never carry
-                # the transport's text into diagnostics.
+                # Billing sets no per-RPC cap and keeps the SDK's reset
+                # retries, including its private, unbounded sleep. A caller
+                # that caps each call (the starter credit gate) is optional
+                # work that fails open, and never takes that two-second sleep,
+                # whatever its deadline has room for. Match _helpers._retry's
+                # exact class and _check_rst_stream_error's two markers; never
+                # carry the transport's text into diagnostics.
                 transport_reset = (
                     _method_name in ("commit", "begin_transaction", "rollback")
                     and rpc_max is not None
@@ -344,6 +340,7 @@ def run_in_transaction_with_retry(
     total_budget_seconds: float = TXN_BUDGET_SECONDS,
     transaction_tag: str | None = None,
     also_retry: tuple[type[BaseException], ...] = (),
+    read_lock_mode: Any = None,
 ) -> T:
     """Run a Spanner transaction, retrying on ABORTED within a wall-clock budget.
 
@@ -383,9 +380,14 @@ def run_in_transaction_with_retry(
     placing workspace, key, request, or authorization identifiers in telemetry.
     Without one, the transaction function's own name is used (``auto:``), so
     every read-write transaction is attributable in SPANNER_SYS statistics.
+
+    ``read_lock_mode`` is passed through only when given. OPTIMISTIC reads take
+    no locks; Spanner checks at commit that they are unchanged and aborts (and
+    this wrapper retries) otherwise.
     """
     from google.api_core.exceptions import Aborted
 
+    lock_options = {} if read_lock_mode is None else {"read_lock_mode": read_lock_mode}
     if transaction_tag is None:
         transaction_tag = default_transaction_tag(func)
     retryable_errors = (Aborted,) + also_retry
@@ -408,6 +410,7 @@ def run_in_transaction_with_retry(
         try:
             result = database.run_in_transaction(
                 rolled_back_func, timeout_secs=inner_timeout, transaction_tag=transaction_tag,
+                **lock_options,
             )
         except retryable_errors as exc:
             last_retryable = exc

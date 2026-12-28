@@ -3,7 +3,7 @@
  * working end-to-end with SSE streaming.
  *
  * Chunk 3 adds multi-model parallel send + side-by-side columns.
- * Chunk 4 is polish (attachments, voice, shortcuts, export, share).
+ * Chunk 4 is polish (attachments, voice, shortcuts, export).
  *
  * Design contracts:
  *   * Vanilla JS, no framework. State lives in localStorage so the
@@ -31,13 +31,7 @@
     const KEY_STORAGE_PREFIX = "tr_chat_key";
     const KEY_COOKIE =
         CHAT_CONFIG.keyCookieName || "tr_chat_key";
-    // Inference endpoints (chat/completions, messages, responses) go
-    // through the same-origin chat-proxy because direct cross-origin
-    // fetch to api.trustedrouter.com is CORS-blocked by the attested
-    // gateway. Server-side template renders this as "/chat-proxy/v1".
-    const API_BASE =
-        CHAT_CONFIG.apiBaseUrl ||
-        "/chat-proxy/v1";
+    const API_BASE = CHAT_CONFIG.apiBaseUrl || "https://api.trustedrouter.com/v1";
     // Public catalog endpoint on the canonical API origin. The attested
     // gateway serves GET /v1/models anonymously with public CORS headers,
     // so the picker and SDKs use the same documented hostname.
@@ -245,6 +239,18 @@
         return out;
     }
 
+    // Saved params are spread into the request body, so keep only the
+    // known sampling keys as finite numbers. seed is validated at send.
+    function cleanParams(raw) {
+        const src = raw && typeof raw === "object" ? raw : {};
+        const out = { ...DEFAULT_PARAMS };
+        for (const k of Object.keys(DEFAULT_PARAMS)) {
+            if (typeof src[k] === "number" && Number.isFinite(src[k])) out[k] = src[k];
+        }
+        if (src.seed != null) out.seed = src.seed;
+        return out;
+    }
+
     function _healSlotShape(slot) {
         if (!slot || typeof slot !== "object") return null;
         return {
@@ -253,9 +259,7 @@
                 ? slot.model_id
                 : DEFAULT_MODEL_ID,
             system_prompt: typeof slot.system_prompt === "string" ? slot.system_prompt : "",
-            params: slot.params && typeof slot.params === "object"
-                ? { ...DEFAULT_PARAMS, ...slot.params }
-                : { ...DEFAULT_PARAMS },
+            params: cleanParams(slot.params),
             enabled: slot.enabled !== false,
             label: typeof slot.label === "string" ? slot.label : "",
             provider_preferences: CONTROLS.preferences(slot.provider_preferences),
@@ -296,7 +300,62 @@
         return slot.slot_id;
     }
 
+    const FEATHERLESS_ID = /^featherless\/(?!.*\.(?:\.|\/|$))[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$/;
+    const onDemandModels = new Map();
+    const previewRequests = new Map();
+
+    async function fetchFeatherlessModel(id) {
+        const query = new URLSearchParams({ featherless: id.slice("featherless/".length), include: "endpoints" });
+        const response = await fetch("/v1/models?" + query, {
+            credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(6000),
+        });
+        if (!response.ok) throw new Error("Price lookup unavailable");
+        const { data } = await response.json();
+        const row = data?.[0];
+        if (data?.length !== 1 || row?.id !== id || !row.trustedrouter?.on_demand ||
+            row.trustedrouter.endpoints?.length !== 1 || row.trustedrouter.endpoints[0].provider !== "featherless") return null;
+        onDemandModels.set(id, normalizeModel(row));
+        return row;
+    }
+
+    function featherlessModel(id) {
+        const cached = previewRequests.get(id);
+        if (cached && Date.now() - cached.created < 15000) return cached.promise;
+        const promise = fetchFeatherlessModel(id).then(row => {
+            if (!row) previewRequests.delete(id);
+            return row;
+        }).catch(error => {
+            previewRequests.delete(id);
+            throw error;
+        });
+        previewRequests.set(id, { created: Date.now(), promise });
+        return promise;
+    }
+
+    async function restoreFeatherlessModels() {
+        const chat = getActiveChat();
+        if (!chat) return;
+        const ids = new Set(chat.models.filter(slot => slot.enabled && FEATHERLESS_ID.test(slot.model_id))
+            .map(slot => slot.model_id));
+        for (const id of ids) {
+            const row = await featherlessModel(id).catch(() => null);
+            if (chat !== getActiveChat()) return;
+            if (!chat.models.some(slot => slot.model_id === id)) continue;
+            if (!row) {
+                showToast("Could not confirm the Featherless price for " + id);
+                continue;
+            }
+            renderModelsBar();
+            updateInputEstimate();
+        }
+    }
+
     async function modelEndpoints(modelId) {
+        if (FEATHERLESS_ID.test(modelId)) {
+            const row = await featherlessModel(modelId);
+            if (!row) throw new Error("Featherless model unavailable.");
+            return row.trustedrouter.endpoints;
+        }
         const cached = MODEL_ENDPOINTS.get(modelId);
         if (cached && Date.now() - cached.created < 300000) return cached.promise;
         const abort = new AbortController();
@@ -576,13 +635,20 @@
         const pricing = raw.pricing || {};
         const ext = raw.trustedrouter || {};
         // Pricing in OpenAI shape is dollars per token; convert to
-        // $/M for display.
-        const inPerM =
-            pricing.prompt != null ? Number(pricing.prompt) * 1_000_000 : null;
-        const outPerM =
-            pricing.completion != null
-                ? Number(pricing.completion) * 1_000_000
-                : null;
+        // $/M for display. A negative price is the catalog's variable-price
+        // sentinel ("-1"): the cost depends on the models the caller
+        // configures, so it is "varies", never a number. Same rule as
+        // model_catalog.js normalizeModel.
+        const perM = (value) => {
+            if (value == null || value === "") return null;
+            const n = Number(value);
+            return Number.isFinite(n) && n >= 0 ? n * 1_000_000 : null;
+        };
+        const varies = [pricing.prompt, pricing.completion].some(
+            (value) => value != null && value !== "" && Number(value) < 0,
+        );
+        const inPerM = varies ? null : perM(pricing.prompt);
+        const outPerM = varies ? null : perM(pricing.completion);
         // Catalog rarely populates `capabilities` so the picker's
         // vision/tools filters were dead chips. Derive flags from the
         // model id when the catalog doesn't carry them — keeps the
@@ -602,11 +668,13 @@
             output_per_m: outPerM,
             uptime_pct: ext.uptime_pct || null,
             capabilities: allCaps,
-            free: pricing && Number(pricing.prompt) === 0,
+            free: !varies && pricing.prompt != null && Number(pricing.prompt) === 0,
+            price_varies: varies,
             open_weights: !!ext.open_weights,
             us_provider_available: !!ext.us_provider_available,
             eu_focused_provider_available: !!ext.eu_focused_provider_available,
-            total_per_m: (inPerM || 0) + (outPerM || 0),
+            total_per_m:
+                inPerM == null && outPerM == null ? null : (inPerM || 0) + (outPerM || 0),
             // Internal-only routing pools (trustedrouter/monitor) leak
             // through some catalog snapshots; track the flag so the
             // picker can drop them defensively.
@@ -658,7 +726,7 @@
     }
 
     function findModel(id) {
-        return MODELS.find((m) => m.id === id) || null;
+        return onDemandModels.get(id) || MODELS.find((m) => m.id === id) || null;
     }
 
     // ── Active chat helpers ───────────────────────────────────────────
@@ -744,6 +812,7 @@
 
     function setActiveChat(chatId) {
         STATE.activeChatId = chatId;
+        restoreFeatherlessModels();
         saveState();
         renderSidebar();
         renderModelsBar();
@@ -1003,14 +1072,14 @@
                 '" step="' +
                 step +
                 '" value="' +
-                v +
+                escapeHtml(v) +
                 '" data-param="' +
                 key +
                 '" data-slot-idx="' +
                 idx +
                 '">' +
                 '<span class="chat-dd-slider-value">' +
-                display +
+                escapeHtml(display) +
                 "</span>" +
                 "</label>"
             );
@@ -1681,8 +1750,7 @@
                     : "";
                 // Routing provenance — TR's transparency story is that
                 // each request says exactly which provider served it.
-                // Populated from the x-trustedrouter-provider header
-                // when the gateway exposes it via CORS.
+                // Populated from gateway routing metadata or an exposed header.
                 const viaProvider = resp.selected_provider
                     ? "  ·  via " + resp.selected_provider
                     : "";
@@ -2291,9 +2359,7 @@
 
     function renderMarkdown(text) {
         if (!text) return "";
-        // marked + DOMPurify are loaded from CDN in chat.html (chunk 4
-        // pins these to vendored copies once we choose specific
-        // versions). If absent, render plain text with line breaks.
+        // If the renderer or sanitizer is unavailable, show escaped plain text.
         if (typeof window.marked === "undefined" || typeof window.DOMPurify === "undefined") {
             const escaped = String(text)
                 .replace(/&/g, "&amp;")
@@ -2301,21 +2367,15 @@
                 .replace(/>/g, "&gt;");
             return escaped.replace(/\n/g, "<br>");
         }
-        if (typeof window.hljs !== "undefined" && window.marked.setOptions) {
-            window.marked.setOptions({
-                highlight: function (code, lang) {
-                    try {
-                        return lang && window.hljs.getLanguage(lang)
-                            ? window.hljs.highlight(code, { language: lang }).value
-                            : window.hljs.highlightAuto(code).value;
-                    } catch (_) {
-                        return code;
-                    }
-                },
-                breaks: true,
-            });
-        }
-        const html = window.marked.parse(String(text));
+        const renderer = new window.marked.Renderer();
+        const plainCode = renderer.code.bind(renderer);
+        renderer.code = token => {
+            const language = (token.lang || "").split(/\s+/, 1)[0];
+            if (!window.hljs || !language || !window.hljs.getLanguage(language)) return plainCode(token);
+            const highlighted = window.hljs.highlight(token.text, { language }).value;
+            return plainCode({ ...token, text: highlighted, escaped: true });
+        };
+        const html = window.marked.parse(String(text), { renderer, breaks: true });
         return window.DOMPurify.sanitize(html, {
             ADD_ATTR: ["target", "rel"],
         });
@@ -2352,11 +2412,7 @@
             // catalog also lists embedding, image, video and decision
             // models; picking one only earned a refusal.
             if (m.supports_chat === false) return false;
-            if (
-                q &&
-                !m.id.toLowerCase().includes(q) &&
-                !(m.name || "").toLowerCase().includes(q)
-            ) {
+            if (q && !window.TRModelSearch.matchesModel(m, q)) {
                 return false;
             }
             const caps = m.capabilities || [];
@@ -2376,9 +2432,11 @@
         // top 30 cheapest. Doesn't drop models for being expensive in
         // the absence of the chip; just reorders + truncates when on.
         if (PICKER_FILTERS.cheap) {
+            // Priced models only; one whose price varies or is unknown is
+            // not "cheap" and must not sort ahead as if it were $0.
             filtered = filtered
-                .slice()
-                .sort((a, b) => (a.total_per_m || 0) - (b.total_per_m || 0))
+                .filter((m) => m.total_per_m != null)
+                .sort((a, b) => a.total_per_m - b.total_per_m)
                 .slice(0, 30);
         } else {
             filtered = filtered.slice(0, 200);
@@ -2389,9 +2447,7 @@
         const queryMatched = MODELS.filter((m) => {
             if (m.internal_only) return false;
             if (!q) return true;
-            const idMatch = m.id.toLowerCase().includes(q);
-            const nameMatch = (m.name || "").toLowerCase().includes(q);
-            return idMatch || nameMatch;
+            return window.TRModelSearch.matchesModel(m, q);
         });
         const counts = {
             cheap: queryMatched.length,
@@ -2519,6 +2575,30 @@
         }
         // Empty-state — search returned nothing, OR all chip filters
         // are on and no model matches. Tell the user how to recover.
+        const exact = pickerQuery.trim();
+        if (list.childElementCount === 0 && FEATHERLESS_ID.test(exact) && !Object.values(PICKER_FILTERS).some(Boolean)) {
+            const lookup = document.createElement("button");
+            lookup.type = "button";
+            lookup.className = "chat-model-row";
+            lookup.textContent = "Check Featherless price";
+            lookup.addEventListener("click", async () => {
+                lookup.disabled = true;
+                lookup.textContent = "Checking price...";
+                try {
+                    const row = await featherlessModel(exact);
+                    if (!lookup.isConnected) return;
+                    if (!row) {
+                        lookup.textContent = "Model unavailable on Featherless";
+                        return;
+                    }
+                    lookup.replaceWith(makePickerRow(onDemandModels.get(exact), activeIds));
+                } catch {
+                    lookup.textContent = "Price unavailable. Retry";
+                    lookup.disabled = false;
+                }
+            });
+            list.appendChild(lookup);
+        }
         if (list.childElementCount === 0) {
             const empty = document.createElement("div");
             empty.className = "chat-model-picker-empty";
@@ -2570,6 +2650,7 @@
                 </div>
             </div>
             <div class="chat-model-row-meta">
+                ${m.price_varies ? '<span class="chat-model-price-varies">Price varies</span>' : ""}
                 ${
                     m.input_per_m != null
                         ? `<span>$${m.input_per_m.toFixed(2)}/M in</span>`
@@ -3062,9 +3143,12 @@
         async function _sendOnce(bearer) {
             return fetch(API_BASE + "/chat/completions", {
                 method: "POST",
+                credentials: "omit",
+                redirect: "error",
                 signal: abort.signal,
                 headers: {
                     "Content-Type": "application/json",
+                    "X-OpenRouter-Metadata": "enabled",
                     Authorization: "Bearer " + bearer,
                 },
                 body: JSON.stringify(body),
@@ -3089,11 +3173,8 @@
                 const errText = await resp.text();
                 throw new Error(errText.slice(0, 240));
             }
-            // Capture routing provenance from response headers when the
-            // gateway exposes them via Access-Control-Expose-Headers.
-            // Falls back gracefully if browsers don't see them (cross-
-            // origin without explicit expose) — meta line will just
-            // omit "via …" until the gateway is reconfigured.
+            // Cross-origin fetch may not expose the optional routing headers.
+            // The gateway also supplies the selected route in its final SSE metadata.
             const respSlot = assistantMsg.responses[respIdx] || assistantMsg.responses[0];
             const headerProvider = resp.headers.get("x-trustedrouter-provider");
             const headerServedModel = resp.headers.get("x-trustedrouter-served-model");
@@ -3145,6 +3226,15 @@
                             ? ev.error.message : "Upstream provider error");
                     }
                     try {
+                        const available = ev.openrouter_metadata?.endpoints?.available;
+                        const selected = Array.isArray(available)
+                            && available.find(route => route?.selected === true);
+                        if (selected && typeof selected.provider === "string") {
+                            respSlot.selected_provider = selected.provider;
+                        }
+                        if (selected && typeof selected.model === "string") {
+                            respSlot.selected_model_id = selected.model;
+                        }
                         const delta =
                             ev.choices && ev.choices[0] && ev.choices[0].delta;
                         if (delta && typeof delta.content === "string") {
@@ -3536,6 +3626,26 @@
         return Math.max(1, tokens + wordLengthBonus);
     }
 
+    // Input-cost preview for the enabled models. A model whose price varies
+    // (or is unknown) cannot be summed: the preview says the total is at
+    // least the known part, or that it varies, instead of dropping it.
+    function inputCostEstimate(tokens, models) {
+        if (!(tokens > 0)) return { text: "" };
+        let rate = 0;
+        let unknown = 0;
+        for (const m of models) {
+            if (!m) continue; // catalog not loaded yet: nothing to price
+            if (m.input_per_m != null) rate += m.input_per_m;
+            else unknown += 1;
+        }
+        // tokens × $/M-tokens → dollars; convert to microdollars
+        // so formatCost picks the right magnitude bucket.
+        const known = rate > 0 ? formatCost(tokens * rate, { estimate: true }) : "";
+        if (unknown === 0) return { text: known };
+        if (!known) return { text: "price varies" };
+        return { text: "at least " + formatCost(tokens * rate) + " (price varies)" };
+    }
+
     function updateInputEstimate() {
         const input = document.querySelector("[data-chat-input]");
         const tCounter = document.querySelector("[data-chat-token-counter]");
@@ -3547,20 +3657,14 @@
         const chat = getActiveChat();
         if (chat && cCounter) {
             const enabled = chat.models.filter((m) => m.enabled);
-            const totalRate = enabled.reduce((sum, slot) => {
-                const m = findModel(slot.model_id);
-                return sum + (m && m.input_per_m ? m.input_per_m : 0);
-            }, 0);
-            // tokens × $/M-tokens → dollars; convert to microdollars
-            // so formatCost picks the right magnitude bucket.
-            const estMicro = (tokens * totalRate);
-            if (tokens > 0 && totalRate > 0) {
-                cCounter.textContent =
-                    formatCost(estMicro, { estimate: true }) +
-                    (enabled.length > 1 ? " × " + enabled.length + " models" : "");
-            } else {
-                cCounter.textContent = "";
-            }
+            const estimate = inputCostEstimate(
+                tokens,
+                enabled.map((slot) => findModel(slot.model_id)),
+            );
+            cCounter.textContent = estimate.text
+                ? estimate.text +
+                  (enabled.length > 1 ? " × " + enabled.length + " models" : "")
+                : "";
         }
     }
 
@@ -3603,7 +3707,7 @@
         if (!slot) return;
         const preset = getPresets().find((p) => p.name === presetName);
         if (!preset) return;
-        slot.params = { ...DEFAULT_PARAMS, ...preset.params };
+        slot.params = cleanParams(preset.params);
         chat.updated_at = isoNow();
         saveState();
         renderModelsBar();
@@ -3685,87 +3789,12 @@
         );
     }
 
-    // ── Share via URL hash (privacy-preserving: fragment, not query) ──
-
-    function exportShareLink() {
-        const chat = getActiveChat();
-        if (!chat) return null;
-        const json = JSON.stringify({ v: 1, chat });
-        let encoded;
-        try {
-            if (window.pako && window.pako.deflate) {
-                const gz = window.pako.deflate(json);
-                encoded = btoa(String.fromCharCode.apply(null, gz));
-            } else {
-                encoded = btoa(unescape(encodeURIComponent(json)));
-            }
-        } catch (_) {
-            encoded = btoa(unescape(encodeURIComponent(json)));
-        }
-        const url = location.origin + "/chat#share=" + encoded;
-        // URL > 8KB risks browser truncation
-        if (url.length > 8000) {
-            showToast(
-                "Chat too large to share via URL — export to JSON instead",
-                { danger: true, holdMs: 3500 },
-            );
-            return null;
-        }
-        navigator.clipboard.writeText(url).then(
-            () => showToast("Share link copied"),
-            () => {
-                // Clipboard write blocked (insecure context, permissions).
-                // Fall back to a copy-link modal so the user can grab the
-                // URL manually.
-                promptModal({
-                    title: "Share link",
-                    label: "Copy this URL — your chat travels in the fragment, not on TR's servers.",
-                    value: url,
-                    confirmText: "Done",
-                });
-            },
-        );
-        return url;
-    }
-
-    function importSharedChatFromHash() {
-        const hash = location.hash || "";
-        if (!hash.startsWith("#share=")) return;
-        const encoded = hash.slice(7);
-        try {
-            let json;
-            if (window.pako && window.pako.inflate) {
-                try {
-                    const bin = atob(encoded);
-                    const bytes = new Uint8Array(bin.length);
-                    for (let i = 0; i < bin.length; i++)
-                        bytes[i] = bin.charCodeAt(i);
-                    json = window.pako.inflate(bytes, { to: "string" });
-                } catch (_) {
-                    json = decodeURIComponent(escape(atob(encoded)));
-                }
-            } else {
-                json = decodeURIComponent(escape(atob(encoded)));
-            }
-            const payload = JSON.parse(json);
-            if (!payload || !payload.chat) return;
-            // Import as a fresh chat with a new id (avoid clobbering an
-            // existing chat by accident).
-            const incoming = payload.chat;
-            incoming.id = newChatId();
-            incoming.title = (incoming.title || "Shared") + " (shared)";
-            STATE.chats[incoming.id] = incoming;
-            STATE.activeChatId = incoming.id;
-            saveState();
-            // Clean the URL so a refresh doesn't re-import.
-            history.replaceState(null, "", location.pathname);
-            renderSidebar();
-            renderModelsBar();
-            renderSystemPrompt();
-            renderThread();
-        } catch (e) {
-            console.warn("chat: share import failed:", e);
-        }
+    // Share links were removed; an old one still carries a whole chat in
+    // its fragment, so clear it from the address bar and history.
+    function dropLegacyShareFragment() {
+        if (!(location.hash || "").startsWith("#share=")) return;
+        history.replaceState(null, "", location.pathname + location.search);
+        showToast("Shared chat links are no longer supported");
     }
 
     // ── Chat rename (double-click sidebar title) ──────────────────────
@@ -4535,7 +4564,8 @@
         applyUrlModelOverride();
         bootstrapBrowserKey();
         ensureActiveChat();
-        importSharedChatFromHash();
+        restoreFeatherlessModels();
+        dropLegacyShareFragment();
         renderSidebar();
         renderModelsBar();
         renderSystemPrompt();
@@ -4744,10 +4774,6 @@
             }
             if (target.closest('[data-action="export-md"]')) {
                 exportChatMarkdown();
-                return;
-            }
-            if (target.closest('[data-action="share-link"]')) {
-                exportShareLink();
                 return;
             }
             if (target.closest('[data-action="attach-file"]')) {

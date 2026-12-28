@@ -115,14 +115,18 @@ _cloud_bake_serving_tag() {
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   case "$cloud" in
     gcp)
+      export CLOUDSDK_CORE_LOG_HTTP=false
       # Evidence is the revision carrying traffic now, not the service
       # template. Rollback changes traffic without changing that template.
-      if ! value="$(
+      local read_status=0
+      value="$(
         gcloud run services describe trusted-router \
           --region us-central1 \
           --project quill-cloud-proxy \
           --format=json 2>/dev/null
-      )"; then
+      )" || read_status=$?
+      if [ "$read_status" -ne 0 ]; then
+        _cloud_bake_log "cannot read service trusted-router in us-central1 (exit ${read_status})"
         return 1
       fi
       if ! revision="$(
@@ -131,12 +135,15 @@ _cloud_bake_serving_tag() {
       )"; then
         return 1
       fi
-      if ! value="$(
+      read_status=0
+      value="$(
         gcloud run revisions describe "$revision" \
           --region us-central1 \
           --project quill-cloud-proxy \
           --format='json(spec.containers[0].image,spec.containers[0].env)' 2>/dev/null
-      )"; then
+      )" || read_status=$?
+      if [ "$read_status" -ne 0 ]; then
+        _cloud_bake_log "cannot read revision ${revision} in us-central1 (exit ${read_status})"
         return 1
       fi
       printf '%s' "$value" | python3 "${script_dir}/cloud_serving_release.py" gcp

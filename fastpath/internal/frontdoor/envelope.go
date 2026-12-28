@@ -31,6 +31,8 @@ type Envelope struct {
 	Estimate  int64     `json:"e"`
 	Stream    bool      `json:"s,omitempty"`
 	EndOfLife time.Time `json:"eol"`
+	// Admission is the authorize's (AuthorizeOf), and left out when it had none.
+	Admission string `json:"r,omitempty"`
 }
 
 // MinKeySize is the least key a seal takes: HMAC-SHA256's block of output.
@@ -118,6 +120,9 @@ func (e Envelope) valid() error {
 	if e.Auth == "" || e.Workspace == "" || e.Lease == "" || e.Owner == "" || e.Estimate < 0 || e.EndOfLife.IsZero() {
 		return errors.New("frontdoor: an envelope needs an authorization, a workspace, a lease, an owner, " +
 			"an estimate that is not negative and an end of life")
+	}
+	if !admissible(e.Admission) {
+		return errors.New("frontdoor: an envelope's admission is a SHA-256 in hexadecimal, or none")
 	}
 	return nil
 }

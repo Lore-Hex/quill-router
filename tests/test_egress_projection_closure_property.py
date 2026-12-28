@@ -68,6 +68,9 @@ CONTENT_OR_INTERNAL_FIELDS = frozenset(
         # Internal provider COGS. Not content, but deliberately not published:
         # exporting it would leak per-provider margin.
         "operator_cost_microdollars",
+        # Not a customer debit. Only settlement may book this equivalent
+        # provider spend against a BYOK limit; never export it as TR spend.
+        "rampart_byok_reference_microdollars",
     }
 )
 
@@ -520,6 +523,7 @@ def test_excluded_fields_are_absent_from_every_analytics_projection(
         streamed=False,
         tool_calls=[{"function": {"arguments": CANARY}}],
         operator_cost_microdollars=999,
+        rampart_byok_reference_microdollars=1_055_000,
     )
 
     assert excluded not in activity_payload(generation)

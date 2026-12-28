@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -16,8 +15,8 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import (
-    set_manifest_canary_state,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
@@ -25,18 +24,12 @@ from scripts.pricing.openai_catalog import (
     discover_openai_chat_catalog,
     probe_openai_chat,
 )
+from trusted_router import refreshed_data
 
 SLUG = "engy"
 BASE_URL = "https://api.engy.ai/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "engy.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "engy.json"
 EXPLICIT_MODEL_MAP = {
     "glm-5.2": "z-ai/glm-5.2",
     "glm-5.3-flash": "z-ai/glm-5.3-flash",
@@ -100,7 +93,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(
+        response = catalog_get(client,
             URL,
             headers={
                 "Authorization": f"Bearer {api_key}",
@@ -136,11 +129,11 @@ def fetch() -> ProviderPricingResult:
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
-    notes = write_discovered_chat_manifest(
+    # One test request stands for the whole account.
+    state = {"routable": True} if _LIVE_CANARY_OK else {"routable": False, "routable_reason": "provider-canary-failed"}
+    return write_discovered_chat_manifest(
         result,
         manifest_path=MANIFEST_PATH,
-        discovered_rows=_DISCOVERED_MANIFEST_ROWS,
+        discovered_rows={model_id: {**row, **state} for model_id, row in _DISCOVERED_MANIFEST_ROWS.items()},
         source_url=URL,
     )
-    set_manifest_canary_state(MANIFEST_PATH, healthy=_LIVE_CANARY_OK)
-    return notes

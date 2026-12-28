@@ -39,7 +39,7 @@ Dry-run one creator:
 
 ```bash
 uv run python scripts/provision_creator_pilot.py \
-  --owner-email joseph@jperla.com \
+  --owner-email operator@example.com \
   --creator theo_t3gg
 ```
 
@@ -47,7 +47,7 @@ Apply after the agreement is signed:
 
 ```bash
 uv run python scripts/provision_creator_pilot.py \
-  --owner-email joseph@jperla.com \
+  --owner-email operator@example.com \
   --creator theo_t3gg \
   --secrets-file /Users/jperla/claude/.trustedrouter_creator_pilot.private \
   --apply

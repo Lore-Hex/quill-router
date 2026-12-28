@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,8 @@ from starlette.requests import Request
 from tests.fakes.spanner import (
     FakeSpannerDatabase,
     _evaluate_authorization_json,
+    _FakeSnapshot,
+    _FakeTransaction,
     _ParamTypes,
     _validate_json_arguments,
     make_fake_store,
@@ -37,7 +40,12 @@ from trusted_router.pricing import signed_receipt_price_microdollars
 from trusted_router.receipt_keys import b64url_encode
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayHeartbeatRequest
-from trusted_router.stage_d import endpoint_cost_microdollars_from_document
+from trusted_router.services import settle_outbox_drain
+from trusted_router.services.shape_counts import Compared
+from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
+    endpoint_cost_microdollars_from_document,
+)
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_gcp_authorize import (
@@ -53,12 +61,17 @@ from trusted_router.storage_gcp_request_records import (
     mark_gateway_authorization_settled,
     read_gateway_authorization,
 )
-from trusted_router.storage_gcp_stage_d import HeartbeatResult, heartbeat_gateway_atomic
+from trusted_router.storage_gcp_stage_d import (
+    HeartbeatResult,
+    evaluate_heartbeat_pure,
+    heartbeat_gateway_atomic,
+)
 from trusted_router.storage_models import GatewayAuthorization, Generation
 from trusted_router.types import UsageType
 
 FIXTURES = Path(__file__).parent / "fixtures" / "stage_d"
 NOW = datetime(2026, 9, 2, tzinfo=UTC)
+MONITOR_TAGS = {"purpose": "synthetic_monitoring"}
 
 
 def _literal(name: str) -> bytes:
@@ -94,19 +107,26 @@ def _seed(
     estimated_microdollars: int = 300,
     credit_reserved_micro: int = 300,
     stage_d_max_output_tokens: int = 100,
+    stage_d_prompt_tokens: int = 100,
+    pricing_snapshot: str | None = None,
+    tags: dict[str, str] | None = None,
+    suffix: str = "",
 ) -> tuple[FakeSpannerDatabase, GatewayAuthorization]:
     authorization = GatewayAuthorization(
-        id="gwa-stage-d-fixture",
+        id=f"gwa-stage-d-fixture{suffix}",
+        tags=dict(tags or {}),
         workspace_id="workspace",
         key_hash="key",
         model_id="model",
         provider="anthropic",
         usage_type=UsageType.CREDITS,
         estimated_microdollars=estimated_microdollars,
-        credit_reservation_id="reservation",
+        credit_reservation_id=f"reservation{suffix}",
         settled=settled,
         pricing_snapshot=(
-            _literal("pricing_document.json").decode().strip() if cohort else None
+            (pricing_snapshot or _literal("pricing_document.json").decode().strip())
+            if cohort
+            else None
         ),
         heartbeat_seq=heartbeat_seq if cohort else None,
         heartbeat_hash=heartbeat_hash,
@@ -117,7 +137,7 @@ def _seed(
             else None
         ),
         stage_d_reason="ok" if cohort else "not_streaming",
-        stage_d_prompt_tokens=100,
+        stage_d_prompt_tokens=stage_d_prompt_tokens,
         stage_d_max_output_tokens=stage_d_max_output_tokens,
         stage_d_boot_kid=stage_d_boot_kid,
         app_id="app-stage-d" if app_markup_basis_points else "",
@@ -131,7 +151,7 @@ def _seed(
         insert_reservation(
             transaction,
             _ParamTypes,
-            reservation_id="reservation",
+            reservation_id=f"reservation{suffix}",
             workspace_id="workspace",
             key_hash="key",
             ws_shard=0,
@@ -154,7 +174,7 @@ def _seed(
 
     db.run_in_transaction(seed)
     if settled:
-        db.reservations["reservation"]["settled"] = True
+        db.reservations[f"reservation{suffix}"]["settled"] = True
     return db, authorization
 
 
@@ -306,6 +326,164 @@ def test_heartbeat_cap_is_the_estimate_not_the_reservation() -> None:
     assert past_the_estimate.reason == "usage_exceeds_cap"
 
 
+def _flat_candidate(endpoint_id: str, input_rate: int, output_rate: int) -> dict[str, Any]:
+    rates = {
+        "input_micro_per_million": input_rate,
+        "output_micro_per_million": output_rate,
+        "cached_input_micro_per_million": input_rate // 10,
+        "cache_creation_micro_per_million": input_rate * 5 // 4,
+    }
+    return {
+        "endpoint_id": endpoint_id,
+        "price_history_version": 1,
+        "rates": rates,
+        "tiers": [{"max_prompt_tokens": None, "rates": rates}],
+        "request_fee_micro": 0,
+        "rounding": "half_up_per_million",
+    }
+
+
+# claude-haiku-5.5's two routes as the catalog priced them on 2026-11-19:
+# Anthropic direct 105,500/527,500 and Bedrock 116,050/580,250 microdollars
+# a million prompt/output tokens. Both are Anthropic tokenizers, so the
+# candidates' spread gives the cap almost no slack.
+HAIKU_DIRECT = "anthropic/haiku-direct"
+HAIKU_BEDROCK = "anthropic/haiku-bedrock"
+HAIKU_DOCUMENT: dict[str, Any] = {
+    "v": 1,
+    "kind": "endpoint",
+    "candidates": [
+        _flat_candidate(HAIKU_DIRECT, 105_500, 527_500),
+        _flat_candidate(HAIKU_BEDROCK, 116_050, 580_250),
+    ],
+}
+# The enclave's default output budget (outputTokenEstimate) with no max_tokens.
+DEFAULT_OUTPUT_BUDGET = 512
+
+
+def _haiku_estimate(prompt_estimate: int, output_budget: int = DEFAULT_OUTPUT_BUDGET) -> int:
+    """The authorization's estimate, Stage D's cap: the priciest
+    candidate's price of the prompt estimate plus the output budget
+    (authorize_candidates)."""
+    return max(
+        endpoint_cost_microdollars_from_document(
+            HAIKU_DOCUMENT, candidate["endpoint_id"], prompt_estimate, output_budget
+        )
+        for candidate in HAIKU_DOCUMENT["candidates"]
+    )
+
+
+def _seed_haiku(prompt_estimate: int, **kwargs: Any) -> FakeSpannerDatabase:
+    estimate = _haiku_estimate(prompt_estimate)
+    db, _authorization = _seed(
+        estimated_microdollars=estimate,
+        credit_reserved_micro=estimate,
+        stage_d_prompt_tokens=prompt_estimate,
+        stage_d_max_output_tokens=DEFAULT_OUTPUT_BUDGET,
+        pricing_snapshot=json.dumps(HAIKU_DOCUMENT, sort_keys=True, separators=(",", ":")),
+        **kwargs,
+    )
+    return db
+
+
+# The 2026-11-19 report's matrix on claude-haiku-5.5, as the heartbeat sees
+# it. The prompt estimate is the enclave's EstimateInputTokens: len/4 of
+# each message's content plus 4, with no tools. "Say hello in five words."
+# is 24 characters: 6 + 4 = 10. The delivered prompt is the provider's
+# count: the tool JSON, Anthropic's tool-use system prompt and a tokenizer
+# finer than four characters a token. The cap is
+# 116,050 x estimate + 580,250 x 512 per million, so a stream served by
+# Anthropic direct was cut once 105,500 x delivered passed it: delivered >
+# about 1.1 x estimate + 2,816 tokens, before the first output token. The
+# heartbeat refused all five once a heartbeat carried the provider's prompt
+# (a reply past 10 s or 256 tokens): its token check held the delivered
+# prompt plus output to the estimate plus the budget.
+REPORTED_PROMPTS = [
+    # (case, prompt estimate, delivered prompt, cut before this change)
+    ("one tool, 6,000-char description", 10, 1_900, False),
+    ("one tool, 9,000-char description", 10, 2_900, True),
+    ("13 tools, 27 KB of tool JSON", 10, 9_500, True),
+    ("no tools, 24,000-char message", 6_004, 8_400, False),
+    ("no tools, 40,000-char message", 10_004, 14_000, True),
+]
+
+
+@pytest.mark.parametrize(
+    ("case", "prompt_estimate", "delivered_prompt", "was_cut"),
+    REPORTED_PROMPTS,
+    ids=[case for case, *_ in REPORTED_PROMPTS],
+)
+@pytest.mark.parametrize("endpoint_id", [HAIKU_DIRECT, HAIKU_BEDROCK])
+def test_a_prompt_above_its_estimate_does_not_spend_the_output_budget(
+    case: str, prompt_estimate: int, delivered_prompt: int, was_cut: bool, endpoint_id: str
+) -> None:
+    db = _seed_haiku(prompt_estimate)
+    cap = _haiku_estimate(prompt_estimate)
+    usage = _usage(input_tokens=delivered_prompt, output_tokens=3)
+    running = endpoint_cost_microdollars_from_document(HAIKU_DOCUMENT, endpoint_id, delivered_prompt, 3)
+    if endpoint_id == HAIKU_DIRECT:
+        # The threshold the report measured: these are exactly the cases
+        # whose running charge passed the cap on their first tokens.
+        assert (running > cap) is was_cut, case
+
+    result = _heartbeat(db, endpoint_id=endpoint_id, usage=usage)
+
+    assert result.accepted is True, (case, result)
+    assert result.cap_micro == cap
+    assert result.running_micro == running
+
+
+@pytest.mark.parametrize("endpoint_id", [HAIKU_DIRECT, HAIKU_BEDROCK])
+def test_a_prompt_above_its_estimate_still_leaves_the_output_bounded(endpoint_id: str) -> None:
+    """The allowance is the prompt's excess, never more output: past the
+    budget a stream is still cut, whatever its prompt."""
+    db = _seed_haiku(10)
+    within = _heartbeat(
+        db, endpoint_id=endpoint_id, usage=_usage(input_tokens=9_500, output_tokens=DEFAULT_OUTPUT_BUDGET)
+    )
+    assert within.accepted is True, within
+
+    past = _heartbeat(
+        db,
+        seq=2,
+        endpoint_id=endpoint_id,
+        usage=_usage(input_tokens=9_500, output_tokens=DEFAULT_OUTPUT_BUDGET + 1),
+        payload_hash="b" * 64,
+    )
+    assert past.accepted is False
+    assert past.reason == "usage_exceeds_cap"
+
+
+def test_the_prompt_allowance_is_priced_through_the_frozen_fee_layers() -> None:
+    """The fixture's estimate, 300, prices a 100-token prompt and 100 output
+    tokens. A 400-token prompt with 10 output tokens runs to 420 before
+    fees: past the cap, within the cap plus the prompt's 300 excess. With a
+    receipt fee and an app markup the running charge and the excess carry
+    the same fees, so the stream is still within its ceiling."""
+    db, _authorization = _seed(app_markup_basis_points=1_250, receipt_fee_basis_points=1_200)
+
+    result = _heartbeat(db, usage=_usage(input_tokens=400, output_tokens=10))
+
+    receipt_charge = signed_receipt_price_microdollars(420, 1_200)
+    assert result.accepted is True, result
+    assert result.cap_micro == 300
+    assert result.running_micro == receipt_charge + app_markup_microdollars(receipt_charge, 1_250)
+
+
+def test_a_cache_write_above_the_estimate_is_part_of_the_prompts_excess() -> None:
+    """A cache write bills 1.25 times the input rate (the fixture's
+    1,250,000): a prompt of 400 tokens, 300 of them cache-written, over the
+    estimated 100 runs past the 300 cap at once, and stays within it plus the
+    prompt's excess."""
+    db, _authorization = _seed()
+    usage = {**_usage(input_tokens=400, output_tokens=10), "cache_creation_input_tokens": 300}
+
+    result = _heartbeat(db, usage=usage)
+
+    assert result.accepted is True, result
+    assert result.running_micro == 100 + 375 + 20
+
+
 def test_exact_duplicate_replay_is_read_only_and_returns_same_response() -> None:
     db, _authorization = _seed()
     first = _heartbeat(db)
@@ -317,7 +495,7 @@ def test_exact_duplicate_replay_is_read_only_and_returns_same_response() -> None
 
     replay = _heartbeat(db)
 
-    assert replay == replace(first, replay=True)
+    assert replay == replace(first, replay=True, held_seq=1)
     assert db.transaction_execute_update_calls == update_calls
     assert versions == (
         db.gateway_authorization_versions["gwa-stage-d-fixture"],
@@ -480,6 +658,147 @@ def test_every_usage_component_is_monotone(component: str) -> None:
     assert result.reason == "usage_regression"
 
 
+def test_heartbeat_result_held_seq_and_owner_rule() -> None:
+    """held_seq is set after the row is read open and in cohort; owner_rule is
+    true only for the three owner rules, never for pricing, budget or SQL guards."""
+    missing = _heartbeat(FakeSpannerDatabase(now=NOW))
+    assert (missing.accepted, missing.reason, missing.held_seq, missing.owner_rule) == (
+        False, "unknown_authorization", None, False,
+    )
+
+    db_no_res, _auth = _seed()
+    db_no_res.reservations.clear()
+    no_res = _heartbeat(db_no_res)
+    assert (no_res.accepted, no_res.reason, no_res.held_seq, no_res.owner_rule) == (
+        False, "unknown_authorization", None, False,
+    )
+
+    settled = _heartbeat(_seed(settled=True)[0])
+    assert (settled.accepted, settled.reason, settled.held_seq, settled.owner_rule) == (
+        False, "already_terminal", None, False,
+    )
+
+    no_cohort = _heartbeat(_seed(cohort=False)[0])
+    assert (no_cohort.accepted, no_cohort.reason, no_cohort.held_seq, no_cohort.owner_rule) == (
+        False, "out_of_cohort", None, False,
+    )
+
+    non_stream = heartbeat_gateway_atomic(
+        _seed()[0],
+        _ParamTypes,
+        authorization_id="gwa-stage-d-fixture",
+        seq=1,
+        started_at=NOW,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        heartbeat_hash="a" * 64,
+        stream=False,
+        grace_seconds=300,
+        now=NOW,
+    )
+    assert (non_stream.accepted, non_stream.reason, non_stream.held_seq, non_stream.owner_rule) == (
+        False, "out_of_cohort", None, False,
+    )
+
+    db, _auth = _seed()
+    first = _heartbeat(db, seq=1)
+    assert (first.accepted, first.replay, first.held_seq, first.owner_rule) == (True, False, 0, False)
+
+    replay = _heartbeat(db, seq=1)
+    assert (replay.accepted, replay.replay, replay.held_seq, replay.owner_rule) == (True, True, 1, False)
+
+    second = _heartbeat(db, seq=2, usage=_usage(output_tokens=20), payload_hash="b" * 64)
+    assert (second.accepted, second.replay, second.held_seq, second.owner_rule) == (True, False, 1, False)
+
+    # Rule 1: stale_seq from a lower sequence or the same sequence with another hash.
+    lower = _heartbeat(db, seq=1)
+    assert (lower.accepted, lower.reason, lower.held_seq, lower.owner_rule) == (False, "stale_seq", 2, True)
+
+    other_hash = _heartbeat(db, seq=2, usage=_usage(output_tokens=20), payload_hash="c" * 64)
+    assert (other_hash.accepted, other_hash.reason, other_hash.held_seq, other_hash.owner_rule) == (
+        False, "stale_seq", 2, True,
+    )
+
+    zero_seq = _heartbeat(_seed()[0], seq=0)
+    assert (zero_seq.accepted, zero_seq.reason, zero_seq.held_seq, zero_seq.owner_rule) == (
+        False, "stale_seq", 0, True,
+    )
+    zero_same_hash = _heartbeat(_seed(heartbeat_seq=0, heartbeat_hash="a" * 64)[0], seq=0, payload_hash="a" * 64)
+    assert (
+        zero_same_hash.accepted, zero_same_hash.reason, zero_same_hash.held_seq, zero_same_hash.owner_rule,
+    ) == (False, "stale_seq", 0, True)
+
+    # Rule 2: endpoint_mismatch on first heartbeat != 1 or a later different endpoint.
+    not_one = _heartbeat(_seed()[0], seq=2)
+    assert (not_one.accepted, not_one.reason, not_one.held_seq, not_one.owner_rule) == (
+        False, "endpoint_mismatch", 0, True,
+    )
+
+    other_ep = _heartbeat(db, seq=3, endpoint_id="anthropic/other", usage=_usage(output_tokens=20), payload_hash="d" * 64)
+    assert (other_ep.accepted, other_ep.reason, other_ep.held_seq, other_ep.owner_rule) == (
+        False, "endpoint_mismatch", 2, True,
+    )
+
+    # Rule 3: usage_regression when any count drops below the held count.
+    regressed = _heartbeat(db, seq=3, usage=_usage(output_tokens=19), payload_hash="e" * 64)
+    assert (regressed.accepted, regressed.reason, regressed.held_seq, regressed.owner_rule) == (
+        False, "usage_regression", 2, True,
+    )
+
+    # Non-owner refusals after the row is read open and in cohort keep held_seq with owner_rule=False.
+    pricing_ep = _heartbeat(_seed()[0], seq=1, endpoint_id="anthropic/unpriced")
+    assert (pricing_ep.accepted, pricing_ep.reason, pricing_ep.held_seq, pricing_ep.owner_rule) == (
+        False, "endpoint_mismatch", 0, False,
+    )
+
+    token_cap = _heartbeat(_seed()[0], seq=1, usage=_usage(output_tokens=101))
+    assert (token_cap.accepted, token_cap.reason, token_cap.held_seq, token_cap.owner_rule) == (
+        False, "usage_exceeds_cap", 0, False,
+    )
+
+    db_low_cap, _auth = _seed(estimated_microdollars=10)
+    money_cap = _heartbeat(db_low_cap, seq=1, usage=_usage(output_tokens=10))
+    assert (money_cap.accepted, money_cap.reason, money_cap.held_seq, money_cap.owner_rule) == (
+        False, "usage_exceeds_cap", 0, False,
+    )
+
+    # Lost SQL update guards are not owner rules.
+    db_lost_auth, _auth = _seed(heartbeat_seq=1, heartbeat_hash="a" * 64, delivered_usage=_usage())
+    real_run = db_lost_auth.run_in_transaction
+
+    class _ZeroAuthUpdate:
+        def __init__(self, inner: Any, target: str) -> None:
+            self._inner = inner
+            self._target = target
+
+        def execute_sql(self, *args: Any, **kwargs: Any) -> Any:
+            return self._inner.execute_sql(*args, **kwargs)
+
+        def execute_update(self, sql: str, *args: Any, **kwargs: Any) -> int:
+            if self._target in sql:
+                return 0
+            return int(self._inner.execute_update(sql, *args, **kwargs))
+
+    def wrap_target(target: str) -> Any:
+        def run_wrapped(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            return real_run(lambda txn: fn(_ZeroAuthUpdate(txn, target)), *args, **kwargs)
+        return run_wrapped
+
+    db_lost_auth.run_in_transaction = wrap_target("UPDATE tr_gateway_authorization")  # type: ignore[method-assign]
+    lost_auth = _heartbeat(db_lost_auth, seq=2, usage=_usage(output_tokens=20), payload_hash="b" * 64)
+    assert (lost_auth.accepted, lost_auth.reason, lost_auth.held_seq, lost_auth.owner_rule) == (
+        False, "stale_seq", 1, False,
+    )
+
+    db_lost_res, _auth = _seed(heartbeat_seq=1, heartbeat_hash="a" * 64, delivered_usage=_usage())
+    real_run = db_lost_res.run_in_transaction
+    db_lost_res.run_in_transaction = wrap_target("UPDATE tr_reservation")  # type: ignore[method-assign]
+    lost_res = _heartbeat(db_lost_res, seq=2, usage=_usage(output_tokens=20), payload_hash="b" * 64)
+    assert (lost_res.accepted, lost_res.reason, lost_res.held_seq, lost_res.owner_rule) == (
+        False, "already_terminal", 1, False,
+    )
+
+
 def _request(
     raw_header: str | None,
     *,
@@ -601,18 +920,18 @@ def test_heartbeat_boot_auth_uses_exact_literal_bytes(
     # absent and must not be consulted for an in-flight request.
     settings = Settings(environment="test")
 
-    accepted = gateway._heartbeat_gateway_sync(_request(header), body, settings, raw)
+    accepted = gateway._heartbeat_gateway_sync(_request(header), body, settings, raw, Compared())
     assert accepted == _json("heartbeat_response_accepted.json")
 
     wrong_kid_header = f"kid=other-boot,sig={b64url_encode(signature)}"
     with pytest.raises(HTTPException) as wrong_kid:
         gateway._heartbeat_gateway_sync(
-            _request(wrong_kid_header), body, settings, raw
+            _request(wrong_kid_header), body, settings, raw, Compared()
         )
     assert wrong_kid.value.detail == _json("rejection_boot_not_accepted.json")
 
     with pytest.raises(HTTPException) as raised:
-        gateway._heartbeat_gateway_sync(_request(header), body, settings, raw + b" ")
+        gateway._heartbeat_gateway_sync(_request(header), body, settings, raw + b" ", Compared())
     assert raised.value.detail == _json("rejection_boot_not_accepted.json")
 
 
@@ -630,7 +949,7 @@ def test_heartbeat_rejects_valid_current_boot_when_persisted_kid_differs() -> No
 
     with pytest.raises(HTTPException) as raised:
         gateway._heartbeat_gateway_sync(
-            _request(_boot_auth_header(private_b, boot_b, raw)), body, settings, raw
+            _request(_boot_auth_header(private_b, boot_b, raw)), body, settings, raw, Compared()
         )
 
     assert raised.value.detail == _json("rejection_boot_not_accepted.json")
@@ -649,7 +968,7 @@ def test_heartbeat_rejects_pre_stage_d_authorization_without_boot_kid() -> None:
 
     with pytest.raises(HTTPException) as raised:
         gateway._heartbeat_gateway_sync(
-            _request(_boot_auth_header(private_a, boot_a, raw)), body, settings, raw
+            _request(_boot_auth_header(private_a, boot_a, raw)), body, settings, raw, Compared()
         )
 
     assert raised.value.detail == _json("rejection_boot_not_accepted.json")
@@ -669,7 +988,7 @@ def test_heartbeat_accepts_persisted_boot_kid_after_live_set_rotates() -> None:
     assert boot_a.image_digest not in settings.stage_d_accepted_gcp_digests
 
     response = gateway._heartbeat_gateway_sync(
-        _request(_boot_auth_header(private_a, boot_a, raw)), body, settings, raw
+        _request(_boot_auth_header(private_a, boot_a, raw)), body, settings, raw, Compared()
     )
 
     assert response["accepted"] is True
@@ -813,7 +1132,7 @@ def test_reaper_strong_reread_skips_a_heartbeat_renewed_after_scan(
         SettleOutcome.OUTBOX_GUARDED: 0,
         SettleOutcome.GUARD_LOST: 0,
         SettleOutcome.ERROR: 0,
-        SettleOutcome.LEASED_STREAM: 0,
+        SettleOutcome.LEASED: 0,
         SettleOutcome.ORPHAN_CLOSED: 0,
         "refunded": 0,
         "snapshot_booked": 0,
@@ -1068,6 +1387,274 @@ def test_reaper_flag_off_refunds_started_request_without_nulling_payload() -> No
     assert payload["pricing_snapshot"] == _literal("pricing_document.json").decode().strip()
     assert payload["selected_endpoint_id"] == "anthropic/test"
     assert payload["delivered_usage"] is not None
+
+
+def test_reaper_zero_hold_delivered_prompt_books_both_counters_and_expiry_books_zero() -> None:
+    db, _authorization = _seed(
+        estimated_microdollars=0,
+        credit_reserved_micro=0,
+        stage_d_prompt_tokens=0,
+        stage_d_max_output_tokens=0,
+    )
+    _seed_reaper_counters(db, hold=0)
+    assert _heartbeat(db, usage=_usage(input_tokens=100, output_tokens=0)).accepted
+
+    result = reap_expired_reservations_result(
+        db,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=True,
+    )
+    assert (result.count, result.snapshot_bookings, result.released_hold_micro) == (1, 1, 0)
+    assert db.reservations["reservation"]["actual_micro"] == 100
+    credit = db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]
+    key_row = db.typed[KEY_LIMIT_TABLE][("key", 0)]
+    assert (credit["reserved"], credit["total_usage"]) == (0, 100)
+    assert (key_row["reserved"], key_row["usage"]) == (0, 100)
+
+    # Ordinary expiry with no heartbeat still books zero on both counters.
+    db_exp, _ = _seed(
+        estimated_microdollars=0,
+        credit_reserved_micro=0,
+        stage_d_prompt_tokens=0,
+        stage_d_max_output_tokens=0,
+    )
+    _seed_reaper_counters(db_exp, hold=0)
+    expired = reap_expired_reservations_result(
+        db_exp,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=True,
+    )
+    assert (expired.count, expired.snapshot_bookings, expired.refunded) == (1, 0, 1)
+    assert db_exp.reservations["reservation"]["actual_micro"] == 0
+    assert db_exp.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["total_usage"] == 0
+    assert db_exp.typed[KEY_LIMIT_TABLE][("key", 0)]["usage"] == 0
+
+    # Snapshot booking disabled still books zero even for a started zero-hold stream.
+    db_off, _ = _seed(
+        estimated_microdollars=0,
+        credit_reserved_micro=0,
+        stage_d_prompt_tokens=0,
+        stage_d_max_output_tokens=0,
+    )
+    _seed_reaper_counters(db_off, hold=0)
+    assert _heartbeat(db_off, usage=_usage(input_tokens=100, output_tokens=0)).accepted
+    off = reap_expired_reservations_result(
+        db_off,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=False,
+    )
+    assert (off.count, off.snapshot_bookings, off.refunded) == (1, 0, 1)
+    assert db_off.reservations["reservation"]["actual_micro"] == 0
+    assert db_off.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["total_usage"] == 0
+    assert db_off.typed[KEY_LIMIT_TABLE][("key", 0)]["usage"] == 0
+
+
+def test_reaper_counts_the_monitors_released_hold_apart_from_a_customers() -> None:
+    """Three expired holds in one pass. The monitor's and a customer's are each
+    released, and counted once under their own counter; a monitor's stream
+    ended at its snapshot is charged it, and counted under neither."""
+    db, _started = _seed(tags=MONITOR_TAGS)
+    _seed(database=db, suffix="-monitor", tags=MONITOR_TAGS)
+    _seed(database=db, suffix="-customer", tags={"purpose": "checkout"})
+    _seed_reaper_counters(db, hold=900)
+    assert _heartbeat(db).accepted
+
+    result = reap_expired_reservations_result(
+        db,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=True,
+    )
+
+    assert (result.count, result.snapshot_bookings, result.refunded) == (3, 1, 2)
+    assert result.synthetic_refunded == 1
+    assert settle_outbox_drain._released_at_expiry(result) == {
+        "gateway_hold_released_expired_total": 1,
+        "gateway_hold_released_expired_synthetic_total": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "row",
+    ["no tags", "empty tags", "another purpose", "a list", "a string", "null", "no payload", "no typed row"],
+)
+def test_reaper_counts_a_hold_it_cannot_tell_is_the_monitors_as_a_customers(row: str) -> None:
+    db, authorization = _seed(tags=MONITOR_TAGS)
+    _seed_reaper_counters(db)
+    stored = db.gateway_authorizations[authorization.id]
+    if row == "no typed row":
+        # A legacy authorization: the reaper has no typed row to read.
+        del db.gateway_authorizations[authorization.id]
+    elif row == "no payload":
+        stored["payload"] = None
+    elif row == "no tags":
+        payload = json.loads(stored["payload"])
+        del payload["tags"]
+        stored["payload"] = json.dumps(payload)
+    else:
+        tags = {
+            "empty tags": {},
+            "another purpose": {"purpose": "synthetic"},
+            "a list": ["purpose", "synthetic_monitoring"],
+            "a string": "synthetic_monitoring",
+            "null": None,
+        }[row]
+        stored["payload"] = json.dumps({**json.loads(stored["payload"]), "tags": tags})
+
+    result = reap_expired_reservations_result(db, _ParamTypes, now=NOW + timedelta(seconds=31))
+
+    assert (result.count, result.errors) == (1, 0)
+    assert result.synthetic_refunded == 0
+    assert settle_outbox_drain._released_at_expiry(result) == {
+        "gateway_hold_released_expired_total": 1,
+        "gateway_hold_released_expired_synthetic_total": 0,
+    }
+
+
+@pytest.mark.parametrize("tags", [MONITOR_TAGS, {"purpose": "checkout"}], ids=["monitor", "customer"])
+@pytest.mark.parametrize(
+    ("started", "charge", "outcome"),
+    [(False, 0, "refunded"), (True, 120, "reaped_snapshot")],
+    ids=["released", "snapshot"],
+)
+def test_reaper_runs_and_books_for_either_kind_what_it_did_before_it_told_them_apart(
+    monkeypatch: pytest.MonkeyPatch, tags: dict[str, str], started: bool, charge: int, outcome: str,
+) -> None:
+    """Telling the monitor's hold adds no read and no write, and moves no money.
+    reaper_one_hold_statements.json is every statement of a pass over one
+    started hold, recorded on main before the reaper told the kinds apart; a
+    hold with nothing booked runs the same less the generation's insert."""
+    db, authorization = _seed(tags=tags)
+    _seed_reaper_counters(db)
+    if started:
+        assert _heartbeat(db).accepted
+    statements: list[Any] = []
+    for owner, call in (
+        (_FakeSnapshot, "snapshot.execute_sql"),
+        (_FakeTransaction, "transaction.execute_sql"),
+        (_FakeTransaction, "transaction.execute_update"),
+        (_FakeTransaction, "transaction.batch_update"),
+    ):
+        name = call.split(".")[1]
+
+        def record(
+            self: Any, sql: Any, *args: Any,
+            _call: str = call, _real: Any = getattr(owner, name), **kwargs: Any,
+        ) -> Any:
+            # The fake runs execute_sql's THEN RETURN by its own execute_update.
+            if _call != "transaction.execute_update" or "THEN RETURN" not in sql:
+                statements.append([_call, sql if isinstance(sql, str) else [entry[0] for entry in sql]])
+            return _real(self, sql, *args, **kwargs)
+
+        monkeypatch.setattr(owner, name, record)
+    transactions = len(db.transaction_tags)
+    reap_now = NOW + timedelta(seconds=301)
+
+    result = reap_expired_reservations_result(
+        db, _ParamTypes, now=reap_now, snapshot_booking_enabled=True
+    )
+
+    from tests.zero_reap_read_trace import normalize_zero_reap_read_sql
+
+    normalized_statements: list[Any] = []
+    normalized_reads = 0
+    for call_name, stmt in statements:
+        if isinstance(stmt, str):
+            norm_sql, changed = normalize_zero_reap_read_sql(stmt, parameter_types=_ParamTypes)
+            normalized_reads += int(changed)
+            normalized_statements.append([call_name, norm_sql])
+        else:
+            normalized_statements.append([call_name, stmt])
+    assert normalized_reads == 1
+    assert normalized_statements == [
+        entry for entry in _json("reaper_one_hold_statements.json")
+        if started or not entry[1].startswith("INSERT INTO tr_generation ")
+    ]
+    assert db.transaction_tags[transactions:] == ["tr_reap_snapshot_finalize"]
+    assert (result.count, result.released_hold_micro, result.errors) == (1, 300, 0)
+    reservation = db.reservations["reservation"]
+    assert {name: reservation[name] for name in (
+        "settled", "settled_usage_type", "actual_micro", "terminal_at",
+        "credit_reserved_micro", "key_reserved_micro",
+    )} == {
+        "settled": True, "settled_usage_type": "Credits", "actual_micro": charge, "terminal_at": reap_now,
+        "credit_reserved_micro": 300, "key_reserved_micro": 300,
+    }
+    credit = db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]
+    assert (credit["total_credits"], credit["total_usage"], credit["reserved"]) == (1_000, charge, 0)
+    key = db.typed[KEY_LIMIT_TABLE][("key", 0)]
+    assert [key[name] for name in ("usage", "day_usage", "week_usage", "month_usage")] == [charge] * 4
+    assert (key["byok_usage"], key["reserved"]) == (0, 0)
+    stored = db.gateway_authorizations[authorization.id]
+    assert (stored["settled"], stored["finalization_outcome"], stored["finalized_cost_microdollars"]) == (
+        True, outcome, charge)
+    assert stored["terminal_at"] == reap_now
+    booked = [json.loads(record["payload"]) for record in db.generation_records.values()]
+    assert [(g["total_cost_microdollars"], g["settled_from"], g["synthetic"]) for g in booked] == (
+        [(charge, "heartbeat", False)] if started else [])
+    assert (db.settle_outbox, db.analytics_outbox, db.operational_analytics_outbox) == ({}, [], [])
+
+
+def test_the_drain_counts_each_hold_once_through_a_retry_and_a_row_that_fails_part_way(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One pass over both kinds. A transaction aborted at its commit runs again
+    and its hold is counted once; a row that fails with writes pending is
+    rolled back and counted only by the later pass that releases it."""
+    store, db = make_fake_store()
+    configure_store(store)
+    for suffix, tags in (
+        ("-monitor-failed", MONITOR_TAGS),
+        ("-customer-failed", {}),
+        ("-monitor-retried", MONITOR_TAGS),
+        ("-customer-retried", {}),
+        ("-customer", {}),
+    ):
+        _seed(database=db, suffix=suffix, tags=tags)
+    _seed_reaper_counters(db, hold=1_500)
+    real_commit, real_retention = FakeSpannerDatabase._try_commit, authorize_mod.complete_gateway_authorization_retention
+    aborted: list[str] = []
+    failed: list[str] = []
+
+    def abort_once(self: Any, transaction: Any) -> bool:
+        for write in transaction.pending_writes:
+            if write[0] == "update_reservation" and write[1].endswith("-retried") and write[1] not in aborted:
+                aborted.append(write[1])
+                return False
+        return real_commit(self, transaction)
+
+    def fail_part_way(transaction: Any, param_types: Any, authorization_id: str, **kwargs: Any) -> int:
+        if authorization_id.endswith("-failed"):
+            # The claim and the finalization are already pending.
+            assert transaction.pending_writes
+            failed.append(authorization_id)
+            raise RuntimeError("the row fails part way")
+        return real_retention(transaction, param_types, authorization_id, **kwargs)
+
+    def drained() -> tuple[int, list[str]]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=settle_outbox_drain.__name__):
+            reaped = settle_outbox_drain.drain_settle_outbox(10)["reaped"]
+        return reaped, [line for line in caplog.messages if line.startswith("metric=gateway_hold_released")]
+
+    customers = "metric=gateway_hold_released_expired_total value=1"
+    monitors = "metric=gateway_hold_released_expired_synthetic_total value=1"
+    monkeypatch.setattr(FakeSpannerDatabase, "_try_commit", abort_once)
+    with monkeypatch.context() as patch:
+        patch.setattr(authorize_mod, "complete_gateway_authorization_retention", fail_part_way)
+        assert drained() == (3, [customers, customers, monitors])
+    assert sorted(aborted) == ["reservation-customer-retried", "reservation-monitor-retried"]
+    assert sorted(failed) == ["gwa-stage-d-fixture-customer-failed", "gwa-stage-d-fixture-monitor-failed"]
+    assert [rid for rid, row in db.reservations.items() if not row["settled"]] == [
+        "reservation-monitor-failed", "reservation-customer-failed"]
+    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["reserved"] == 600
+
+    assert drained() == (2, [customers, monitors])
+    assert drained() == (0, [])
+    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["reserved"] == 0
 
 
 @pytest.mark.parametrize(
@@ -1590,3 +2177,273 @@ def test_finalize_rejects_invalid_payload_parameter(
             lambda transaction: mark_gateway_authorization_settled(transaction, _ParamTypes, authorization)
         )
     assert db.transaction_execute_update_calls == before
+
+
+def _pure_authorization(
+    *,
+    settled: bool = False,
+    pricing_snapshot: str | None = None,
+    cohort: bool = True,
+    estimated_microdollars: int = 300,
+    stage_d_prompt_tokens: int | None = 100,
+    stage_d_max_output_tokens: int | None = 100,
+    app_markup_basis_points: int = 0,
+    receipt_fee_basis_points: int = 0,
+    lease_mark: str | None = "settle,hb",
+) -> GatewayAuthorization:
+    return GatewayAuthorization(
+        id="gwa-stage-d-pure",
+        workspace_id="ws-made-up",
+        key_hash="key-made-up",
+        model_id="model",
+        provider="anthropic",
+        usage_type=UsageType.CREDITS,
+        estimated_microdollars=estimated_microdollars,
+        credit_reservation_id="reservation-made-up",
+        settled=settled,
+        pricing_snapshot=(
+            (pricing_snapshot or _literal("pricing_document.json").decode().strip())
+            if cohort
+            else None
+        ),
+        heartbeat_seq=0 if cohort else None,
+        stage_d_reason="ok" if cohort else "not_streaming",
+        stage_d_prompt_tokens=stage_d_prompt_tokens,
+        stage_d_max_output_tokens=stage_d_max_output_tokens,
+        app_id="app-made-up" if app_markup_basis_points else "",
+        app_markup_basis_points=app_markup_basis_points,
+        app_owner_user_id="owner-made-up" if app_markup_basis_points else "",
+        receipt_fee_basis_points=receipt_fee_basis_points,
+        lease_mark=lease_mark,
+    )
+
+
+def test_evaluate_heartbeat_pure_accepts_and_prices_running_charge() -> None:
+    authorization = _pure_authorization()
+    result = evaluate_heartbeat_pure(
+        authorization,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(input_tokens=100, output_tokens=10),
+        stream=True,
+    )
+    assert result == HeartbeatResult(accepted=True, cap_micro=300, running_micro=120)
+
+    # Frozen receipt fee and app markup are priced through the same layers as the row transaction.
+    with_fees = _pure_authorization(app_markup_basis_points=1_250, receipt_fee_basis_points=1_200)
+    base = endpoint_cost_microdollars_from_document(_json("pricing_document.json"), "anthropic/test", 100, 10)
+    receipt = signed_receipt_price_microdollars(base, 1_200)
+    expected = receipt + app_markup_microdollars(receipt, 1_250)
+    fee_result = evaluate_heartbeat_pure(
+        with_fees,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(input_tokens=100, output_tokens=10),
+        stream=True,
+    )
+    assert fee_result == HeartbeatResult(accepted=True, cap_micro=300, running_micro=expected)
+
+
+def test_evaluate_heartbeat_pure_prompt_overrun_allowance_and_output_bound() -> None:
+    authorization = _pure_authorization()
+    # A 400-token prompt with 10 output tokens runs to 420 microdollars, past the
+    # 300 cap but within 300 plus the 300 prompt excess.
+    overrun = evaluate_heartbeat_pure(
+        authorization,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(input_tokens=400, output_tokens=10),
+        stream=True,
+    )
+    assert overrun == HeartbeatResult(accepted=True, cap_micro=300, running_micro=420)
+
+    # Exceeding the output token budget is still refused despite the prompt allowance.
+    past_output = evaluate_heartbeat_pure(
+        authorization,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(input_tokens=400, output_tokens=101),
+        stream=True,
+    )
+    assert past_output == HeartbeatResult(accepted=False, reason="usage_exceeds_cap")
+
+
+@pytest.mark.parametrize(
+    ("label", "authorization", "endpoint_id", "usage", "stream", "expected_reason"),
+    [
+        (
+            "settled_row",
+            _pure_authorization(settled=True),
+            "anthropic/test",
+            _usage(),
+            True,
+            "already_terminal",
+        ),
+        (
+            "non_stream",
+            _pure_authorization(),
+            "anthropic/test",
+            _usage(),
+            False,
+            "out_of_cohort",
+        ),
+        (
+            "missing_pricing_snapshot",
+            _pure_authorization(cohort=False),
+            "anthropic/test",
+            _usage(),
+            True,
+            "out_of_cohort",
+        ),
+        (
+            "token_overrun",
+            _pure_authorization(),
+            "anthropic/test",
+            _usage(input_tokens=100, output_tokens=101),
+            True,
+            "usage_exceeds_cap",
+        ),
+        (
+            "missing_token_limits",
+            _pure_authorization(stage_d_max_output_tokens=None),
+            "anthropic/test",
+            _usage(),
+            True,
+            "usage_exceeds_cap",
+        ),
+        (
+            "unknown_endpoint",
+            _pure_authorization(),
+            "anthropic/unpriced",
+            _usage(),
+            True,
+            "endpoint_mismatch",
+        ),
+        (
+            "charge_over_ceiling",
+            _pure_authorization(estimated_microdollars=110),
+            "anthropic/test",
+            _usage(input_tokens=100, output_tokens=10),
+            True,
+            "usage_exceeds_cap",
+        ),
+    ],
+    ids=lambda item: item if isinstance(item, str) else "",
+)
+def test_evaluate_heartbeat_pure_refusals(
+    label: str,
+    authorization: GatewayAuthorization,
+    endpoint_id: str,
+    usage: dict[str, int],
+    stream: bool,
+    expected_reason: str,
+) -> None:
+    result = evaluate_heartbeat_pure(
+        authorization,
+        selected_endpoint_id=endpoint_id,
+        usage=usage,
+        stream=stream,
+    )
+    assert result == HeartbeatResult(accepted=False, reason=expected_reason), label
+
+
+def test_evaluate_heartbeat_pure_seq_wire_range() -> None:
+    authorization = _pure_authorization()
+    max_int64 = (1 << 63) - 1
+
+    over = evaluate_heartbeat_pure(
+        authorization,
+        seq=max_int64 + 1,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        stream=True,
+    )
+    assert over == HeartbeatResult(accepted=False, reason="endpoint_mismatch")
+
+    zero = evaluate_heartbeat_pure(
+        authorization,
+        seq=0,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        stream=True,
+    )
+    assert zero == HeartbeatResult(accepted=False, reason="endpoint_mismatch")
+
+    largest = evaluate_heartbeat_pure(
+        authorization,
+        seq=max_int64,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        stream=True,
+    )
+    assert largest == HeartbeatResult(accepted=True, cap_micro=300, running_micro=120)
+
+
+def test_leased_not_streaming_refuses_heartbeat_in_pure_and_atomic() -> None:
+    pure_auth = replace(_pure_authorization(), stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+    assert pure_auth.pricing_snapshot is not None
+    assert evaluate_heartbeat_pure(
+        pure_auth,
+        seq=1,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        stream=True,
+    ) == HeartbeatResult(accepted=False, reason="out_of_cohort")
+
+    db, authorization = _seed()
+    stored = db.gateway_authorizations[authorization.id]
+    payload = json.loads(stored["payload"])
+    payload["stage_d_reason"] = NOT_STREAMING_SNAPSHOT_REASON
+    stored["payload"] = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    expires_before = db.reservations["reservation"]["expires_at"]
+
+    result = _heartbeat(db)
+    assert result == HeartbeatResult(accepted=False, reason="out_of_cohort")
+    after = db.gateway_authorizations[authorization.id]
+    assert after["heartbeat_seq"] == 0
+    assert after["started_at"] is None
+    assert db.reservations["reservation"]["expires_at"] == expires_before
+
+
+def test_reaper_never_books_snapshot_for_leased_not_streaming_row() -> None:
+    db, authorization = _seed(heartbeat_seq=1, delivered_usage=_usage())
+    _seed_reaper_counters(db)
+    stored = db.gateway_authorizations[authorization.id]
+    payload = json.loads(stored["payload"])
+    payload["stage_d_reason"] = NOT_STREAMING_SNAPSHOT_REASON
+    stored["payload"] = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    stored["started_at"] = NOW
+
+    result = reap_expired_reservations_result(
+        db,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=True,
+    )
+    assert (result.count, result.snapshot_bookings, result.refunded) == (1, 0, 1)
+    assert result.out_of_cohort == 1
+    assert db.reservations["reservation"]["actual_micro"] == 0
+    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["total_usage"] == 0
+    assert db.typed[KEY_LIMIT_TABLE][("key", 0)]["usage"] == 0
+    after = db.gateway_authorizations[authorization.id]
+    assert after["settled"] is True
+    assert after["finalization_outcome"] == "refunded"
+    assert after["finalized_cost_microdollars"] == 0
+    assert db.generation_records == {}
+
+    # A leased_not_streaming row with no heartbeat columns also expires uncharged.
+    db_plain, auth_plain = _seed()
+    _seed_reaper_counters(db_plain)
+    plain_stored = db_plain.gateway_authorizations[auth_plain.id]
+    plain_payload = json.loads(plain_stored["payload"])
+    plain_payload["stage_d_reason"] = NOT_STREAMING_SNAPSHOT_REASON
+    plain_stored["payload"] = json.dumps(plain_payload, sort_keys=True, separators=(",", ":"))
+    plain_result = reap_expired_reservations_result(
+        db_plain,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=True,
+    )
+    assert (plain_result.count, plain_result.snapshot_bookings, plain_result.refunded) == (1, 0, 1)
+    assert plain_result.out_of_cohort == 1
+    plain_after = db_plain.gateway_authorizations[auth_plain.id]
+    assert plain_after["settled"] is True
+    assert plain_after["finalization_outcome"] == "refunded"
+    assert plain_after["finalized_cost_microdollars"] == 0
+    assert db_plain.generation_records == {}

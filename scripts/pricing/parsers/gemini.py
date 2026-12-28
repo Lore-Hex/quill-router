@@ -16,9 +16,11 @@ from bs4 import BeautifulSoup, Tag
 # video, live-audio) models are intentionally skipped by returning None from
 # the fallback regex below.
 _NAME_TO_OR_ID = {
+    "Gemini Helium": "google/gemini-helium",
     "Gemini 4 Hydrogen": "google/gemini-4-hydrogen",
     "Gemini 4 Carbon": "google/gemini-4-carbon",
     "Gemini 4 Argon": "google/gemini-4-argon",
+    "Gemini 4 Neon": "google/gemini-4-neon",
     "Gemini 3.8 Flash": "google/gemini-3.8-flash",
     "Gemini 3.6 Flash": "google/gemini-3.6-flash",
     "Gemini 3.5 Flash": "google/gemini-3.5-flash",
@@ -34,12 +36,21 @@ _NAME_TO_OR_ID = {
     "Gemini 2.0 Flash-Lite": "google/gemini-2.0-flash-lite-001",
     "Gemini 1.5 Pro": "google/gemini-1.5-pro",
     "Gemini 1.5 Flash": "google/gemini-1.5-flash",
+    # A generateContent vision-language model with ordinary text-token rows.
+    # Exact headings here win over the media skip list; the streaming variant
+    # ("Gemini Robotics ER 2 Streaming Preview") stays skipped.
+    "Gemini Robotics ER 2 Preview": "google/gemini-robotics-er-2-preview",
+    # Lyria 4 is Google's music/audio generation model. It appears on the
+    # pricing page but is media-only. We map it so discovery sees it, but
+    # the skip-substring filter below ignores the heading; the explicit map
+    # entry lets us keep the model on the OR-id ledger via a thin stub row.
+    "Lyria 4": "google/lyria-4",
 }
 
 _STANDARD_MODEL_HEADING_RE = re.compile(
     r"^Gemini\s+(?:(?P<family>Argon|Nova)\s+)?"
     r"(?P<version>\d+(?:\.\d+)?)\s+"
-    r"(?P<variant>Pro|Flash(?:[ -]Lite)?|Argon|Carbon|Hydrogen)$",
+    r"(?P<variant>Pro|Flash(?:[ -]Lite)?|Argon|Carbon|Hydrogen|Neon)$",
     re.IGNORECASE,
 )
 
@@ -56,7 +67,6 @@ _SKIP_HEADING_SUBSTRINGS = (
     "image",
     "nano banana",
     "veo",
-    "lyria",
     "embedding",
     "live",
     "transcribe",
@@ -66,19 +76,37 @@ _SKIP_HEADING_SUBSTRINGS = (
     "notes",
 )
 
+# Media-only models (music, video, images) that we still want to surface for
+# discovery completeness even though they don't have token-based pricing.
+# Headings here get mapped to OR ids and produce a placeholder price entry
+# (prompt/completion both 0) rather than being silently skipped.
+_MEDIA_ONLY_HEADINGS = {
+    "Lyria 4": "google/lyria-4",
+}
+
 
 def _model_id_from_heading(heading: str) -> str | None:
     """Map stable Gemini pricing headings without a per-release code edit."""
 
-    cleaned = re.sub(r'\s*\{%\s*id="[^"]+"\s*%\}\s*$', "", heading).strip()
+    anchor = re.search(r'\{%\s*id="([^"]+)"\s*%\}\s*$', heading)
+    cleaned = (heading[:anchor.start()] if anchor else heading).strip()
+    mapped = _NAME_TO_OR_ID.get(cleaned)
+    # AI Studio now omits "4" in element titles but not in their IDs.
+    # Helium never had the number. Never infer a tariff across those IDs.
+    short = re.fullmatch(r"Gemini ([A-Za-z]+)", cleaned)
+    if short and anchor:
+        mapped = mapped or _NAME_TO_OR_ID.get("Gemini 4 " + short.group(1))
+        if mapped != "google/" + anchor.group(1):
+            return None
+    if mapped is not None:
+        # Media-only entries must not go through the token-row pricing path.
+        if cleaned in _MEDIA_ONLY_HEADINGS:
+            return None
+        return mapped
     lowered = cleaned.casefold()
     for banned in _SKIP_HEADING_SUBSTRINGS:
         if banned in lowered:
             return None
-
-    mapped = _NAME_TO_OR_ID.get(cleaned)
-    if mapped is not None:
-        return mapped
     match = _STANDARD_MODEL_HEADING_RE.fullmatch(cleaned)
     if match is None:
         return None
@@ -201,6 +229,30 @@ def _price_from_rows(rows: list[tuple[str, str]]) -> dict[str, object] | None:
     return price
 
 
+def _media_only_entries(source: str) -> dict[str, dict[str, object]]:
+    """Return placeholder price rows for media-only headings seen in source."""
+
+    out: dict[str, dict[str, object]] = {}
+    for heading, or_id in _MEDIA_ONLY_HEADINGS.items():
+        if re.search(r"(?m)^#{2,3}\s+" + re.escape(heading) + r"\b", source):
+            out[or_id] = {
+                "prompt_micro_per_m": 0,
+                "completion_micro_per_m": 0,
+            }
+            continue
+        # Also look for the heading inside rendered HTML.
+        if re.search(
+            r"<h[23][^>]*>\s*" + re.escape(heading) + r"\s*<",
+            source,
+            re.IGNORECASE,
+        ):
+            out[or_id] = {
+                "prompt_micro_per_m": 0,
+                "completion_micro_per_m": 0,
+            }
+    return out
+
+
 def _parse_markdown(md: str) -> dict[str, dict[str, object]]:
     """Walk every "## Heading" and consume the first markdown table under it.
 
@@ -236,6 +288,7 @@ def _parse_markdown(md: str) -> dict[str, dict[str, object]]:
         price = _price_from_rows(rows)
         if price is not None and or_id not in out:
             out[or_id] = price
+    out.update(_media_only_entries(md))
     return out
 
 
@@ -265,6 +318,7 @@ def _parse_markdoc(source: str) -> dict[str, dict[str, object]]:
         price = _price_from_rows(rows)
         if price is not None and or_id not in out:
             out[or_id] = price
+    out.update(_media_only_entries(source))
     return out
 
 
@@ -311,6 +365,7 @@ def _parse_html(html: str) -> dict[str, dict[str, object]]:
         price = _price_from_rows(rows)
         if price is not None and or_id not in out:
             out[or_id] = price
+    out.update(_media_only_entries(html))
     return out
 
 

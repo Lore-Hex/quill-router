@@ -98,6 +98,7 @@ def test_console_identity_start_uses_shared_dev_flow_and_redirects() -> None:
 
     response = client.post(
         "/console/account/verification/identity/start",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
     updated = STORE.get_user(user.id)
@@ -115,6 +116,7 @@ def test_console_identity_start_maps_prerequisite_and_credit_errors() -> None:
 
     prereqs = client.post(
         "/console/account/verification/identity/start",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
     _fund(user, workspace)
@@ -129,6 +131,7 @@ def test_console_identity_start_maps_prerequisite_and_credit_errors() -> None:
     ) == "accepted"
     insufficient = client.post(
         "/console/account/verification/identity/start",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
 
@@ -149,6 +152,7 @@ def test_console_identity_start_maps_disabled_provider_to_unavailable() -> None:
 
     response = client.post(
         "/console/account/verification/identity/start",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
 
@@ -178,6 +182,7 @@ def test_first_rejected_number_carries_block_reason_to_checklist() -> None:
     _fund(user, workspace)
     page = client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": "+18761234567", "channel": "voice", "sms_consent": "yes"},
         follow_redirects=True,
     )
@@ -217,6 +222,7 @@ def test_round3_refusal_survives_navigation_and_identity_approval() -> None:
     _fund(user, workspace)
     client.post(
         "/console/settings/phone/start",
+        headers={"Origin": "http://testserver"},
         data={"phone": "+18765550123", "sms_consent": "yes"},
     )
     assert 'data-step="phone" data-step-state="blocked-until-identity"' in client.get(
@@ -256,7 +262,10 @@ def test_round3_regional_copy_and_links() -> None:
         assert _RULE_URL in source, path
         if path.endswith(".html"):
             soup = BeautifulSoup(source, "html.parser")
-            for paragraph in soup.find_all(["p", "li"]):
+            # Settings also describes model-provider headquarters; only the phone panel states SMS eligibility.
+            scope = soup.select_one("#phone") if path.endswith("/console/settings.html") else soup
+            assert scope is not None and "most European numbers" in scope.get_text(), path
+            for paragraph in scope.find_all(["p", "li"]):
                 if "European" in paragraph.get_text():
                     assert "most European numbers" in paragraph.get_text(), path
                     assert paragraph.find("a", href=_RULE_URL), path

@@ -5,6 +5,7 @@ import pytest
 
 from scripts.pricing.base import ModelPrice
 from scripts.pricing.providers import _direct_openai, inceptron
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.catalog_ingest import _filter_unserved_provider_endpoints
@@ -17,6 +18,9 @@ _CONFIRMED_UNAVAILABLE_ROUTES = [
     ("morph", "minimax/minimax-m3"),
     ("nextbit", "gryphe/mythomax-l2-13b"),
     ("inceptron", "minimax/minimax-m2.5"),
+    # Inceptron dropped zai-org/GLM-5.2 from /v1/models; every request 4xx'd
+    # (Sentry QUILL-ROUTER-E1) while a held price review kept the row routable.
+    ("inceptron", "z-ai/glm-5.2"),
     ("phala", "z-ai/glm-5.3"),
     ("phala", "z-ai/glm-5.3-flash"),
 ]
@@ -69,7 +73,7 @@ def test_morph_shared_edit_models_remain_available() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
     for model in ("morph/morph-v3-fast", "morph/morph-v3-large"):
-        assert any(e.provider == "morph" and e.model_id == model for e in MODEL_ENDPOINTS.values())
+        assert_still_served(f"{model}@morph/prepaid")
 
 
 def test_phala_hold_does_not_change_reviewed_confidential_routes() -> None:

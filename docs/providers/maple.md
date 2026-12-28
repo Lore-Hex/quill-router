@@ -10,7 +10,7 @@ Provider slug `maple`, legal name Maple Privacy Labs Inc. Maple must never be
 added to `OPENAI_COMPATIBLE_PROVIDERS`: its managed Credits adapter uses
 Transport V2, not bearer-only OpenAI HTTP.
 
-## Initial model
+## Initial model (retired December 21, 2026)
 
 | TR ID | Native ID | Input USD/M | Cached input USD/M | Output USD/M |
 | --- | --- | ---: | ---: | ---: |
@@ -18,16 +18,24 @@ Transport V2, not bearer-only OpenAI HTTP.
 
 The canonical ID names the author of the immutable weights in the reviewed
 i02 deployment, not the inference host. It does not alias stock DeepSeek.
-Only this exact model/native-ID pair under the managed credential qualifies;
-unknown models, alternate native IDs and BYOK cannot inherit its privacy claims.
+Maple now redirects this upstream name to another checkpoint. Keep the old
+tariff for history, but do not dispatch it or alias it to the new weights.
+
+### Current tier: Confidential
+
+The managed 1214 route has separate qualification in its supported GCP
+regions. Neither a stale catalog entry nor a health-hold expiry can revive
+the retired route. This retirement does not change the Trusted operator set.
 
 The public [Maple provider page](https://trustedrouter.com/providers/maple#maple-api)
-and [model page](https://trustedrouter.com/models/dealignai/deepseek-v4.1-flash-1017-uncensored#maple-api)
+and [model page](https://trustedrouter.com/models/benthecarman/deepseek-v4.1-flash-1214-uncensored#maple-api)
 include the same copyable Chat Completions example whenever the qualified route
 is published. It requires `provider.only=["maple"]`, `allow_fallbacks=false` and
 `min_privacy="confidential"`, uses a TrustedRouter key rather than a Maple key,
 and requests streaming token/cost usage and route metadata. It does not imply
 that a regional gateway pins the downstream GPU's location.
+
+### Historical 1017 evidence only
 
 Precision metadata names the mixed **FP8 + FP4 experts** configuration, with
 `fp8_ds_mla` KV cache. The evidence is the dedicated worker at
@@ -109,13 +117,14 @@ this separate authorization mismatch after catalog publication was repaired.
 - [Transport V2 specification](https://github.com/MaplePrivacyLabs/Maple/blob/c668d817dceec5c2e7390de7c68a581c88ea2eea/services/opensecret/docs/transport-v2-protocol.md).
 - [Dedicated model routing and worker policy](https://github.com/MaplePrivacyLabs/Maple/blob/c668d817dceec5c2e7390de7c68a581c88ea2eea/services/opensecret/src/maple_inference.rs).
 
-The companion gateway repository's `enclave-go/maple-transport` uses the pinned SDK for
-qualification, not a new home-grown cryptographic implementation. Its fixed
-PCR0 was independently reproduced as recorded below; it does not fetch a mutable
-remote allowlist. The handshake authenticates the front enclave and binds session
-keys. GPU/model identity additionally depends on the reviewed, enforced downstream
-i02 policy, not just a successful front-enclave handshake. The SDK's default
-remote-history auto-approval is not used in the production TR connector.
+The companion gateway's `enclave-go/maple-transport` authenticates the front
+enclave and binds session keys with the pinned SDK. Its serving policy accepts
+the SDK's embedded production measurements and TR's independently reproduced
+measurement. On GCP and Azure it also accepts Maple's signed production
+measurement history; the AWS tunnel allows only the static set. That history
+is vendor-signed, not an independent TR reproduction of each entry. GPU/model
+identity additionally depends on the reviewed, enforced downstream i02 policy,
+not just a successful front-enclave handshake.
 
 Maple's [published measurement approval](https://github.com/MaplePrivacyLabs/Maple/commit/942efea0bfcbb7523d320186404dcb4cd8f27c0a)
 identifies backend source `7957ce78ad8eee7a173a9d877ff6e320876894c8` and
@@ -177,9 +186,69 @@ The embedding alias is held without invented prices or a versioned weights
 identity: encrypted embedding support and pricing remain unqualified.
 Automatic model aliases and unrecognized new IDs fail discovery review.
 
+On 2026-11-19 discovery added a tenth chat row, `inkling-2-small` as
+`thinkingmachines/inkling-2-small`, after the unrecognized ID failed the hourly
+refresh. Maple's [model library](https://maple.ai/learn/models) lists it under
+Thinking Machines Lab's open-weight family. It is held with
+`attested-enclave-qualification-pending` like the other eight inventory rows.
+
+On 2026-12-04 Maple added `inkling-2-small-uncensored`, a distinct
+[Ben Carman checkpoint](https://huggingface.co/benthecarman/Inkling-2-Small-uncensored).
+Inventory it as `benthecarman/inkling-2-small-uncensored`, not the stock model.
+Maple lists 1,048,576 context tokens versus 524,288 for stock, and separate
+pricing rows for both. Its [front-end source](https://github.com/MaplePrivacyLabs/Maple/blob/2be0c80d78e2072c47ded673a6789745e9b5bd4d/services/opensecret/src/maple_inference.rs)
+pins the uncensored model's i02 worker to v0.9.0. That upstream pin is not
+a verified TR gateway release. Both Maple routes remain held in inventory.
+
 Before activating another row, review its exact downstream route and privacy
 boundary, extend the measured encrypted adapter with exact model-response
 checks, verify billing/cache/capability behavior with bounded canaries, and
 complete the normal full CI, trust and guarded deployment gates. Kimi and
 shared Tinfoil/Continuum routes must not inherit the dedicated uncensored
 worker's Confidential qualification. Refreshing prices cannot clear these holds.
+
+### DeepSeek V4.1 Flash 1214 Uncensored tools (2026-12-22 UTC)
+
+Only the managed `benthecarman/deepseek-v4.1-flash-1214-uncensored` route
+uses dedicated i04. The [vendor table](https://maple.ai/docs/proxy/models)
+must still explicitly report tool calls on this exact worker. The encrypted
+Transport V2 test verified an automatic function call, its matching result
+with a random label and a named call. The named call finished with `stop`.
+Require [gateway #1313](https://github.com/Lore-Hex/quill-cloud-proxy/pull/1313)
+in all four admitted GCP regions before publishing the catalog. The adapter
+validates the call before normalizing the finish at authenticated EOF.
+No parallel controls, images, reasoning controls, BYOK, tier or region
+changes. Stock 1214 and the 1017 checkpoint do not inherit this capability.
+
+### Inkling 2 Small Uncensored tools (2026-12-12 UTC)
+
+The dedicated i02 route is distinct from stock Inkling on Tinfoil. Maple's
+[capability table](https://maple.ai/docs/proxy/models) reports tool calls on
+`inkling-2-small-uncensored`. The pinned Transport V2 helper verified automatic
+selection of a synthetic function, a follow-up with its matching result,
+and a named function call. The named call has a valid ID and arguments but
+finishes with `stop`. Require gateway support for validating that call and
+normalizing its finish **after authenticated EOF** in every admitted region
+before releasing the catalog change. No BYOK, other worker, additional region,
+Trusted tier, image, reasoning-control or parallel-call qualification follows.
+
+### Amazon Ergo (2026-12-01)
+
+For `amazon/ergo` (native `ergo`),
+Maple's [reviewable adapter](https://github.com/MaplePrivacyLabs/Maple/blob/693d4a20e2d516140a6de2d2194822b86a90b7f9/services/opensecret/src/maple_inference.rs)
+pins i03 to [inference-ergo v0.2.0](https://github.com/MaplePrivacyLabs/inference-ergo/releases/tag/v0.2.0).
+Catalog discovery records its advertised 1,048,576-token context, text-only
+inputs and USD/M rates (1.00 input, 0.10 cached input, 3.00 output).
+
+Ergo's managed Transport V2 route is qualified separately from DeepSeek.
+The pinned i03 worker can select a function automatically and accept its
+result on a subsequent turn. For a named function it can return a call ID
+and complete arguments with a native finish reason of `stop`. The gateway
+must expose this as `tool_calls` only after validating the call and completing
+the authenticated stream. Deploy that adapter to the admitted Ergo regions
+before publishing `tools` and `tool_choice`. This is not qualification for
+parallel tool calls, images, BYOK, or other Maple models.
+
+`amazon/ergo` is the canonical stock model across providers. The legacy
+`amazon-fmr/ergo` request ID resolves to it; the corresponding model page
+redirects. This alias does not include Lyber's abliterated checkpoint.

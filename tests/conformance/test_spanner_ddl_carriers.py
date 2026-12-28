@@ -26,6 +26,9 @@ def repo(tmp_path, migration_files):
         target = tmp_path / original.relative_to(schema.ROOT)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(original, target)
+    for name in schema.VIEW_FILES:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(schema.ROOT / name, tmp_path / name)
     (tmp_path / "src/trusted_router").mkdir(parents=True, exist_ok=True)
     return tmp_path
 
@@ -177,6 +180,72 @@ def test_retirement_script_is_extracted_and_changes_fresh_schema(repo):
     ddl = schema.migration_ddl(repo)
     assert ddl == tuple(statement for statement in spanner_ddl.DDL
                         if not statement.startswith("CREATE NULL_FILTERED INDEX tr_settle_outbox_due_v2 "))
+
+
+SHARD = "INT64 AS (MOD(MOD(FARM_FINGERPRINT(generation_id), 16) + 16, 16))"
+# tr_settle_followup is made with this one, and no script adds it.
+DUE = "INT64 NOT NULL AS (MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16)) STORED"
+
+
+def with_line(repo, line):
+    """The schema when a migration that runs before the others has this line too."""
+    path = repo / "scripts/deploy/migrate_spend_lease.sh"
+    path.write_text(path.read_text() + f"\n{line}\n")
+    return schema.migration_ddl(repo)
+
+
+@pytest.mark.parametrize("definition", ["INT64", SHARD.replace("16", "8"), SHARD.replace("generation_id", "GENERATION_ID")])
+def test_two_migrations_cannot_add_one_column_differently(repo, definition):
+    """The fresh table has the column, so the schema would not show that a table
+    which was there gets the definition of the script that runs first."""
+    with pytest.raises(AssertionError, match=r"conflicting additions of tr_generation\.end_shard"):
+        with_line(repo, f'ensure_column tr_generation end_shard "{definition}"')
+
+
+@pytest.mark.parametrize(("column", "definition"), [
+    ("due_shard", "INT64 NOT NULL"), ("due_shard", DUE.replace("16", "8")), ("due_shard", DUE.replace("'#'", "' #'")),
+    ("due_shard", DUE.replace(" STORED", "")), ("generation", DUE), ("generation", "INT64 NOT NULL AS (1)"),
+])
+def test_a_computed_column_is_added_as_a_fresh_table_has_it(repo, column, definition):
+    """A plain column may be added looser than a fresh table has it. One that is
+    computed in either has to be the same, or old and new tables would disagree on it."""
+    with pytest.raises(AssertionError, match=rf"tr_settle_followup\.{column} is added as"):
+        with_line(repo, f'ensure_column tr_settle_followup {column} "{definition}"')
+
+
+def test_a_plain_column_may_be_added_looser(repo):
+    before = schema.migration_ddl(repo)
+    assert with_line(repo, 'ensure_column tr_settle_followup generation "INT64"') == before
+
+
+@pytest.mark.parametrize(("column", "definition"), [("tr_generation end_shard", SHARD), ("tr_settle_followup due_shard", DUE)])
+def test_the_same_column_may_be_laid_out_otherwise(repo, column, definition):
+    before = schema.migration_ddl(repo)
+    other = definition.replace("FARM_FINGERPRINT(", "farm_fingerprint (").replace(" AS (", "\n  as (\n    ").replace("INT64", "int64")
+    assert other != definition and with_line(repo, f'ensure_column {column} "{other}"') == before
+
+
+@pytest.mark.parametrize("line", [
+    'if table_exists tr_generation; then ensure_column tr_generation end_shard "INT64"; fi',
+    'table_exists tr_generation && ensure_column tr_generation end_shard "INT64"',
+    "if true; then ensure_policy tr_generation; fi",
+    "if true; then ensure_commit_ts_col tr_generation terminal_at; fi",
+])
+def test_a_helper_called_within_a_line_is_refused(repo, line):
+    with pytest.raises(AssertionError, match=r"unparsed ensure_\w+ call"):
+        with_line(repo, line)
+
+
+def test_a_helper_named_in_a_message_is_no_call(repo):
+    before = schema.migration_ddl(repo)
+    assert with_line(repo, 'log "ensure_column tr_generation end_shard"') == before
+
+
+def test_what_stands_in_quotes_is_kept_as_written():
+    assert schema.sql_words("array<string(32)>") == schema.sql_words("ARRAY<STRING(32)>")
+    assert schema.spaced("STRING(8)\n  DEFAULT ('a  b')") == "STRING(8) DEFAULT ('a  b')"
+    assert schema.sql_words("string(8) default ('A  b')") == schema.sql_words("STRING(8)\nDEFAULT ('A  b')")
+    assert schema.sql_words("STRING(8) DEFAULT ('a  b')") != schema.sql_words("STRING(8) DEFAULT ('a b')")
 
 
 def test_unconsumed_literal_assignment_is_not_an_extracted_dispatch(repo):

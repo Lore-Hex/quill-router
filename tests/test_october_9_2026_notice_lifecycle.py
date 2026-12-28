@@ -47,9 +47,34 @@ class Case:
     native: str
     cutoff: datetime
     replacement: str | None
+    # Further replacements the notice quotes after the first; the manifest
+    # row carries only the first.
+    alternates: tuple[str, ...] = ()
 
 
 _CASES = [
+    Case("google-ai-studio", "google/gemini-4-argon", "gemini-4-argon",
+         datetime(2026, 12, 15, tzinfo=UTC), "google/gemini-4-carbon"),
+    Case("deepinfra", "inclusionai/ling-3.0-flash", "inclusionAI/Ling-3.0-flash",
+         datetime(2026, 12, 15, tzinfo=UTC), None),
+    Case("deepinfra", "inclusionai/ling-3.0-flash-vl", "inclusionAI/Ling-3.0-flash-VL",
+         datetime(2026, 12, 15, tzinfo=UTC), None),
+    Case("tinfoil", "nomic-ai/nomic-embed-text", "nomic-embed-text",
+         datetime(2026, 12, 15, tzinfo=UTC), None),
+    Case("deepinfra", "microsoft/phi-4", "microsoft/phi-4",
+         datetime(2026, 12, 31, tzinfo=UTC), "google/gemma-4-26b-a4b-it"),
+    Case("deepinfra", "sao10k/l3.1-70b-euryale-v2.2", "Sao10K/L3.1-70B-Euryale-v2.2",
+         datetime(2026, 12, 1, tzinfo=UTC), "meta-llama/llama-3.3-70b-instruct-turbo"),
+    Case("deepinfra", "sao10k/l3-8b-lunaris-v1-turbo", "Sao10K/L3-8B-Lunaris-v1-Turbo",
+         datetime(2026, 12, 1, tzinfo=UTC), "meta-llama/meta-llama-3.1-8b-instruct-turbo"),
+    Case("deepinfra", "ibm-granite/granite-4.2-8b", "ibm-granite/granite-4.2-8b",
+         datetime(2026, 12, 3, tzinfo=UTC), "qwen/qwen3.5-9b"),
+    Case("deepinfra", "nvidia/nemotron-content-safety-3.5", "nvidia/Nemotron-Content-Safety-3.5",
+         datetime(2026, 11, 30, tzinfo=UTC), None),
+    Case("deepinfra", "tencent/hy4-preview", "tencent/Hy4-preview",
+         datetime(2026, 11, 27, tzinfo=UTC), "tencent/hy4"),
+    Case("novita", "minimax/minimax-m2.7", "minimax/minimax-m2.7",
+         datetime(2026, 12, 10, tzinfo=UTC), "minimax/minimax-m3.1-flash"),
     Case("digitalocean", "deepseek/deepseek-v4-pro", "deepseek-v4-pro",
          datetime(2026, 11, 23, tzinfo=UTC), "deepseek/deepseek-v4-pro-0813"),
     Case("digitalocean", "xiaomi/mimo-v2.5-pro", "mimo-v2.5-pro",
@@ -58,6 +83,9 @@ _CASES = [
          datetime(2026, 11, 23, tzinfo=UTC), "deepseek/deepseek-v4.1-flash-1017"),
     Case("anthropic", "anthropic/claude-sonnet-4.5", "claude-sonnet-4-5-20250929",
          datetime(2026, 11, 30, 17, tzinfo=UTC), "anthropic/claude-sonnet-5.5"),
+    Case("anthropic", "anthropic/claude-opus-4.5", "claude-opus-4-5-20251101",
+         datetime(2027, 1, 22, 20, tzinfo=UTC), "anthropic/claude-opus-5.6",
+         ("anthropic/claude-opus-5.5",)),
     Case("google-ai-studio", "google/gemini-2.5-flash", "gemini-2.5-flash",
          datetime(2026, 12, 1, tzinfo=UTC), "google/gemini-3.5-flash-lite"),
     Case("friendli", "z-ai/glm-5.1", "zai-org/GLM-5.1",
@@ -96,6 +124,20 @@ _CASES = [
          datetime(2026, 11, 20, tzinfo=UTC), "google/gemma-4-26b-a4b-it"),
     Case("tencent", "tencent/hy4-preview", "hy4-preview",
          datetime(2026, 12, 6, 16, tzinfo=UTC), "tencent/hy4"),
+    Case("atlas-cloud", "tencent/hy4-preview", "tencent/hy4-preview",
+         datetime(2026, 12, 6, 16, tzinfo=UTC), "tencent/hy4"),
+    Case("tencent", "tencent/hy3", "hy3",
+         datetime(2026, 12, 29, 16, tzinfo=UTC), "tencent/hy4-flash"),
+    Case("tencent", "stepfun/step-5-preview", "step-5-preview",
+         datetime(2027, 1, 2, 16, tzinfo=UTC), "stepfun/step-5"),
+    Case("tencent", "moonshotai/kimi-k2.6", "kimi-k2.6",
+         datetime(2027, 1, 6, 16, tzinfo=UTC), "moonshotai/kimi-k2.8-preview"),
+    Case("tencent", "moonshotai/kimi-k2.7-code", "kimi-k2.7-code",
+         datetime(2027, 1, 6, 16, tzinfo=UTC), "moonshotai/kimi-k2.8-preview"),
+    Case("tencent", "moonshotai/kimi-k2.7-code-highspeed", "kimi-k2.7-code-highspeed",
+         datetime(2027, 1, 6, 16, tzinfo=UTC), "moonshotai/kimi-k3.1-pro-highspeed"),
+    Case("friendli", "z-ai/glm-5.2", "zai-org/GLM-5.2",
+         datetime(2026, 12, 28, tzinfo=UTC), None),
     Case("databricks", "z-ai/glm-5.2", "databricks-glm-5-2",
          datetime(2027, 2, 4, tzinfo=UTC), "z-ai/glm-5.3"),
     Case("openai", "openai/gpt-5", "gpt-5",
@@ -167,11 +209,11 @@ _CASES = [
     Case("decisionmodelsio", "decisionmodelsio/s1-pro-2", "s1-pro-2",
          datetime(2026, 11, 30, 23, tzinfo=UTC), "decisionmodelsio/s1-pro"),
     Case("decisionmodelsio", "decisionmodelsio/s1-pro-3", "s1-pro-3",
-         datetime(2026, 11, 30, 23, tzinfo=UTC), "decisionmodelsio/s1-pro"),
+         datetime(2027, 1, 27, 23, tzinfo=UTC), "decisionmodelsio/s1-pro"),
     Case("decisionmodelsio-eu", "decisionmodelsio-eu/s1-pro-2", "s1-pro-2",
          datetime(2026, 11, 30, 23, tzinfo=UTC), "decisionmodelsio-eu/s1-pro"),
     Case("decisionmodelsio-eu", "decisionmodelsio-eu/s1-pro-3", "s1-pro-3",
-         datetime(2026, 11, 30, 23, tzinfo=UTC), "decisionmodelsio-eu/s1-pro"),
+         datetime(2027, 1, 27, 23, tzinfo=UTC), "decisionmodelsio-eu/s1-pro"),
     Case("digitalocean", "meta-llama/llama-4-maverick", "llama-4-maverick",
          datetime(2026, 11, 9, tzinfo=UTC), "deepseek/deepseek-v4.1-flash"),
     Case("digitalocean", "deepseek/deepseek-v4-flash", "deepseek-4-flash",
@@ -190,6 +232,8 @@ _CASES = [
          datetime(2026, 11, 15, tzinfo=UTC), "inception/mercury-3"),
     Case("inception", "inception/mercury-2.5", "mercury-2.5",
          datetime(2026, 11, 15, tzinfo=UTC), "inception/mercury-3"),
+    Case("telnyx", "moonshotai/kimi-k3", "moonshotai/Kimi-K3",
+         datetime(2027, 1, 15, tzinfo=UTC), "moonshotai/kimi-k3.1-pro"),
     Case("telnyx", "meta-llama/llama-3.1-70b-instruct", "meta-llama/Meta-Llama-3.1-70B-Instruct",
          datetime(2026, 11, 2, tzinfo=UTC), "meta-llama/llama-3.3-70b-instruct"),
     Case("telnyx", "meta-llama/llama-3.1-8b-instruct", "meta-llama/Meta-Llama-3.1-8B-Instruct",
@@ -297,7 +341,7 @@ def test_replacement_is_quoted_and_manifest_annotated(case: Case) -> None:
         and entry.effective_at == case.cutoff
     ]
     assert len(entries) == 1
-    expected = () if case.replacement is None else (case.replacement,)
+    expected = () if case.replacement is None else (case.replacement, *case.alternates)
     assert entries[0].replacement_model_ids == expected
     rows = {row["id"]: row for row in json.loads(_MANIFESTS[case.provider].read_text())["models"]}
     assert rows[case.model]["upstream_id"] == case.native

@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from scripts.smoke_all_providers import REGIONS as SMOKE_REGIONS
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.enclave_regions import (
     ENCLAVE_REGIONS,
@@ -62,6 +63,14 @@ def test_every_rollout_step_receives_the_repository_stripe_account_pin() -> None
             "\n          TR_TRUST_STRIPE_ACCOUNT_ID: "
             "${{ vars.TR_TRUST_STRIPE_ACCOUNT_ID || '' }}"
         ) in metadata, metadata
+        assert (
+            "\n          TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION: "
+            "${{ vars.TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION || '' }}"
+        ) in metadata, metadata
+        assert (
+            "\n          TR_STRIPE_NO_LINK_TEST_PERCENT: "
+            "${{ vars.TR_STRIPE_NO_LINK_TEST_PERCENT || '' }}"
+        ) in metadata, metadata
     assert invocations == ["name: Warm all four regions in parallel (no traffic)"]
 
 
@@ -102,7 +111,7 @@ gcloud() {
 """
     run = subprocess.run(  # noqa: S603 - local workflow fragment with fixed service stubs
         ["/bin/bash", "-c", 'BAD="$1"\n' + stubs + regional, "smoke", bad_region],
-        cwd=tmp_path, capture_output=True, text=True, timeout=15, check=False,
+        cwd=tmp_path, capture_output=True, text=True, timeout=HANG, check=False,
     )
     regions = {"us-central1", "us-east4", "europe-west4", "southamerica-east1"}
     assert {p.name.removeprefix("checked-") for p in tmp_path.glob("checked-*")} == regions - {bad_region}
@@ -150,8 +159,9 @@ def test_prod_smoke_checks_public_origins_and_converges_private_regions() -> Non
 def test_snapshot_upload_uses_isolated_iap_acceleration_without_runtime_bloat() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
     workflow = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text())
-    steps = workflow["jobs"]["migrate-schema"]["steps"]
-    install = next(step for step in steps if step.get("name") == "Install migration runtime")
+    steps = workflow["jobs"]["sync-public-snapshots"]["steps"]
+    install = next(step for step in workflow["jobs"]["migrate-schema"]["steps"]
+                   if step.get("name") == "Install migration runtime")
     sync = next(step for step in steps if step.get("name") == "Sync shared public analytics snapshots")
 
     assert not any(dep.startswith("numpy") for dep in project["project"]["dependencies"])
@@ -167,7 +177,7 @@ def test_snapshot_upload_uses_isolated_iap_acceleration_without_runtime_bloat() 
 
 def test_snapshot_failure_is_reported_using_outcome_not_masked_conclusion() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text())
-    steps = workflow["jobs"]["migrate-schema"]["steps"]
+    steps = workflow["jobs"]["sync-public-snapshots"]["steps"]
     sync = next(step for step in steps if step.get("name") == "Sync shared public analytics snapshots")
     report = next(step for step in steps if step.get("name") == "Report snapshot publication failure")
 
@@ -189,6 +199,27 @@ def test_snapshot_sync_cannot_gate_the_control_plane_deploy() -> None:
     carrying. Bounded and non-fatal, so a snapshot problem degrades snapshots.
     """
     workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
+    jobs = yaml.safe_load(workflow)["jobs"]
+    publisher = jobs["sync-public-snapshots"]
+
+    def ancestors(name: str) -> set[str]:
+        return {upstream for dep in jobs[name].get("needs", [])
+                for upstream in {dep, *ancestors(dep)}}
+
+    assert {"admit-cloud", "select-release", "migrate-schema", "confirm-regions-ready",
+            "confirm-still-on-main"} <= ancestors("sync-public-snapshots")
+    assert "needs.confirm-still-on-main.outputs.on_main == 'true'" in publisher["if"]
+    assert publisher["steps"][0]["with"]["ref"] == "${{ needs.select-release.outputs.commit }}"
+    assert publisher["env"]["TR_DEPLOY_MUTEX_OPERATION"] == "${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_OPERATION }}"
+    commands = [s.get("run", "") for s in publisher["steps"]]
+    assert commands.index("bash scripts/deploy/deploy_mutex.sh assert") < next(
+        i for i, command in enumerate(commands) if "sync_public_analytics_snapshots.sh --apply" in command
+    )
+    for lane in ("deploy", "rollout-secondaries"):
+        assert "sync-public-snapshots" not in ancestors(lane)
+        assert lane not in ancestors("sync-public-snapshots")
+    assert "sync-public-snapshots" in jobs["finalize-cloud"]["needs"]
+    assert workflow.count("sync_public_analytics_snapshots.sh --apply") == 1
     step = workflow.split("- name: Sync shared public analytics snapshots", 1)[1].split(
         "- name:", 1
     )[0]
@@ -268,7 +299,9 @@ def test_public_snapshot_worker_swap_is_verified_and_rollbackable() -> None:
     assert "tr-clickhouse-public-snapshots.service" in script
     assert "previous_builder=" in script
     assert "rollback()" in script
-    assert r"if [ \"\$count\" != 5 ]; then" in script
+    assert r"if [ \"\$count\" != 6 ]; then" in script
+    assert "leaderboard_month" in script
+    assert r"generated_at >= toDateTime(\$swap_epoch)" in script
     assert "leaderboard_evidence" in script
     assert r"mv \"\$previous_builder\" \"\$builder\"" in script
     # Upload first, then swap (#1080): the archive must not be streamed over
@@ -629,7 +662,8 @@ def test_settle_worker_follows_router_rollout_and_uses_the_regional_hold() -> No
         "TR_ASYNC_SETTLE_PILOT_WORKSPACES": "",
         "TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES": "45819281-0ce9-4811-a0cd-c660ab3a116d",
         "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES":
-            "84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8",
+            "84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8,"
+            "162e441a-5d13-414f-92bd-7c6cd805faa3",
     }
     for pin, value in expected.items():
         # Exactly one literal assignment per pin; no caller inheritance or later override.

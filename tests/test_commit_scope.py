@@ -13,6 +13,7 @@ from scripts.ci.commit_scope import (
     LIFECYCLE_MODULE,
     PATH_FLAGS,
     PATH_SCOPED_JOBS,
+    POST_CUTOVER_SHARDS,
     SKIPPED_FOR_DATA_ONLY,
     Change,
     changed_lines,
@@ -147,7 +148,7 @@ def needs(outputs: dict[str, str] | None = None, **results: str) -> dict[str, di
     """The summary job's NEEDS. The scope job's flags default to `true`, so
     only the data-only rule can excuse a skip unless a test sets one."""
     base: dict[str, dict[str, object]] = {name: {"result": "success"} for name in
-                                          ("lint", "production-import", "test", "test-post-cutover", "browser",
+                                          ("lint", "production-import", "live-catalog",
                                            *SKIPPED_FOR_DATA_ONLY)}
     base["scope"] = {"result": "success",
                      "outputs": {"data_only": "false", **dict.fromkeys(PATH_FLAGS, "true"), **(outputs or {})}}
@@ -171,17 +172,34 @@ def test_heavy_jobs_may_skip_only_on_a_data_only_commit() -> None:
     assert summarize(needs(proof_oracle="skipped"), "TRUE") == ["proof-oracle: skipped"]
 
 
-@pytest.mark.parametrize("job", ["lint", "production-import", "test", "browser"])
+@pytest.mark.parametrize("job", ["lint", "production-import", "live-catalog"])
 def test_a_job_that_reads_the_data_may_never_skip(job: str) -> None:
     every_flag_false = dict.fromkeys(PATH_FLAGS, "false")
     assert summarize(needs(every_flag_false, **{job: "skipped"}), "true") == [f"{job}: skipped"]
 
 
-def test_the_post_cutover_suite_reads_the_data_and_skips_only_on_its_flag() -> None:
-    # Not a data-only job: a data-only commit does not excuse its skip.
-    assert "test-post-cutover" not in SKIPPED_FOR_DATA_ONLY
-    assert summarize(needs(test_post_cutover="skipped"), "true") == ["test-post-cutover: skipped"]
+@pytest.mark.parametrize("job", ["test", "test_heavy", "test_post_cutover", "browser", "browser_post_cutover"])
+def test_a_suite_on_the_frozen_catalog_skips_for_a_data_only_commit_alone(job: str) -> None:
+    name = job.replace("_", "-")
+    assert name in SKIPPED_FOR_DATA_ONLY
+    assert summarize(needs(**{job: "skipped"}), "true") == []
+    assert summarize(needs(**{job: "skipped"}), "false") == [f"{name}: skipped"]
+
+
+def test_the_post_cutover_suite_skips_on_its_flag() -> None:
     assert summarize(needs({"run_post_cutover": "false"}, test_post_cutover="skipped"), "false") == []
+
+
+def test_base_ci_may_skip_only_when_the_skips_do_not_rest_on_a_running_base() -> None:
+    # base-ci waits for the base's own push run when the scope job took the
+    # data-only skips before it concluded (base_pending). Its skip is a
+    # failure then: the induction the skips rely on was never checked.
+    assert summarize(needs({"base_pending": "false"}, base_ci="skipped"), "true") == []
+    assert summarize(needs(base_ci="skipped"), "true") == []  # an older scope job sets no flag
+    assert summarize(needs({"base_pending": "true"}, base_ci="skipped"), "true") == ["base-ci: skipped"]
+    assert summarize(needs({"base_pending": "true"}, base_ci="success"), "true") == []
+    for result in ("failure", "cancelled", None):
+        assert summarize(needs({"base_pending": "true"}, base_ci=result), "true") == [f"base-ci: {result}"]
 
 
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", None])
@@ -332,7 +350,7 @@ def provider_price_microdollars(provider_slug, model_id, *, at=None):
         return 3
 '''
 
-ORACLE_FILE, GATE_FILE = "tests/test_async_settle_proof_oracle.py", "tests/test_async_settle_shadow_v2_gate_window.py"
+ORACLE_FILE = "tests/test_async_settle_proof_oracle.py"
 
 
 def write(root: Path, files: dict[str, str]) -> None:
@@ -355,8 +373,8 @@ def tree(tmp_path: Path) -> Path:
         "tests/harness_helper.py": "from tests.fakes import store\n",
         "tests/fakes/__init__.py": "",
         "tests/fakes/store.py": "",
-        ORACLE_FILE: "from tests.oracle_helper import CASES\nfrom . import relative_helper\n",
-        GATE_FILE: "import importlib\nNAMES = ('tests.string_named',)\n",
+        ORACLE_FILE: ("import importlib\nfrom tests.oracle_helper import CASES\nfrom . import relative_helper\n"
+                      "NAMES = ('tests.string_named',)\n"),
         "tests/oracle_helper.py": "from scripts.oracle_tool import run\nfrom tests.removed_module import x\n",
         "tests/relative_helper.py": "",
         "tests/string_named.py": "",
@@ -545,13 +563,14 @@ def test_the_model_checks_skip_what_the_manifest_does_not_name(tree: Path, path:
 
 @pytest.mark.parametrize("path", [
     "src/trusted_router/main.py", "src/trusted_router/storage_gcp_settle_outbox.py",
-    "src/trusted_router/data/model_routing_evidence.json", "src/trusted_router/templates/x.html",
+    "src/trusted_router/templates/x.html",
     "src/sibling_package/module.py", "src/README.md", "pytest.ini", "tox.ini", "setup.cfg",
-    ORACLE_FILE, GATE_FILE, "tests/conftest.py", "tests/harness_helper.py", "tests/fakes/store.py",
+    ORACLE_FILE, "tests/conftest.py", "tests/harness_helper.py", "tests/fakes/store.py",
     "tests/fakes/__init__.py", "tests/__init__.py", "tests/oracle_helper.py", "tests/relative_helper.py",
     "tests/string_named.py", "scripts/oracle_tool.py", "tests/removed_module.py",
     "tests/fakes/frozen_main/BASE", "tests/fixtures/async_settlement/billing_v1.json",
     "pyproject.toml", "uv.lock", ".python-version", "conftest.py", ".test_durations",
+    ".github/actions/setup-uv/action.yml",
 ])
 def test_the_oracle_runs_on_the_application_and_what_its_tests_load(tree: Path, path: str) -> None:
     for record in (raw(path), added(path), deleted(path)):
@@ -584,6 +603,7 @@ def test_the_oracle_follows_imports_from_heads_sources(tree: Path) -> None:
     "scripts/pricing/parsers/fireworks.py", "scripts/pricing/refresh_inputs.py", "scripts/update_model_changes.py",
     "fastpath/testdata/model_alias_vectors_v1.json", ".test_durations-post-cutover",
     "pyproject.toml", "uv.lock", ".python-version", "conftest.py", "pytest.ini", "tox.ini", "setup.cfg",
+    ".github/actions/setup-uv/action.yml",
     "tests/conftest.py", "tests/harness_helper.py", "tests/fakes/store.py", "tests/fixtures/vehicle_routes.json",
     "src/sibling_package/module.py", "src/README.md",
 ])
@@ -758,35 +778,84 @@ def test_the_real_lifecycle_module_yields_every_scheduled_entity() -> None:
     assert unnamed == []
 
 
-def test_the_real_tree_scopes_typical_changes() -> None:
-    # The rules against this repository's own manifest, closure and lifecycle.
-    def flags(*changes: str, lines: str | None = None) -> dict[str, bool]:
-        # Each changed file's patch section, a line that names nothing.
-        if lines is None:
-            lines = "".join(patch(record.split("\t", 1)[1], "+an ordinary line") for record in changes)
-        return scope(list(changes), ROOT, lines=lines, now=datetime.now(UTC))
+NO_FLAG = dict.fromkeys(PATH_FLAGS, False)
 
-    assert flags(raw("docs/design/ci-deploy-latency.md")) == dict.fromkeys(PATH_FLAGS, False)
-    # Terraform naming nothing scheduled: nothing.
-    infra = patch("infra/fastpath.tf", "+  machine_type = \"c3-standard-8\"")
-    assert flags(raw("infra/fastpath.tf"), lines=infra) == dict.fromkeys(PATH_FLAGS, False)
-    # A test file: the post-cutover suite on the tests it reaches.
+
+# Each reads the whole repository again (its manifest, its closure and its lifecycle).
+@pytest.mark.parametrize(("changes", "expected"), [
+    (["docs/design/ci-deploy-latency.md"], NO_FLAG),
+    # Terraform naming nothing scheduled: nothing, but for the file that a Go test reads.
+    (["infra/fastpath_door_firewall.tf"], NO_FLAG),
+    (["infra/fastpath.tf"], NO_FLAG | {"run_fastpath": True}),
+    (["fastpath/internal/store/commit.go"], NO_FLAG | {"run_fastpath": True, "run_proofs": True}),
+    (["src/trusted_router/services/auto_refill.py"], NO_FLAG | {
+        "run_heavy": True, "run_post_cutover": True, "run_proof_oracle": True, "run_proofs": True}),
+    ([SNAPSHOT, MANIFEST], NO_FLAG | {"run_heavy": True, "run_post_cutover": True}),
+    (["tests/test_billing_snapshot.py"], {"run_proof_oracle": True}),
+    (["tests/fakes/frozen_main/execution-inventory.json"], {"run_proof_oracle": True}),
+    (["scripts/deploy/migrate_typed_counters.sh"], {"run_fastpath": True}),
+    (["tests/test_public_surface_deploy.py"], {"run_proofs": True}),
+], ids=lambda value: value[0] if isinstance(value, list) else "")
+def test_the_real_tree_scopes_typical_changes(changes: list[str], expected: dict[str, bool]) -> None:
+    # Each changed file's patch section, a line that names nothing.
+    lines = "".join(patch(path, "+  machine_type = \"c3-standard-8\"" if path.endswith(".tf") else "+an ordinary line")
+                    for path in changes)
+    flags = scope([raw(path) for path in changes], ROOT, lines=lines, now=datetime.now(UTC))
+    assert flags.keys() == NO_FLAG.keys()
+    assert {name: flags[name] for name in expected} == expected
+
+
+def test_the_real_tree_scopes_a_changed_test_file() -> None:
+    # The post-cutover suite, on the tests it reaches.
     test = "tests/test_enclave_security_guard.py"
-    flags_, _, tests = scope_jobs([raw(test)], root=ROOT, event="pull_request",
-                                  lines=patch(test, "+    assert True"), now=datetime.now(UTC))
-    assert flags_ == dict.fromkeys(PATH_FLAGS, False) | {"run_post_cutover": True}
+    flags, _, tests = scope_jobs([raw(test)], root=ROOT, event="pull_request",
+                                 lines=patch(test, "+    assert True"), now=datetime.now(UTC))
+    assert flags == NO_FLAG | {"run_post_cutover": True}
     assert test in tests and 0 < len(tests) <= 10
-    assert flags(raw("fastpath/internal/store/commit.go")) == {
-        "run_fastpath": True, "run_heavy": False, "run_post_cutover": False, "run_proof_oracle": False,
-        "run_proofs": True}
-    assert flags(raw("src/trusted_router/services/auto_refill.py")) == dict.fromkeys(PATH_FLAGS, False) | {
-        "run_heavy": True, "run_post_cutover": True, "run_proof_oracle": True, "run_proofs": True}
-    assert flags(raw(SNAPSHOT), raw(MANIFEST)) == dict.fromkeys(PATH_FLAGS, False) | {
-        "run_heavy": True, "run_post_cutover": True}
-    assert flags(raw("tests/test_billing_snapshot.py"))["run_proof_oracle"]
-    assert flags(raw("tests/fakes/frozen_main/execution-inventory.json"))["run_proof_oracle"]
-    assert flags(raw("scripts/deploy/migrate_typed_counters.sh"))["run_fastpath"]
-    assert flags(raw("tests/test_public_surface_deploy.py"))["run_proofs"]
+
+
+def test_observed_corpus_files_start_the_corpus_jobs() -> None:
+    from scripts.ci.commit_scope import HEAVY_TESTS, classify
+
+    corpus_tests = sorted(p.relative_to(ROOT).as_posix() for p in ROOT.glob("tests/test_terminal_corpus_*.py"))
+    assert "tests/test_terminal_corpus_observed.py" in corpus_tests
+    assert "tests/test_terminal_corpus_older.py" in corpus_tests
+    assert "tests/test_terminal_corpus_async_v1_answers.py" in corpus_tests
+    # The mandatory `test` job runs every corpus test file because none is moved to HEAVY_TESTS.
+    assert not (set(corpus_tests) & set(HEAVY_TESTS))
+
+    for path in (
+        "tests/terminal_corpus/observed_kinds.txt",
+        "tests/terminal_corpus/observed.py",
+        "tests/terminal_corpus/older_golden.json",
+        "tests/terminal_corpus/async_v1_answers.jsonl",
+    ):
+        record = raw(path)
+        assert not classify([record]), path
+        flags_, _, selected = scope_jobs(
+            [record],
+            root=ROOT,
+            event="pull_request",
+            lines=patch(path, "+ordinary line"),
+            now=datetime.now(UTC),
+        )
+        assert flags_["run_post_cutover"], path
+        # Empty `selected` runs the whole post-cutover suite; otherwise every corpus test file must be selected.
+        assert selected == () or set(corpus_tests) <= set(selected), (path, selected)
+
+    # Editing the observed test file itself runs post-cutover selecting it (or the whole suite).
+    obs_test = "tests/test_terminal_corpus_observed.py"
+    record = raw(obs_test)
+    assert not classify([record])
+    flags_, _, selected = scope_jobs(
+        [record],
+        root=ROOT,
+        event="pull_request",
+        lines=patch(obs_test, "+ordinary line"),
+        now=datetime.now(UTC),
+    )
+    assert flags_["run_post_cutover"]
+    assert selected == () or obs_test in selected
 
 
 def test_the_oracle_closure_reaches_what_its_tests_import() -> None:
@@ -796,8 +865,7 @@ def test_the_oracle_closure_reaches_what_its_tests_import() -> None:
     for path in ("tests/test_billing_snapshot.py", "tests/test_async_settle_handler.py",
                  "tests/test_async_settle_proof.py", "tests/fakes/frozen_package.py", "tests/fakes/spanner.py",
                  "tests/settle_drain_trace.py", "tests/test_async_settle_ticket.py", "tests/proof_oracle_ci.py",
-                 "tests/catalog_vehicles.py", "tests/lifecycle_freeze.py",
-                 "tests/test_async_settle_shadow_v2_gate_loading.py", "tests/__init__.py"):
+                 "tests/catalog_vehicles.py", "tests/lifecycle_freeze.py", "tests/__init__.py"):
         assert path in closure, path
     assert "tests/test_ci_workflow.py" not in closure
 
@@ -825,7 +893,8 @@ def test_changed_lines_reads_each_files_hunks() -> None:
 def test_the_jobs_command_prints_one_line_per_flag(monkeypatch, capsys, tmp_path: Path) -> None:
     assert main(["jobs", "--full"]) == 0
     out = capsys.readouterr()
-    assert out.out == "".join(f"{flag}=true\n" for flag in PATH_FLAGS) + "post_cutover_tests=\n"
+    every = f"post_cutover_tests=\npost_cutover_shards={list(range(1, POST_CUTOVER_SHARDS + 1))}\n"
+    assert out.out == "".join(f"{flag}=true\n" for flag in PATH_FLAGS) + every
     assert "complete matrix" in out.err
     monkeypatch.chdir(ROOT)
     lines = tmp_path / "lines.patch"
@@ -833,7 +902,7 @@ def test_the_jobs_command_prints_one_line_per_flag(monkeypatch, capsys, tmp_path
     monkeypatch.setattr("sys.stdin", io.StringIO(f"{raw('docs/a.md')}\n"))
     assert main(["jobs", "--event", "push", "--lines", str(lines)]) == 0
     out = capsys.readouterr()
-    assert out.out == "".join(f"{flag}=false\n" for flag in PATH_FLAGS) + "post_cutover_tests=\n"
+    assert out.out == "".join(f"{flag}=false\n" for flag in PATH_FLAGS) + every
     assert "run_proofs: skips" in out.err
     # Unreadable lines are not an error; the post-cutover rule runs instead.
     monkeypatch.setattr("sys.stdin", io.StringIO(f"{raw('docs/a.md')}\n"))
@@ -850,7 +919,8 @@ def go_external_reads() -> set[str]:
     """Repository paths outside fastpath/ that a Go file names relative to its
     package directory (go test's working directory): the literal leading
     arguments of a filepath.Join, or a "../" string. A trailing argument that
-    is not a literal makes the read a directory, written as `dir/<any>`."""
+    is not a literal, or a string that ends in a slash, makes the read a
+    directory, written as `dir/<any>`."""
     found: set[str] = set()
     for file in sorted((ROOT / "fastpath").rglob("*.go")):
         source = file.read_text()
@@ -869,6 +939,8 @@ def go_external_reads() -> set[str]:
             if not parts or parts[0] not in ("..",) and not parts[0].startswith("../"):
                 continue
             path = posixpath.normpath(posixpath.join(package, *parts))
+            if parts[-1].endswith("/"):
+                path += "/<any>"
             assert not path.startswith(".."), (file, parts)
             if not path.startswith("fastpath/") and path != "fastpath":
                 found.add(path)
@@ -894,7 +966,7 @@ def test_every_file_the_go_tests_read_outside_the_module_runs_the_fast_path_jobs
     # The reads this scan must find, so a scan that found nothing could not pass.
     assert {"tests/fixtures/usage_cost_vectors.json", "scripts/deploy/migrate_typed_counters.sh",
             "scripts/deploy/migrate_fastpath.sh", "scripts/deploy/*.sh", "scripts/deploy/<any>",
-            "proofs/<any>"} <= reads
+            "proofs/<any>", "tests/fixtures/async_settlement/<any>"} <= reads
     assert [path for path in sorted(reads) if not covered(path, FASTPATH_INPUTS)] == []
     # And the check can fail: without scripts/deploy/*.sh those reads are uncovered.
     narrowed = tuple(pattern for pattern in FASTPATH_INPUTS if pattern != "scripts/deploy/*.sh")
@@ -1032,9 +1104,32 @@ def test_the_jobs_command_prints_the_selected_tests(monkeypatch, capsys, suite: 
     monkeypatch.setattr("sys.stdin", io.StringIO(f"{raw('tests/helper_x.py')}\n"))
     assert main(["jobs", "--event", "pull_request", "--lines", "lines.patch"]) == 0
     out = capsys.readouterr()
-    assert out.out.splitlines()[-1] == "post_cutover_tests=tests/test_a.py tests/test_b.py"
+    # Two files nobody has timed: one shard.
+    assert out.out.splitlines()[-2:] == ["post_cutover_tests=tests/test_a.py tests/test_b.py", "post_cutover_shards=[1]"]
     assert "run_post_cutover=true" in out.out
     assert "post-cutover test: tests/test_b.py" in out.err
+
+
+def test_a_draft_run_never_succeeds() -> None:
+    skipped = {job: {"result": "skipped"} for job in PATH_SCOPED_JOBS}
+    outputs = dict.fromkeys(PATH_FLAGS, "false")
+    run = {"scope": {"result": "success", "outputs": outputs}, **skipped}
+    assert summarize(run, "false") == []
+    run["scope"]["outputs"] = outputs | {"draft": "true"}
+    assert summarize(run, "false") == [
+        "draft: the path-scoped jobs run when the pull request is marked ready for review"]
+    run["scope"]["outputs"] = outputs | {"draft": "false"}
+    assert summarize(run, "false") == []
+
+
+def test_the_jobs_command_runs_nothing_for_a_draft(monkeypatch, capsys) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO("ignored\n"))
+    assert main(["jobs", "--none"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out == [*(f"{flag}=false" for flag in PATH_FLAGS), "post_cutover_tests=",
+                   f"post_cutover_shards={list(range(1, POST_CUTOVER_SHARDS + 1))}"]
+    with pytest.raises(SystemExit):
+        main(["jobs", "--none", "--full"])
 
 
 def test_tests_reaching_against_this_repository() -> None:
@@ -1146,7 +1241,8 @@ def test_the_heavy_lane_runs_on_src_its_closure_fixtures_and_toolchain(heavy_tre
     for path in ("src/trusted_router/x.py", "src/trusted_router/data/openrouter_snapshot.json", "src/other/y.txt",
                  HEAVY, "tests/conftest.py", "tests/harness.py", "tests/test_helpers.py", "tests/plugins/beta.py",
                  "scripts/data/table.csv", "docs/named.md", "tests/fixtures/case.json", "tests/fakes/x.txt",
-                 ".test_durations", "pyproject.toml", "uv.lock", ".python-version"):
+                 ".test_durations", "pyproject.toml", "uv.lock", ".python-version",
+                 ".github/actions/setup-uv/action.yml"):
         assert runs(path), path
     for path in ("docs/other.md", "docs/test_only.md", "tests/unrelated.py", "tests/plugins/gamma.py",
                  "scripts/other.py", "tests/test_new.py", ".test_durations-post-cutover", "fastpath/main.go"):
@@ -1180,9 +1276,7 @@ def test_the_real_heavy_closure_reaches_what_the_lane_imports_and_reads() -> Non
     closure = heavy_closure(ROOT)
     assert set(HEAVY_TESTS) <= closure
     for path in ("tests/conftest.py", "tests/test_async_settle_handler.py", "tests/test_billing_snapshot.py",
-                 "tests/shadow_v2_gate_fixture_generator.py", "tests/shadow_v2_import_guard.py",
-                 "scripts/async_settle/shadow_report.py", "tests/test_resold_claude_cache_accounting.py",
-                 "tests/fixtures/async_settlement/p4a_lifecycle_recorder.py"):
+                 "tests/fakes/frozen_package.py", "tests/test_resold_claude_cache_accounting.py"):
         assert path in closure, path
     assert all(heavy_covers(path, closure) for path in ("src/trusted_router/main.py", ".test_durations",
                                                          "tests/fixtures/async_settlement/billing_v1.json"))

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -24,6 +25,40 @@ from trusted_router.config import Settings
 from trusted_router.google_ads_conversions import decrypt_google_ads_click_id
 from trusted_router.storage import STORE
 from trusted_router.storage_models import AcquisitionAttribution
+
+
+@pytest.mark.parametrize(("mode", "env", "headers", "expected"), [
+    ("edge_header", "production", [("x-trustedrouter-client-ip", "8.8.8.8"), ("x-forwarded-for", "1.1.1.1")], "8.8.8.8"),
+    ("edge_header", "production", [("x-trustedrouter-client-ip", "2606:4700:4700:0000::1111")], "2606:4700:4700::1111"),
+    ("edge_header", "production", [("x-forwarded-for", "8.8.8.8")], None),
+    ("untrusted", "production", [("x-trustedrouter-client-ip", "8.8.8.8")], None),
+    ("edge_header", "test", [("x-trustedrouter-client-ip", "8.8.8.8")], None),
+    ("edge_header", "production", [("x-trustedrouter-client-ip", "8.8.8.8")] * 2, None),
+    ("edge_header", "production", [("x-trustedrouter-client-ip", "8.8.8.8"), ("sec-gpc", "1")], None),
+    ("edge_header", "production", [("x-trustedrouter-client-ip", "8.8.8.8"), ("dnt", "1")], None),
+    ("edge_header", "production", [("x-trustedrouter-client-ip", "10.0.0.1")], None),
+    ("edge_header", "production", [("x-trustedrouter-client-ip", "fe80::1%en1")], None),
+    ("edge_header", "production", [("x-trustedrouter-client-ip", "8.8.8.8, 1.1.1.1")], None),
+])
+def test_website_peer_is_on_this_request_only(mode, env, headers, expected, caplog):
+    from fastapi import FastAPI, Request
+
+    app = FastAPI()
+    app.state.settings = Settings().model_copy(update={"environment": env, "rate_limit_client_ip_mode": mode})
+    req = Request({"type": "http", "app": app, "path": "/", "client": ("1.1.1.1", 443),
+                   "headers": [(k.encode(), v.encode()) for k, v in headers]})
+    touch = {"utm_source": "direct"}
+    req.state.acquisition_attribution = AttributionContext("a"*32, touch, touch, "2026-11-19")
+    assert acquisition_module.pageview_attribution_fields(req).get("website_client_ip") == expected
+    with caplog.at_level(logging.INFO):
+        acquisition_module.log_browser_funnel_event(req, "landing_engaged")
+        acquisition_module.log_exchange_site_funnel_event(req, "enterprise_brief_delivered", touch)
+    events = [r for r in caplog.records if r.name == acquisition_module.__name__ and r.msg.startswith("acquisition.")]
+    if any(k in {"dnt", "sec-gpc"} for k, _ in headers):
+        assert not events
+    else:
+        assert len(events) == 2
+        assert all(getattr(r, "website_client_ip", None) == expected for r in events)
 
 
 def _campaign_landing(client: TestClient, *, click_id: str = "google-click-123") -> None:
@@ -365,17 +400,19 @@ def test_misconfigured_axiom_campaign_redirects_to_tracked_article(
         "&utm_content=axios_blog_ad_v1&twclid=axios-click-123"
     )
 
-    redirect = client.get(f"/bedrock-group-buy?{query}", follow_redirects=False)
+    redirect = client.get(
+        f"/bedrock-group-buy?{query}", headers={"host": "unexpected.example"}, follow_redirects=False
+    )
 
     assert redirect.status_code == 307
     assert redirect.headers["location"] == (
-        f"http://testserver/blog/axios-tried-trustedrouter?{query}"
+        f"https://trustedrouter.com/blog/axios-tried-trustedrouter?{query}"
     )
 
     final = client.get(redirect.headers["location"])
     assert final.status_code == 200
     context = decode_attribution_cookie(
-        client.cookies.get(ATTRIBUTION_COOKIE_NAME), client.app.state.settings
+        client.cookies.get(ATTRIBUTION_COOKIE_NAME, domain="trustedrouter.com"), client.app.state.settings
     )
     assert context is not None
     assert context.last_touch["utm_campaign"] == "axios_viral_landing_20260830"
@@ -542,7 +579,7 @@ def test_signup_persists_attribution_and_emits_no_raw_click_id(
     assert len(record.first_touch["gclid_fingerprint"]) == 64
     assert record.last_touch["utm_campaign"] == "router_launch"
     assert record.signup_provider == "email"
-    assert record.starter_credit_microdollars == 300_000
+    assert record.starter_credit_microdollars == 30_000
     assert record.google_click_id_kind == "gclid"
     assert record.encrypted_google_click_id is not None
     assert set(record.milestones) == {"signup_completed", "api_key_created"}
@@ -670,23 +707,25 @@ def test_popup_mode_switch_events_are_accepted_without_payload(
 def test_successful_usage_milestones_are_once_only(
     client: TestClient,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _campaign_landing(client)
     payload = _signup(client)
     workspace_id = str(payload["workspace_id"])
-    record = STORE.get_acquisition_attribution(workspace_id)
-    assert record is not None
-    record.signup_at = (
-        (dt.datetime.now(dt.UTC) - dt.timedelta(days=8))
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
-
     caplog.clear()
     caplog.set_level(logging.INFO, logger="trusted_router.acquisition")
-    record_successful_api_call(workspace_id, model="test/model", provider="test-provider")
-    record_successful_api_call(workspace_id, model="test/model", provider="test-provider")
+    record = STORE.get_acquisition_attribution(workspace_id)
+    assert record is not None
+    record.signup_at = "2026-12-01T00:00:00Z"
+
+    def calls(at: str) -> AcquisitionAttribution | None:
+        return record_successful_api_call(workspace_id, model="test/model", provider="test-provider", occurred_at=at)
+
+    record = calls("2026-12-01T00:00:01Z")
+    assert record is not None and "first_successful_api_call" in record.milestones
+    assert "retained_api_usage_7d" not in record.milestones
+    for _ in range(2):
+        calls("2026-12-09T00:00:00Z")
 
     record = STORE.get_acquisition_attribution(workspace_id)
     assert record is not None
@@ -695,6 +734,10 @@ def test_successful_usage_milestones_are_once_only(
     messages = [item.getMessage() for item in caplog.records]
     assert messages.count("acquisition.first_successful_api_call") == 1
     assert messages.count("acquisition.retained_api_usage_7d") == 1
+
+    # Nothing is left to claim, so the store is asked for no transaction.
+    monkeypatch.setattr(STORE.target, "claim_acquisition_milestones", MagicMock(side_effect=AssertionError("claimed")))
+    assert calls("2026-12-09T00:00:01Z") == record
 
 
 def test_free_credit_exhaustion_uses_typed_usage_and_is_once_only(
@@ -801,6 +844,7 @@ def test_stripe_purchase_attribution_follows_ledger_idempotency(
         "data": {
             "object": {
                 "amount_total": 2500,
+                "currency": "usd",
                 "payment_intent": "pi_attributed_purchase",
                 "payment_status": "paid",
                 "metadata": {"workspace_id": workspace_id},
@@ -837,6 +881,153 @@ def test_console_landing_from_an_exchange_link_keeps_the_exchange_touch(client: 
     assert context.first_touch["exchange_market"] == "new-york"
     assert context.first_touch["exchange_visitor_fingerprint"] == acquisition_module.exchange_visitor_fingerprint(visitor)
     assert visitor not in cookie
+
+
+def _open_keys_page(client: TestClient, headers: dict[str, str] | None = None, path: str = "/console/api-keys"):
+    response = client.get(path, headers=headers or {}, follow_redirects=False)
+    assert response.status_code == 302
+    return decode_attribution_cookie(response.cookies.get(ATTRIBUTION_COOKIE_NAME), client.app.state.settings)
+
+
+def test_a_key_link_in_an_app_is_the_landing_through_sign_up(
+    client: TestClient, caplog: pytest.LogCaptureFixture,
+) -> None:
+    arrival = _open_keys_page(client)
+    assert arrival is not None
+    assert arrival.first_touch["landing_path"] == "/console/api-keys"
+    assert (arrival.first_touch["utm_source"], arrival.first_touch["utm_medium"]) == ("direct", "none")
+
+    # The redirect target must not replace it.
+    assert client.get("/?reason=signin").status_code == 200
+    stored = decode_attribution_cookie(client.cookies.get(ATTRIBUTION_COOKIE_NAME), client.app.state.settings)
+    assert stored == arrival
+
+    caplog.set_level(logging.INFO, logger="trusted_router.acquisition")
+    payload = _signup(client)
+    record = STORE.get_acquisition_attribution(str(payload["workspace_id"]))
+    assert record is not None
+    assert record.first_touch["landing_path"] == "/console/api-keys"
+    completed = [item for item in caplog.records if item.getMessage() == "acquisition.signup_completed"]
+    assert [item.landing_path for item in completed] == ["/console/api-keys"]
+
+
+def test_keys_page_arrivals_stay_in_the_onboarding_experiment(client: TestClient) -> None:
+    arrival = _open_keys_page(client)
+    assert arrival is not None
+    assert arrival.first_touch["experiment_id"] == acquisition_module.ONBOARDING_EXPERIMENT_ID
+    assert arrival.first_touch["experiment_cell_id"] == acquisition_module.assigned_onboarding_cell(
+        arrival.anonymous_id
+    )
+
+
+@pytest.mark.parametrize(("path", "joins"), [
+    ("/", True), ("/?tr_exp=", False), ("/?tr_cell=", False),
+    # The console's redirect drops the query, so the home page would have enrolled these.
+    ("/console", True), ("/console/api-keys?tr_exp=", True), ("/console/api-keys?tr_cell=", True),
+])
+def test_which_first_visits_join_the_onboarding_experiment(client: TestClient, path: str, joins: bool) -> None:
+    response = client.get(path, follow_redirects=False)
+    context = decode_attribution_cookie(response.cookies.get(ATTRIBUTION_COOKIE_NAME), client.app.state.settings)
+    assert context is not None
+    assert ("experiment_id" in context.first_touch) is joins
+
+
+def test_keys_page_arrival_records_the_site_that_linked_to_it(client: TestClient) -> None:
+    arrival = _open_keys_page(client, {"referer": "https://github.com/example/app"})
+    assert arrival is not None
+    assert arrival.first_touch["landing_path"] == "/console/api-keys"
+    assert arrival.first_touch["utm_source"] == arrival.first_touch["referer_host"] == "github.com"
+
+
+def test_an_ai_answer_linking_to_the_keys_page_survives_the_redirect(
+    client: TestClient, caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Browsers send the original referrer again when they follow a redirect.
+    chatgpt = {"referer": "https://chatgpt.com/"}
+    arrival = _open_keys_page(client, chatgpt)
+    assert arrival is not None
+    assert client.get("/?reason=signin", headers=chatgpt).status_code == 200
+    caplog.set_level(logging.INFO, logger="trusted_router.acquisition")
+    payload = _signup(client)
+    record = STORE.get_acquisition_attribution(str(payload["workspace_id"]))
+    assert record is not None
+    assert record.first_touch == record.last_touch == arrival.first_touch
+    [completed] = [item for item in caplog.records if item.getMessage() == "acquisition.signup_completed"]
+    assert (completed.landing_path, completed.utm_source) == ("/console/api-keys", "chatgpt.com")
+
+
+def test_an_ai_answer_linking_to_console_keeps_console_through_both_redirects(client: TestClient) -> None:
+    chatgpt = {"referer": "https://chatgpt.com/"}
+    arrival = _open_keys_page(client, chatgpt, "/console")
+    assert arrival is not None
+    assert arrival.last_touch["landing_path"] == "/console"
+    assert _open_keys_page(client, chatgpt) is None, "the redirect sets no new cookie"
+    assert client.get("/?reason=signin", headers=chatgpt).status_code == 200
+    stored = decode_attribution_cookie(client.cookies.get(ATTRIBUTION_COOKIE_NAME), client.app.state.settings)
+    assert stored == arrival
+
+
+@pytest.mark.parametrize(("earlier_referrer", "age"), [
+    ({}, dt.timedelta(0)),
+    ({"referer_host": "chatgpt.com"}, dt.timedelta(hours=1)),
+])
+@pytest.mark.parametrize(("landing", "path"), [
+    ("/console/api-keys", "/?reason=signin"),
+    ("/console", "/console/api-keys"),
+])
+def test_a_later_ai_visit_is_not_mistaken_for_the_redirect(
+    client: TestClient, landing: str, path: str, earlier_referrer: dict[str, str], age: dt.timedelta,
+) -> None:
+    captured = (dt.datetime.now(dt.UTC) - age).isoformat()
+    touch = {"utm_source": "direct", "utm_medium": "none", "landing_path": landing,
+             "captured_at": captured, **earlier_referrer}
+    earlier = AttributionContext("a" * 32, touch, touch, captured)
+    client.cookies.set(ATTRIBUTION_COOKIE_NAME, encode_attribution_cookie(earlier, client.app.state.settings))
+    response = client.get(path, headers={"referer": "https://chatgpt.com/"}, follow_redirects=False)
+    context = decode_attribution_cookie(response.cookies.get(ATTRIBUTION_COOKIE_NAME), client.app.state.settings)
+    assert context is not None
+    assert context.first_touch == touch
+    assert context.last_touch["utm_source"] == "chatgpt.com"
+    assert context.last_touch["landing_path"] == path.split("?")[0]
+
+
+def test_a_later_ai_visit_to_the_home_page_is_still_a_new_touch(client: TestClient) -> None:
+    _open_keys_page(client)
+    assert client.get("/", headers={"referer": "https://chatgpt.com/"}).status_code == 200
+    context = decode_attribution_cookie(client.cookies.get(ATTRIBUTION_COOKIE_NAME), client.app.state.settings)
+    assert context is not None
+    assert context.first_touch["landing_path"] == "/console/api-keys"
+    assert (context.last_touch["landing_path"], context.last_touch["utm_source"]) == ("/", "chatgpt.com")
+
+
+def test_console_root_is_not_counted_as_the_keys_page(client: TestClient) -> None:
+    arrival = _open_keys_page(client, path="/console")
+    assert arrival is not None
+    assert arrival.first_touch["landing_path"] == "/console"
+    assert _open_keys_page(client) is None, "following the redirect keeps the first landing"
+
+
+def test_keys_page_does_not_replace_an_earlier_landing(client: TestClient) -> None:
+    _campaign_landing(client)
+    before = client.cookies.get(ATTRIBUTION_COOKIE_NAME)
+    assert _open_keys_page(client) is None, "no new cookie is set"
+    assert client.cookies.get(ATTRIBUTION_COOKIE_NAME) == before
+
+
+@pytest.mark.parametrize(("path", "headers"), [
+    ("/console/api-keys", {"cookie": "tr_session=expired"}),
+    ("/console/api-keys", {"referer": "http://testserver/pricing"}),
+    ("/console/api-keys", {"sec-gpc": "1"}),
+    ("/console/api-keys", {"dnt": "1"}),
+    ("/console/api-keys", {"user-agent": "Googlebot/2.1"}),
+    ("/console/api-keys", {"sec-purpose": "prefetch"}),
+    ("/console", {"cookie": "tr_session=expired"}),
+    ("/console/credits", {}),
+])
+def test_other_untagged_console_visits_are_not_landings(
+    client: TestClient, path: str, headers: dict[str, str],
+) -> None:
+    assert _open_keys_page(client, headers, path) is None
 
 
 def test_public_pageviews_cover_marketing_but_not_console(

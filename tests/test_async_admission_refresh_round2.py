@@ -11,6 +11,7 @@ from unittest.mock import Mock, call
 import pytest
 from fastapi import FastAPI
 
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_drain import healthy
 from trusted_router import async_settle_timing as timing
 from trusted_router.config import Settings
@@ -181,13 +182,13 @@ def test_blocked_refresh_does_not_hold_request_lock(rig, field):
     reader = rig.health if field == 'health' else rig.read
     def blocked(*args):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(HOLD)
         return healthy(observed_at=103, worker_heartbeat=103) if field == 'health' else Admission(0, 2)
     reader.side_effect = blocked
     thread = threading.Thread(target=rig.worker.refresh_once)
     thread.start()
     try:
-        assert entered.wait(5)
+        assert entered.wait(HANG)
         assert rig.cache.eligible('ws', 0)
         assert not release.is_set()
         # An overlapping pass neither reads nor waits on the blocked pass.
@@ -195,7 +196,7 @@ def test_blocked_refresh_does_not_hold_request_lock(rig, field):
         assert reader.call_count == 2
     finally:
         release.set()
-        thread.join(5)
+        thread.join(HANG)
     assert not thread.is_alive()
 
 
@@ -211,7 +212,7 @@ def test_background_read_is_absent_from_request_timing(rig, caplog, projection):
         # Even a deliberately copied request context cannot attribute the read.
         thread = threading.Thread(target=copy_context().run, args=(rig.worker.refresh_once,))
         thread.start()
-        thread.join(5)
+        thread.join(HANG)
         assert not thread.is_alive()
         return original(ws, cap)
     rig.cache.eligible = during_request
@@ -281,7 +282,7 @@ def test_raising_read_does_not_stop_worker_or_reach_request(rig):
         stopped = False
         def wait(self, timeout):
             finished.put(True)
-            permits.get(timeout=5)
+            permits.get(timeout=HANG)
             return self.stopped
         def is_set(self):
             return self.stopped
@@ -291,18 +292,18 @@ def test_raising_read_does_not_stop_worker_or_reach_request(rig):
     rig.worker.stop_event = SteppedEvent()
     rig.worker.thread.start()
     try:
-        finished.get(timeout=5)
+        finished.get(timeout=HANG)
         rig.now[0] = .5
         rig.health.side_effect = RuntimeError('read failure')
         permits.put(True)
-        finished.get(timeout=5)
+        finished.get(timeout=HANG)
         assert rig.health.call_count == 2
         assert rig.worker.thread.is_alive()
         assert rig.cache.eligible('ws', 0)
         rig.now[0] = 1
         rig.health.side_effect = lambda: healthy(observed_at=101, worker_heartbeat=101)
         permits.put(True)
-        finished.get(timeout=5)
+        finished.get(timeout=HANG)
         assert rig.health.call_count == 3
         assert rig.cache.health_read_at == 1
     finally:

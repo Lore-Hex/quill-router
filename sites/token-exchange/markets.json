@@ -23,7 +23,7 @@
       ],
       [
         "Procurement and security",
-        "Review provider policies, operating terms and verification evidence together. Confirm route requirements before moving sensitive workloads."
+        "Review provider policies, operating terms and verification evidence together. Confirm route requirements before moving confidential workloads."
       ]
     ],
     "seller": "Offer inference capacity for enterprise applications and AI products. Share model support, service regions, throughput, pricing and privacy evidence so buyers can evaluate your service.",
@@ -69,7 +69,7 @@
       ],
       [
         "Financial research",
-        "Compare research synthesis against your own acceptance criteria. Review retention policies and approved provider routes before using sensitive inputs."
+        "Compare research synthesis against your own acceptance criteria. Review retention policies and approved provider routes before using confidential inputs."
       ]
     ],
     "seller": "Offer inference capacity for industrial, logistics and research workloads. Share interactive and batch performance, pricing and privacy evidence so buyers can evaluate your service.",
@@ -167,7 +167,7 @@
       ],
       [
         "Security teams",
-        "Review processing locations, retention policies and contractual requirements for each intended route. Confirm provider eligibility before authorizing sensitive workloads."
+        "Review processing locations, retention policies and contractual requirements for each intended route. Confirm provider eligibility before authorizing confidential workloads."
       ],
       [
         "Platform engineering",
@@ -318,7 +318,7 @@
     "headline": "Evaluate secure, scalable frontier AI.",
     "lead": "Compare model quality, pricing and provider eligibility for industrial and enterprise teams.",
     "focus": "Evaluate AI for industrial and enterprise workflows.",
-    "intro": "Start with non-sensitive evaluations of Chinese business and technical documents. Confirm service availability, provider eligibility and data-transfer requirements before production use.",
+    "intro": "Start by evaluating public samples of Chinese business and technical documents. Confirm service availability, provider eligibility and data-transfer requirements before production use.",
     "sectors": [
       [
         "Manufacturing knowledge",
@@ -326,7 +326,7 @@
       ],
       [
         "Chinese language workflows",
-        "Test extraction, classification and reasoning with non-sensitive examples. Use the Chinese terminology and document formats your business works with."
+        "Test extraction, classification and reasoning with public examples. Use the Chinese terminology and document formats your business works with."
       ],
       [
         "International teams",

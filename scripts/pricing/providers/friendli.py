@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -34,20 +34,15 @@ from scripts.pricing.base import (
     reconcile_manifest_tombstones,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import dollars_per_token_to_micro_per_m
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "friendli"
 URL = "https://api.friendli.ai/serverless/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "friendli.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "friendli.json"
 DEPRECATED_NATIVE_IDS = {
     # Friendli notified customers that GLM-5 serverless Model APIs stop being
     # supported at 2026-07-03 00:00 UTC. Dedicated endpoints are unaffected, but
@@ -55,8 +50,9 @@ DEPRECATED_NATIVE_IDS = {
     "zai-org/GLM-5",
 }
 
+# GLM-5.2 leaves Friendli's Model APIs on 2026-12-28.
 EXPECTED_MODELS = [
-    "z-ai/glm-5.2",
+    "z-ai/glm-5.3",
 ]
 
 _NATIVE_TO_OR_ID = {
@@ -120,21 +116,38 @@ def _price_to_micro_per_m(value: object) -> int | None:
     return dollars_per_token_to_micro_per_m(value)
 
 
+def _catalog_headers() -> dict[str, str]:
+    headers = {"User-Agent": PROVIDER_FETCH_UA, "Accept": "application/json"}
+    key = os.environ.get("FRIENDLI_API_KEY", "").strip()
+    # The refresh workflow reads the same logical secret as the gateway.
+    if key.startswith("{"):
+        try:
+            config = json.loads(key)
+            key, team = config["api_key"], config["team_id"]
+        except (ValueError, KeyError, TypeError):
+            raise ValueError("Invalid Friendli billing configuration") from None
+        if not isinstance(team, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", team):
+            raise ValueError("Invalid Friendli billing team")
+        if not isinstance(key, str) or not key or not key.isascii() or not key.isprintable() or " " in key:
+            raise ValueError("Invalid Friendli credential")
+        headers["X-Friendli-Team"] = team
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
     _DISCOVERED_MANIFEST_ROWS = {}
-    api_key = os.environ.get("FRIENDLI_API_KEY")
-    headers = {"User-Agent": PROVIDER_FETCH_UA, "Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    headers = _catalog_headers()
     transport = httpx.HTTPTransport(retries=PROVIDER_FETCH_TRANSPORT_RETRIES)
     with httpx.Client(
         timeout=PROVIDER_FETCH_TIMEOUT,
-        follow_redirects=True,
+        follow_redirects=False,
         transport=transport,
     ) as client:
-        response = client.get(URL, headers=headers)
+        response = catalog_get(client, URL, headers=headers)
         response.raise_for_status()
         payload = response.json()
 

@@ -12,9 +12,11 @@ from pytest import MonkeyPatch
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from tests.lifecycle_clock import catalog_predates
-from trusted_router.catalog import PROVIDERS, endpoints_for_model
+from trusted_router.catalog import META_MODEL_IDS, MODELS, endpoints_for_model
 from trusted_router.catalog_data import Model
+from trusted_router.config import Settings
 from trusted_router.dashboard import PUBLIC_PAGES
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.pricing import (
     SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS,
     STANDARD_PRICE_MARKUP_BASIS_POINTS,
@@ -194,7 +196,8 @@ def test_signup_grant_amount_is_not_advertised(client: TestClient) -> None:
     ]:
         response = client.get(path)
         assert response.status_code == 200, f"{path} returned {response.status_code}"
-        rendered = response.text.lower()
+        # The homepage's skyline test puts model prices such as $0.10 in the page as data.
+        rendered = re.sub(r'<script id="skyline-data".*?</script>', "", response.text, flags=re.DOTALL).lower()
         # The grant amounts, not a listed model price such as $0.1055/1m.
         assert not re.search(r"\$0\.[13]0(?![0-9])", rendered), path
         assert "ten cents" not in rendered
@@ -363,10 +366,10 @@ def test_router_comparisons_publish_current_catalog_and_composable_litellm_stack
     assert "LiteLLM and TrustedRouter fit in the same stack." in litellm.text
     assert "Direct provider A" in litellm.text
     assert "TrustedRouter completes the map" in litellm.text
-    assert "600+ additional models" in litellm.text
+    assert public_catalog_claim() in litellm.text
     assert "Use LiteLLM in front of TrustedRouter." in litellm_seo.text
-    assert "600+ model ids across 80+ providers" in openrouter.text
-    assert "TrustedRouter's public API lists 600+ model ids" in openrouter.text
+    assert f"{public_catalog_claim()} across 100+ providers" in openrouter.text
+    assert f"TrustedRouter offers {public_catalog_claim()}" in openrouter.text
 
 
 def test_paid_search_landing_pages_drive_a_runnable_first_call(
@@ -378,7 +381,7 @@ def test_paid_search_landing_pages_drive_a_runnable_first_call(
     assert "import os" in openai_page.text
     assert 'model="trustedrouter/cheap"' in openai_page.text
     assert 'data-action="copy-code"' in openai_page.text
-    assert openai_page.text.count("Create my API key") == 2
+    assert openai_page.text.count("Start building") == 3
     assert "No card required." in openai_page.text
     assert '<a class="btn primary" href="/docs">' not in openai_page.text
 
@@ -386,7 +389,7 @@ def test_paid_search_landing_pages_drive_a_runnable_first_call(
     assert migration_page.status_code == 200
     assert "Switch from OpenRouter in one base URL." in migration_page.text
     assert "import os" in migration_page.text
-    assert migration_page.text.count("Create my API key") == 4
+    assert migration_page.text.count("Start building") == 4
     assert "No card required." in migration_page.text
     assert '<a class="btn primary" href="/chat">' not in migration_page.text
 
@@ -437,6 +440,8 @@ def test_choose_page_embeds_the_triangle_app(client: TestClient) -> None:
     assert "Tinfoil first" not in response.text
     assert "providers such as" not in response.text
     assert "trustedrouter/confidential" in response.text
+    assert "trustedrouter/trusted" in response.text
+    assert "trustedrouter/zdr" not in response.text
     assert "trustedrouter/fast" in response.text
     assert "trustedrouter/eu" in response.text
     assert "trustedrouter/synth" in response.text
@@ -459,8 +464,12 @@ def test_choose_app_static_asset_is_served(client: TestClient) -> None:
     assert "Choose with route-level facts." in response.text
     assert "Upstream privacy floor" in response.text
     assert 'id="providerCount"' in response.text
-    assert "/static/choose-app.css?v=2" in response.text
-    assert "/static/choose-app.js?v=5" in response.text
+    assert "/static/fonts/pelikan.css?v=1" in response.text
+    assert "/static/choose-app.css?v=9" in response.text
+    assert "/static/choose-app.js?v=22" in response.text
+    assert '<h2 id="chartTitle">Intelligence, cost &amp; speed</h2>' in response.text
+    assert "https://epoch.ai/eci" in response.text
+    assert 'id="routeSearch"' in response.text
     assert "fonts.googleapis.com" not in response.text
     # Privacy floor defaults to Open (any provider), not ZDR.
     assert '<option value="0" selected>' in response.text
@@ -482,7 +491,8 @@ def test_synth_playground_is_public_and_uses_browser_key_proxy(client: TestClien
     assert response.status_code == 200
     assert "trustedrouter/synth" in response.text
     assert "Synthesize many models into one perfect frontier answer." in response.text
-    assert "/chat-proxy/v1" in response.text
+    assert 'apiBaseUrl: "https://api.trustedrouter.com/v1"' in response.text
+    assert "/chat-proxy/" not in response.text
     assert "/internal/chat/issue-browser-key" in response.text
     assert "/static/fusion.css" in response.text
     assert "/static/fusion.js" in response.text
@@ -529,10 +539,30 @@ def test_synth_docs_publish_current_gateway_shape(client: TestClient) -> None:
         "TrustedRouter stores billing and route metadata, never prompt/output content."
         in response.text
     )
-    assert "OpenAI compatible API" in response.text
     legacy = client.get("/docs/fusion", follow_redirects=False)
     assert legacy.status_code == 301
     assert legacy.headers["location"] == "/docs/synth"
+
+
+def test_synth_docs_samples_configure_the_generic_model(client: TestClient) -> None:
+    # The gateway rejects a bare trustedrouter/synth with 400: it needs a
+    # preset or analysis_models. Every runnable sample must send one.
+    response = client.get("/docs/synth")
+
+    assert response.status_code == 200
+    page = BeautifulSoup(response.text, "html.parser")
+    samples = [
+        block.get_text()
+        for block in page.select("pre code")
+        if '"trustedrouter/synth"' in block.get_text()
+    ]
+    assert len(samples) == 3
+    for sample in samples:
+        assert "trustedrouter:synth" in sample
+        assert re.search(r"preset\W+quality", sample)
+    assert "extra_body={" in samples[1]
+    assert "as unknown as OpenAI.Chat.ChatCompletionTool" in samples[2]
+    assert "Without one the gateway returns 400." in response.text
 
 
 def test_homepage_and_nav_link_to_choose(client: TestClient) -> None:
@@ -563,8 +593,7 @@ def test_public_models_page_does_not_require_api_key(
         assert any(name in link.get_text() for link in links)
         assert f'src="/static/provider-logos/{slug}.png"' in response.text
         assert f"<span>{name}</span>" in response.text
-    assert 'href="https://aiiq.org/models/kimi-k2.6/"' in response.text
-    assert "IQ 116" in response.text
+    assert BeautifulSoup(response.text, "html.parser").select('h2.models-name-title a[href="/models/moonshotai/kimi-k2.6"]')
 
 
 def test_public_models_page_is_a_ranked_searchable_price_explorer(
@@ -585,17 +614,17 @@ def test_public_models_page_is_a_ranked_searchable_price_explorer(
     assert 'type="search"' in body
     assert "data-model-search" in body
     assert "data-model-sort" in body
-    assert "Cached input" in body
+    assert "Cached input is shown only" in body
+    for kind in ("text", "decision", "image", "video", "speech", "embeddings"):
+        assert f'data-model-kind-tab="{kind}"' in body
+    assert 'aria-label="Model catalog"' in body
     assert "/static/models.js" in body
     assert 'href="/for-developers"' in body
-    assert 'data-signin-mode="signup">Create my API key</button>' in body
+    assert 'data-signin-mode="signup">Start building</button>' in body
     assert 'href="/docs/quickstart"' not in body
     assert 'data-endpoints-url="/v1/models/z-ai/glm-5.3-flash/endpoints"' in body
-    public_provider_count = sum(
-        slug != "trustedrouter" and not provider.internal_only
-        for slug, provider in PROVIDERS.items()
-    )
-    assert f"{public_provider_count} providers" in body
+    assert "100+ providers" in body
+    assert public_catalog_claim() in body
 
     glm = body.index('data-model-id="z-ai/glm-5.3-flash"')
     kimi = body.index('data-model-id="moonshotai/kimi-k3"')
@@ -633,16 +662,18 @@ def test_public_model_detail_lists_distinct_serving_providers(
     assert "Cached input " in response.text
     assert "Usage</th>" not in response.text
     assert ">BYOK<" not in response.text
-    assert 'href="https://aiiq.org/models/kimi-k2.6/"' in response.text
-    assert "It scores 116 on" in response.text
+    assert "aiiq.org" not in response.text
+    assert "It scores 116 on" not in response.text
     expected_providers = {
         endpoint.provider
         for endpoint in endpoints_for_model(model_id)
         if endpoint.usage_type == "Credits"
     }
     assert "kimi" in expected_providers
+    soup = BeautifulSoup(response.text, "html.parser")
     for provider in expected_providers:
-        assert BeautifulSoup(response.text, "html.parser").select_one(f'tr#provider-{provider}-details a[href="/providers/{provider}"]') is not None
+        page = "coreweave" if provider == "wandb" else provider
+        assert soup.select_one(f'tr#provider-{provider}-details a[href="/providers/{page}"]') is not None
 
 
 def test_byok_only_model_page_reports_no_credits_route(
@@ -650,13 +681,19 @@ def test_byok_only_model_page_reports_no_credits_route(
 ) -> None:
     # A model served only on a BYOK route, as a fixture: which hosts list Hy3
     # preview today, and how, is provider state.
+    # The model's display name is fixture state too: serve_on_fixture_route
+    # keeps a model the catalog already carries, and the catalog's name for it
+    # follows whichever source lists it (it fell back to the bare id when
+    # OpenRouter's snapshot dropped Hy3 preview on 2026-11-20, failing the
+    # hourly price refresh's exact-SHA CI).
+    from trusted_router.catalog import MODELS
+
     model_id = "tencent/hy3-preview"
     drop_routes(monkeypatch, model_id)
-    serve_on_fixture_route(
-        monkeypatch, model_id, "gmi", author="gmi", usage_type="BYOK",
-        model=Model(id=model_id, name="Tencent: Hy3 preview", provider="gmi",
-                    context_length=262_144),
-    )
+    monkeypatch.setitem(MODELS, model_id, Model(
+        id=model_id, name="Tencent: Hy3 preview", provider="gmi", context_length=262_144,
+    ))
+    serve_on_fixture_route(monkeypatch, model_id, "gmi", author="gmi", usage_type="BYOK")
     response = client.get("/models/tencent/hy3-preview")
 
     assert response.status_code == 200
@@ -689,7 +726,7 @@ def test_public_model_pages_never_claim_tr_stores_content(client: TestClient) ->
     assert "stores content" not in catalog.text.lower()
     assert "tr stores content" not in detail.text.lower()
     assert "Provider policy" in detail.text
-    assert "varies by provider" in catalog.text
+    assert "Labels describe available provider routes, not every route." in catalog.text
 
 
 def test_public_kimi_k3_page_separates_router_attestation_from_provider_e2ee(
@@ -703,7 +740,7 @@ def test_public_kimi_k3_page_separates_router_attestation_from_provider_e2ee(
     assert catalog.status_code == 200
     assert detail.status_code == 200
     assert "TR router attested" not in catalog.text
-    assert "verified provider compute + E2EE + explicit ZDR" in catalog.text
+    assert "Attested provider compute, end-to-end encryption and explicit zero retention" in catalog.text
     assert '<a class="md-inline-link" href="/trust">how we check privacy claims</a>' in detail.text
     assert "<th>TR router attested</th>" not in detail.text
     assert "<th>Attested</th>" not in detail.text
@@ -720,9 +757,8 @@ def test_single_provider_model_shows_provider_posture_not_variation(
 ) -> None:
     # A model one provider serves, on a fixture route: Novita, whose privacy
     # posture is unknown.
-    drop_routes(monkeypatch, "qwen/qwen-2.5-72b-instruct")
-    serve_on_fixture_route(monkeypatch, "qwen/qwen-2.5-72b-instruct", "novita", author="novita")
-    detail = client.get("/models/qwen/qwen-2.5-72b-instruct")
+    serve_on_fixture_route(monkeypatch, "fixture/novita-only", "novita", author="novita")
+    detail = client.get("/models/fixture/novita-only")
 
     assert detail.status_code == 200
     assert "Novita AI" in detail.text
@@ -734,9 +770,8 @@ def test_single_provider_model_shows_provider_posture_not_variation(
 def test_phala_pages_do_not_claim_verified_provider_e2ee(
     client: TestClient, monkeypatch: MonkeyPatch
 ) -> None:
-    # A model on a Phala Confidential AI route (the phala/* upstream namespace),
-    # a fixture route: Phala lists none today, and the pass-through routes it
-    # does list, GLM 5.2's among them, claim no privacy at all.
+    # A chat route bearing the phala/* namespace alone never earns the badge.
+    drop_routes(monkeypatch, "qwen/qwen3-embedding-8b-phala")
     serve_on_fixture_route(
         monkeypatch, "fixture/phala-confidential", "phala", author="phala",
         upstream_id="phala/fixture-confidential",
@@ -755,9 +790,10 @@ def test_phala_pages_do_not_claim_verified_provider_e2ee(
 def test_public_meta_model_detail_renders_orchestration_components(
     client: TestClient, monkeypatch: MonkeyPatch
 ) -> None:
-    # GLM 5.2 Fast, a component Baseten alone serves, is carried here on a
-    # fixture route.
-    serve_on_fixture_route(monkeypatch, "z-ai/glm-5.2-fast", "baseten", author="zai")
+    # GLM 5.3 Fast is carried here on a fixture route (on Z.ai, which no
+    # retirement names), so the page renders the published graph whatever its
+    # live hosts list today.
+    serve_on_fixture_route(monkeypatch, "z-ai/glm-5.3-fast", "zai", author="zai")
     response = client.get("/models/trustedrouter/socrates-1.1")
 
     assert response.status_code == 200
@@ -770,7 +806,7 @@ def test_public_meta_model_detail_renders_orchestration_components(
     else:
         assert "xiaomi/mimo-v2.5-pro-ultraspeed" not in response.text
     assert "minimax/minimax-m3" in response.text
-    assert "z-ai/glm-5.2-fast" in response.text
+    assert "z-ai/glm-5.3-fast" in response.text
     assert "deepseek/deepseek-v4-flash" in response.text
     assert "trustedrouter/zeus-1.0" in response.text
     assert "Model not found" not in response.text
@@ -785,8 +821,10 @@ def test_public_meta_model_detail_renders_orchestration_components(
 
 @pytest.mark.catalog_as_built
 def test_public_k3_combo_pages_render_exact_graphs(
-    client: TestClient,
+    client: TestClient, monkeypatch: MonkeyPatch,
 ) -> None:
+    # Preserve the full graph assertion independently of Atlas inventory.
+    serve_on_fixture_route(monkeypatch, "xiaomi/mimo-v2.5-pro", "atlas-cloud", author="xiaomi")
     prometheus = client.get("/models/trustedrouter/prometheus-2.0")
     assert prometheus.status_code == 200
     assert "TrustedRouter Prometheus 2.0" in prometheus.text
@@ -823,13 +861,26 @@ def test_public_k3_combo_pages_render_exact_graphs(
     assert "trustedrouter/prometheus-2.0" in plato.text
 
 
+@pytest.mark.catalog_as_built
+def test_public_prometheus_omits_delisted_mimo(client: TestClient, monkeypatch: MonkeyPatch) -> None:
+    from trusted_router.catalog import MODELS
+
+    model = "xiaomi/mimo-v2.5-pro"
+    drop_routes(monkeypatch, model)
+    monkeypatch.delitem(MODELS, model, raising=False)
+    page = client.get("/models/trustedrouter/prometheus-2.0")
+    assert page.status_code == 200
+    assert model not in page.text
+    assert "moonshotai/kimi-k3" in page.text
+
+
 def test_public_athena_model_detail_hides_orchestration_components(client: TestClient) -> None:
     response = client.get("/models/trustedrouter/athena")
 
     assert response.status_code == 200
     assert "TrustedRouter Athena" in response.text
     assert "Models used by this orchestration" not in response.text
-    assert "z-ai/glm-5.2-fast" not in response.text
+    assert "z-ai/glm-5.3-fast" not in response.text
     assert "moonshotai/kimi-k2.7-code" not in response.text
     assert "trustedrouter/prometheus-1.0-1m" not in response.text
     assert "Model not found" not in response.text
@@ -847,7 +898,7 @@ def test_polyphemus_page_uses_routing_neutral_publisher(client: TestClient) -> N
     assert "TrustedRouter selects a model for your task" in response.text
     assert "$0.05 per million selector prompt tokens" in response.text
     assert "estimated from the serialized conversation and tools" in response.text
-    assert "Standard privacy, not ZDR or confidential" in response.text
+    assert "Open privacy tier, not ZDR or Verified" in response.text
     assert "same session_id" in response.text
     assert "one hour of inactivity" in response.text
     assert "without a selector fee" in response.text
@@ -889,6 +940,33 @@ def test_polyphemus_publisher_does_not_invent_an_available_route(monkeypatch: Mo
     evidence = dashboard._model_route_evidence(model, test_mode=True)
     faq = dict(dashboard._model_faq_items(model, route_evidence=evidence))
     assert "no Credits provider route" in faq[f"Which providers serve {model.name}?"]
+
+
+@pytest.mark.parametrize("model_id", sorted(set(META_MODEL_IDS) & set(MODELS)))
+def test_an_alias_page_gives_one_price_everywhere(model_id: str) -> None:
+    """The answers and the search data said $0 and "no public price" beside the right range."""
+    from trusted_router import dashboard
+
+    model = MODELS[model_id]
+    shown = dashboard._model_view(model)
+    faq = dict(dashboard._model_faq_items(model, route_evidence=dashboard._model_route_evidence(model)))
+    cost = next(answer for question, answer in faq.items() if question.startswith("How much"))
+    offer = dashboard._model_service_node(Settings(), model, "https://example.test").get("offers")
+    lowest = str(shown["prompt_price"]).split("/1M")[0]
+    # The table of all models prefers the price it sorts by to the range.
+    in_table = [shown[f"{side}_price_sort"] for side in ("prompt", "completion")]
+    for price, side in zip(in_table, ("prompt", "completion"), strict=True):
+        text = str(shown[f"{side}_price"])
+        assert (price is None) is (not text.startswith("$")), side
+        assert price is None or text.split(" to ")[0] == dashboard._price(int(str(price))), side
+    if lowest.startswith("$"):
+        assert f"{shown['prompt_price']}" in cost
+        assert isinstance(offer, dict)
+        assert dashboard._price(round(float(offer["price"]) * 1_000_000)) == f"{lowest}/1M"
+    else:
+        # The panel or the free models of the day decide: a search result must not say $0.
+        assert offer is None
+        assert "$" not in cost
 
 
 def test_public_model_detail_uses_service_structured_data(client: TestClient) -> None:
@@ -944,10 +1022,11 @@ def test_public_docs_explain_hard_confidential_e2ee_filter(client: TestClient) -
     agent_setup = client.get("/docs/agent-setup")
 
     assert docs.status_code == providers.status_code == agent_setup.status_code == 200
-    assert "<title>API Docs: Quickstart and SDKs | TrustedRouter</title>" in docs.text
+    assert "<title>TrustedRouter API Docs: Quickstart and SDKs</title>" in docs.text
+    assert '<span class="title-full">TrustedRouter API Docs: Quickstart and SDKs</span></h1>' in docs.text
     assert '"min_privacy": "confidential"' in docs.text
     assert "<code>e2e</code> and <code>e2ee</code>" in docs.text
-    assert "Confidential requires all three on the same route" in docs.text
+    assert "Verified requires all three on the same route" in docs.text
     assert "end-to-end encryption and explicit zero data retention" in docs.text
     assert "Missing or false ZDR makes a route ineligible" in docs.text
     assert "Unsupported model/provider combinations fail closed" in docs.text
@@ -975,3 +1054,37 @@ def test_revenue_loop_docs_define_google_sheet_and_interview_rules() -> None:
     assert "Do not paraphrase claims" in interview_doc
     assert "approved_message" in sheet_csv
     assert "opt_out" in sheet_csv
+
+
+@pytest.mark.live_catalog
+def test_media_catalog_prices_match_provider_and_model_pages(client: TestClient) -> None:
+    from trusted_router.catalog import MODELS
+    from trusted_router.model_kinds import media_price
+
+    catalog = BeautifulSoup(client.get("/models?makes=image").text, "html.parser")
+    # The first priced image model and the first priced video model in the list. Not fixed IDs:
+    # a scheduled provider cutover can leave a given model with no per-image or per-second price.
+    checked: dict[str, str] = {}
+    for row in catalog.select('[data-model-card][data-kind="image"], [data-model-card][data-kind="video"]'):
+        model_id = row["data-model-id"]
+        if row["data-kind"] in checked or model_id not in MODELS:
+            continue
+        model = MODELS[model_id]
+        providers = [
+            ep.provider for ep in endpoints_for_model(model_id) if ep.usage_type == "Credits"
+        ]
+        price = media_price(model, providers)
+        if not price:
+            continue
+        assert "/image" in price or "/sec" in price
+        assert price in row.select_one('[data-col="price"]').get_text()
+        assert row.select_one("h2 a")["href"] == f"/models/{model_id}"
+        detail = client.get(f"/models/{model_id}")
+        assert detail.status_code == 200
+        assert price in detail.text
+        provider = next(p for p in providers if media_price(model, [p]))
+        provider_page = client.get(f"/providers/{provider}")
+        assert provider_page.status_code == 200
+        assert media_price(model, [provider]) in provider_page.text
+        checked[row["data-kind"]] = model_id
+    assert set(checked) == {"image", "video"}, checked

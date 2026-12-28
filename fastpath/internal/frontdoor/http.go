@@ -3,11 +3,16 @@ package frontdoor
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
 
 // The spike's network (spike plan §2): JSON over HTTP. Each request is a
@@ -21,7 +26,9 @@ import (
 const maxBody = 4 << 20
 
 // Handler serves a node: its front door's requests and relays, if it has a
-// front door, and its owner's part, if it has an owner.
+// front door, and its owner's part, if it has an owner. POST /owner/terminal
+// and /owner/decided clear Digest unless fd is non-nil with Config.AnswerDigest
+// on, so one switch covers both node-to-node and front-door-to-client answers.
 func Handler(fd *FrontDoor, local *Local) http.Handler {
 	mux := http.NewServeMux()
 	if fd != nil {
@@ -49,13 +56,27 @@ func Handler(fd *FrontDoor, local *Local) http.Handler {
 	}
 	if local != nil {
 		mux.HandleFunc("POST /owner/authorize", serve(func(_ context.Context, req OwnerAuthorize) (OwnerAdmitted, error) {
+			if fd != nil && fd.unpublished() {
+				// A hold taken for a peer could be recorded no more than one
+				// of this node's own front door's (Config.Topics).
+				return OwnerAdmitted{Status: Busy}, nil
+			}
 			return local.Authorize(req), nil
 		}))
 		mux.HandleFunc("POST /owner/heartbeat", serve(func(ctx context.Context, req OwnerHeartbeat) (HeartbeatAnswer, error) {
 			return local.Heartbeat(ctx, req), nil
 		}))
+		told := func(ans OwnerTerminalAnswer) (OwnerTerminalAnswer, error) {
+			if fd == nil || !fd.cfg.AnswerDigest {
+				ans.Digest = nil
+			}
+			return ans, nil
+		}
 		mux.HandleFunc("POST /owner/terminal", serve(func(ctx context.Context, req OwnerTerminal) (OwnerTerminalAnswer, error) {
-			return local.Terminal(ctx, req), nil
+			return told(local.Terminal(ctx, req))
+		}))
+		mux.HandleFunc("POST /owner/decided", serve(func(ctx context.Context, req OwnerDecided) (OwnerTerminalAnswer, error) {
+			return told(local.Decided(ctx, req))
 		}))
 		mux.HandleFunc("GET /owner/ping", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
@@ -74,6 +95,482 @@ type relayHeartbeat struct {
 type relayTerminal struct {
 	Owner   string
 	Request OwnerTerminal
+}
+
+const (
+	outcomeSettled        = "settled"
+	outcomeReapedSnapshot = "reaped_snapshot"
+)
+
+var (
+	heartbeatOfKnownKeys    = []string{"Envelope", "Row", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint", "Tell", "Check"}
+	ownerHeartbeatKnownKeys = []string{"Lease", "Auth", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint", "Tell", "Check"}
+	heartbeatNoNullKeys     = []string{"Echoed", "EchoGranted", "Counts", "Endpoint", "Tell", "Check"}
+	relayHeartbeatKeys      = []string{"Owner", "Request"}
+	ownerTerminalKnownKeys  = []string{"Lease", "Auth", "Kind", "Charge", "Digest", "Origin", "PublishBegan", "PublishAcked", "Endpoint"}
+	ownerTerminalNoNullKeys = []string{"Lease", "Auth", "Kind", "Charge", "Origin", "PublishBegan", "PublishAcked", "Endpoint"}
+	ownerTerminalAnswerKeys = []string{"Status", "Kind", "Charge", "SnapshotSeq", "Snapshot", "Digest"}
+	terminalAnswerKeys      = []string{"Status", "Kind", "Charge", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest", "Unpublished"}
+	dispositionAnswerKeys   = []string{"Status", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"}
+)
+
+// decodeStrictStruct decodes one valid UTF-8 JSON object into dst, rejecting
+// duplicate keys, wrong-case aliases (including Unicode EqualFold matches) of
+// knownKeys, JSON null on noNullKeys, and unknown fields. It returns the raw
+// field map so callers retain exact field presence and raw tokens.
+func decodeStrictStruct[T any](data []byte, dst *T, knownKeys, noNullKeys []string) (map[string]json.RawMessage, error) {
+	fields, err := record.DecodeStrictObject(data)
+	if err != nil {
+		return nil, err
+	}
+	for k, raw := range fields {
+		for _, want := range knownKeys {
+			if k == want {
+				if slices.Contains(noNullKeys, k) && bytes.Equal(bytes.Trim(raw, " \t\r\n"), []byte("null")) {
+					return nil, fmt.Errorf("frontdoor: JSON field %q cannot be null", k)
+				}
+				break
+			}
+			if strings.EqualFold(k, want) {
+				return nil, fmt.Errorf("frontdoor: JSON field %q has wrong case", k)
+			}
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return nil, fmt.Errorf("frontdoor: %w", err)
+	}
+	return fields, nil
+}
+
+// checkHeartbeatFields requires a heartbeat's numbers to be there, as plain
+// non-negative integers: one left out or null would be a running charge of 0.
+// It requires
+// Counts and Endpoint to appear together and checks the raw Endpoint string
+// token via record.DecodeStrictEndpoint. Counts itself is validated by
+// (*record.Counts).UnmarshalJSON during struct decode, because null Counts is
+// already rejected by heartbeatNoNullKeys.
+func checkHeartbeatFields(fields map[string]json.RawMessage) error {
+	for _, k := range []string{"GatewaySeq", "Usage", "Running"} {
+		if _, err := record.ParseStrictUint63(fields[k]); err != nil {
+			return fmt.Errorf("frontdoor: JSON field %q: %w", k, err)
+		}
+	}
+	_, hasCounts := fields["Counts"]
+	rawEndpoint, hasEndpoint := fields["Endpoint"]
+	if hasCounts != hasEndpoint {
+		return errors.New("frontdoor: counts and endpoint must be paired")
+	}
+	if hasEndpoint {
+		if _, err := record.DecodeStrictEndpoint(rawEndpoint); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkStrictUint63Fields(fields map[string]json.RawMessage, keys ...string) error {
+	for _, k := range keys {
+		if raw, ok := fields[k]; ok {
+			if _, err := record.ParseStrictUint63(raw); err != nil {
+				return fmt.Errorf("frontdoor: JSON field %q: %w", k, err)
+			}
+		}
+	}
+	return nil
+}
+
+func checkDigestField(fields map[string]json.RawMessage, digest []byte) error {
+	raw, ok := fields["Digest"]
+	if !ok {
+		return nil
+	}
+	s, err := record.DecodeStrictString(raw)
+	if err != nil || len(digest) != record.DigestSize || base64.StdEncoding.EncodeToString(digest) != s {
+		return errors.New("frontdoor: digest must be 32 bytes in standard padded base64")
+	}
+	return nil
+}
+
+// UnmarshalJSON decodes HeartbeatOf strictly while allowing Basis and Hash to
+// be JSON null on subsequent heartbeats.
+func (h *HeartbeatOf) UnmarshalJSON(data []byte) error {
+	type wireHeartbeatOf HeartbeatOf
+	var w wireHeartbeatOf
+	fields, err := decodeStrictStruct(data, &w, heartbeatOfKnownKeys, heartbeatNoNullKeys)
+	if err != nil {
+		return err
+	}
+	if err := checkHeartbeatFields(fields); err != nil {
+		return err
+	}
+	*h = HeartbeatOf(w)
+	return nil
+}
+
+// UnmarshalJSON decodes OwnerHeartbeat strictly while allowing Basis and Hash
+// to be JSON null on subsequent heartbeats.
+func (h *OwnerHeartbeat) UnmarshalJSON(data []byte) error {
+	type wireOwnerHeartbeat OwnerHeartbeat
+	var w wireOwnerHeartbeat
+	fields, err := decodeStrictStruct(data, &w, ownerHeartbeatKnownKeys, heartbeatNoNullKeys)
+	if err != nil {
+		return err
+	}
+	if err := checkHeartbeatFields(fields); err != nil {
+		return err
+	}
+	*h = OwnerHeartbeat(w)
+	return nil
+}
+
+// UnmarshalJSON decodes relayHeartbeat strictly, rejecting duplicate,
+// case-aliased or null Owner and Request fields before delegating Request to
+// OwnerHeartbeat.UnmarshalJSON.
+func (r *relayHeartbeat) UnmarshalJSON(data []byte) error {
+	type wireRelayHeartbeat relayHeartbeat
+	var w wireRelayHeartbeat
+	fields, err := decodeStrictStruct(data, &w, relayHeartbeatKeys, relayHeartbeatKeys)
+	if err != nil {
+		return err
+	}
+	if len(fields) != len(relayHeartbeatKeys) {
+		return errors.New("frontdoor: a relayed heartbeat with no owner or no request")
+	}
+	*r = relayHeartbeat(w)
+	return nil
+}
+
+// UnmarshalJSON decodes OwnerTerminal strictly while allowing Digest to be
+// JSON null (as refunds serialize it). Origin, PublishBegan and PublishAcked
+// are accepted only on a settle, with a valid origin when present, paired
+// non-zero UTC times when either is present, and PublishAcked not before
+// PublishBegan.
+func (t *OwnerTerminal) UnmarshalJSON(data []byte) error {
+	type wireOwnerTerminal OwnerTerminal
+	var w wireOwnerTerminal
+	fields, err := decodeStrictStruct(data, &w, ownerTerminalKnownKeys, ownerTerminalNoNullKeys)
+	if err != nil {
+		return err
+	}
+	rawOrigin, hasOrigin := fields["Origin"]
+	_, hasBegan := fields["PublishBegan"]
+	_, hasAcked := fields["PublishAcked"]
+	if hasOrigin || hasBegan || hasAcked {
+		if w.Kind != record.Settle {
+			return errors.New("frontdoor: only a settle carries an origin or publish interval")
+		}
+		if hasOrigin {
+			if _, err := record.DecodeStrictString(rawOrigin); err != nil {
+				return err
+			}
+			if !record.ValidOrigin(w.Origin) {
+				return errors.New("frontdoor: invalid settle origin")
+			}
+		}
+		if hasBegan != hasAcked {
+			return errors.New("frontdoor: publish interval needs both PublishBegan and PublishAcked")
+		}
+		if hasBegan {
+			if w.PublishBegan.IsZero() || w.PublishAcked.IsZero() {
+				return errors.New("frontdoor: publish interval times must be non-zero")
+			}
+			origin := record.SettleOrigin{Origin: w.Origin, PublishBegan: w.PublishBegan, PublishAcked: w.PublishAcked}
+			if err := origin.Validate(); err != nil {
+				return fmt.Errorf("frontdoor: %w", err)
+			}
+		}
+	}
+	if rawEndpoint, hasEndpoint := fields["Endpoint"]; hasEndpoint {
+		if w.Kind != record.Settle {
+			return errors.New("frontdoor: only a settle carries an endpoint")
+		}
+		s, err := record.DecodeStrictString(rawEndpoint)
+		if err != nil {
+			return err
+		}
+		if s == "" {
+			return errors.New("frontdoor: empty settle endpoint")
+		}
+	}
+	*t = OwnerTerminal(w)
+	return nil
+}
+
+// UnmarshalJSON decodes OwnerTerminalAnswer strictly, preserving Charge
+// presence for won-reap validation.
+func (a *OwnerTerminalAnswer) UnmarshalJSON(data []byte) error {
+	type wireOwnerTerminalAnswer OwnerTerminalAnswer
+	var w wireOwnerTerminalAnswer
+	fields, err := decodeStrictStruct(data, &w, ownerTerminalAnswerKeys, ownerTerminalAnswerKeys)
+	if err != nil {
+		return err
+	}
+	if err := checkStrictUint63Fields(fields, "SnapshotSeq", "Charge"); err != nil {
+		return err
+	}
+	if err := checkDigestField(fields, w.Digest); err != nil {
+		return err
+	}
+	out := OwnerTerminalAnswer(w)
+	_, chargePresent := fields["Charge"]
+	if err := validateOwnerTerminalContext(out, chargePresent); err != nil {
+		return err
+	}
+	*a = out
+	return nil
+}
+
+// UnmarshalJSON decodes TerminalAnswer strictly, preserving Charge and Cost
+// presence for reap-snapshot validation.
+func (a *TerminalAnswer) UnmarshalJSON(data []byte) error {
+	type wireTerminalAnswer TerminalAnswer
+	var w wireTerminalAnswer
+	fields, err := decodeStrictStruct(data, &w, terminalAnswerKeys, terminalAnswerKeys)
+	if err != nil {
+		return err
+	}
+	if err := checkStrictUint63Fields(fields, "SnapshotSeq", "Charge", "Cost"); err != nil {
+		return err
+	}
+	if err := checkDigestField(fields, w.Digest); err != nil {
+		return err
+	}
+	out := TerminalAnswer(w)
+	_, chargePresent := fields["Charge"]
+	_, costPresent := fields["Cost"]
+	if err := validateTerminalContext(out, chargePresent, costPresent); err != nil {
+		return err
+	}
+	*a = out
+	return nil
+}
+
+// UnmarshalJSON decodes DispositionAnswer strictly. Omitted zero Cost remains
+// allowed when CostKnown is true because DispositionAnswer omits zero Cost on
+// the wire.
+func (a *DispositionAnswer) UnmarshalJSON(data []byte) error {
+	type wireDispositionAnswer DispositionAnswer
+	var w wireDispositionAnswer
+	fields, err := decodeStrictStruct(data, &w, dispositionAnswerKeys, dispositionAnswerKeys)
+	if err != nil {
+		return err
+	}
+	if err := checkStrictUint63Fields(fields, "SnapshotSeq", "Cost"); err != nil {
+		return err
+	}
+	if err := checkDigestField(fields, w.Digest); err != nil {
+		return err
+	}
+	out := DispositionAnswer(w)
+	if err := validateDispositionContext(out); err != nil {
+		return err
+	}
+	*a = out
+	return nil
+}
+
+// Validate reports whether a satisfies the owner answer, reap-snapshot and
+// digest rules.
+func (a OwnerTerminalAnswer) Validate() error {
+	if a.Charge < 0 || (a.SnapshotSeq != nil && *a.SnapshotSeq < 0) {
+		return errors.New("frontdoor: negative charge or snapshot sequence")
+	}
+	if err := validateSnapshotValue(a.Snapshot); err != nil {
+		return err
+	}
+	return validateOwnerTerminalContext(a, true)
+}
+
+// Validate reports whether a satisfies the answer and reap-snapshot rules.
+// FrontDoor calls it before returning a TerminalAnswer.
+func (a TerminalAnswer) Validate() error {
+	if a.Charge < 0 || a.Cost < 0 || (a.SnapshotSeq != nil && *a.SnapshotSeq < 0) {
+		return errors.New("frontdoor: negative charge, cost or snapshot sequence")
+	}
+	if err := validateSnapshotValue(a.Snapshot); err != nil {
+		return err
+	}
+	return validateTerminalContext(a, true, true)
+}
+
+// Validate reports whether a satisfies the answer and reap-snapshot rules.
+// FrontDoor calls it before returning a DispositionAnswer.
+func (a DispositionAnswer) Validate() error {
+	if a.Cost < 0 || (a.SnapshotSeq != nil && *a.SnapshotSeq < 0) {
+		return errors.New("frontdoor: negative cost or snapshot sequence")
+	}
+	if err := validateSnapshotValue(a.Snapshot); err != nil {
+		return err
+	}
+	return validateDispositionContext(a)
+}
+
+// validateSnapshotValue checks fields on an in-process ReapSnapshot that was
+// not decoded via UnmarshalJSON. Snapshot.Charge is checked against the outer
+// non-negative Charge or Cost in the reap context validators below.
+func validateSnapshotValue(s *record.ReapSnapshot) error {
+	if s == nil {
+		return nil
+	}
+	if !s.Counts.Valid() || !record.ValidEndpoint(s.Endpoint) {
+		return errors.New("frontdoor: invalid reap snapshot")
+	}
+	return nil
+}
+
+func validateDigest(digest []byte, allowed bool) error {
+	if digest == nil {
+		return nil
+	}
+	if !allowed {
+		return errors.New("frontdoor: answer cannot carry a digest")
+	}
+	if len(digest) != record.DigestSize {
+		return fmt.Errorf("frontdoor: digest is %d bytes, want %d", len(digest), record.DigestSize)
+	}
+	return nil
+}
+
+// validateUncharged refuses an end that charges nothing and tells an amount.
+func validateUncharged(kind record.Kind, outcome string, amount int64) error {
+	if amount != 0 && (kind == record.Refund || kind == record.Release || outcome == dispositions[record.Refund] ||
+		outcome == dispositions[record.Release]) {
+		return errors.New("frontdoor: an end that is not charged tells an amount")
+	}
+	return nil
+}
+
+func validateOwnerTerminalContext(a OwnerTerminalAnswer, chargePresent bool) error {
+	if a.Status == "" {
+		return errors.New("frontdoor: missing answer status")
+	}
+	if a.Status == Won && !chargePresent {
+		return errors.New("frontdoor: won answer requires charge")
+	}
+	if (a.Kind != "" || a.Charge != 0) && a.Status != Won {
+		return errors.New("frontdoor: an answer's status has no such fields")
+	}
+	if err := validateUncharged(a.Kind, "", a.Charge); err != nil {
+		return err
+	}
+	if err := validateDigest(a.Digest, a.Status == Won && (a.Kind == record.Settle || a.Kind == record.Reap)); err != nil {
+		return err
+	}
+	if a.Kind == record.Reap {
+		return validateWonReap(a.Status, a.Charge, a.SnapshotSeq, a.Snapshot)
+	}
+	if a.SnapshotSeq != nil || a.Snapshot != nil {
+		return errors.New("frontdoor: non-reap answer cannot carry snapshot fields")
+	}
+	return nil
+}
+
+func validateTerminalContext(a TerminalAnswer, chargePresent, costPresent bool) error {
+	if a.Status == "" {
+		return errors.New("frontdoor: missing answer status")
+	}
+	if a.Unpublished && a.Status != Failed {
+		return errors.New("frontdoor: an answer that is unpublished and not failed")
+	}
+	if (a.Status == Won && !chargePresent) || (a.CostKnown && !costPresent) {
+		return errors.New("frontdoor: won answer requires charge, and a known cost its cost")
+	}
+	if ((a.Kind != "" || a.Charge != 0) && a.Status != Won) ||
+		((a.Outcome != "" || a.CostKnown || a.Cost != 0) && a.Status != Settled) {
+		return errors.New("frontdoor: an answer's status has no such fields")
+	}
+	// One of the two is nothing, by the status.
+	if err := validateUncharged(a.Kind, a.Outcome, a.Charge+a.Cost); err != nil {
+		return err
+	}
+	if err := validateDigest(a.Digest, (a.Status == Won && (a.Kind == record.Settle || a.Kind == record.Reap)) ||
+		(a.Status == Settled && (a.Outcome == outcomeSettled || a.Outcome == outcomeReapedSnapshot))); err != nil {
+		return err
+	}
+	if a.Kind == record.Reap {
+		return validateWonReap(a.Status, a.Charge, a.SnapshotSeq, a.Snapshot)
+	}
+	if a.Outcome == outcomeReapedSnapshot {
+		return validateSettledReap(a.Cost, a.CostKnown, a.SnapshotSeq, a.Snapshot)
+	}
+	if a.SnapshotSeq != nil || a.Snapshot != nil {
+		return errors.New("frontdoor: non-reap answer cannot carry snapshot fields")
+	}
+	return nil
+}
+
+func validateDispositionContext(a DispositionAnswer) error {
+	if a.Status == "" {
+		return errors.New("frontdoor: missing answer status")
+	}
+	if a.Status == Won {
+		return errors.New("frontdoor: disposition status cannot be won")
+	}
+	if err := validateDigest(a.Digest, a.Status == Settled && (a.Outcome == outcomeSettled || a.Outcome == outcomeReapedSnapshot)); err != nil {
+		return err
+	}
+	if a.Status != Settled {
+		if a.Outcome != "" || a.CostKnown || a.Cost != 0 || a.SnapshotSeq != nil || a.Snapshot != nil {
+			return errors.New("frontdoor: non-settled disposition cannot carry outcome, cost or snapshot fields")
+		}
+		return nil
+	}
+	if err := validateUncharged("", a.Outcome, a.Cost); err != nil {
+		return err
+	}
+	if a.Outcome == outcomeReapedSnapshot {
+		return validateSettledReap(a.Cost, a.CostKnown, a.SnapshotSeq, a.Snapshot)
+	}
+	if a.SnapshotSeq != nil || a.Snapshot != nil {
+		return errors.New("frontdoor: non-reap answer cannot carry snapshot fields")
+	}
+	return nil
+}
+
+func validateWonReap(status Status, charge int64, seq *int64, snap *record.ReapSnapshot) error {
+	if status != Won {
+		return errors.New("frontdoor: reap kind requires won status")
+	}
+	if seq == nil {
+		if snap != nil {
+			return errors.New("frontdoor: snapshot requires snapshot sequence")
+		}
+		return nil
+	}
+	if *seq == 0 {
+		return errors.New("frontdoor: won reap snapshot sequence must be positive")
+	}
+	if snap != nil && snap.Charge != charge {
+		return errors.New("frontdoor: snapshot charge must match won reap charge")
+	}
+	return nil
+}
+
+func validateSettledReap(cost int64, costKnown bool, seq *int64, snap *record.ReapSnapshot) error {
+	if !costKnown && cost != 0 {
+		return errors.New("frontdoor: settled reap with unknown cost cannot carry nonzero cost")
+	}
+	if seq == nil {
+		if snap != nil {
+			return errors.New("frontdoor: snapshot requires snapshot sequence")
+		}
+		return nil
+	}
+	if *seq == 0 {
+		if snap != nil {
+			return errors.New("frontdoor: zero reap cannot carry snapshot")
+		}
+		if !costKnown || cost != 0 {
+			return errors.New("frontdoor: zero reap requires known zero cost")
+		}
+		return nil
+	}
+	if snap != nil && (!costKnown || snap.Charge != cost) {
+		return errors.New("frontdoor: snapshot requires known matching cost")
+	}
+	return nil
 }
 
 // serve reads a request's one JSON value (readOne) and answers f's answer:
@@ -129,6 +626,40 @@ func readOne(r io.Reader, v any) error {
 	if _, err := d.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("frontdoor: a body with more than one JSON value")
 	}
+	if c, ok := v.(interface{ checkBody([]byte) error }); ok {
+		return c.checkBody(body)
+	}
+	return nil
+}
+
+// checkBody refuses a settle body whose Endpoint is not a strict JSON string.
+// The decoder turns invalid UTF-8 and an unpaired surrogate into U+FFFD, which
+// FrontDoor.settle would then take as valid UTF-8, so once the body has
+// decoded its raw tokens are read here: every occurrence, in order, of each key
+// that the decoder takes for Endpoint, in any case. A null one is allowed, as
+// the decoder allows it.
+func (s *SettleOf) checkBody(body []byte) error {
+	d := json.NewDecoder(bytes.NewReader(body))
+	if _, err := d.Token(); err != nil {
+		return err
+	}
+	for d.More() {
+		k, err := d.Token()
+		if err != nil {
+			return err
+		}
+		var raw json.RawMessage
+		if err := d.Decode(&raw); err != nil {
+			return err
+		}
+		key, _ := k.(string)
+		if !strings.EqualFold(key, "Endpoint") || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			continue
+		}
+		if _, err := record.DecodeStrictString(raw); err != nil {
+			return fmt.Errorf("frontdoor: settle endpoint: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -166,6 +697,12 @@ func (h HTTPOwners) Heartbeat(ctx context.Context, address string, req OwnerHear
 func (h HTTPOwners) Terminal(ctx context.Context, address string, req OwnerTerminal) (OwnerTerminalAnswer, error) {
 	var a OwnerTerminalAnswer
 	return a, post(ctx, h.Client, h.Scheme, address, "/owner/terminal", req, &a)
+}
+
+// Decided asks the owner at address.
+func (h HTTPOwners) Decided(ctx context.Context, address string, req OwnerDecided) (OwnerTerminalAnswer, error) {
+	var a OwnerTerminalAnswer
+	return a, post(ctx, h.Client, h.Scheme, address, "/owner/decided", req, &a)
 }
 
 // Ping reaches the owner at address.

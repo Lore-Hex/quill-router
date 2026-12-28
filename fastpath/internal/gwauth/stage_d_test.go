@@ -3,6 +3,7 @@ package gwauth
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -133,6 +134,43 @@ func TestThePricingSnapshotIsPythons(t *testing.T) {
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(text), &doc); err != nil || !reflect.DeepEqual(doc["v"], float64(1)) {
 		t.Fatalf("not a v1 document: %v", err)
+	}
+}
+
+// A snapshot has prices only as a stream is admitted with them: what
+// billing_pricing_snapshot refuses has none, so Python's settle would go by the
+// catalog, and neither has what no admission writes.
+func TestFrozenEndpointsAreThoseOfAStreamsSnapshot(t *testing.T) {
+	a, b := priced("m/a@p/prepaid", 0, goodPrice()), priced("m/b@q/prepaid", 0, goodPrice())
+	text, _, err := pricingSnapshot([]Candidate{a, b}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := FrozenEndpoints(text); !slices.Equal(got, []string{a.EndpointID, b.EndpointID}) {
+		t.Fatalf("%q", got)
+	}
+	for _, none := range []string{"", "{", "null", "[]", "{}", `{"v":1}`, `{"candidates":[],"kind":"endpoint","v":1}`,
+		`{"candidates":null,"kind":"endpoint","v":1}`, " " + text, text + "\n"} {
+		if got := FrozenEndpoints(none); got != nil {
+			t.Errorf("%q has prices for %q", none, got)
+		}
+	}
+	for _, change := range [][2]string{
+		{`"v":1}`, `"v":2}`}, {`,"v":1}`, `}`}, {`"v":1}`, `"v":1,"x":1}`}, {`"kind":"endpoint"`, `"kind":"credits_endpoint"`},
+		{`"price_history_version":1`, `"price_history_version":2`}, {`"price_history_version":1,`, ``}, {`half_up`, `half_down`},
+		{`"request_fee_micro":0`, `"request_fee_micro":-1`}, {`"request_fee_micro":0,`, ``}, {`"request_fee_micro":0`, `"request_fee_micro":false`},
+		{`"input_micro_per_million":1`, `"input_micro_per_million":-1`}, {`"input_micro_per_million":1`, `"input_micro_per_million":1.0`},
+		{`"input_micro_per_million":1`, `"input_micro_per_million":"1"`}, {`"input_micro_per_million":1`, `"input_micro_per_million":9223372036854775808`},
+		{`"cached_input_micro_per_million":2,`, ``}, {`"max_prompt_tokens":200000`, `"max_prompt_tokens":-1`}, {`"max_prompt_tokens":null,`, ``},
+		{`"output_micro_per_million":6`, `"output_micro_per_million":null`}, {b.EndpointID, a.EndpointID}, {`"endpoint_id":"m/a@p/prepaid",`, ``},
+	} {
+		changed := strings.Replace(text, change[0], change[1], 1)
+		if changed == text {
+			t.Fatalf("%s is not in %s", change[0], text)
+		}
+		if got := FrozenEndpoints(changed); got != nil {
+			t.Errorf("with %s for %s it has prices for %q", change[1], change[0], got)
+		}
 	}
 }
 

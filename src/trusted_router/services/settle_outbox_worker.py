@@ -138,8 +138,8 @@ _WORKSPACES = _WorkspaceGate()
 
 def _apply_slot(outbox: SpannerSettleOutbox, shard: int, lease: int,
                 deadline: float, stop: threading.Event | None = None,
-                workspace_slots: int = 1) -> tuple[int, str, int]:
-    return _apply_slot_inner(outbox, shard, lease, deadline, stop, workspace_slots)
+                workspace_slots: int = 1, surface: str = "") -> tuple[int, str, int]:
+    return _apply_slot_inner(outbox, shard, lease, deadline, stop, workspace_slots, surface)
 
 
 def _claim_ungated(outbox: SpannerSettleOutbox, candidates: list[SettleOutboxRow],
@@ -164,7 +164,7 @@ def _claim_ungated(outbox: SpannerSettleOutbox, candidates: list[SettleOutboxRow
 
 def _apply_slot_inner(outbox: SpannerSettleOutbox, shard: int, lease: int,
                       deadline: float, stop: threading.Event | None,
-                      workspace_slots: int = 1) -> tuple[int, str, int]:
+                      workspace_slots: int = 1, surface: str = "") -> tuple[int, str, int]:
     # The slot has already started. There is no claimed executor queue tail.
     # Stop prevents new claims and new applies; already running applies finish.
     if (stop is not None and stop.is_set()) or time.monotonic() >= deadline:
@@ -182,7 +182,7 @@ def _apply_slot_inner(outbox: SpannerSettleOutbox, shard: int, lease: int,
     if row is None:
         return 0, "", 0
     try:
-        return _apply_claimed(outbox, row, prior_leases[id(row)], deadline, stop, claim_seconds)
+        return _apply_claimed(outbox, row, prior_leases[id(row)], deadline, stop, claim_seconds, surface)
     finally:
         _WORKSPACES.leave(row.workspace_id)
 
@@ -204,7 +204,8 @@ def _release_deadline_claim(outbox: SpannerSettleOutbox, row: SettleOutboxRow) -
 
 def _apply_claimed(outbox: SpannerSettleOutbox, row: SettleOutboxRow,
                    prior_lease: tuple[str | None, str | None], deadline: float,
-                   stop: threading.Event | None, claim_seconds: float) -> tuple[int, str, int]:
+                   stop: threading.Event | None, claim_seconds: float,
+                   surface: str = "") -> tuple[int, str, int]:
     ref = _row_ref(row.payload_hash)
     prior_owner, prior_leased_until = prior_lease
     _audit_log(logging.INFO,
@@ -213,18 +214,29 @@ def _apply_claimed(outbox: SpannerSettleOutbox, row: SettleOutboxRow,
                row.lease_owner or "none", row.leased_until or "none")
     # Claims and waiting for a turn can consume the lease/budget. Check only
     # after taking the turn, even though the reservation fence prevents rebilling.
-    reason = None
+    def held_back() -> str | None:
+        if stop is not None and stop.is_set():
+            return "stop"
+        if time.monotonic() >= deadline:
+            return "deadline"
+        if drain.lease_ran_out(row, dt.datetime.now(dt.UTC)):
+            return "lease"
+        return None
+
     error_note = None
     apply_error = None
     with _WORKSPACES.applying(row.workspace_id) as wait_seconds:
-        now = dt.datetime.now(dt.UTC)
-        if stop is not None and stop.is_set():
-            reason = "stop"
-        elif time.monotonic() >= deadline:
-            reason = "deadline"
-        elif (row.leased_until is None
-              or dt.datetime.fromisoformat(row.leased_until.replace('Z', '+00:00')) <= now):
-            reason = "lease"
+        reason = held_back()
+        if reason is None:
+            if not drain.attach_missing_refill(row, outbox, surface):
+                # Its refill work is not durable yet: unapplied, the claim
+                # lapses and a later pass retries it.
+                reason = "refill"
+            else:
+                # The attachment is a transaction of its own, which can
+                # outlast the stop, the budget or the lease: each is read
+                # again before the apply.
+                reason = held_back()
         if reason is None:
             started = time.monotonic()
             try:
@@ -233,6 +245,10 @@ def _apply_claimed(outbox: SpannerSettleOutbox, row: SettleOutboxRow,
                 _audit_log(logging.WARNING, "async_drain.apply_failed error_class=%s", type(exc).__name__)
                 outcome, apply_error = ApplyOutcome.ERROR, exc
                 error_note = f"{type(exc).__name__}: {exc}"
+            # Nothing where this process owns no payments (the dedicated
+            # worker, whose rows' refill work is durable, above); the
+            # payment-owning surface's follow-ups otherwise.
+            drain.note_refill_after_apply(row, outcome)
     if reason is not None:
         released = _release_deadline_claim(outbox, row) if reason == "deadline" else "none"
         _audit_log(logging.INFO, "async_drain.deferred ref=%s owner=%s reason=%s released=%s",
@@ -351,7 +367,7 @@ def drain_pass(limit: int, *, settings: Settings, start_shard: int = 0,
             # At most one row per running slot, even when claim_batch is large.
             width = min(concurrency, limit - claimed)
             futures = [pool.submit(_observed_slot, cadence, outbox, (shard + i) % 16, lease, deadline, stop,
-                                   settings.settle_outbox_workspace_slots)
+                                   settings.settle_outbox_workspace_slots, settings.service_surface)
                        for i in range(width)]
             shard = (shard + width) % 16
             for future in as_completed(futures):
@@ -402,6 +418,20 @@ def run_worker(settings: Settings, stop: threading.Event, *, limit: int = 500,
 
 SHUTDOWN_JOIN_SECONDS = 8.0
 MONITOR_INTERVAL_SECONDS = 0.1
+_WORKERS_LOCK = threading.Lock()
+_STARTED_WORKERS: list[tuple[threading.Thread, threading.Event]] = []
+
+
+def all_workers_finished() -> bool:
+    """True when every dedicated drain worker started by this process has exited."""
+    with _WORKERS_LOCK:
+        active = [
+            (worker_thread, finished)
+            for worker_thread, finished in _STARTED_WORKERS
+            if worker_thread.is_alive() or not finished.is_set()
+        ]
+        _STARTED_WORKERS[:] = active
+        return not active
 
 
 def _exit_stalled_worker() -> None:
@@ -431,6 +461,7 @@ def create_worker_app(settings: Settings) -> FastAPI:
     monitor: threading.Thread | None = None
     cleanup_lock = threading.Lock()
     cleanups: list[Any] = []
+    worker_finished = threading.Event()
 
     def cleanup() -> None:
         with cleanup_lock:
@@ -441,8 +472,11 @@ def create_worker_app(settings: Settings) -> FastAPI:
         try:
             run_worker(settings, stop, cadence=cadence)
         finally:
-            if stop.is_set():
-                cleanup()
+            try:
+                if stop.is_set():
+                    cleanup()
+            finally:
+                worker_finished.set()
 
 
     @app.on_event("startup")
@@ -458,9 +492,24 @@ def create_worker_app(settings: Settings) -> FastAPI:
         if not settings.settle_outbox_fast_drain_enabled:
             logger.info("async_drain.idle fast mode disabled")
             return
+        from trusted_router.services import shape_counts
+
+        # As the routers (main.py): it writes most leased settles' records.
+        shape_counts.start_held_back(settings)
+        shape_counts.start()
         cadence.progress_at = time.monotonic()
+        worker_finished.clear()
         thread = threading.Thread(target=loop, name="settle-drain-loop", daemon=True)
-        thread.start()
+        with _WORKERS_LOCK:
+            _STARTED_WORKERS.append((thread, worker_finished))
+        try:
+            thread.start()
+        except Exception:
+            with _WORKERS_LOCK:
+                _STARTED_WORKERS[:] = [
+                    entry for entry in _STARTED_WORKERS if entry[0] is not thread
+                ]
+            raise
         monitor = threading.Thread(target=monitor_worker, args=(settings, stop, cadence),
                                    name="settle-drain-monitor", daemon=True)
         monitor.start()

@@ -7,6 +7,7 @@ from datetime import date
 import pytest
 
 from tests.fixture_routes import bypass_catalog_caches
+from tests.provider_holds import assert_provider_still_serves
 from trusted_router import provider_precision
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, model_to_openrouter_shape
 from trusted_router.catalog_data import Model, ModelEndpoint
@@ -55,14 +56,18 @@ def _serve_reviewed_routes(monkeypatch, model_id: str) -> None:
     bypass_catalog_caches(monkeypatch)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("record", _records(), ids=lambda r: f"{r.provider}/{r.model_id}")
-def test_reviewed_precision_exactly_matches_catalog_and_has_pinned_sources(record) -> None:
-    # A reviewed route the catalog serves carries exactly the reviewed upstream
-    # ID; one its provider no longer lists is simply not in the catalog.
+def test_a_reviewed_route_on_sale_carries_the_reviewed_upstream_id(record) -> None:
+    # One its provider no longer lists is simply not in the catalog.
     endpoint = _endpoint(record.provider, record.model_id)
     if endpoint is not None:
         assert endpoint.upstream_id == record.upstream_id
         assert endpoint_precision(endpoint) == record
+
+
+@pytest.mark.parametrize("record", _records(), ids=lambda r: f"{r.provider}/{r.model_id}")
+def test_reviewed_precision_is_exact_and_has_pinned_sources(record) -> None:
     assert endpoint_precision(_reviewed_endpoint(record.provider, record.model_id)) == record
     assert record.reviewed_on >= date(2026, 9, 27)
     assert record.runtime_verified is False
@@ -86,8 +91,10 @@ def test_reviewed_route_is_still_served(record) -> None:
         pytest.skip(f"{record.provider}/{record.model_id} is on a reviewed hold")
     # A route past its scheduled retirement (Tinfoil's kimi-k3 on 2026-11-12)
     # must be gone; the reviewed record stays as the history of what it served.
-    retired = provider_model_retired(record.provider, record.model_id, record.upstream_id)
-    assert (_endpoint(record.provider, record.model_id) is not None) is not retired
+    if provider_model_retired(record.provider, record.model_id, record.upstream_id):
+        assert _endpoint(record.provider, record.model_id) is None
+    else:
+        assert_provider_still_serves(record.model_id, record.provider)
 
 
 def test_provider_and_weight_precision_are_not_inferred_from_model_name_or_tee() -> None:
@@ -112,10 +119,10 @@ def test_same_model_can_have_different_weights_and_cache_formats() -> None:
     assert near["label"] == "W4AFP8 (INT4 + FP8)"
     assert near["model_repository"] == "graphistry/GLM-5.3-Flash-W4AFP8"
     assert near["model_revision"] == "99f1fa70408c52b007d4fd69e02e5a522422e755"
-    assert near["reviewed_on"] == "2026-10-02"
-    assert "W4AFP8.yaml" in near["sources"][0]["url"]
-    assert near["sources"][0]["sha256"] == "5745db6b0d3e4a4f1ff6872acbf90da254ef83ca834c0bfd4cffb86f540ff781"
-    assert near["kv_cache_dtype"] == "bfloat16"
+    assert near["reviewed_on"] == "2026-12-19"
+    assert "glm-5.3-flash-vllm-pd2x2.yaml" in near["sources"][0]["url"]
+    assert near["sources"][0]["sha256"] == "41e6a743c1632eedd51f509f64cd35d84079bf77468f5662bb7fff5d80548869"
+    assert near["kv_cache_dtype"] is None
     assert private["kv_cache_dtype"] == "fp8"
     assert len({r["model_revision"] for r in (private, near)}) == 2
     # Tinfoil's GLM 5.3 NVFP4 weights differ from Privatemode's NVFP4 + FP8.
@@ -244,8 +251,9 @@ def test_model_page_exposes_reviewed_sources_without_claiming_runtime_proof(
     html = public_model_detail_html(test_settings, "z-ai/glm-5.3-flash")
     assert html is not None
     for text in ("Weight format", "Unknown", "Pinned weight configuration",
-                 "Per-request precision is not verified", "KV cache: bfloat16", "2026-10-22",
-                 "W4AFP8 (INT4 + FP8)", "2026-10-02"):
+                 "Per-request precision is not verified", "KV cache: unspecified", "2026-10-22",
+                 "W4AFP8 (INT4 + FP8)", "2026-12-19", "glm-5.3-flash-vllm-pd2x2.yaml",
+                 "The serving command selects KV cache precision automatically."):
         assert text in html
     assert "04c4e9e95c5da8862dced7e5056455116f83a7e0" in html
 
@@ -257,8 +265,15 @@ def test_routing_documentation_distinguishes_metadata_from_filtering(client) -> 
     assert "runtime_verified" in response.text
 
 
-def test_featherless_declaration_is_exact_route_only_and_not_weight_verification(client, test_settings):
+def test_featherless_declaration_is_exact_route_only_and_not_weight_verification(
+    client, test_settings, monkeypatch, tmp_path,
+):
+    from tests.pinned_manifests import serve_committed_route
+
     model_id = "minimax/minimax-m3.1-flash"
+    # Featherless's committed row carries the declaration, whether or not the
+    # hourly refresh has the route down this hour.
+    serve_committed_route(monkeypatch, tmp_path, f"{model_id}@featherless/prepaid")
     endpoint = _endpoint("featherless", model_id)
     assert endpoint is not None
     precision = endpoint_precision_metadata(endpoint)

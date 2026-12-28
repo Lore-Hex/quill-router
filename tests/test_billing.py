@@ -40,6 +40,7 @@ def test_stripe_webhook_route_is_idempotent(user_headers: dict[str, str], client
         "data": {
             "object": {
                 "amount_total": 1200,
+                "currency": "usd",
                 "payment_intent": "pi_checkout_1",
                 "payment_status": "paid",
                 "metadata": {"workspace_id": workspace_id},
@@ -590,6 +591,7 @@ def test_settlement_over_reservation_emits_bounded_billing_warning(
     (
         "responses.web_search.planner",
         "chat.completions.web_search.planner",
+        "messages",
     ),
 )
 def test_web_search_additional_cost_is_reserved_and_settled_exactly_once(
@@ -663,9 +665,11 @@ def test_web_search_additional_cost_is_reserved_and_settled_exactly_once(
     assert STORE.credit_money[workspace_id].total_usage_microdollars == settled_cost
 
 
+@pytest.mark.parametrize("route_type", ("responses.web_search.planner", "messages"))
 def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
     user_headers: dict[str, str],
     client,
+    route_type: str,
 ) -> None:
     created = client.post("/v1/keys", headers=user_headers, json={"name": "bounded search"}).json()
     key_hash = created["data"]["hash"]
@@ -690,7 +694,7 @@ def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
             "model": "anthropic/claude-opus-4.7",
             "estimated_input_tokens": 20,
             "max_output_tokens": 4,
-            "route_type": "responses.web_search.planner",
+            "route_type": route_type,
             "additional_cost_reservation_microdollars": 10_000,
         },
     )
@@ -702,7 +706,7 @@ def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
             "authorization_id": auth_id,
             "actual_input_tokens": 20,
             "actual_output_tokens": 2,
-            "route_type": "responses.web_search.planner",
+            "route_type": route_type,
             "additional_cost_microdollars": 10_001,
         },
     )
@@ -712,6 +716,7 @@ def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
     assert not STORE.generation_store.generations
 
 
+@pytest.mark.parametrize("route_type", ("responses.web_search.planner", "messages"))
 @pytest.mark.parametrize(
     "provider",
     (
@@ -723,6 +728,7 @@ def test_web_search_additional_cost_rejects_private_provider_filters(
     user_headers: dict[str, str],
     client,
     provider: dict[str, str],
+    route_type: str,
 ) -> None:
     created = client.post("/v1/keys", headers=user_headers, json={"name": "private search"}).json()
     response = client.post(
@@ -732,7 +738,7 @@ def test_web_search_additional_cost_rejects_private_provider_filters(
             "model": "anthropic/claude-opus-4.7",
             "estimated_input_tokens": 20,
             "max_output_tokens": 4,
-            "route_type": "responses.web_search.planner",
+            "route_type": route_type,
             "additional_cost_reservation_microdollars": 100_000,
             "provider": provider,
         },
@@ -743,10 +749,13 @@ def test_web_search_additional_cost_rejects_private_provider_filters(
     )
 
 
+@pytest.mark.parametrize("retried_at", ["/v1/internal/gateway/authorize", "/internal/gateway/authorize"])
 def test_internal_gateway_authorize_replays_same_idempotency_key_once(
     user_headers: dict[str, str],
     client,
+    retried_at: str,
 ) -> None:
+    """At either path: the enclave retries at the other one (around_nodes.go)."""
     created = client.post("/v1/keys", headers=user_headers, json={"name": "gateway"}).json()
     key_hash = created["data"]["hash"]
     workspace_id = created["data"]["workspace_id"]
@@ -767,7 +776,7 @@ def test_internal_gateway_authorize_replays_same_idempotency_key_once(
     first_reserved = STORE.credit_money[workspace_id].reserved_microdollars
 
     repeat = client.post(
-        "/v1/internal/gateway/authorize",
+        retried_at,
         headers={"idempotency-key": "idem-gateway-1"},
         json=body,
     )
@@ -812,11 +821,10 @@ def test_internal_gateway_byok_uses_configured_secret_ref_and_refunds_key_limit(
     client,
 ) -> None:
     # BYOK rides the Anthropic Haiku vehicle (tests/catalog_vehicles.py).
-    env_ref = "env://" + "ANTHROPIC_API_KEY"
     byok = client.put(
         "/v1/byok/providers/anthropic",
         headers=user_headers,
-        json={"secret_ref": env_ref, "key_hint": "****9999"},
+        json={"api_key": "synthetic-billing-byok-key", "key_hint": "****9999"},
     )
     assert byok.status_code == 201
     created = client.post(
@@ -839,7 +847,8 @@ def test_internal_gateway_byok_uses_configured_secret_ref_and_refunds_key_limit(
     assert authorize.status_code == 200, authorize.text
     auth_data = authorize.json()["data"]
     assert auth_data["usage_type"] == "BYOK"
-    assert auth_data["byok_secret_ref"] == env_ref
+    assert auth_data["byok_secret_ref"].startswith("byok://")
+    assert auth_data["byok_encrypted_secret"]
     assert auth_data["byok_key_hint"] == "****9999"
     assert STORE.api_keys.keys[key_hash].reserved_microdollars > 0
 
@@ -1061,6 +1070,7 @@ def test_stripe_webhook_handles_stripe_object_from_construct_event(
                 "id": "cs_test_1",
                 "object": "checkout.session",
                 "amount_total": 100,  # $1.00 == 100_000 microdollars
+                "currency": "usd",
                 "payment_intent": "pi_stripeobj_regression_1",
                 "customer": "cus_regression",
                 "mode": "payment",
@@ -1315,6 +1325,9 @@ def test_credits_page_renders_payment_rows_when_present(monkeypatch) -> None:
     assert "Test Bank" in details.text
     assert "6789" in details.text
     assert ">Processing<" in details.text
+    assert "$25.21" in details.text
+    assert "$25.00 credit" not in details.text
+    assert "$25.21 charged" not in details.text
     # Receipt links rendered
     assert "https://pay.stripe.com/receipts/test-receipt" in details.text
     # `paid` status pill
@@ -1444,6 +1457,7 @@ def _auto_refill_succeeded_event(workspace_id: str, payment_method: str) -> dict
         "data": {
             "object": {
                 "id": f"pi_auto_refill_{payment_method}",
+                "currency": "usd",
                 "amount": 2137,
                 "customer": "cus_checkout_pm",
                 "payment_method": payment_method,

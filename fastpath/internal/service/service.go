@@ -20,6 +20,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -33,6 +34,8 @@ import (
 	"cloud.google.com/go/pubsub/v2"
 	"cloud.google.com/go/spanner"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
@@ -61,6 +64,10 @@ type Config struct {
 	// Region is the settle log's region: the owner's shard keys carry it,
 	// and the ticker ticks its leases.
 	Region string
+	// RegionRange is the address range of the region's nodes: a node sees
+	// the members in it alone (ring.Cell), and one whose own address is not
+	// in it does not start. The zero range sees every member.
+	RegionRange netip.Prefix
 	// Key is the fleet's envelope key, which the node seals with; AcceptKeys
 	// are the keys it also verifies with, a rotation's other key
 	// (docs/design/fast-admission-production-rollout.md, W6).
@@ -77,14 +84,25 @@ type Config struct {
 	// before its batch is sent again beside it (settlelog.Settings.Hedge);
 	// zero sends each batch once.
 	SettleHedge time.Duration
-	// MaxOutstanding bounds the messages a subscription holds at once.
+	// MaxOutstanding sets MaxOutstandingMessages on each subscription, bounding
+	// only unacknowledged, unexpired messages inside the client library;
+	// messages retained past maxExtension are not counted against it.
 	MaxOutstanding int
 
 	// Store's times are the ones every part agrees on.
 	Store store.Config
+	// SpannerKeepaliveTimeout is how long a Spanner gRPC connection waits for
+	// a keepalive ping reply (and Linux TCP_USER_TIMEOUT on the socket) before
+	// closing, paired with SpannerKeepaliveTime (120s); 0 leaves
+	// spanner.NewClient at its own defaults.
+	SpannerKeepaliveTimeout time.Duration
 	// Switch is how often a node reads the fast path's switch, which
 	// workspaces it may admit for (switch.go).
 	Switch time.Duration
+	// SwitchAttempt bounds the first try of each switch read inside its
+	// budget, with one retry under the rest of the budget on a timeout; 0
+	// tries once.
+	SwitchAttempt time.Duration
 	// Ring is how often a node writes its row and a front door reads the
 	// members.
 	Ring time.Duration
@@ -106,12 +124,28 @@ type Config struct {
 	// default, it audits nothing. Fleet is its settings.
 	FleetAudit bool
 	Fleet      auditor.FleetConfig
+	// CompareRecords runs the record comparer (auditor.Comparer,
+	// docs/design/fast-admission-terminals.md section 8, step 7) on the
+	// admission node while it owns the ring key auditor.CompareKey; a process
+	// without one runs none. On by default: a settle with no full record is
+	// only counted. Compare is its settings.
+	CompareRecords bool
+	Compare        auditor.CompareConfig
+	// WriteSettles has an auditor member's pending work write the rows of the
+	// settles whose authorization is marked
+	// (docs/design/fast-admission-terminals.md section 8, step 8), opening
+	// their envelopes with Key and AcceptKeys; off, the default, every
+	// settle's are Python's. Every auditor member needs it before the first
+	// authorization is marked, until the last one is settled.
+	WriteSettles bool
 
 	// Alert tells a person what the auditor finds that needs one; nil logs
 	// it.
 	Alert func(subject, what string)
-	// Stopping bounds how long the HTTP server waits for its requests when
-	// the process stops.
+	// Stopping bounds how long an HTTP server waits for its requests when
+	// the process stops. It is past the balancer's timeout of the edge's
+	// routes (24 s, infra/control_lb_url_map.tf), so that a request the edge
+	// has passed on gets its answer.
 	Stopping time.Duration
 	// HandOff is how long a stopping admission node's owner has to hand its
 	// leases off (§4.2, spike plan K2): it lists each lease's open holds in
@@ -146,9 +180,31 @@ type Config struct {
 	// edgeMade, when set, is given the edge once it is made: the tests'
 	// view of it.
 	edgeMade func(*edge.Edge)
+	// edgeLinesWaited, when set, runs as start's wait for the edge's start
+	// lines ends, before start looks at its contexts again: a test's stop
+	// at that moment.
+	edgeLinesWaited func()
+	// listen, when set, is admission's net.Listen for a node with no
+	// Listener: a test's slow listen.
+	listen func(network, address string) (net.Listener, error)
 	// edgeClock, when set, is the edge's clock (time.Now otherwise): the
 	// tests' clock ahead of the emulator's.
 	edgeClock func() time.Time
+	// edgeDial, when set, is the dialer wrapped by the edge's transport,
+	// for a test.
+	edgeDial func(context.Context, string, string) (net.Conn, error)
+	// ownerClock and auditorClock, when set, are the owner's clock and the
+	// auditor's, its ticker's too (time.Now otherwise): a test's, which makes
+	// a stream's reap or a lease's end come when the test says.
+	ownerClock, auditorClock func() time.Time
+	// ownerTransport, when set, wraps the front door's HTTP transport to
+	// other nodes' owners and peers, for a test.
+	ownerTransport func(http.RoundTripper) http.RoundTripper
+	// frontDoorClock, when set, is the front door's clock (time.Now otherwise).
+	frontDoorClock func() time.Time
+	// booksAt, when set, overrides the time whose windows WriteSettles uses for
+	// key usage (Spanner's current time otherwise).
+	booksAt func(now time.Time) time.Time
 }
 
 // Defaults is the spike's configuration, but for what a deployment names:
@@ -169,8 +225,21 @@ func Defaults() Config {
 			// deployment sets theirs (docs/design/fast-admission-widening.md,
 			// (b)).
 			AllowanceTier2: 0, AllowanceTier1: 0, RequiredTier: 1},
-		Ring:   time.Second,
-		Switch: time.Second,
+		// Five seconds sets Linux TCP_USER_TIMEOUT on each Spanner connection
+		// (down from gRPC's 20 s default) and bounds keepalive ping ACK waits,
+		// while keeping Spanner's own 120 s ping interval.
+		SpannerKeepaliveTimeout: 5 * time.Second,
+		Ring:                    time.Second,
+		Switch:                  time.Second,
+		// Half of Switch (1 s): well above healthy Spanner read latency (about
+		// 30 ms, p99 under 140 ms), leaving 500 ms for one retry on another
+		// channel if the first try stalls.
+		SwitchAttempt: 500 * time.Millisecond,
+		// BootWait is 2 s; 500 ms for the first boot read try leaves 1.5 s for
+		// a retry, and a retry that answers in about 30 ms finishes around
+		// 530 ms, under SlowAtEdge (1 s) and with about 970 ms of DecideBudget
+		// (1.5 s) left.
+		Edge: EdgeConfig{BootWait: edge.DefaultBootWait, BootAttempt: 500 * time.Millisecond},
 		Owner: owner.Config{AnswerWait: 5 * time.Second, HeartbeatEvery: 30 * time.Second, RenewEvery: 5 * time.Second,
 			KeyStatus: 1, TopUps: owner.TopUps{LowWater: 1000, Cooldown: time.Second, Horizon: time.Minute, Min: 10_000,
 				Max: 10_000_000, IdleAfter: 10 * time.Minute, MaxLife: time.Hour},
@@ -195,7 +264,24 @@ func Defaults() Config {
 			// (docs/design/fast-admission-streams.md section 12.4; pinned
 			// as RecordReapFloor was). No gateway sends a ceiling until
 			// PR 4, so no hold has one until then.
-			RecordCeiling: true},
+			RecordCeiling: true,
+			// A heartbeat's counts and endpoint, and a reap's answer with
+			// them (AnswerReapSnapshot, below): every auditor reads them
+			// since 0a9419f01, and this release is pinned only once every
+			// member runs that one or later, as for RecordReapFloor. No
+			// gateway sends them until TR_FASTPATH_HEARTBEAT_FIELDS is on.
+			RecordFullHeartbeat: true,
+			// A settle's origin and its full record's publish interval
+			// (SendOrigin, below), kept in its settle record: every auditor,
+			// owner and front door reads them since the release of #3661,
+			// and this one is pinned only once every member runs that one
+			// or later, as for RecordReapFloor.
+			RecordOrigin: true,
+			// Shadow mode for closing a starved shard's leases
+			// (docs/design/billing-503-reduction-2026-11.md, option A):
+			// each starved shard is logged, nothing is closed. -starved-leases
+			// close turns it on once the lines are read.
+			StarvedLeases: owner.StarvedLog},
 		// The control plane gives a call to a front door 1.5 s
 		// (fastpath_front_door_timeout_seconds), the connection's 0.25 s
 		// included, so the front door answers within 1.2 s, in which a
@@ -204,11 +290,24 @@ func Defaults() Config {
 		// append's 0.15 s all fit, with 50 ms to spare; an authorize's two
 		// owners fit too (2026-11-02: an owner past its second, then a
 		// peer's 0.8 s, answered after the control plane had stopped
-		// waiting).
+		// waiting). A publish may run past its share to 0.7 s
+		// (PublishMax), taking the spare and the peer's wait, and past
+		// 0.55 s the owner's, which keeps at least 0.35 s, past the
+		// owner's own 0.25 s settle log hedge (SettleHedge); a call left
+		// less than its wait is no evidence (2026-11-23: the record
+		// topic's tail passed 0.25 s for minutes at a time, and each such
+		// settle was answered Failed though its publish succeeded and its
+		// owner answered in milliseconds).
 		FrontDoor: frontdoor.Config{OwnerWait: 500 * time.Millisecond, PublishWait: 250 * time.Millisecond,
-			PeerWait: 250 * time.Millisecond, AnswerWithin: 1200 * time.Millisecond, AppendWithin: 150 * time.Millisecond,
+			PublishMax: 700 * time.Millisecond, PeerWait: 250 * time.Millisecond,
+			AnswerWithin: 1200 * time.Millisecond, AppendWithin: 150 * time.Millisecond,
 			WithdrawWithin: 5 * time.Second, ProbeEvery: 2 * time.Second, RevokeAfter: 15 * time.Second,
-			RevokeEvery: time.Second},
+			RevokeEvery: time.Second, AnswerReapSnapshot: true,
+			// The winning record's digest in an answer, and a settle's origin
+			// and publish interval to its owner: read by every front door,
+			// owner and control plane, the settle drain among them, since
+			// #3661's release (docs/runbooks/fastpath-deploy.md).
+			AnswerDigest: true, SendOrigin: true},
 		Runtime: auditor.Config{CommitEvery: time.Second, MaxBatch: 100, Retry: time.Second, ForgetAfter: 10 * time.Minute,
 			Wait: 5 * time.Second, DrainOverdue: 10 * time.Minute},
 		Ticker: auditor.TickerConfig{Every: time.Second, Limit: 100, Wait: 5 * time.Second},
@@ -223,7 +322,14 @@ func Defaults() Config {
 		// hours told.
 		Fleet: auditor.FleetConfig{Every: time.Hour, Check: time.Minute, Progress: 30 * time.Minute,
 			Within: 26 * time.Hour, Rate: 5, Deadline: 10 * time.Second, Stale: 3 * time.Hour},
-		Stopping: 10 * time.Second,
+		// The record comparer's defaults (step 7): ten-minute windows read ten
+		// minutes after they end, checked every minute, from an hour behind
+		// the newest ready window, 100 packs a page, 100 keys a batched read,
+		// 200 packs and settles a second, 15 seconds per store call.
+		CompareRecords: true,
+		Compare: auditor.CompareConfig{Window: 10 * time.Minute, Delay: 10 * time.Minute, Check: time.Minute,
+			Lookback: time.Hour, PageSize: 100, BatchSize: 100, Rate: 200, Deadline: auditor.StoreDeadline},
+		Stopping: defaultStopping,
 		HandOff:  10 * time.Second,
 	}
 }
@@ -241,11 +347,12 @@ type Clients struct {
 // sends, as Python holds it, and how long a boot read may take before the
 // verdict is unread (edge.Config).
 type EdgeConfig struct {
-	Address  string
-	Listener net.Listener
-	Upstream string
-	Token    string
-	BootWait time.Duration
+	Address     string
+	Listener    net.Listener
+	Upstream    string
+	Token       string
+	BootWait    time.Duration
+	BootAttempt time.Duration
 	// The routing snapshot the edge polls (edge.SnapshotConfig, E2): its URL
 	// on the upstream, empty for none; the manifest keys' Ed25519 public keys
 	// in unpadded base64url and their kids, each a comma-separated list in
@@ -269,6 +376,11 @@ type EdgeConfig struct {
 	// inserts their rows and answers them. It needs SnapshotURL and
 	// PolicyURL. Off (the default), the edge answers nothing.
 	Decide bool
+	// DecideCacheWait is the decide path's read-through
+	// (edge.DecideConfig.CacheWait): how long a request whose cached key or
+	// credit entry is cold or stale waits for the read that fills it, 0 to
+	// edge.MaxCacheWait. 0, the default, waits for none. It needs Decide.
+	DecideCacheWait time.Duration
 }
 
 func (c Config) valid() error {
@@ -290,6 +402,10 @@ func (c Config) valid() error {
 	case (c.Edge.DecideShadow || c.Edge.Decide) && (c.Edge.SnapshotURL == "" || c.Edge.PolicyURL == ""):
 		return errors.New("service: the edge's decide shadow and decide path decide from the routing snapshot and " +
 			"the edge policy, which need their URLs")
+	case c.Edge.DecideCacheWait < 0 || c.Edge.DecideCacheWait > edge.MaxCacheWait:
+		return fmt.Errorf("service: the edge's decide cache wait is 0 to %v", edge.MaxCacheWait)
+	case c.Edge.DecideCacheWait > 0 && !c.Edge.Decide:
+		return errors.New("service: the edge's decide cache wait is the decide path's, which needs -edge-decide")
 	case c.Edge.Address != "" && !c.Admission:
 		// The edge leaves with the admission node, whose Leave it follows; a
 		// process without one would answer the balancer serving for ever.
@@ -297,6 +413,8 @@ func (c Config) valid() error {
 	case c.FleetAudit && !c.Admission:
 		// The key's owner is one of the members that take leases.
 		return errors.New("service: the fleet audit runs on an admission node, of which the ring picks its owner")
+	case c.WriteSettles && (!c.Auditor || len(c.Key) < frontdoor.MinKeySize):
+		return errors.New("service: settles' rows are written by an auditor member, which needs the fleet's envelope key")
 	case !c.Admission && !c.Auditor:
 		return errors.New("service: a process runs an admission node, an auditor member, or both")
 	case c.Address == "":
@@ -310,6 +428,58 @@ func (c Config) valid() error {
 		return errors.New("service: an auditor member needs its subscriptions to the settle log and the record topic")
 	case c.MaxOutstanding < 1 || c.Ring <= 0 || c.Switch <= 0 || c.Stopping <= 0 || c.HandOff < 0:
 		return errors.New("service: a positive subscription bound, ring interval and stopping time, and a hand-off time")
+	}
+	if err := CheckRange(c); err != nil {
+		return err
+	}
+	return CheckSpanner(c)
+}
+
+// CheckRange says what is wrong with the region's address range, nil when
+// nothing is. A range of every address would let the regions mix. A node
+// whose own address is outside its range would not see itself, and the
+// region's other nodes would not see it.
+func CheckRange(c Config) error {
+	if c.RegionRange == (netip.Prefix{}) {
+		return nil
+	}
+	if c.RegionRange.Bits() == 0 {
+		return fmt.Errorf("service: region %s's range %s is every address", c.Region, c.RegionRange)
+	}
+	if !ring.Within(c.RegionRange, c.Address) {
+		return fmt.Errorf("service: the address %q is not in region %s's range %s", c.Address, c.Region, c.RegionRange)
+	}
+	return nil
+}
+
+// SpannerKeepaliveTime is the keepalive ping interval on the Spanner client's
+// gRPC connections, matching cloud.google.com/go/spanner's own default (120 s)
+// so pings stay within what Google's front end accepts without
+// ENHANCE_YOUR_CALM (too_many_pings).
+const SpannerKeepaliveTime = 120 * time.Second
+
+// CheckSpanner says what is wrong with the Spanner stall-hardening settings,
+// nil when nothing is: the client keepalive timeout is 0 (off) or under
+// SpannerKeepaliveTime; the switch read attempt is 0 (off) or under Switch;
+// and the edge's boot read attempt is 0 (off) or under BootWait
+// (DefaultBootWait when 0).
+func CheckSpanner(c Config) error {
+	bootWait := c.Edge.BootWait
+	if bootWait == 0 {
+		bootWait = edge.DefaultBootWait
+	}
+	switch {
+	case c.SpannerKeepaliveTimeout < 0 || c.SpannerKeepaliveTimeout >= SpannerKeepaliveTime:
+		return fmt.Errorf("service: the Spanner keepalive timeout is 0 or under %v, not %v",
+			SpannerKeepaliveTime, c.SpannerKeepaliveTimeout)
+	case c.SwitchAttempt < 0 || (c.SwitchAttempt > 0 && c.SwitchAttempt >= c.Switch):
+		return fmt.Errorf("service: the switch read attempt is 0 or under %v, not %v",
+			c.Switch, c.SwitchAttempt)
+	case c.Edge.BootWait < 0:
+		return fmt.Errorf("service: the edge's boot wait must not be negative, not %v", c.Edge.BootWait)
+	case c.Edge.BootAttempt < 0 || c.Edge.BootAttempt >= bootWait:
+		return fmt.Errorf("service: the edge's boot read attempt is 0 or under %v, not %v",
+			bootWait, c.Edge.BootAttempt)
 	}
 	return nil
 }
@@ -413,6 +583,32 @@ func (c Config) settle() settlelog.Settings {
 	return s
 }
 
+// spannerKeepaliveOption wraps grpc.WithKeepaliveParams so tests can check the
+// exact keepalive.ClientParameters passed by SpannerOptions.
+var spannerKeepaliveOption = grpc.WithKeepaliveParams
+
+// newEdge is edge.New; a test reads the edge's config through it.
+var newEdge = edge.New
+
+// newPending is auditor.NewPending; a test reads its config through it.
+var newPending = auditor.NewPending
+
+// SpannerOptions are the Spanner client's options for keepaliveTimeout: nil
+// when keepaliveTimeout is 0 (leaving spanner.NewClient at its own defaults),
+// else gRPC keepalive with SpannerKeepaliveTime (120 s) and that ACK timeout,
+// which gRPC also applies as Linux TCP_USER_TIMEOUT on each connection.
+func SpannerOptions(keepaliveTimeout time.Duration) []option.ClientOption {
+	if keepaliveTimeout <= 0 {
+		return nil
+	}
+	return []option.ClientOption{
+		option.WithGRPCDialOption(spannerKeepaliveOption(keepalive.ClientParameters{
+			Time:    SpannerKeepaliveTime,
+			Timeout: keepaliveTimeout,
+		})),
+	}
+}
+
 // PubSubOptions are the Pub/Sub client's options for a region: its
 // locational endpoint, so that every publisher of a lease's records orders
 // them as one (settlelog.Endpoint), unless PUBSUB_EMULATOR_HOST names an
@@ -452,6 +648,9 @@ func Run(ctx context.Context, cfg Config, c Clients) error {
 	if err != nil {
 		return err
 	}
+	if cfg.booksAt != nil {
+		s.SetBooksAt(cfg.booksAt)
+	}
 	settle, err := settlelog.OpenLog(c.PubSub, cfg.SettleTopic, cfg.settle())
 	if err != nil {
 		return err
@@ -470,9 +669,10 @@ func Run(ctx context.Context, cfg Config, c Clients) error {
 }
 
 // start starts the process's parts, ctx being Run's: the Spanner client's
-// session under WarmStall, then the edge, the admission node and the
-// auditor member under StartStall. A watchdog that fires fails the process,
-// which arms its exit (FailStop).
+// session under WarmStall, then under StartStall what its subscriptions
+// read, the edge and its pass totals start lines, then the admission node
+// and the auditor member. A
+// watchdog that fires fails the process, which arms its exit (FailStop).
 func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store, settle *settlelog.Log,
 	records *settlelog.Records) {
 	p.exit, p.failStop = cfg.Exit, cmp.Or(cfg.failStop, FailStop)
@@ -490,12 +690,46 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 		p.startFailed(ctx, fmt.Errorf("service: the Spanner client's session: %w", err))
 		return
 	}
-	defer p.watching(cmp.Or(cfg.startStall, StartStall), ErrStartStalled)()
-	// The edge first: one that cannot listen or has no upstream fails
-	// the process before the node takes its ring row.
+	// began is read before the watchdog is armed, so its StartStall ends no
+	// sooner than StartStall after began.
+	began := time.Now()
+	stall := cmp.Or(cfg.startStall, StartStall)
+	defer p.watching(stall, ErrStartStalled)()
+	if cfg.Edge.Address != "" {
+		// A node with an edge waits for its start lines before its ring join,
+		// so it comes to the join only within a quarter of the parts'
+		// StartStall, one StartDeadline, and the start's three Spanner calls
+		// from there (the ring's join, the members' and the switch's first
+		// reads) have the other three: one held longer, by its lines or
+		// anything else, fails before it takes its ring row, not after.
+		p.joinWithin, p.joinBy = stall/4, began.Add(stall/4)
+	}
+	if err := p.readsItsTopics(cfg, c.PubSub); err != nil {
+		p.startFailed(ctx, err)
+		return
+	}
+	// The edge and its pass totals start lines come before the admission node:
+	// one that cannot listen, has no upstream or stalls writing its start
+	// lines fails the process before the node takes its ring row and work
+	// from its peers.
 	if cfg.Edge.Address != "" {
 		if err := p.edge(cfg, s); err != nil {
 			p.startFailed(ctx, err)
+		} else {
+			// A stop while the lines are held ends the start here: the node
+			// takes no ring row it would only have to leave.
+			select {
+			case <-p.edgeStarted:
+			case <-p.ctx.Done():
+			case <-ctx.Done():
+			}
+			if cfg.edgeLinesWaited != nil {
+				cfg.edgeLinesWaited()
+			}
+			// Lines written as the stop came may be the case chosen.
+			if p.ctx.Err() != nil || ctx.Err() != nil {
+				return
+			}
 		}
 	}
 	if cfg.Admission && p.ctx.Err() == nil {
@@ -508,6 +742,27 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 			p.startFailed(ctx, err)
 		}
 	}
+}
+
+// edgeDecide is the configuration of the edge's decide shadow and of its
+// decide path, each only with its flag, over the node's store: the store is
+// the reader of everything either reads, the cap check's rows among them
+// (docs/design/fast-admission-e2-soft-caps.md section 4.3). Without that
+// reader the decide path passes every capped key (key_cap.unread) and the
+// shadow checks none, so TestTheDecidePathAndItsShadowReadCapsFromTheStore
+// holds it.
+func edgeDecide(cfg EdgeConfig, cache *gwstate.Cache, s *store.Store,
+	edgeAlert func(kind, subject, what string)) (decideShadow *edge.DecideShadowConfig, decide *edge.DecideConfig) {
+	if cfg.DecideShadow {
+		decideShadow = &edge.DecideShadowConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Credit: s, Alert: edgeAlert}
+		decideShadow.Caps = s
+	}
+	if cfg.Decide {
+		decide = &edge.DecideConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Alert: edgeAlert}
+		decide.CacheWait = cfg.DecideCacheWait
+		decide.Caps = s
+	}
+	return decideShadow, decide
 }
 
 // edge starts the edge's server: the enclave's control-plane calls, checked
@@ -528,13 +783,7 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	}
 	// The transport is the process's: its idle connections close once the
 	// edge's handlers have returned, as the node's own do.
-	transport := &http.Transport{
-		DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-		DisableCompression:  true,
-		MaxIdleConnsPerHost: 256,
-		IdleConnTimeout:     90 * time.Second,
-	}
+	transport := edge.NewTransport(cfg.edgeDial)
 	snapshot, err := snapshotConfig(cfg.Edge)
 	if err != nil {
 		_ = ln.Close()
@@ -547,8 +796,6 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	}
 	// The key and workspace cache and its reads exist only with the decide
 	// shadow or the decide path on; the two share it.
-	var decideShadow *edge.DecideShadowConfig
-	var decide *edge.DecideConfig
 	var cache *gwstate.Cache
 	if cfg.Edge.DecideShadow || cfg.Edge.Decide {
 		if cache, err = gwstate.NewCache(gwstate.CacheConfig{Reader: s}); err != nil {
@@ -560,16 +807,28 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	// as the auditor's are, each kind with a policy of its own
 	// (docs/runbooks/fastpath-alerts.md).
 	edgeAlert := func(kind, subject, what string) { writeAlertOf(alertOutput, subject, what, kind) }
-	if cfg.Edge.DecideShadow {
-		decideShadow = &edge.DecideShadowConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Credit: s, Alert: edgeAlert}
+	decideShadow, decide := edgeDecide(cfg.Edge, cache, s, edgeAlert)
+	// The settles that reach the edge are worked out beside Python whenever the
+	// policy has rules for them, and answered only as it says, so no flag of the
+	// node's is about them (docs/design/fast-admission-terminals.md section 5.1).
+	var settles *edge.SettleConfig
+	var heartbeats *edge.HeartbeatConfig
+	if snapshot.URL != nil && policy.URL != nil {
+		settles = &edge.SettleConfig{
+			Rows:    s,
+			Records: s,
+			LogDiff: func(line string) { writeError(alertOutput, line) },
+		}
+		heartbeats = &edge.HeartbeatConfig{
+			Rows:    s,
+			LogDiff: func(line string) { writeError(alertOutput, line) },
+		}
 	}
-	if cfg.Edge.Decide {
-		decide = &edge.DecideConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Alert: edgeAlert}
-	}
-	e, err := edge.New(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s}, BootWait: cfg.Edge.BootWait,
+	e, err := newEdge(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s},
+		BootWait: cfg.Edge.BootWait, BootAttempt: cfg.Edge.BootAttempt,
 		Clock: cfg.edgeClock, Transport: transport, Serving: p.serving, Snapshot: snapshot, Policy: policy,
 		Admitter:     &p.admitter,
-		DecideShadow: decideShadow, Decide: decide})
+		DecideShadow: decideShadow, Decide: decide, Settles: settles, Heartbeats: heartbeats})
 	if err != nil {
 		_ = ln.Close()
 		return err
@@ -590,11 +849,18 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	if cfg.edgeMade != nil {
 		cfg.edgeMade(e)
 	}
-	// The snapshot's and the policy's polls and the shadow comparator,
-	// beside the server and never in its way; with none configured this
-	// returns at once.
+	// The snapshot's and the policy's polls, the shadow comparator, the
+	// settles and heartbeats minute workers, and the pass totals writer run
+	// beside the server; the server waits for the pass totals start lines
+	// before accepting any request so every timer emits an all-zero start line
+	// before any pass can complete, and start waits on the same channel before
+	// admission so a stalled write fails before the node takes its ring row.
+	p.edgeStarted = e.PassTotalsStarted()
+	edgeRunCtx, stopEdgeRun := context.WithCancel(p.ctx)
+	edgeRunDone := make(chan struct{})
 	p.run("edge snapshot", func(ctx context.Context) error {
-		e.Run(ctx)
+		defer close(edgeRunDone)
+		e.Run(edgeRunCtx)
 		return nil
 	})
 	p.whenLeaving(func() { p.retiring.Store(true) })
@@ -603,24 +869,36 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	srv := &http.Server{Handler: handlers.wrap(e), ReadHeaderTimeout: 5 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return requests }}
 	p.run("edge", func(ctx context.Context) error {
-		served := make(chan error, 1)
-		go func() { served <- srv.Serve(ln) }()
-		var err error
-		select {
-		case err = <-served:
-		case <-ctx.Done():
-			stopping, cancel := context.WithTimeout(context.Background(), cfg.Stopping)
-			_ = srv.Shutdown(stopping)
-			cancel()
-			err = <-served
+		defer stopEdgeRun()
+		// Serve only while both the parts context and the lifecycle caller
+		// context are live, so the server never starts after shutdown begins
+		// even if the start lines finish during leaving handoff.
+		canServe := func() bool {
+			return ctx.Err() == nil && (p.caller == nil || p.caller.Err() == nil)
 		}
-		// A server that failed, not one shut down, fails the process at
-		// once, whatever the context did meanwhile; either way it is
-		// closed, its connections with it, and its handlers waited for.
-		if !errors.Is(err, http.ErrServerClosed) {
-			p.fail(fmt.Errorf("service: edge: %w", err))
+		if canServe() {
+			if p.startLinesWritten(ctx, e.PassTotalsStarted(), cmp.Or(cfg.startStall, StartStall)) && canServe() {
+				served := make(chan error, 1)
+				go func() { served <- srv.Serve(ln) }()
+				var err error
+				select {
+				case err = <-served:
+				case <-ctx.Done():
+					stopping, cancel := context.WithTimeout(context.Background(), cfg.Stopping)
+					_ = srv.Shutdown(stopping)
+					cancel()
+					err = <-served
+				}
+				// A server that failed, not one shut down, fails the process at
+				// once, whatever the context did meanwhile; either way it is
+				// closed, its connections with it, and its handlers waited for.
+				if !errors.Is(err, http.ErrServerClosed) {
+					p.fail(fmt.Errorf("service: edge: %w", err))
+				}
+			}
 		}
 		_ = srv.Close()
+		_ = ln.Close()
 		endRequests()
 		handlers.wait()
 		// The decide path's refunds run beside its passes, and its inserts'
@@ -632,13 +910,24 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 		// fails within its 1 s, its hold ending with the lease as any refund
 		// not sent does (decision 12). The drain is short: with the session
 		// warmed no take waits, an insert's transaction ends within its
-		// 1.5 s, a refund within 1 s, all well inside the node's 30 s stop
+		// 1.5 s, a refund within 1 s, all well inside the node's 60 s stop
 		// (TimeoutStopSec) after the hand-off and the server's Stopping.
 		e.WaitDecide()
 		s.WaitLeasedInserts()
 		// What the decide shadow follows ends with its requests; its reads
 		// end with them, and then the cache may close.
 		e.WaitDecideShadow()
+		// Stop the edge's background workers (including the settles minute
+		// worker) and wait for them to return before the final settle drain so
+		// no periodic retry or flush can race WaitSettles or write after last=1.
+		stopEdgeRun()
+		<-edgeRunDone
+		// Bound the final retry of pending settle differences so the drain and
+		// last totals line finish well inside FailStop.
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), settleDrainBound(p.failStop, cfg.Stopping))
+		e.WaitSettles(drainCtx)
+		e.WaitHeartbeats(drainCtx)
+		cancelDrain()
 		// The timed passes' last counts, after their queued lines, once no
 		// handler can time another (pass_timing.go).
 		e.FlushPasses()
@@ -708,8 +997,14 @@ func (b storeBoots) Boot(ctx context.Context, kid string) (edge.Boot, bool, erro
 	if err != nil || !found {
 		return edge.Boot{}, false, err
 	}
-	return edge.Boot{Kid: boot.Kid, PublicKey: boot.PublicKey, Verified: boot.Verified, ImageDigest: boot.ImageDigest,
-		DeclaresUsageHeartbeat: boot.DeclaresUsageHeartbeat}, true, nil
+	return edge.Boot{
+		Kid:                       boot.Kid,
+		PublicKey:                 boot.PublicKey,
+		Verified:                  boot.Verified,
+		ImageDigest:               boot.ImageDigest,
+		DeclaresUsageHeartbeat:    boot.DeclaresUsageHeartbeat,
+		DeclaresMessagesHeartbeat: boot.DeclaresMessagesHeartbeat,
+	}, true, nil
 }
 
 // lifecycle starts a process's parts with start and runs them until ctx
@@ -757,9 +1052,25 @@ type parts struct {
 	leaving []func()
 	// retiring also follows Leave, which keeps the parts running.
 	retiring atomic.Bool
+	// door is the front door of a node that is given its region's range: the
+	// balancer has another region then, so it passes over the node while its
+	// front door is withdrawn.
+	door atomic.Pointer[frontdoor.FrontDoor]
 	// admitter is the edge's: the admission node's front door, bound once
 	// it is made, and none on a process without one.
 	admitter edge.LateAdmitter
+	// members is the admission node's view of the membership, by which its
+	// auditor divides the pending work; nil in a process without admission.
+	members *ring.Watcher
+	// edgeStarted is the edge's PassTotalsStarted channel, set once the edge
+	// is made so start waits for its start lines before admission joins the
+	// ring.
+	edgeStarted <-chan struct{}
+	// joinBy is when the node's ring join must have begun, joinWithin after
+	// its parts' start (start), so the start's calls from there have the
+	// rest of StartStall; zero for no bound.
+	joinBy     time.Time
+	joinWithin time.Duration
 	// exit, when set, ends the process failStop after its first failure
 	// unless it has ended by then (Config.Exit, FailStop). Set before any
 	// part runs.
@@ -772,22 +1083,58 @@ type parts struct {
 
 // serving is the edge's answer to the balancer: the node serves until the
 // process begins leaving (Leave, or the caller's context) or a part has
-// failed, which ends the parts without their leaving.
+// failed, which ends the parts without their leaving, and not while door is
+// withdrawn.
 func (p *parts) serving() bool {
-	return !p.retiring.Load() && p.ctx.Err() == nil
+	door := p.door.Load()
+	return !p.retiring.Load() && p.ctx.Err() == nil && (door == nil || !door.Withdrawn())
 }
+
+// defaultStopping is Defaults().Stopping: past the load balancer's 24 s
+// route timeout so in-flight requests finish before connections close.
+const defaultStopping = 25 * time.Second
 
 // FailStop bounds how long a failed process takes to exit. A part's
 // failure stops the others, and the process exits once each has returned;
 // a part wedged in a call that does not heed its context would keep it
 // running, failed and serving nothing, and systemd restarts a unit only
 // once its process exits. So from the first failure the process has
-// FailStop, and then it exits with code 1 whatever still runs. Its parts
+// FailStop, and then it exits with code 1 whatever still runs, at most
+// failStopLogWait later if its standard error takes no more lines. Its parts
 // let go of what they hold when the failure cancels them, the auditor's
 // subscription its records among it (within its own releaseWait, 15 s), so
-// the exit loses nothing another member needs; 30 s is past that, and
-// past the HTTP server's Stopping.
-const FailStop = 30 * time.Second
+// the exit loses nothing another member needs; 40 s is past that, and
+// past the HTTP servers' Stopping and what the edge ends after it.
+const FailStop = 40 * time.Second
+
+// settleDrainBound bounds WaitSettles's final retry of pending settle
+// differences at shutdown so the HTTP drain, other post-handler waits, the
+// retry, and the final totals line finish within FailStop.
+func settleDrainBound(failStop, stopping time.Duration) time.Duration {
+	if failStop <= 0 {
+		failStop = FailStop
+	}
+	if stopping <= 0 {
+		stopping = defaultStopping
+	}
+	// A Stopping as long as the process has to stop in leaves the retry no
+	// time: it is given none, and the totals line is still written.
+	rem := failStop - stopping
+	if rem <= 0 {
+		return 0
+	}
+	// Reserve two thirds of the post-Stopping gap for WaitDecide,
+	// WaitLeasedInserts, WaitDecideShadow, and the final totals line.
+	bound := rem / 3
+	if def := (FailStop - defaultStopping) / 3; bound > def {
+		bound = def
+	}
+	return bound
+}
+
+// failStopLogWait is how long the exit FailStop arms waits for its line to
+// be written before it exits without it.
+const failStopLogWait = time.Second
 
 // fail ends the process with err, the first failure kept; the first arms
 // the process's exit (FailStop).
@@ -801,7 +1148,17 @@ func (p *parts) fail(err error) {
 	if first && p.exit != nil {
 		exit, stop := p.exit, p.failStop
 		time.AfterFunc(stop, func() {
-			log.Printf("service: the process had not stopped %v after its failure (%v); exiting", stop, err)
+			// The line goes beside the exit, not before it: a process whose
+			// standard error has stopped draining still exits.
+			logged := make(chan struct{})
+			go func() {
+				log.Printf("service: the process had not stopped %v after its failure (%v); exiting", stop, err)
+				close(logged)
+			}()
+			select {
+			case <-logged:
+			case <-time.After(failStopLogWait):
+			}
 			exit(1)
 		})
 	}
@@ -810,7 +1167,8 @@ func (p *parts) fail(err error) {
 
 // StartDeadline bounds each Spanner call a process makes as it starts,
 // before its parts run: its ring row's join, the first read of the members
-// and the first read of the switch. Run's context has no deadline, nor have
+// and the first read of the switch. It bounds the two questions of
+// readsItsTopics together, too. Run's context has no deadline, nor have
 // Spanner's reads, so one that stalled would hold the start for good: the
 // auditor would never start, nor the admission node serve, while the edge,
 // which serves before them, answered the balancer serving all the while.
@@ -844,7 +1202,9 @@ const StartStall = auditor.CommitStall
 const WarmStall = store.WarmSessionWait + StartDeadline
 
 // ErrStartStalled is Run's failure when its parts' start has run past
-// StartStall; ErrWarmStalled when warming the client's session has run past
+// StartStall, or when a node with an edge comes to its ring join at or after
+// a quarter of StartStall, the rest kept for the join and the two reads
+// after it; ErrWarmStalled when warming the client's session has run past
 // WarmStall.
 var (
 	ErrStartStalled = errors.New("service: the process had not started within its limit, a Spanner call's " +
@@ -852,6 +1212,39 @@ var (
 	ErrWarmStalled = errors.New("service: the Spanner client's session was not warm within its limit, its " +
 		"deadline notwithstanding")
 )
+
+// startLinesWritten waits for the edge's start lines and reports whether
+// they were written before ctx or the caller's context ended. They are part
+// of the start: a write of one that has not returned within stall fails the
+// process with ErrStartStalled, as any stalled start does, so that it exits
+// and systemd starts it again rather than staying up and never serving. The
+// limit is read here, where the wait is, so lines written as it runs out
+// still count; and the wait ends with the caller's context, systemd's stop,
+// which fails nothing: the process is leaving, and serves no more.
+func (p *parts) startLinesWritten(ctx context.Context, written <-chan struct{}, stall time.Duration) bool {
+	var stopping <-chan struct{}
+	if p.caller != nil {
+		stopping = p.caller.Done()
+	}
+	limit := time.NewTimer(stall)
+	defer limit.Stop()
+	select {
+	case <-written:
+		return true
+	case <-ctx.Done():
+	case <-stopping:
+	case <-limit.C:
+		select {
+		case <-written:
+			return true
+		default:
+		}
+		if p.caller == nil || p.caller.Err() == nil {
+			p.fail(fmt.Errorf("%w (%v)", ErrStartStalled, stall))
+		}
+	}
+	return false
+}
 
 // watching fails the process with why once stall has passed; what it
 // returns notes the work watched ended. Set p.exit first, so that the
@@ -867,7 +1260,7 @@ func (p *parts) watch(stall time.Duration, why error, f func() error) error {
 	return f()
 }
 
-// startCall runs one of the start's Spanner calls under StartDeadline.
+// startCall runs one of the start's calls under StartDeadline.
 func startCall[T any](p *parts, cfg Config, what string, f func(context.Context) (T, error)) (T, error) {
 	ctx, cancel := context.WithTimeout(p.ctx, cmp.Or(cfg.startDeadline, StartDeadline))
 	defer cancel()
@@ -876,6 +1269,26 @@ func startCall[T any](p *parts, cfg Config, what string, f func(context.Context)
 		err = fmt.Errorf("service: %s as the process started: %w", what, err)
 	}
 	return v, err
+}
+
+// readsItsTopics refuses a node with a RegionRange whose auditor would read
+// other topics than it publishes to: with two regions, a subscription made on
+// the other's topic has its name right and leaves its own region's records
+// unread (docs/design/fast-admission-regions.md, section 5, point 3); and one
+// made with no message ordering gives a lease's records in any order. It asks
+// before the edge serves and the node takes its ring row, both of its
+// questions under StartDeadline.
+func (p *parts) readsItsTopics(cfg Config, client *pubsub.Client) error {
+	if cfg.RegionRange == (netip.Prefix{}) || !cfg.Auditor {
+		return nil
+	}
+	_, err := startCall(p, cfg, "asking what its subscriptions read", func(ctx context.Context) (struct{}, error) {
+		if err := settlelog.Reads(ctx, client, cfg.SettleSubscription, cfg.SettleTopic, true); err != nil {
+			return struct{}{}, err
+		}
+		return struct{}{}, settlelog.Reads(ctx, client, cfg.RecordSubscription, cfg.RecordTopic, false)
+	})
+	return err
 }
 
 // join takes the process's ring row, its join under StartDeadline; its
@@ -894,13 +1307,40 @@ func (p *parts) watchMembers(cfg Config, s *store.Store) (*ring.Watcher, error) 
 	})
 }
 
+// frontDoor is the front door's settings, with what the node's own address
+// and its region's range say: an owner outside the range is another region's,
+// and a node that cannot publish to one of topics withdraws.
+func (c Config) frontDoor(topics ...frontdoor.Topic) frontdoor.Config {
+	fc := c.FrontDoor
+	fc.Self = c.Address
+	if c.RegionRange != (netip.Prefix{}) {
+		fc.Elsewhere = func(owner string) bool { return !ring.Within(c.RegionRange, owner) }
+		fc.Topics = topics
+	}
+	return fc
+}
+
+// openDoor makes the node's front door, and has the health check go by it in a
+// node with its region's range (door).
+func (p *parts) openDoor(cfg Config, fc frontdoor.Config) (*frontdoor.FrontDoor, error) {
+	door, err := frontdoor.New(fc)
+	if err == nil && cfg.RegionRange != (netip.Prefix{}) {
+		p.door.Store(door)
+	}
+	return door, err
+}
+
 // membership is the ring's store: the process's, unless a test gives its
 // own.
 func (c Config) membership(s *store.Store) ring.Membership {
+	var m ring.Membership = s
 	if c.ringStore != nil {
-		return c.ringStore
+		m = c.ringStore
 	}
-	return s
+	if c.RegionRange != (netip.Prefix{}) {
+		m = ring.Cell{Membership: m, Range: c.RegionRange}
+	}
+	return m
 }
 
 // readSwitch reads the switch before the node serves, under StartDeadline.
@@ -959,7 +1399,15 @@ func (p *parts) leave() {
 
 // ownersClock is a reading of the owner's clock, offset as the
 // configuration says.
-func (c Config) ownersClock() time.Time { return time.Now().Add(c.ClockOffset) }
+func (c Config) ownersClock() time.Time { return orNow(c.ownerClock)().Add(c.ClockOffset) }
+
+// orNow is a clock, time.Now for nil.
+func orNow(clock func() time.Time) func() time.Time {
+	if clock == nil {
+		return time.Now
+	}
+	return clock
+}
 
 func (p *parts) wait() {
 	<-p.ctx.Done()
@@ -977,7 +1425,11 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	records *settlelog.Records) (err error) {
 	ln := cfg.Listener
 	if ln == nil {
-		if ln, err = net.Listen("tcp", cfg.Address); err != nil {
+		listen := net.Listen
+		if cfg.listen != nil {
+			listen = cfg.listen
+		}
+		if ln, err = listen("tcp", cfg.Address); err != nil {
 			return err
 		}
 		// One Run made is closed with the server, or here if a part after
@@ -987,6 +1439,10 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 				_ = ln.Close()
 			}
 		}()
+	}
+	// Late for the join, the node takes no ring row (start's joinBy).
+	if !p.joinBy.IsZero() && !time.Now().Before(p.joinBy) {
+		return fmt.Errorf("%w (%v, before the ring join)", ErrStartStalled, p.joinWithin)
 	}
 	node, err := p.join(cfg, s)
 	if err != nil {
@@ -998,11 +1454,12 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 		return err
 	}
 	p.stop(members.Stop)
+	p.members = members
 
 	// The switch is read once before serving, and then every interval: a
 	// node that cannot read it admits for no workspace. The owner asks it
 	// as it makes each hold, and the front door before it routes.
-	sw := &workspaceSwitch{read: s.EnabledWorkspaces, every: cfg.Switch, clock: time.Now}
+	sw := &workspaceSwitch{read: s.EnabledWorkspaces, every: cfg.Switch, attempt: cfg.SwitchAttempt, clock: time.Now}
 	if err := p.readSwitch(cfg, sw); err != nil {
 		log.Print(err)
 	}
@@ -1047,22 +1504,39 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	p.stop(local.calls.wait)
 
 	transport := &http.Transport{MaxIdleConnsPerHost: 256, IdleConnTimeout: 90 * time.Second}
-	client := &http.Client{Transport: transport}
+	var rt http.RoundTripper = transport
+	if cfg.ownerTransport != nil {
+		rt = cfg.ownerTransport(transport)
+	}
+	client := &http.Client{Transport: rt}
 	// Once every caller has stopped, its idle connections close.
 	p.stop(transport.CloseIdleConnections)
-	fc := cfg.FrontDoor
+	fc := cfg.frontDoor(settle, records)
 	fc.Enabled = sw.Enabled
 	fc.Owners = owners{self: cfg.Address, local: local, remote: frontdoor.HTTPOwners{Client: client, Scheme: "http"}}
 	fc.Store, fc.Records, fc.Members, fc.Key, fc.Accept = s, frontdoor.FromRecords(records), members, cfg.Key,
 		cfg.AcceptKeys
 	fc.Shards = func(string) int64 { return cfg.Shards }
-	fc.Self, fc.Peers, fc.Node = cfg.Address, frontdoor.HTTPPeers{Client: client, Scheme: "http"}, node
-	fc.Clock = time.Now
-	door, err := frontdoor.New(fc)
+	fc.Peers, fc.Node = frontdoor.HTTPPeers{Client: client, Scheme: "http"}, node
+	fc.Clock = orNow(cfg.frontDoorClock)
+	door, err := p.openDoor(cfg, fc)
 	if err != nil {
 		return err
 	}
 	p.run("front door", door.Run)
+	p.run("front door tally", func(ctx context.Context) error {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				log.Print(frontDoorTallyLine(door.TakeTally()))
+				return nil
+			case <-t.C:
+				log.Print(frontDoorTallyLine(door.TakeTally()))
+			}
+		}
+	})
 	if cfg.FleetAudit {
 		fc := cfg.Fleet
 		fc.Store, fc.Members, fc.Self, fc.Clock = s, members, cfg.Address, time.Now
@@ -1074,6 +1548,16 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 			return err
 		}
 		p.run("fleet audit", fleet.Run)
+	}
+	if cfg.CompareRecords {
+		cc := cfg.Compare
+		cc.Store, cc.Members, cc.Self, cc.Alert = s, members, cfg.Address, cfg.Alert
+		cc.Open = cfg.openHold
+		comparer, err := auditor.NewComparer(cc)
+		if err != nil {
+			return err
+		}
+		p.run("record compare", comparer.Run)
 	}
 	// The edge, made before the node, admits through its front door.
 	p.admitter.Bind(door)
@@ -1170,12 +1654,31 @@ func roles(cfg Config) []string {
 		out = append(out, ring.OwnerRole, "frontdoor")
 	}
 	if cfg.Auditor {
-		out = append(out, "auditor")
+		out = append(out, ring.AuditorRole)
 	}
 	if cfg.Edge.Address != "" {
 		out = append(out, "edge")
 	}
 	return out
+}
+
+// maxAuditorView is how old the view of the membership may be before an
+// auditor no longer leaves work to others by it, or three Ring intervals when
+// that is longer.
+const maxAuditorView = time.Minute
+
+// auditorRank is self's place for a lease among the live, serving auditors
+// members names. It is 0, so that self leaves nothing to the others, when the
+// view is older than maxAge.
+func auditorRank(members interface{ View() (ring.View, time.Time) }, self string, maxAge time.Duration,
+	since func(time.Time) time.Duration) func(leaseID string) int {
+	return func(leaseID string) int {
+		view, readAt := members.View()
+		if since(readAt) > maxAge {
+			return 0
+		}
+		return view.Rank(ring.AuditorRole, self, leaseID)
+	}
 }
 
 // auditor starts an auditor member: the runtime on the settle log's
@@ -1191,11 +1694,14 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 		p.stop(node.Stop)
 	}
 	rc := cfg.Runtime
-	rc.Store, rc.Records, rc.Alert, rc.Clock = s, auditor.FromRecords(records), cfg.Alert, time.Now
+	rc.Store, rc.Region, rc.Records, rc.Alert, rc.Clock = s, cfg.Region, auditor.FromRecords(records), cfg.Alert, orNow(cfg.auditorClock)
 	rt, err := auditor.New(rc)
 	if err != nil {
 		return err
 	}
+	startedAt := time.Now().UTC()
+	startupEnd := rt.InitTally(startedAt)
+	auditorDone := make(chan struct{})
 	sub := settlelog.Subscribe(c.PubSub, cfg.SettleSubscription, cfg.MaxOutstanding)
 	src := reporting{Source: auditor.FromSubscription(sub), fail: p.failing("auditor")}
 	// An auditor Spanner call under way past auditor.CommitStall, the
@@ -1205,10 +1711,18 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 	// subscription asks again for every record the member held, so the other
 	// members take its leases, and the process exits (FailStop), which
 	// systemd starts again.
-	p.run("auditor", func(ctx context.Context) error { return rt.Run(ctx, src) })
+	p.run("auditor", func(ctx context.Context) error {
+		defer close(auditorDone)
+		return rt.Run(ctx, src)
+	})
+	p.run("auditor tally", func(ctx context.Context) error {
+		runAuditorTally(ctx, rt, startedAt, startupEnd, auditorDone, time.Now, newRealTimer,
+			func(line string) { log.Print(line) })
+		return nil
+	})
 
 	tc := cfg.Ticker
-	tc.Store, tc.Log, tc.Region, tc.Clock = s, auditor.FromLog(settle), cfg.Region, time.Now
+	tc.Store, tc.Log, tc.Region, tc.Clock = s, auditor.FromLog(settle), cfg.Region, orNow(cfg.auditorClock)
 	ticker, err := auditor.NewTicker(tc)
 	if err != nil {
 		return err
@@ -1217,7 +1731,13 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 
 	pc := cfg.Pending
 	pc.Store, pc.Records, pc.Alert = s, auditor.FromRecords(records), cfg.Alert
-	pending, err := auditor.NewPending(pc)
+	if p.members != nil {
+		pc.Rank = auditorRank(p.members, cfg.Address, max(maxAuditorView, 3*cfg.Ring), time.Since)
+	}
+	if cfg.WriteSettles {
+		pc.Settles = &auditor.SettleRowsConfig{Store: s, Open: cfg.openHold}
+	}
+	pending, err := newPending(pc)
 	if err != nil {
 		return err
 	}
@@ -1268,6 +1788,11 @@ func (o owners) Heartbeat(ctx context.Context, address string, req frontdoor.Own
 func (o owners) Terminal(ctx context.Context, address string, req frontdoor.OwnerTerminal) (
 	frontdoor.OwnerTerminalAnswer, error) {
 	return o.at(address).Terminal(ctx, address, req)
+}
+
+func (o owners) Decided(ctx context.Context, address string, req frontdoor.OwnerDecided) (
+	frontdoor.OwnerTerminalAnswer, error) {
+	return o.at(address).Decided(ctx, address, req)
 }
 
 func (o owners) Ping(ctx context.Context, address string) error {
@@ -1359,7 +1884,7 @@ func (lo *localOwner) Authorize(ctx context.Context, _ string, req frontdoor.Own
 
 func (lo *localOwner) Heartbeat(ctx context.Context, _ string, req frontdoor.OwnerHeartbeat) (frontdoor.HeartbeatAnswer,
 	error) {
-	req.Hash, req.Basis = slices.Clone(req.Hash), slices.Clone(req.Basis)
+	req.Hash, req.Basis, req.Counts = slices.Clone(req.Hash), slices.Clone(req.Basis), req.Counts.Clone()
 	return callLocal(ctx, lo, func(l *frontdoor.Local) frontdoor.HeartbeatAnswer { return l.Heartbeat(ctx, req) })
 }
 
@@ -1367,6 +1892,11 @@ func (lo *localOwner) Terminal(ctx context.Context, _ string, req frontdoor.Owne
 	frontdoor.OwnerTerminalAnswer, error) {
 	req.Digest = slices.Clone(req.Digest)
 	return callLocal(ctx, lo, func(l *frontdoor.Local) frontdoor.OwnerTerminalAnswer { return l.Terminal(ctx, req) })
+}
+
+func (lo *localOwner) Decided(ctx context.Context, _ string, req frontdoor.OwnerDecided) (
+	frontdoor.OwnerTerminalAnswer, error) {
+	return callLocal(ctx, lo, func(l *frontdoor.Local) frontdoor.OwnerTerminalAnswer { return l.Decided(ctx, req) })
 }
 
 func (lo *localOwner) Ping(ctx context.Context, _ string) error {
@@ -1453,13 +1983,23 @@ func writeAlertOf(w io.Writer, subject, what, kind string) {
 	fmt.Fprintln(w, "<3>"+string(line))
 }
 
+// writeError writes an error-severity line with journald's "<3>" priority
+// prefix, the same way writeAlertOf writes alerts, keeping the line unchanged.
+func writeError(w io.Writer, line string) {
+	fmt.Fprintln(w, "<3>"+line)
+}
+
 // ownerTallyLine is the owner's period line: what its records waited from
 // hand-over to acknowledgement, the most a lease awaited at once, the
 // publishes that failed, and how long heartbeats and terminals took to
-// answer, each slow count past a second, the front door's wait for an owner;
+// answer, each slow count past 500 ms (owner's slowAnswer), the front
+// door's wait for an owner;
 // then the settle log's calls: the batches sent, so the hedges read as a
-// share of them, the hedges sent, the batches a hedge acknowledged, and
-// those a hedge was withheld from by its size or budget.
+// share of them, the hedges sent, the batches a hedge acknowledged, those
+// a hedge was withheld from by its size or budget, and of those, the ones
+// withheld for their size;
+// then winning settles decided by the owner, grouped by each hold's last
+// gateway heartbeat sequence class.
 func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 	var avg time.Duration
 	if t.Acks > 0 {
@@ -1467,8 +2007,109 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 	}
 	return fmt.Sprintf("fastpath owner: acks=%d ack_avg_ms=%d ack_max_ms=%d acks_slow=%d depth_max=%d "+
 		"publish_failures=%d heartbeats=%d heartbeat_max_ms=%d heartbeats_slow=%d terminals=%d "+
-		"terminal_max_ms=%d terminals_slow=%d publish_calls=%d publish_hedges=%d hedges_won=%d hedges_withheld=%d",
+		"terminal_max_ms=%d terminals_slow=%d publish_calls=%d publish_hedges=%d hedges_won=%d hedges_withheld=%d "+
+		"hedges_withheld_size=%d settle_seq_0=%d settle_seq_1=%d settle_seq_2_9=%d settle_seq_10p=%d",
 		t.Acks, avg.Milliseconds(), t.AckMax.Milliseconds(), t.AcksSlow, t.DepthMax, t.PublishFailures, t.Heartbeats,
 		t.HeartbeatMax.Milliseconds(), t.HeartbeatsSlow, t.Terminals, t.TerminalMax.Milliseconds(), t.TerminalsSlow,
-		c.Batches, c.Hedges, c.Won, c.Withheld)
+		c.Batches, c.Hedges, c.Won, c.Withheld, c.WithheldSize,
+		t.SettleSeq0, t.SettleSeq1, t.SettleSeq2To9, t.SettleSeq10Plus)
 }
+
+// openHold opens an envelope that any of the keys a process takes sealed, for
+// the record comparer and the settle writer.
+func (c Config) openHold(sealed string) (auditor.SealedHold, bool) {
+	e, err := frontdoor.OpenWith(append([][]byte{c.Key}, c.AcceptKeys...), sealed)
+	return auditor.SealedHold{Auth: e.Auth, Lease: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
+		Estimate: e.Estimate, Stream: e.Stream, EndOfLife: e.EndOfLife, Admission: e.Admission}, err == nil
+}
+
+// frontDoorTallyLine is the front door's period line: the settles whose
+// full record was acknowledged, the longest wait for one, and those past
+// the publish's share, which took from the owner's and the peer's waits;
+// the calls to owners and peers the budget left less than their wait that
+// did not answer, kept as no evidence; and the answers returned Failed, by
+// why: the publish not acknowledged in time or failed, the gateway's request
+// ended, the owner answered Failed, the drain log's append failed, a refused
+// append's disposition read failed, or an owner's admitted envelope failed
+// OpenWith.
+func frontDoorTallyLine(t frontdoor.Tally) string {
+	f := t.Failed
+	return fmt.Sprintf("fastpath front door: published=%d publish_max_ms=%d published_late=%d calls_short=%d "+
+		"failed_publish_timeout=%d failed_publish_error=%d failed_gone=%d failed_owner=%d failed_append=%d "+
+		"failed_disposition=%d failed_admit_envelope=%d",
+		t.Published, t.PublishMax.Milliseconds(), t.PublishedLate, t.Short, f.PublishTimeout, f.PublishError, f.Gone,
+		f.Owner, f.Append, f.Disposition, f.AdmitEnvelope)
+}
+
+// auditorTallyGrace delays each aligned 1-minute auditor summary past
+// auditor.StoreDeadline (15 s) plus a 5 s skew margin so in-flight commits
+// from that minute normally publish before its bucket is emitted.
+const auditorTallyGrace = 20 * time.Second
+
+func newRealTimer(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTimer(d)
+	return t.C, func() { t.Stop() }
+}
+
+// runAuditorTally emits each aligned 1-minute auditor summary and its sibling
+// drain_settle_seq line after auditorTallyGrace (including quiet minutes) using
+// the startedAt and startupEnd captured synchronously before starting
+// Runtime.Run. When ctx ends or auditorDone closes, it waits for auditorDone
+// before flushing any remaining buckets via FlushTally.
+func runAuditorTally(ctx context.Context, rt *auditor.Runtime, startedAt, startupEnd time.Time,
+	auditorDone <-chan struct{}, now func() time.Time,
+	newTimer func(time.Duration) (<-chan time.Time, func()), emit func(string)) {
+	flush := func() {
+		<-auditorDone
+		for _, t := range rt.FlushTally(now().UTC(), startedAt) {
+			emit(auditorTallyLine(t))
+			emit(t.DrainSettleSeqLine())
+		}
+	}
+	nextEnd := startupEnd
+	first := true
+	for {
+		due := nextEnd.Add(auditorTallyGrace)
+		for {
+			cur := now().UTC()
+			if !cur.Before(due) {
+				break
+			}
+			ch, stop := newTimer(due.Sub(cur))
+			select {
+			case <-ctx.Done():
+				stop()
+				flush()
+				return
+			case <-auditorDone:
+				stop()
+				flush()
+				return
+			case <-ch:
+				stop()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			flush()
+			return
+		case <-auditorDone:
+			flush()
+			return
+		default:
+		}
+		periodS := int64(60)
+		if first {
+			periodS = min(59, max(0, int64(startupEnd.Sub(startedAt).Seconds())))
+			first = false
+		}
+		t := rt.TakeTally(nextEnd, now().UTC(), periodS, periodS == 60)
+		emit(auditorTallyLine(t))
+		emit(t.DrainSettleSeqLine())
+		nextEnd = nextEnd.Add(time.Minute)
+	}
+}
+
+// auditorTallyLine formats the auditor's aligned 1-minute summary line by
+// delegating directly to auditor.Tally.Line.
+func auditorTallyLine(t auditor.Tally) string { return t.Line() }

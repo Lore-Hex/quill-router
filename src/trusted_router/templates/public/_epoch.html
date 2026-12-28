@@ -1,0 +1,6 @@
+{% macro epoch_note(model_id) -%}
+  {%- set eci = epoch_eci(model_id) -%}
+  {%- if eci -%}
+  <small class="table-note" data-epoch-eci><a href="/models/{{ model_id }}/benchmarks#epoch-eci" title="Epoch Capabilities Index for {{ eci.name }} ({{ eci.retrieved }})">Epoch AI ECI {{ eci.score }}</a></small>
+  {%- endif -%}
+{%- endmacro %}

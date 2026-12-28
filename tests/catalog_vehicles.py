@@ -43,6 +43,18 @@ VEHICLE_ENDPOINT_IDS = (
     "anthropic/claude-opus-4.7@anthropic/byok",
     "anthropic/claude-sonnet-4.6@anthropic/prepaid",
     "anthropic/claude-sonnet-4.6@anthropic/byok",
+    # OpenAI's own routes that settlement, broadcast, probe and replay tests
+    # authorize on (the refresh's unserved-route hold can take any one down;
+    # `scripts/tombstone_sweep.py holds`, 2026-11-26).
+    "openai/gpt-5.5@openai/prepaid",
+    "openai/gpt-5.5@openai/byok",
+    "openai/gpt-4.1@openai/prepaid",
+    "openai/gpt-4.1-mini@openai/prepaid",
+    # BytePlus's token-billed Seedance routes, the only first-party video
+    # routes the video billing, replay and idempotency tests ride.
+    "bytedance/seedance-2.5@byteplus/prepaid",
+    "bytedance/seedance-2.0@byteplus/prepaid",
+    "bytedance/seedance-2.0-fast@byteplus/prepaid",
 )
 
 # Chosen from `scripts/tombstone_sweep.py models` (2026-09-29): the models whose
@@ -133,6 +145,15 @@ def registry_endpoints() -> dict[str, ModelEndpoint]:
         for endpoint_id, endpoint in catalog_registry.MODEL_ENDPOINTS.items()
         if endpoint_id not in VEHICLES_ADDED
     }
+
+
+def registry_routes(model_id: str, provider: str) -> list[ModelEndpoint]:
+    """The routes the catalog built for a model at a provider, also when the
+    provider's file is too old to serve: endpoints_for_model() leaves those
+    out. An expired file is a warning about one provider and may not fail a
+    test of what its rows become."""
+    return [endpoint for endpoint in registry_endpoints().values()
+            if endpoint.model_id == model_id and endpoint.provider == provider]
 
 
 def registry_models() -> dict[str, Model]:

@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 
 import httpx
 
+from trusted_router import refreshed_data
 from trusted_router.model_ranking import EVIDENCE_PATH, stabilize, validate_evidence
 
 SOURCE = "https://trustedrouter.com/routing-evidence.json"
@@ -61,4 +62,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     main()

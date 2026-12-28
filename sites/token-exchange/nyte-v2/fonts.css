@@ -1,158 +1,113 @@
 @font-face {
-  font-family: 'Archivo';
-  font-style: italic;
-  font-weight: 100;
-  font-stretch: normal;
-  font-display: swap;
-  src: url(fonts/k3k8o8UDI-1M0wlSfdzyIEkpwTM29hr-8mTYIRyOSVz60_PG_HCBshds.ttf) format('truetype');
-}
-@font-face {
-  font-family: 'Archivo';
-  font-style: italic;
-  font-weight: 200;
-  font-stretch: normal;
-  font-display: swap;
-  src: url(fonts/k3k8o8UDI-1M0wlSfdzyIEkpwTM29hr-8mTYIRyOSVz60_PG_HABsxds.ttf) format('truetype');
-}
-@font-face {
-  font-family: 'Archivo';
-  font-style: italic;
-  font-weight: 300;
-  font-stretch: normal;
-  font-display: swap;
-  src: url(fonts/k3k8o8UDI-1M0wlSfdzyIEkpwTM29hr-8mTYIRyOSVz60_PG_HDfsxds.ttf) format('truetype');
-}
-@font-face {
-  font-family: 'Archivo';
-  font-style: italic;
-  font-weight: 400;
-  font-stretch: normal;
-  font-display: swap;
-  src: url(fonts/k3k8o8UDI-1M0wlSfdzyIEkpwTM29hr-8mTYIRyOSVz60_PG_HCBsxds.ttf) format('truetype');
-}
-@font-face {
-  font-family: 'Archivo';
-  font-style: italic;
-  font-weight: 500;
-  font-stretch: normal;
-  font-display: swap;
-  src: url(fonts/k3k8o8UDI-1M0wlSfdzyIEkpwTM29hr-8mTYIRyOSVz60_PG_HCzsxds.ttf) format('truetype');
-}
-@font-face {
-  font-family: 'Archivo';
-  font-style: italic;
-  font-weight: 600;
-  font-stretch: normal;
-  font-display: swap;
-  src: url(fonts/k3k8o8UDI-1M0wlSfdzyIEkpwTM29hr-8mTYIRyOSVz60_PG_HBftBds.ttf) format('truetype');
-}
-@font-face {
-  font-family: 'Archivo';
-  font-style: italic;
-  font-weight: 700;
-  font-stretch: normal;
-  font-display: swap;
-  src: url(fonts/k3k8o8UDI-1M0wlSfdzyIEkpwTM29hr-8mTYIRyOSVz60_PG_HBmtBds.ttf) format('truetype');
-}
-@font-face {
-  font-family: 'Archivo';
-  font-style: italic;
-  font-weight: 800;
-  font-stretch: normal;
-  font-display: swap;
-  src: url(fonts/k3k8o8UDI-1M0wlSfdzyIEkpwTM29hr-8mTYIRyOSVz60_PG_HABtBds.ttf) format('truetype');
-}
-@font-face {
-  font-family: 'Archivo';
-  font-style: italic;
-  font-weight: 900;
-  font-stretch: normal;
-  font-display: swap;
-  src: url(fonts/k3k8o8UDI-1M0wlSfdzyIEkpwTM29hr-8mTYIRyOSVz60_PG_HAotBds.ttf) format('truetype');
-}
-@font-face {
-  font-family: 'Archivo';
+  font-family: "ABC Pelikan";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanVariable.woff2") format("woff2");
   font-style: normal;
-  font-weight: 100;
-  font-stretch: normal;
+  font-weight: 200 900;
   font-display: swap;
-  src: url(fonts/k3k6o8UDI-1M0wlSV9XAw6lQkqWY8Q82sJaRE-NWIDdgffTTNDJp8A.ttf) format('truetype');
 }
+
 @font-face {
-  font-family: 'Archivo';
+  font-family: "ABC Pelikan";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanVariable.woff2") format("woff2");
+  font-style: oblique 0deg 14deg;
+  font-weight: 200 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ABC Pelikan Mono";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanMonoVariable.woff2") format("woff2");
   font-style: normal;
-  font-weight: 200;
-  font-stretch: normal;
+  font-weight: 200 900;
   font-display: swap;
-  src: url(fonts/k3k6o8UDI-1M0wlSV9XAw6lQkqWY8Q82sJaRE-NWIDdgffTTtDNp8A.ttf) format('truetype');
 }
+
 @font-face {
-  font-family: 'Archivo';
-  font-style: normal;
-  font-weight: 300;
-  font-stretch: normal;
+  font-family: "ABC Pelikan Mono";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanMonoVariable.woff2") format("woff2");
+  font-style: oblique 0deg 14deg;
+  font-weight: 200 900;
   font-display: swap;
-  src: url(fonts/k3k6o8UDI-1M0wlSV9XAw6lQkqWY8Q82sJaRE-NWIDdgffTTajNp8A.ttf) format('truetype');
 }
+
 @font-face {
-  font-family: 'Archivo';
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-Regular.woff2") format("woff2");
   font-style: normal;
   font-weight: 400;
-  font-stretch: normal;
   font-display: swap;
-  src: url(fonts/k3k6o8UDI-1M0wlSV9XAw6lQkqWY8Q82sJaRE-NWIDdgffTTNDNp8A.ttf) format('truetype');
 }
+
 @font-face {
-  font-family: 'Archivo';
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-RegularItalic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-Medium.woff2") format("woff2");
   font-style: normal;
   font-weight: 500;
-  font-stretch: normal;
   font-display: swap;
-  src: url(fonts/k3k6o8UDI-1M0wlSV9XAw6lQkqWY8Q82sJaRE-NWIDdgffTTBjNp8A.ttf) format('truetype');
 }
+
 @font-face {
-  font-family: 'Archivo';
-  font-style: normal;
-  font-weight: 600;
-  font-stretch: normal;
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-MediumItalic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 500;
   font-display: swap;
-  src: url(fonts/k3k6o8UDI-1M0wlSV9XAw6lQkqWY8Q82sJaRE-NWIDdgffTT6jRp8A.ttf) format('truetype');
 }
+
 @font-face {
-  font-family: 'Archivo';
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-Bold.woff2") format("woff2");
   font-style: normal;
   font-weight: 700;
-  font-stretch: normal;
   font-display: swap;
-  src: url(fonts/k3k6o8UDI-1M0wlSV9XAw6lQkqWY8Q82sJaRE-NWIDdgffTT0zRp8A.ttf) format('truetype');
 }
+
 @font-face {
-  font-family: 'Archivo';
-  font-style: normal;
-  font-weight: 800;
-  font-stretch: normal;
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-BoldItalic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 700;
   font-display: swap;
-  src: url(fonts/k3k6o8UDI-1M0wlSV9XAw6lQkqWY8Q82sJaRE-NWIDdgffTTtDRp8A.ttf) format('truetype');
 }
-@font-face {
-  font-family: 'Archivo';
-  font-style: normal;
-  font-weight: 900;
-  font-stretch: normal;
-  font-display: swap;
-  src: url(fonts/k3k6o8UDI-1M0wlSV9XAw6lQkqWY8Q82sJaRE-NWIDdgffTTnTRp8A.ttf) format('truetype');
+
+body[data-market="new-york"] {
+  --sans: "ABC Pelikan", "Helvetica Neue", Arial, sans-serif;
+  --mono: "ABC Pelikan Mono", ui-monospace, monospace;
 }
-@font-face {
-  font-family: 'Geist Mono';
-  font-style: normal;
-  font-weight: 400;
-  font-display: swap;
-  src: url(fonts/or3yQ6H-1_WfwkMZI_qYPLs1a-t7PU0AbeE9KJ5T.ttf) format('truetype');
+
+/* Other exchanges reuse some New York HTML. Keep their pre-Pelikan stacks. */
+body[data-market]:not([data-market="new-york"]) {
+  --font-sans: "Helvetica Neue", Arial, sans-serif;
+  --font-condensed: "Arial Narrow", sans-serif;
+  --font-mono: Menlo, monospace;
+  --sans: var(--font-sans);
+  --mono: var(--font-mono);
 }
-@font-face {
-  font-family: 'Geist Mono';
-  font-style: normal;
-  font-weight: 500;
-  font-display: swap;
-  src: url(fonts/or3yQ6H-1_WfwkMZI_qYPLs1a-t7PU0AbeEPKJ5T.ttf) format('truetype');
+
+/* Keep the original mobile line lengths with the narrow cut, not smaller text. */
+@media (max-width: 359px) {
+  body[data-market="new-york"] .hdr > .btn-sm,
+  body[data-market="new-york"] .buy-seller,
+  body[data-market="new-york"] .v3-case-proof .v3-big {
+    font-family: "ABC Pelikan Condensed", var(--sans);
+  }
+}
+
+@media (max-width: 480px) {
+  body[data-market="new-york"] .cw-hero h1,
+  body[data-market="new-york"] .mv3-hero h1,
+  body[data-market="new-york"] .bv3-hero h1 {
+    font-family: "ABC Pelikan Condensed", var(--sans);
+  }
+  body[data-market="new-york"] .bv3-settings code {
+    font-family: "ABC Pelikan Condensed", var(--mono);
+  }
 }

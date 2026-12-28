@@ -31,12 +31,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       - name: Smoke against https://trustedrouter.com
         env:
           TR_PROD_SMOKE: "1"
+          # What production serves is the live catalog, not the tests' frozen one.
+          TR_TEST_CATALOG: live
           # Signing secret for the webhook drift guard
           # (test_stripe_webhook_accepts_validly_signed_event). Must match
           # Secret Manager trustedrouter-stripe-webhook-secret and the live

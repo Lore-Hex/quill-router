@@ -5,7 +5,6 @@ import json
 import os
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -27,24 +26,9 @@ def test_snapshot_worker_imports_without_control_plane_dependencies() -> None:
     root = Path(__file__).resolve().parents[1]
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join((str(root), str(root / "src")))
-    code = textwrap.dedent(
-        """
-        import builtins
-
-        original_import = builtins.__import__
-
-        def import_without_pydantic(name, *args, **kwargs):
-            if name == "pydantic" or name.startswith("pydantic."):
-                raise ModuleNotFoundError("pydantic is intentionally absent")
-            return original_import(name, *args, **kwargs)
-
-        builtins.__import__ = import_without_pydantic
-        import clickhouse.build_public_snapshots
-        """
-    )
-
+    # Exclude all site packages, not only pydantic. The worker has no web stack.
     result = subprocess.run(  # noqa: S603 - interpreter and test program are fixed
-        [sys.executable, "-c", code],
+        [sys.executable, "-S", "-c", "import clickhouse.build_public_snapshots"],
         cwd=root,
         env=env,
         capture_output=True,
@@ -143,6 +127,29 @@ def test_snapshot_builder_precomputes_video_and_status_inputs() -> None:
     assert snapshots["status_inputs"]["samples"][0]["id"] == "status-1"
     assert snapshots["status_inputs"]["rollups"][0]["id"] == "rollup-1"
     assert snapshots["client_reliability"]["published"] is False
+
+
+def test_picker_receives_sustained_starts_without_changing_leaderboard_latency() -> None:
+    from trusted_router.choose_catalog import _latency_metrics
+
+    def probe(index: int, first: int, status: str = "success") -> ProviderBenchmarkSample:
+        return ProviderBenchmarkSample(
+            id=f"long-{index}", model="fixture/chat", provider="openai", provider_name="OpenAI",
+            status=status, usage_type="Credits", streamed=True, source="synthetic_throughput",
+            elapsed_milliseconds=2_000, output_tokens=200, first_token_milliseconds=first,
+        )
+
+    samples = [probe(1, 400), probe(2, 600), probe(3, 25, "error"), probe(4, 2_001)]
+    snapshots = build_snapshots(samples, generated_at="2026-12-12T00:00:00Z", evidence_samples=samples)
+    recent = snapshots["leaderboard"]["models"][0]
+    weekly = snapshots["leaderboard_evidence"]["models"][0]
+    assert "p50_probe_ttft_ms" not in recent
+    assert weekly["p50_ttft_ms"] is None and weekly["ttft_sample_count"] == 0
+    assert weekly["sample_count"] == 0
+    assert weekly["probe_ttft_sample_count"] == 2
+    assert _latency_metrics(weekly) == {"p50_ttft_ms": 500, "estimated_ttlt_ms": 10_000}
+    assert _latency_metrics(dict(weekly, probe_ttft_sample_count=1))["p50_ttft_ms"] is None
+    assert _latency_metrics(dict(weekly, p50_ttft_ms=250, ttft_sample_count=2))["p50_ttft_ms"] == 250
 
 
 def test_status_input_query_bounds_each_probe_dimension_independently(monkeypatch) -> None:

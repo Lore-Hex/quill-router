@@ -9,7 +9,6 @@ import (
 
 	"cloud.google.com/go/spanner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyb64"
-	"google.golang.org/grpc/codes"
 )
 
 // bootKind is the entity kind an attested enclave's boot registers as
@@ -19,15 +18,16 @@ const bootKind = "spend_lease_boot"
 
 // BootRecord is a registered boot as the edge checks it: its key id, its
 // Ed25519 public key, whether its registration was verified, the image
-// digest it attested, and whether its latest registration declared usage
-// heartbeats (storage_models.GatewayBoot; an absent declaration is false, as
+// digest it attested, and the heartbeat capabilities its latest registration
+// declared (storage_models.GatewayBoot; an absent declaration is false, as
 // Python reads it).
 type BootRecord struct {
-	Kid                    string
-	PublicKey              ed25519.PublicKey
-	Verified               bool
-	ImageDigest            string
-	DeclaresUsageHeartbeat bool
+	Kid                       string
+	PublicKey                 ed25519.PublicKey
+	Verified                  bool
+	ImageDigest               string
+	DeclaresUsageHeartbeat    bool
+	DeclaresMessagesHeartbeat bool
 }
 
 type bootBody struct {
@@ -37,9 +37,10 @@ type bootBody struct {
 		Crv string `json:"crv"`
 		X   string `json:"x"`
 	} `json:"jwk"`
-	Verified               bool   `json:"verified"`
-	ImageDigest            string `json:"image_digest"`
-	DeclaresUsageHeartbeat bool   `json:"declares_usage_heartbeat"`
+	Verified                  bool   `json:"verified"`
+	ImageDigest               string `json:"image_digest"`
+	DeclaresUsageHeartbeat    bool   `json:"declares_usage_heartbeat"`
+	DeclaresMessagesHeartbeat bool   `json:"declares_messages_heartbeat"`
 }
 
 // ReadBoot reads a boot by its key id: one point read of production's entity
@@ -53,7 +54,7 @@ func (s *Store) ReadBoot(ctx context.Context, kid string) (BootRecord, bool, err
 	defer ro.Close()
 	row, err := ro.ReadRowWithOptions(ctx, "tr_entities", spanner.Key{bootKind, kid}, []string{"body"},
 		&spanner.ReadOptions{RequestTag: tag("read-boot")})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return BootRecord{}, false, nil
 	}
 	if err != nil {
@@ -82,6 +83,12 @@ func parseBoot(kid, body string) (BootRecord, error) {
 	if err != nil || len(public) != ed25519.PublicKeySize {
 		return BootRecord{}, fmt.Errorf("store: boot %s: its public key is not 32 bytes", kid)
 	}
-	return BootRecord{Kid: b.Kid, PublicKey: ed25519.PublicKey(public), Verified: b.Verified, ImageDigest: b.ImageDigest,
-		DeclaresUsageHeartbeat: b.DeclaresUsageHeartbeat}, nil
+	return BootRecord{
+		Kid:                       b.Kid,
+		PublicKey:                 ed25519.PublicKey(public),
+		Verified:                  b.Verified,
+		ImageDigest:               b.ImageDigest,
+		DeclaresUsageHeartbeat:    b.DeclaresUsageHeartbeat,
+		DeclaresMessagesHeartbeat: b.DeclaresMessagesHeartbeat,
+	}, nil
 }

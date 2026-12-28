@@ -37,8 +37,8 @@ def assert_facility_columns(test: unittest.TestCase, markup: str) -> None:
         test.assertIn(f'<span class="sv3-ml">Targeted launch</span>{launch}</td>', row)
         test.assertIn(f'<span class="sv3-ml">First offering</span>{lots} lots</td>', row)
         test.assertIn('<span class="v3-chip">B</span>', row)
-        test.assertIn('<a href="/index">Professional (DeepSeek-class models)</a>', row)
-        test.assertIn(f'<a href="/buy?facility={facility}">Discuss a reservation →</a>', row)
+        test.assertIn('<a data-cta="facility_grade" href="/index">Professional (DeepSeek-class models)</a>', row)
+        test.assertIn(f'<a data-cta="facility_reserve" href="/buy?facility={facility}">Discuss a reservation →</a>', row)
         test.assertNotIn('$', row)
 
 
@@ -66,7 +66,7 @@ class AcceleratorPageTests(unittest.TestCase):
         self.assertEqual(self.page, (self.root / 'neocloud-accelerator.html').read_text())
         self.assertEqual(self.page, render_nyte('accelerator'))
         self.assertIn('data-nyte-page="accelerator"', self.page)
-        self.assertIn('<title>Neocloud accelerator | New York Token Exchange</title>', self.page)
+        self.assertIn('<title>Neocloud accelerator | NY Token Exchange</title>', self.page)
         self.assertIn(f'<link rel="canonical" href="https://nytex.com{ROUTE}">', self.page)
         self.assertIn(f'<meta property="og:url" content="https://nytokenexchange.com{ROUTE}">', self.page)
         self.assertIn('/assets/nyte-v2/styles.css?', self.page)

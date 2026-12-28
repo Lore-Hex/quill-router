@@ -449,11 +449,11 @@ def test_console_preserves_form_key_on_failure_and_replay(client: TestClient) ->
     key = re.search(r'name="idempotency_key" value="([^"]+)"', page.text)[1]
     before = _available(workspace)
     form = {"recipient_username": "bob", "amount": "bad", "idempotency_key": key}
-    failed = client.post("/console/credit-transfers", data=form)
+    failed = client.post("/console/credit-transfers", headers={"Origin": "http://testserver"}, data=form)
     assert f'value="{key}"' in failed.text
     form["amount"] = "2.50"
-    first = client.post("/console/credit-transfers", data=form)
-    second = client.post("/console/credit-transfers", data=form)
+    first = client.post("/console/credit-transfers", headers={"Origin": "http://testserver"}, data=form)
+    second = client.post("/console/credit-transfers", headers={"Origin": "http://testserver"}, data=form)
     assert first.status_code == second.status_code == 200
     assert f'value="{key}"' in second.text
     assert "$2.50" in second.text

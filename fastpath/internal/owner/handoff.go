@@ -178,6 +178,7 @@ func (l *Lease) handoff(ctx context.Context) (*sent, error) {
 				// would have (StreamReap).
 				held.Snapshot.ReapDeadline = h.reapDeadline.UTC()
 			}
+			held.Snapshot.Counts, held.Snapshot.Endpoint = h.counts, h.endpoint
 			held.SnapshotSeq, held.Basis = h.snapSeq, h.basis
 		}
 		holds = append(holds, held)

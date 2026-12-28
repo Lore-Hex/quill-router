@@ -37,11 +37,17 @@ source "${SCRIPT_DIR}/_lib.sh"
 source "${SCRIPT_DIR}/deploy_mutex.sh"
 # shellcheck source=scripts/deploy/_cloud_run_revision_probe.sh
 source "${SCRIPT_DIR}/_cloud_run_revision_probe.sh"
-# The fast path's workspace lists (TR_FASTPATH_PILOT_WORKSPACES, empty in
-# all mode, and TR_FASTPATH_PILOT_EXCLUDE), shared with the enabler job's
-# script.
+# The fast path's workspace lists (TR_FASTPATH_PILOT_WORKSPACES, empty in all
+# mode, TR_FASTPATH_PILOT_EXCLUDE, and whose settles and heartbeats are
+# marked), shared with the enabler job's script.
 # shellcheck source=scripts/deploy/fastpath_lists.sh
 source "${SCRIPT_DIR}/fastpath_lists.sh"
+# Pool (token auction) opt-in mode, Cloud SQL lookup, and workspace allow-list.
+# shellcheck source=scripts/deploy/pool_settings.sh
+source "${SCRIPT_DIR}/pool_settings.sh"
+# Read-only pre-lock check shared with deploy-production.yml (admit-cloud).
+# shellcheck source=scripts/deploy/rollout_preflight.sh
+source "${SCRIPT_DIR}/rollout_preflight.sh"
 
 # Every deploy leaves the service at this ingress in each region it touches:
 # the deploy call below carries it. Ingress is a setting of the service, not
@@ -58,6 +64,40 @@ case "$TR_CLOUD_RUN_INGRESS" in
     exit 1
     ;;
 esac
+
+# Pool (the token auction) is switched by TR_POOL_DEPLOY alone, read afresh on
+# every release and never inherited from the serving revision. Unset or 0 is
+# the release as it was before Pool: no Pool setting and no cloud call from
+# here. Otherwise the allow-list and the exchange database's address and
+# certificate authority are resolved now, before the deploy mutex and before
+# any cloud mutation, so a value that cannot be used stops the release with
+# nothing changed.
+if ! POOL_DEPLOY_MODE="$(pool_deploy_mode)"; then
+  exit 1
+fi
+if [ "$POOL_DEPLOY_MODE" != "off" ]; then
+  pool_disable_gcloud_http_logging
+  pool_resolve_allow_list "$POOL_DEPLOY_MODE" || exit 1
+  pool_resolve_selling_list || exit 1
+  pool_resolve_database || exit 1
+fi
+
+# Read the metadata inventory once, before the deploy mutex, so a missing
+# required deploy-address secret stops the release with nothing reserved and
+# probing every optional name below avoids per-secret `secrets describe` ERROR
+# audit events. The inventory contains names only, never secret values. Failure
+# to list is fatal so an IAM or API outage cannot silently strip bindings.
+OPTIONAL_SECRET_NAMES=""
+if ! OPTIONAL_SECRET_NAMES="$(gc secrets list --format='value(name)')"; then
+  log "cannot list optional secret inventory"
+  exit 1
+fi
+
+# Reuse OPTIONAL_SECRET_NAMES so the inventory is listed once while verifying
+# each required deploy-address secret has an ENABLED latest version and the
+# primary revision read will succeed before acquiring the deploy mutex. The
+# authoritative primary read under the lock below remains unchanged.
+run_rollout_preflight "$OPTIONAL_SECRET_NAMES" 1 || exit 1
 
 WARM_PROBE_TAG="staged-probe"
 WARM_PROBE_REGIONS=()
@@ -123,7 +163,15 @@ SECRET_ENVS=(
   "TR_SENTRY_DSN=trustedrouter-sentry-dsn:latest"
   "TR_STRIPE_SECRET_KEY=trustedrouter-stripe-secret-key:latest"
   "TR_STRIPE_WEBHOOK_SECRET=trustedrouter-stripe-webhook-secret:latest"
+  # Existing codes must stay readable even when new purchases are paused.
+  # Pin the keyring across all issuing regions; see docs/gift-cards.md.
+  "TR_GIFT_CARD_SECRET=trustedrouter-gift-card-keyring:1"
   "TR_INTERNAL_GATEWAY_TOKEN=trustedrouter-internal-gateway-token:latest"
+  # Operator and inbox addresses from infra/deploy_address_secrets.tf; versions
+  # are added by hand, and presence is checked before the mutex above.
+  "TR_OPERATOR_IDENTITIES=trustedrouter-operator-identities:latest"
+  "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=trustedrouter-retirement-notices-preview-email:latest"
+  "TR_PARTNER_INQUIRY_EMAIL=trustedrouter-partner-inquiry-email:latest"
   # Async settle purpose key, design runbook step 2: the Ed25519 PEM is a Secret
   # Manager version mounted as a FILE at this path, never an environment value.
   # Mandatory on purpose: a missing secret must fail the deploy loudly instead of
@@ -206,17 +254,7 @@ case "$EDGE_POLICY_PUBLISH_ENABLED" in
     ;;
 esac
 
-# Read the metadata inventory once. Probing every optional name with
-# `secrets describe` records an ERROR audit event for each expected missing
-# secret, which obscures real Secret Manager failures and inflates logging
-# volume. The inventory contains names only, never secret values. Failure to
-# list is fatal so an IAM or API outage cannot silently strip bindings.
-OPTIONAL_SECRET_NAMES=""
-if ! OPTIONAL_SECRET_NAMES="$(gc secrets list --format='value(name)')"; then
-  log "cannot list optional secret inventory"
-  exit 1
-fi
-
+# Uses OPTIONAL_SECRET_NAMES read once before the deploy mutex above.
 add_secret_env_if_exists() {
   local env_name="$1"
   local secret_name="$2"
@@ -238,6 +276,12 @@ add_secret_env_if_exists "TR_VERIFF_API_KEY" "trustedrouter-veriff-api-key"
 add_secret_env_if_exists \
   "TR_VERIFF_SHARED_SECRET_KEY" \
   "trustedrouter-veriff-shared-secret-key"
+# Cloudflare Turnstile secret for the wallet email-verification human check.
+# Bound through the optional helper, so a deploy never fails on it; read
+# through the runtime account's project-level secret accessor role. Needed
+# while TR_TURNSTILE_MODE below is enforce: without it the service refuses
+# to start, so the deploy's readiness gate catches a missing secret.
+add_secret_env_if_exists "TR_TURNSTILE_SECRET_KEY" "trustedrouter-turnstile-secret"
 add_secret_env_if_exists "TR_TWILIO_ACCOUNT_SID" "trustedrouter-twilio-account-sid"
 add_secret_env_if_exists "TR_TWILIO_API_KEY_SID" "trustedrouter-twilio-api-key-sid"
 add_secret_env_if_exists "TR_TWILIO_API_KEY_SECRET" "trustedrouter-twilio-api-key-secret"
@@ -488,10 +532,44 @@ if [ "${TR_TRUST_JOBS_DEPLOY}" = "1" ]; then
   require_trust_stripe_account_id
 fi
 
+# Preserve a live registration brake. Only the GCP issuer opts into new
+# wallet accounts; a previously explicit false must survive later releases.
+NEW_SIGNUPS_ENABLED="$(read_primary_revision_env TR_NEW_SIGNUPS_ENABLED true)"
+WALLET_SIGNUP_ENABLED="$(read_primary_revision_env TR_WALLET_SIGNUP_ENABLED true)"
+for gate in "$NEW_SIGNUPS_ENABLED" "$WALLET_SIGNUP_ENABLED"; do
+  case "$gate" in true|false) ;; *) echo "Invalid registration gate" >&2; exit 1 ;; esac
+done
+
+# Never collapse public traffic into the shared missing-header bucket. Check
+# both the normal and terminal backends before creating even a staged revision.
+LB_BACKEND_SERVICE="${LB_BACKEND_SERVICE:-trusted-router-control-backend}"
+for backend in "$LB_BACKEND_SERVICE" trusted-router-control-terminal-c1-backend; do
+  if ! gc compute backend-services describe "$backend" --global --format=json | python3 -c '
+import json, sys
+
+backend = json.load(sys.stdin)
+values = [
+    value.strip()
+    for header in backend.get("customRequestHeaders", [])
+    for name, _, value in [header.partition(":")]
+    if name.strip().casefold() == "x-trustedrouter-client-ip"
+]
+if (backend.get("loadBalancingScheme") != "EXTERNAL_MANAGED"
+        or backend.get("securityPolicy", "").split("/")[-1] != "trusted-router-legacy-edge"
+        or values != ["{client_ip_address}"]):
+    raise SystemExit("missing external load balancer, expected policy or client IP overwrite")
+'; then
+    echo "ERROR: cannot verify ingress limiter identity on ${backend}" >&2
+    exit 1
+  fi
+done
+
 ENV_VARS=(
   "TR_RESALE_ENABLED=false"
   "TR_RESALE_FEE_BPS=500"
   "TR_RESERVED_TOKENS_CHECKOUT_ENABLED=true"
+  "TR_GIFT_CARD_SALES_ENABLED=true"
+  "TR_JUICE_DESIGNS_ENABLED=1"
   "TR_RESERVED_TOKENS_MAX_LOTS_PER_CHECKOUT=100"
   # The approved customer discount: must equal APPROVED_DISCOUNT_BPS in
   # src/trusted_router/services/reserved_tokens.py (tests hold them equal).
@@ -504,14 +582,26 @@ ENV_VARS=(
   'TR_SPECULATION_SHADOW_IMAGES=[]'
   "TR_ENVIRONMENT=production"
   "TR_SERVICE_SURFACE=combined"
-  "TR_OPERATOR_IDENTITIES=${TR_OPERATOR_IDENTITIES:-joseph@jperla.com}"
+  "TR_NEW_SIGNUPS_ENABLED=${NEW_SIGNUPS_ENABLED}"
+  "TR_WALLET_SIGNUP_ENABLED=${WALLET_SIGNUP_ENABLED}"
+  "TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED=true"
+  "TR_WORKSPACE_ORIGIN_CONTROLS_ENABLED=true"
   "TR_ALLOW_DEPLOYED_COMBINED_SURFACE=${ALLOW_DEPLOYED_COMBINED_SURFACE}"
-  # The legacy backend does not yet receive a trusted, edge-overwritten client
-  # identity. The #714 process-local limiter would collapse all Internet users
-  # into one 240/min bucket. #712 removes this exception while installing each
-  # split service's edge identity and independent capacity policy.
-  "TR_RATE_LIMIT_ENABLED=false"
+  "TR_RATE_LIMIT_ENABLED=true"
+  "TR_RATE_LIMIT_CLIENT_IP_MODE=ingress_edge_header"
+  "TR_RATE_LIMIT_IP_PER_WINDOW=2400"
+  "TR_RATE_LIMIT_KEY_PER_WINDOW=2400"
+  "TR_RATE_LIMIT_INTERNAL_PER_WINDOW=12000"
   "TR_SETTLE_PER_KEY_INFLIGHT_LIMIT=16"
+  # One workspace's synchronous authorizes, settles and refunds on its single
+  # credit row take turns inside each process, settles first, instead of
+  # piling up in Spanner and aborting each other (docs/spanner-reliability.md,
+  # "One workspace on one credit row"). It delays when a transaction starts,
+  # by at most a quarter of the deadline the transaction already has and
+  # inside it, and nothing else. A literal, so no revision inherits it; 0 is
+  # the way back.
+  "TR_WORKSPACE_BILLING_GATE_WIDTH=1"
+  "TR_GATEWAY_AUTHORIZE_RESERVE_BACKPRESSURE=true"
   "TR_RELEASE=${RELEASE_ID}"
   "TR_SOURCE_REVISION=${SOURCE_REVISION}"
   # Request-based Cloud Run CPU can pause background coroutines. The scheduled
@@ -531,6 +621,7 @@ ENV_VARS=(
   "TR_SOCIAL_REWARDS_ENABLED=true"
   "TR_SOCIAL_REWARDS_PLANE_ID=gcp-primary"
   "TR_SOCIAL_REWARDS_ISSUER_ID=gcp-primary"
+  "TR_SOCIAL_REWARDS_YOUTUBE_URL=https://www.youtube.com/@NYTokenExchange"
   "TR_GCP_PROJECT_ID=${PROJECT_ID}"
   # Owner notifications. The identifiers here are not secrets — the numbers are
   # public and the ids name resources, not authorise them — so they live in
@@ -563,6 +654,14 @@ ENV_VARS=(
   # holds still settle, because settle does not read this flag.
   "TR_USER_MODELS_DISPATCH_ENABLED=false"
   "TR_VERIFF_BASE_URL=https://stationapi.veriff.com"
+  # Turnstile human check on wallet email-verification requests. The widget
+  # (managed mode) and its secret, trustedrouter-turnstile-secret, exist; the
+  # site key is public. Enforced: scripted wallet accounts were using the
+  # code-request routes to probe which disposable domains receive mail.
+  # Setting this back to off removes the widget and the check.
+  # Enforce without both keys refuses to start.
+  "TR_TURNSTILE_MODE=enforce"
+  "TR_TURNSTILE_SITE_KEY=0x4AAAAAAGdYmybjI4WSNJeh"
   "TR_TELNYX_FROM_NUMBER=+17869471547"
   "TR_TELNYX_TEXML_ACCOUNT_ID=1eea716a-02e0-4d4f-96fa-36d1f556edca"
   "TR_TELNYX_TEXML_APPLICATION_ID=3026758434193146987"
@@ -597,8 +696,16 @@ ENV_VARS=(
   "TR_GITHUB_OAUTH_REDIRECT_URL=https://trustedrouter.com/github_oauth_callback"
   "TR_SIWE_DOMAIN=trustedrouter.com"
   "TR_AWS_REGION=us-east-1" # SES region only; hosted compute is GCP-only.
-  "TR_SES_FROM_EMAIL=noreply@trustedrouter.com"
+  # Each sender profile sends from its own authenticated subdomain
+  # (infra/ses_auth.tf, infra/ses_notices.tf), never the bare domain. Account
+  # and form mail carries a Reply-To of TR_SUPPORT_EMAIL; verification codes
+  # and address-in-use notices send from auth, apart from everything else.
+  "TR_SES_FROM_EMAIL=hello@account.trustedrouter.com"
   "TR_SES_FROM_NAME=TrustedRouter"
+  "TR_SES_CONFIGURATION_SET=trustedrouter-account"
+  "TR_SES_AUTH_FROM_EMAIL=verify@auth.trustedrouter.com"
+  "TR_SES_AUTH_FROM_NAME=TrustedRouter"
+  "TR_SES_AUTH_CONFIGURATION_SET=trustedrouter-auth"
   "TR_SES_ALERT_FROM_EMAIL=alerts@alerts.trustedrouter.com"
   "TR_SES_ALERT_FROM_NAME=TrustedRouter Alerts"
   "TR_SES_ALERT_CONFIGURATION_SET=trustedrouter-alerts"
@@ -612,7 +719,6 @@ ENV_VARS=(
   # Customer delivery starts in preview: one operator email per UTC day when
   # an announced retirement affects workspaces. Switch to send after review.
   "TR_RETIREMENT_NOTICES_MODE=preview"
-  "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=joseph@jperla.com"
   "TR_SUPPORT_EMAIL=help@trustedrouter.com"
   # Adyen ships dark. Activating checkout is an intentional one-line release
   # after the merchant, HMAC webhook, and test-payment canary are green.
@@ -630,10 +736,11 @@ ENV_VARS=(
   "TR_ROUTABLE_ENABLED=false"
   "TR_ROUTABLE_API_BASE_URL=https://api.routable.com"
   "TR_CHECKOUT_CARD_FEE_MINIMUM_CENTS=80"
-  # /trustedos partner-inquiry form leads. Plain env (an address, not a
-  # secret); without it the handler falls back to TR_SES_FROM_EMAIL, which
-  # is send-only and effectively a black hole.
-  "TR_PARTNER_INQUIRY_EMAIL=joseph@jperla.com"
+  # Stripe Link on/off checkout test (plain Stripe PaymentMethodConfiguration
+  # id and 0-100 workspace percentage). Both default off so a routine rollout
+  # leaves Link enabled unless overridden at deploy time.
+  "TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION=${TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION:-}"
+  "TR_STRIPE_NO_LINK_TEST_PERCENT=${TR_STRIPE_NO_LINK_TEST_PERCENT:-0}"
   # Axiom log shipping. Token comes from Secret Manager via the
   # add_secret_env_if_exists block above; dataset name is plain config.
   # Empty AXIOM_API_TOKEN at runtime → handler is not registered (graceful no-op).
@@ -644,7 +751,7 @@ ENV_VARS=(
   # inline finalize, and /internal/gateway/settle-outbox/drain recovers any
   # that were lost so the reaper never free-releases a completed request.
   # DDL applied 2026-07-04 (migrate_typed_counters.sh); reaper guard armed.
-  # Flipped 2026-07-04 with Joseph's authorization. Remove to revert — the
+  # Flipped 2026-07-04 with the operator's authorization. Remove to revert: the
   # flag-off settle path is byte-identical.
   "TR_SETTLE_OUTBOX_ENABLED=true"
   # A contended one-commit settle defers to the drain instead of finalizing
@@ -742,20 +849,69 @@ ENV_VARS=(
   # list lives in fastpath_lists.sh, shared with the enabler job.
   "TR_FASTPATH_PILOT_ALL=true"
   "TR_FASTPATH_PILOT_EXCLUDE=${TR_FASTPATH_PILOT_EXCLUDE}"
+  # The regions whose own edge may admit, which each region's edge policy names
+  # (docs/design/fast-admission-regions.md section 5 rule 7). us-east4 is here
+  # before it has a node, and that lets nobody in by itself: no balancer leads to
+  # an edge there, and its routers admit only once it is in the list of cells
+  # below too. A literal, so no revision inherits it. The way back is
+  # us-central1 alone, with its test.
+  "TR_FASTPATH_PILOT_REGIONS=us-central1,us-east4"
+  # Whose nodes every region's routers ask, and the settle drain with them
+  # (docs/design/fast-admission-regions.md section 5 rule 7): each cell a region
+  # and the range of its nodes' addresses. A node of a region that is not here is
+  # asked by no router, from the day it is made. Without a list every serving node
+  # is. A region joins here first, and the balancer sends to it
+  # (local.fastpath_edge_regions, infra/fastpath_edge_backend.tf) once every
+  # router and the settle drain have it. A literal, so no revision inherits it. The
+  # way back is to revert the change that set it, with its test, and only while no
+  # other region has a node.
+  "TR_FASTPATH_CELLS=us-central1=10.128.0.0/20"
   # The 503 for headroom in leases (docs/design/fast-admission-widening.md
   # section 11, PR 7): a hold the balance covers but the headroom outside
   # the fast path's leases does not is answered 503 with Retry-After, not
   # 402. A literal, so no revision inherits it; false is the way back. On
   # since 2026-11-13, before the enabler admits balances near the floor
-  # (section 8.2: Joseph's $30 join balance), so a hold that meets a lease
+  # (section 8.2: the operator's $30 join balance), so a hold that meets a lease
   # holding the rest is retried, never refused.
   "TR_FASTPATH_LEASE_HEADROOM_503=true"
+  # The fast path nodes' floor, in microdollars, for the 503 above: the
+  # value of fastpath_floor in infra/fastpath.tf, and
+  # tests/test_fastpath_lease_headroom_floor.py holds the two equal, so a
+  # change of the nodes' floor changes this line with it. The 503 is
+  # answered only for a workspace whose headroom, counting what its leases
+  # hold, is at least this. Under it a node tops no lease up, a lease gives
+  # back what it holds only when it closes, and the workspace can spend the
+  # rest first, so a retry cannot help: the answer is the
+  # insufficient-credits 402, as before the 503 existed. On 2026-11-21,
+  # the day after the floor went from $20 to $2, a workspace within cents
+  # of empty was answered the 503 for three minutes, until it bought
+  # credit. Only which refusal is returned changes, never whether a
+  # request is refused, so a node still on another floor is safe. A
+  # literal, so no revision inherits it; 0 is the way back (every such
+  # refusal the 503 again).
+  "TR_FASTPATH_LEASE_HEADROOM_503_FLOOR_MICRO=2000000"
   # Which keys with spend windows the pilot covers, here and on the edge
   # through the edge policy (docs/design/fast-admission-e2-key-windows.md
-  # section 5): off, alert, enforce. Off until Go reads the policy member and
-  # section 8.3's gate passes for the mode. A literal, so no revision
+  # section 5): off, alert, enforce. Enforce since 2026-11-28, on the operator's
+  # decision to take section 8.3's gate before its count (section 8.3
+  # records it). A literal, so no revision inherits it; off is the way
+  # back.
+  "TR_FASTPATH_PILOT_KEY_WINDOWS=enforce"
+  # Whether the Go edge decides a budget_strict key with no limit
+  # (docs/design/fast-admission-e2-strict-keys.md section 5): off, shadow,
+  # enforce. Shadow from 2026-11-28; enforce since 2026-11-30, after the
+  # product rule (#2902) deployed, on the operator's decision to take section
+  # 6's gate before its count (section 6 records it). A literal, so no revision
   # inherits it; off is the way back.
-  "TR_FASTPATH_PILOT_KEY_WINDOWS=off"
+  "TR_FASTPATH_PILOT_STRICT_KEYS=enforce"
+  # Whether the Go edge answers a key with a lifetime cap that is not
+  # budget_strict while it is far from the cap
+  # (docs/design/fast-admission-e2-soft-caps.md section 5): off, shadow,
+  # enforce. Shadow from 2026-12-04, once every node ran an edge release
+  # that reads the member (98a89d9e, each node's running binary checked
+  # against the pin); enforce waits for section 6's gate. A literal, so no
+  # revision inherits it; off is the way back.
+  "TR_FASTPATH_PILOT_SOFT_CAPS=shadow"
   # Streams on the lease (docs/design/fast-admission-streams.md section
   # 5.4): the pilot's switch, which moves only once increment 2b is pinned on
   # every owner and front door (docs/runbooks/fastpath-streams.md), and the
@@ -768,6 +924,24 @@ ENV_VARS=(
   # on the decide shadow, all agree_full), both nodes on b2d12a046
   # (increments 5 and 6, #2242).
   "TR_FASTPATH_PILOT_STREAMS=true"
+  # "off" until every fast-path node runs a release that reads the members;
+  # then "shadow" until the shadow shows agreement; then "on".
+  # 2026-11-20 (the operator): "shadow". Both nodes run 5e3ebc8b7 since 23:40Z
+  # (pinned by #2810), which reads the members. The policy now carries
+  # async_settle.decide_route, so a node composes a hosted decide
+  # authorize, async-v1 shape included, for the shadow to compare, and
+  # still passes it to Python (hosted_decide.off).
+  # A chat model on route decide that asks for async-v1 is answered with
+  # the additions Python gives, where the edge answered false-only.
+  # Way back: "off".
+  # 2026-11-21 (the operator): "on". The policy also carries
+  # fastpath_edge_hosted_decide, so a node answers a hosted decide
+  # authorize itself, with Python's rows, hold and answer, and with the
+  # async-v1 additions when the call asks for them. Every other gate at the
+  # edge still applies, and anything outside the exact hosted shape (another
+  # spelling of the model, another route, a models list) still passes to
+  # Python. Way back: "shadow" (compose and pass) or "off".
+  "TR_FASTPATH_EDGE_HOSTED_DECIDE=on"
   "TR_FASTPATH_EDGE_STREAMS=true"
   # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
   # section 12.4, PR 4): a stream whose reservation is below its estimate is
@@ -780,6 +954,118 @@ ENV_VARS=(
   # node runs bd4398c21 (#2410), which reads the member and contains PR 3,
   # and the serving control plane release contains #2337.
   "TR_FASTPATH_STREAM_CEILING=true"
+  # A leased stream's heartbeat sends its token counts and endpoint. On since
+  # every node runs 8e2c7e611 (#3586), which keeps them and gives them back with
+  # a reap: the release before it drops them, and any older one refuses the
+  # heartbeat. Way back: revert #3592 and deploy, before any node goes back.
+  "TR_FASTPATH_HEARTBEAT_FIELDS=true"
+  # Step 9 of docs/design/fast-admission-terminals.md: a leased stream's
+  # heartbeat asks its owner what it holds (Tell), and a heartbeat the row
+  # refused by one of the owner's rules is put to the owner to judge and not
+  # keep (Check), so the two can be compared (docs/runbooks/fastpath-deploy.md,
+  # "Comparing the owner's heartbeat rules with the row's"). An accepted
+  # heartbeat is answered as before; a Check is one more call to the owner,
+  # so the refusal it follows can wait up to the call's whole budget
+  # (fastpath_front_door_timeout_seconds, 1.5 s). It needs
+  # TR_FASTPATH_HEARTBEAT_FIELDS above. On once every node and the load
+  # generator run 0be5c34b0 (#3717) or later, which take both members: an older
+  # node refuses them. Way back: TR_FASTPATH_MARKED_HEARTBEATS below goes off
+  # first (a router refuses to start with it on and this off); then false here
+  # and in the tests that hold it (tests/test_fastpath_streams_cohort.py,
+  # tests/test_fastpath_lists.py) together, deployed in every region, before
+  # any node goes back below 0be5c34b0.
+  "TR_FASTPATH_HEARTBEAT_RULES=true"
+  # A leased settle sends its full record and where it came from, which the
+  # record comparer holds to the rows Python writes (step 7 of
+  # docs/design/fast-admission-terminals.md, section 8). It settles as it did:
+  # nothing writes a row from the record. On since every node and the load
+  # generator run f09be9f6d (#3695), which takes both; an older front door
+  # refuses the settle. The settle drain copies it when it is deployed next.
+  # Way back: false here and in the test that holds this line
+  # (tests/test_fastpath_full_record.py), and the drain deployed again, before any
+  # node goes back (docs/runbooks/fastpath-deploy.md, "Turning the full record on").
+  "TR_FASTPATH_FULL_RECORD=true"
+  # Step 8 of the same design: the lease's auditor writes the rows of a settle
+  # that was marked when it was admitted, and the control plane makes the checks
+  # that follow it (refills, budget emails, milestones). Both are on before
+  # anything is marked, and mark nothing themselves. The drain copies them, as
+  # above. They need every node on the release that docs/runbooks/fastpath-deploy.md
+  # names ("Marking settles"), which also has the way back: the marks go first,
+  # then the wait, then these.
+  "TR_FASTPATH_MARKED_SETTLES=true"
+  "TR_FASTPATH_SETTLE_FOLLOWUPS=true"
+  "TR_FASTPATH_SETTLE_MARK_WORKSPACES=${TR_FASTPATH_SETTLE_MARK_WORKSPACES}"
+  "TR_FASTPATH_SETTLE_MARK_PERCENT=${TR_FASTPATH_SETTLE_MARK_PERCENT}"
+  # Step 12 of the same design: leased streams of the workspaces that the
+  # heartbeat mark lists name carry the second mark at admission, but for the
+  # hundredth held back at step 12 (and step 8's own held-back hundredth,
+  # which has neither mark), so their heartbeats live in the lease instead of
+  # the row; Python sends X-TR-Heartbeat-Refusal-By on heartbeat
+  # refusals, and second-marked reservations expire past the longest stream.
+  # On before anything is second-marked, and marks nobody itself. It waits for every
+  # node and the load generator to run the release with step 12's readers
+  # (fastpath_heartbeat_mark_workspaces and fastpath_heartbeat_mark_percent in
+  # the edge policy, and SettleOf.Endpoint on /v1/settle; f2d71bb2e, #3802, or
+  # later), for TR_FASTPATH_HEARTBEAT_RULES above, and for
+  # TR_FASTPATH_MARKED_SETTLES above. Only trusted-router reads these three
+  # settings. Way back: empty the second-mark list and set the percent to 0
+  # first, wait for every live second-marked stream to finish (up to 2 h 20
+  # min), then set this literal and TR_FASTPATH_EDGE_HEARTBEATS below, which
+  # needs it, to false here and in the tests that hold them
+  # (tests/test_fastpath_lists.py, tests/test_fastpath_marked_heartbeats_fleet.py)
+  # together, and deploy every region before any node goes back below that
+  # release. While nobody has been second-marked, the wait is none.
+  "TR_FASTPATH_MARKED_HEARTBEATS=true"
+  "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES=${TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES}"
+  "TR_FASTPATH_HEARTBEAT_MARK_PERCENT=${TR_FASTPATH_HEARTBEAT_MARK_PERCENT}"
+  # Step 17 (docs/design/fast-admission-not-streaming.md): leased non-streaming
+  # chat and responses requests of this share of workspaces freeze their
+  # candidates' prices on the row and take lease_mark="settle" (all but step
+  # 17's hundredth). Requires TR_FASTPATH_SETTLE_MARK_PERCENT=100; off at 0.
+  "TR_FASTPATH_NOT_STREAMING_PERCENT=${TR_FASTPATH_NOT_STREAMING_PERCENT}"
+  # Step 10 of the same design: the routers publish fastpath_edge_settles in the
+  # signed edge policy, so the edge prices a marked async-v1 settle beside Python
+  # and compares the two. On once every node and the load generator run f2d71bb2e
+  # (#3802), whose policy reader knows the member: an older node refuses the
+  # whole policy. Way back, before any node goes back
+  # (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step
+  # 6): step 11's percent below at 0 first, then the route at weight 0, then
+  # false here and in tests/test_fastpath_lists.py together, deployed in every
+  # region until no older revision is left.
+  "TR_FASTPATH_EDGE_SETTLES=true"
+  # Step 11: of this share of the workspaces the edge answers a marked settle by
+  # itself, once the lease's owner has given it the win. One in a hundred of
+  # those stays Python's, and is compared. A size is changed here and in
+  # tests/test_fastpath_lists.py together. The way back is "0", deployed to every
+  # region; should the edge's own 5xx roll that deploy back, the settle route goes
+  # to weight 0 first (docs/runbooks/fastpath-deploy.md, "Answering settles", "To
+  # stop").
+  "TR_FASTPATH_EDGE_SETTLE_PERCENT=100"
+  # Step 17 (docs/design/fast-admission-not-streaming.md): when true, the edge
+  # answers marked non-streaming settles where step 11 answers streams (requires
+  # TR_FASTPATH_EDGE_SETTLES=true and TR_FASTPATH_EDGE_SETTLE_PERCENT=100). Off
+  # while false, so the edge passes them to Python and compares.
+  "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=false"
+  # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
+  # the signed edge policy, so the edge checks and prices a second-marked
+  # heartbeat beside Python and compares the two. It is sent none until the
+  # heartbeat route has a weight. Every node and the load generator run
+  # 867e92209 (#3884), whose policy reader knows the member and whose lines the
+  # gate reads; one from before 91fa09273 refuses the whole policy. Way back,
+  # before any node goes back past that one (docs/runbooks/fastpath-deploy.md,
+  # "Raising the heartbeat route weight", step 5): step 14's percent below at 0
+  # first, then the route at weight 0, then false here and in
+  # tests/test_fastpath_lists.py together, deployed in every region until no
+  # older revision is left.
+  "TR_FASTPATH_EDGE_HEARTBEATS=true"
+  # Step 14: of this share of the workspaces the edge answers a second-marked
+  # heartbeat by itself, once the lease's owner has given its verdict. The
+  # heartbeats of one stream in a hundred of those stay Python's, and are
+  # compared. A size is changed here and in tests/test_fastpath_lists.py
+  # together. The way back is "0", deployed to every region; should the edge's
+  # own 5xx roll that deploy back, the heartbeat route goes to weight 0 first
+  # (docs/runbooks/fastpath-deploy.md, "Answering heartbeats", "To stop").
+  "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT=10"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
   # the spend-lease pilot's removal (2026-09); Settings keeps it False so only
@@ -793,49 +1079,11 @@ ENV_VARS=(
   "TR_SPEND_LEASE_ACCEPTED_GCP_IMAGE_DIGESTS="
   # Runbook step 8: the staged pins below govern admission and protection.
   # Keep these literals authoritative; never inherit them from an old revision.
-  # Shadow paused: v1 polls fleet-v1 while its publisher is disabled, so it
-  # cannot qualify evidence and generates cross-region read-deadline alerts.
-  # Re-enable only after independent shadow health and cohort prerequisites
-  # pass; start a new evidence window. Do not enable fast drain to seed health.
-  # See docs/incidents/2026-10-13-shadow-missing-health-alerts.md.
-  # October 24: canary 3 hit its API-failure stop gate (docs/incidents/
-  # 2026-10-24-shadow-canary-api-failures.md). The repairs it required landed
-  # afterwards: the publisher's microsecond-safe observation bound, renewal
-  # after failed cycles and spread takeover (#2054), the fleet-wide runtime stop
-  # marker, operator CLI and in-process API-failure breaker (#2053), and the
-  # permit-row allocation backoff (#2058). Shadow v2 canary 4: the v2 policy,
-  # the probe workspace and the primary health region, with the runtime
-  # expiry below as the canary's stop. Gates for the canary hour, measured from
-  # the moment the health region serves these pins: publications >= 80% after a
-  # 5-minute warm-up, unknown <= 5%, readers installed >= 80% per region,
-  # Spanner sessions bounded, no API-failure or session incident; otherwise opt
-  # out by emptying the policy, workspaces, health-region and expiry lines
-  # together (keep the bucket and regions; regions need not be emptied to
-  # disable shadow). Historical canary gates kept money and fast drain off;
-  # the staged protection/admission pins below now govern pilot enablement.
-  # October 28: scope shadow to us-central1, us-east4 and europe-west4 after
-  # client deadlines in southamerica-east1 falsely tripped the fleet stop
-  # while Spanner was healthy. Add the operator's pilot workspace to exercise
-  # real-traffic cached-input and reasoning-token billing shapes in shadow.
-  # October 29: canary 4 hit its API-failure stop gate twice (05:11Z, 06:28Z):
-  # every follower claims the one publish row at each takeover (spread 1,
-  # #2119), and lock waits past the 500 ms cycle became client cancellations.
-  # Opt out per the gate above; keep the bucket and regions. Re-enable only
-  # with a reviewed contention repair and another bounded canary. See
-  # docs/incidents/2026-10-29-shadow-canary-4-takeover-contention.md.
-  "TR_ASYNC_SETTLE_SHADOW_ATTACHMENT_BUCKET=tr-async-settle-shadow-attachments-quill-cloud-proxy"
+  # Reserved, always empty: the settlement shadow that read these two was
+  # removed on 2026-12-25, but both are members of the signed edge policy that
+  # every serving node reads strictly.
   "TR_ASYNC_SETTLE_SHADOW_POLICY="
-  "TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION="
-  "TR_ASYNC_SETTLE_SHADOW_REGIONS=us-central1,us-east4,europe-west4"
   "TR_ASYNC_SETTLE_SHADOW_WORKSPACES="
-  # Runtime stop for any shadow canary: an ISO-8601 UTC instant at most 14 days
-  # ahead of start-up (e.g. 2026-10-24T15:00:00Z). Every request and owner tick
-  # checks it, so the canary turns itself off without a deploy. Deployed
-  # environments treat an empty or invalid value as expired: v2 pins without a
-  # valid one do nothing. It gates shadow v2 only; v1 still installs whenever
-  # the workspaces are set and the policy is empty. The activation tool's
-  # release shadow-opt-in requires --expires-at and opt-out clears it.
-  "TR_ASYNC_SETTLE_SHADOW_EXPIRES_AT="
   # R3: turned on for the customer pilot, after the probe drain measurement,
   # single crash trial and rollback rehearsal; every workspace since
   # 2026-11-10 (below). Apply on R1 protection, retain worker drain.
@@ -847,13 +1095,15 @@ ENV_VARS=(
   "TR_ASYNC_SETTLE_PROTECTION=true"
   # 2026-11-02: read ahead; preserve synchronous admission freshness limits.
   "TR_ASYNC_SETTLE_ADMISSION_REFRESH_ENABLED=true"
-  # 2026-11-03: accept async handoffs in memory; a crash may lose queued settles (Joseph)
+  # 2026-11-03: accept async handoffs in memory; a crash may lose queued settles (the operator)
   "TR_ASYNC_SETTLE_HANDOFF_MODE=memory"
-  # 2026-11-10: every workspace (Joseph; docs/design/fast-admission-widening.md
+  # 2026-11-10: every workspace (the operator; docs/design/fast-admission-widening.md
   # section 9.1). The async pilot set is empty, which in all mode admits each
   # workspace but the reserved list below. The pilot cap stays per workspace.
-  # The way back is this one pin: name the R3 pilot set again (the operator
-  # workspace and the probe's, as this line read before 2026-11-10).
+  # The way back is this one pin: name the operator workspace here again. The
+  # R3 pilot set, as this line read before 2026-11-10, had the probe's too. That
+  # one is on the reserved list below since 2026-12-25, and the settings refuse
+  # to start with it here.
   "TR_ASYNC_SETTLE_PILOT_WORKSPACES="
   # Async settle takes no request the fast path takes (G15 section 4.5). With
   # the pilot set empty the rule is per request: Python's own answer to an
@@ -875,7 +1125,7 @@ ENV_VARS=(
   # below), the edge answers a request it leases itself with no ticket,
   # but for the overlap list's, which pass to Python; with neither, every
   # such authorize passes to Python.
-  "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES=84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8"
+  "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES=84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8,162e441a-5d13-414f-92bd-7c6cd805faa3"
   # Edge tickets (docs/design/fast-admission-e2-g15-async.md, the edge
   # tickets section): for the workspaces named here the edge answers the
   # async-v1 authorize itself and asks Python's sign-only route for the
@@ -883,7 +1133,7 @@ ENV_VARS=(
   # edge_tickets member only with this set, and a node release before
   # d23591a1f refuses a policy carrying it, so this is set only once every
   # node runs that release or a later one (infra/fastpath.tf). The operator
-  # workspace from 2026-11-13; every workspace from 2026-11-14 (Joseph): "*"
+  # workspace from 2026-11-13; every workspace from 2026-11-14 (the operator): "*"
   # covers each workspace async admission takes, so the reserved list above
   # keeps the edge's own answers without a ticket. A ticket that is late or
   # fails is not spliced, and the enclave settles that request synchronously.
@@ -901,6 +1151,14 @@ ENV_VARS=(
   # sync_required("unsupported_cohort") before opening a transaction. Add a
   # region only with measured handoff percentiles.
   "TR_ASYNC_SETTLE_ACCEPT_REGIONS=us-central1,us-east4"
+  # 2026-11-20 (the operator): hosted typed-decision calls negotiate async
+  # settlement as chat does. On only now that every region runs a release
+  # with decide async support: an older release answers 400 to a decide
+  # envelope, and the enclave does not fall back from that answer. The way
+  # back is this one pin, set to false: accepted rows keep draining and the
+  # snapshot-sync retry keeps its frozen price (docs/runbook.md, "Decide
+  # async settlement").
+  "TR_ASYNC_SETTLE_DECIDE_ROUTE=true"
   # Purpose signer, design runbook step 2 and the 2026-10-09 decisions: the key
   # file is the Secret Manager mount declared in SECRET_ENVS, pinned as a literal
   # so no revision inherits a path. kid/issuer/audience are the public identity
@@ -912,7 +1170,7 @@ ENV_VARS=(
   "TR_ASYNC_SETTLE_TICKET_ISSUER=https://api.trustedrouter.com"
   "TR_ASYNC_SETTLE_TICKET_AUDIENCE=router-settlement"
   "TR_ASYNC_SETTLE_AUTHORITY_EPOCH=1"
-  "TR_ASYNC_SETTLE_NEGOTIATION_REGIONS=us-central1,us-west1,us-east4"
+  "TR_ASYNC_SETTLE_NEGOTIATION_REGIONS=us-central1,us-west1,us-east4,europe-west4"
   # Gate at authorize: 500 ms handoff budget; central p50/p99 64/103 ms,
   # east p50/p90/p99 257/308/487 ms. Europe: 139 unknown, 93 rejected,
   # 126 settle 503s tripping the deploy billing gate. West settles via central.
@@ -921,6 +1179,18 @@ ENV_VARS=(
   # us-central1 (terminal route, #2293), and the memory handoff (#2296)
   # answers before any Spanner work (router p50/p99 7/11 ms). us-east4 joins
   # first; Europe follows after an hour of measured us-east4 handoffs.
+  # 2026-11-21 (the operator): Europe joins. us-east4 has negotiated since
+  # 2026-11-04 with its settles accepted in us-central1. A europe-west4
+  # enclave's handoff is one round trip to us-central1 in place of the
+  # synchronous settle it makes there today. europe-west4's own router is
+  # not in TR_ASYNC_SETTLE_ACCEPT_REGIONS above, so this value holds only
+  # while the terminal route sends every settle to us-central1: before that
+  # route is turned off, europe-west4 leaves this list and its tickets run
+  # out (docs/runbooks/control-terminals-us-central1.md gives the order;
+  # tests/test_async_settle_negotiation_regions.py fails with the route off
+  # and europe-west4 still here). The way back is this one pin without
+  # europe-west4: tickets already issued keep settling, and new Europe
+  # authorizations get the synchronous answer.
   # E2 routing snapshot publication: the literals of the key block above.
   "TR_ROUTING_SNAPSHOT_PUBLISH_ENABLED=${ROUTING_SNAPSHOT_PUBLISH_ENABLED}"
   "TR_ROUTING_SNAPSHOT_PRIVATE_KEY_FILE=${ROUTING_SNAPSHOT_KEY_FILE}"
@@ -949,6 +1219,33 @@ ENV_VARS=(
   # (--no-cpu-throttling); a throttled idle instance would see no ticks.
   "TR_LOOP_STALL_EXIT_SECONDS=30"
 )
+if [ "$POOL_DEPLOY_MODE" != "off" ]; then
+  if [ "$POOL_DEPLOY_MODE" = "live" ]; then
+    POOL_AUCTION_ENABLED="true"
+  else
+    POOL_AUCTION_ENABLED="false"
+  fi
+  ENV_VARS+=(
+    "TR_AUCTION_ENABLED=${POOL_AUCTION_ENABLED}"
+    "TR_AUCTION_DATABASE_URL=${POOL_DATABASE_URL}"
+    "TR_AUCTION_DATABASE_AUTH=gcp-iam"
+    "TR_AUCTION_DATABASE_CA_PEM=${POOL_DATABASE_CA_PEM}"
+  )
+  if [ -n "$POOL_SELLING_PROVIDERS" ]; then
+    ENV_VARS+=("TR_AUCTION_SELLING_PROVIDERS=${POOL_SELLING_PROVIDERS}")
+  fi
+  if [ -n "$POOL_ALLOWED_WORKSPACES" ]; then
+    ENV_VARS+=("TR_AUCTION_ALLOWED_WORKSPACES=${POOL_ALLOWED_WORKSPACES}")
+  fi
+  if [ "$POOL_DEPLOY_MODE" = "dark" ]; then
+    log "Pool deploy: dark (settings passed, Pool closed)"
+  elif [ -n "$POOL_ALLOWED_WORKSPACES" ]; then
+    log "Pool deploy: live for ${POOL_ALLOWED_SUMMARY}"
+  else
+    log "Pool deploy: live for EVERY workspace"
+  fi
+  log "Pool deploy: selling on for ${POOL_SELLING_SUMMARY}"
+fi
 SET_ENV_VARS="$(IFS='|'; echo "^|^${ENV_VARS[*]}")"
 
 prune_failed_revisions() {
@@ -1117,7 +1414,14 @@ deploy_one_region() {
   # internal_surface.sh and set_new_signups.sh carry this same policy.
   # --ingress: this call is what keeps each region at TR_CLOUD_RUN_INGRESS (see
   # the check near the top); the rollout reads it back once the deploys return.
-  if gc_router_revision run deploy "$SERVICE" \
+  local -a deploy_prefix=()
+  if [ "$POOL_DEPLOY_MODE" = "off" ]; then
+    # When Pool is armed, keep raw output until pool_redact_text runs on the
+    # whole region log below so exact Pool settings match before addresses are
+    # masked.
+    deploy_prefix=(redact_addresses --)
+  fi
+  if ${deploy_prefix[@]+"${deploy_prefix[@]}"} gc_router_revision run deploy "$SERVICE" \
       --region "$target" \
       --image "$IMAGE" \
       --allow-unauthenticated \
@@ -1133,6 +1437,7 @@ deploy_one_region() {
       --timeout "${TR_CLOUD_RUN_TIMEOUT_SECONDS:-300}" \
       --network "${TR_CLOUD_RUN_NETWORK:-default}" \
       --subnet "${TR_CLOUD_RUN_SUBNET:-default}" \
+      --network-tags tr-fastpath-client \
       --vpc-egress private-ranges-only \
       --set-env-vars "${SET_ENV_VARS}|TR_SERVING_REGION=${target}" \
       --update-secrets "$UPDATE_SECRETS" \
@@ -1204,7 +1509,14 @@ for idx in "${!TARGETS[@]}"; do
   if ! wait "$pid"; then
     deploy_failed=1
     log "deploy log for failed region ${fanout_region}:"
-    tail -20 "${REGION_LOGS[$idx]}" >&2 || true
+    if [ "$POOL_DEPLOY_MODE" != "off" ]; then
+      # gcloud's error text can repeat a --set-env-vars argument: replace
+      # Pool's database settings in the whole log before its last lines are
+      # shown.
+      { pool_redact_text "$(cat "${REGION_LOGS[$idx]}" 2>/dev/null || true)" "$SET_ENV_VARS"; echo; } | tail -20 | redact_addresses >&2 || true
+    else
+      tail -20 "${REGION_LOGS[$idx]}" 2>/dev/null | redact_addresses >&2 || true
+    fi
   fi
 done
 
@@ -1330,7 +1642,7 @@ if [ "${TR_DEPLOY_NO_TRAFFIC:-0}" != "1" ]; then
       exit 1
     fi
     log "routing ${traffic_region} traffic to newest Ready revision ${latest_rev}"
-    gc run services update-traffic "$SERVICE" \
+    redact_addresses --stderr gc run services update-traffic "$SERVICE" \
       --region="$traffic_region" \
       --to-revisions="${latest_rev}=100" \
       --quiet >/dev/null
@@ -1341,7 +1653,7 @@ log "Cloud Run URLs:"
 for url_region in "${TARGETS[@]}"; do
   url="$(gc run services describe "$SERVICE" --region "$url_region" --format='value(status.url)' 2>/dev/null || true)"
   if [ -n "$url" ]; then
-    printf '  %-28s %s\n' "$url_region" "$url"
+    printf '  %-28s %s\n' "$url_region" "$url" | redact_addresses || true
   fi
 done
 
@@ -1355,7 +1667,6 @@ done
 # Idempotent: skip-if-exists on every step (NEG create, backend add).
 # Safe to re-run on every deploy.
 # ---------------------------------------------------------------------------
-LB_BACKEND_SERVICE="${LB_BACKEND_SERVICE:-trusted-router-control-backend}"
 LB_NEG_NAME="${LB_NEG_NAME:-trusted-router-control-neg}"
 
 attach_region_to_lb() {

@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol, cast
 
 from trusted_router.config import get_settings
+from trusted_router.job_exit import run_job
 from trusted_router.sentry_config import init_sentry
 from trusted_router.services.trust_recovery import alert_stale_trust_inbox
 from trusted_router.storage import create_store
@@ -337,4 +338,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    run_job(main)

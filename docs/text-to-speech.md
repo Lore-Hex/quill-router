@@ -43,6 +43,8 @@ them and includes supported formats, voices, and limits.
 | `qwen/qwen3-tts` | 9 presets, including `serena` | WAV | 1 | 4,096 characters |
 | `mistralai/voxtral-4b-tts-2603` | 20 presets, including `neutral_female` | WAV | 1 | 4,096 characters |
 | `x-ai/grok-voice-tts-1.0` | `eve`, `ara`, `rex`, `sal`, `leo` | MP3, PCM | 0.7-1.5 | 60,000 characters |
+| `minimax/speech-2.8-hd` | `English_expressive_narrator` | MP3 (32 kHz mono) | 1 | 256 printable ASCII characters, no angle brackets |
+| `minimax/speech-2.8-turbo` | `English_expressive_narrator` | MP3 (32 kHz mono) | 1 | 256 printable ASCII characters, no angle brackets |
 | `mistralai/voxtral-mini-tts-2603` | `en_paul_neutral` | MP3 | 1 | 10,000 characters |
 | `google/gemini-3.8-flash-tts` | 30 voices, including `Kore` | PCM, WAV | 1 | 8,192 characters and tokens |
 | `google/gemini-3.8-flash-lite-tts` | 30 voices, including `Kore` | PCM, WAV | 1 | 8,192 characters and tokens |
@@ -51,6 +53,10 @@ them and includes supported formats, voices, and limits.
 | `elevenlabs/eleven-v3` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 5,000 characters |
 | `elevenlabs/eleven-multilingual-v2` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 10,000 characters |
 | `elevenlabs/eleven-flash-v2.5` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 40,000 characters |
+| `elevenlabs/eleven-v4` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 10,000 characters |
+| `elevenlabs/eleven-v4-turbo` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 5,000 characters |
+| `elevenlabs/eleven-v3-conversational` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 5,000 characters |
+| `elevenlabs/eleven-flash-v2` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 30,000 characters |
 | `elevenlabs/eleven-turbo-v2.5` | [Eight shared voices](#elevenlabs-voices) | PCM, MP3 | 1 | 40,000 characters |
 
 Required: `model`, `input` (a nonempty string), `voice`.

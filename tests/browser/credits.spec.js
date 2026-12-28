@@ -1,5 +1,6 @@
 const { test, expect } = require('@playwright/test');
 const { execFileSync } = require('node:child_process');
+const { existsSync } = require('node:fs');
 const path = require('node:path');
 const root = path.resolve(__dirname, '../..');
 
@@ -43,7 +44,13 @@ async function load(page, state) {
   const posts = [];
   await page.route('http://console.test/**', route => {
     const url = new URL(route.request().url());
-    if (url.pathname.startsWith('/static/')) return route.fulfill({ path: path.join(root, 'src/trusted_router', url.pathname) });
+    if (url.pathname.startsWith('/static/')) {
+      const file = path.join(root, 'src/trusted_router', url.pathname);
+      // Only hosted CI stages the licensed fonts. Local browsers use the CSS fallback.
+      if (!process.env.CI && url.pathname.startsWith('/static/fonts/pelikan-v1/') && !existsSync(file))
+        return route.fulfill({ status: 404, body: '' });
+      return route.fulfill({ path: file });
+    }
     if (url.pathname === '/console/credits/stripe-details') return route.fulfill({ contentType: 'text/html', body: '<span data-credits-saved-payment-method-fragment>Visa ····4242</span><div data-credits-payment-history-fragment><p class="credits-quiet">No payments yet.</p></div>' });
     if (route.request().method() === 'POST') { posts.push({ path: url.pathname, body: route.request().postData() }); return route.fulfill({ contentType: 'text/html', body: '<p>posted</p>' }); }
     return route.fulfill({ contentType: 'text/html', body: credits(state) });
@@ -87,6 +94,29 @@ for (const width of [320, 390, 1280]) test(`presets, method and fee summary at $
   const boxes = await Promise.all(['$5', '$25', '$200', 'Other'].map((label) => preset(page, label).boundingBox()));
   expect(new Set(boxes.map((box) => Math.round(box.y))).size).toBe(1);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+});
+
+for (const width of [320, 1280]) test(`PayPal explains phone verification before checkout at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 800 });
+  const posts = await load(page, { paypal_phone_prompt: true });
+  const method = page.getByLabel('Payment method');
+  const link = page.getByRole('link', { name: 'verify your phone number' });
+  await expect(link).toBeHidden();
+  await method.selectOption('paypal');
+  await expect(link).toBeVisible();
+  await expect(link).toHaveAttribute('href', '/console/settings#phone');
+  await expect(page.locator('[data-checkout-submit]')).toBeDisabled();
+  await expect(page.locator('[data-paypal-phone]')).toBeInViewport();
+  await method.selectOption('auto');
+  await expect(link).toBeHidden();
+  await expect(page.locator('[data-checkout-submit]')).toBeEnabled();
+  expect(posts).toEqual([]);
+});
+
+test('PayPal phone guidance survives the error redirect with a saved card', async ({ page }) => {
+  await load(page, { paypal_phone_prompt: true, paypal_phone_error: true, has_payment_method: true });
+  await expect(page.locator('[data-paypal-phone]')).toBeVisible();
+  await expect(page.locator('[data-checkout-submit]')).toBeEnabled();
 });
 
 test('PayPal disables $5, bumps to $25 and names the minimum', async ({ page }) => {

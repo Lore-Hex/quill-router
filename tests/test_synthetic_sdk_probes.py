@@ -11,6 +11,7 @@ import httpx
 import pytest
 import trustedrouter._telemetry as sdk_telemetry
 
+from tests.fixture_routes import serve_on_fixture_route
 from trusted_router.client_events_schema import ClientEventsBatch
 from trusted_router.storage_models import SyntheticProbeSample
 from trusted_router.synthetic.alerts import alert_on_failure_streak
@@ -18,6 +19,46 @@ from trusted_router.synthetic.probes import (
     SyntheticTarget,
     _run_inference_sdk_probes,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trusted_case", ["ok", "lower_tier", "absent_receipt", "reasoning_only", "503"])
+async def test_canonical_privacy_alias_probes(monkeypatch, telemetry_requests, trusted_case):
+    ep = serve_on_fixture_route(monkeypatch, "openai/gpt-oss-120b", "tinfoil", author="openai", upstream_id="gpt-oss-120b")
+    lower = serve_on_fixture_route(monkeypatch, "z-ai/glm-5.2", "chutes", author="zai", upstream_id="zai-org/GLM-5.2-TEE")
+    seen = []
+
+    def handler(request):
+        model = json.loads(request.content)["model"]
+        if model not in {"trustedrouter/confidential", "trustedrouter/trusted"}:
+            return httpx.Response(200, json={})
+        seen.append(model)
+        assert "provider" not in json.loads(request.content)
+        assert request.headers["x-openrouter-metadata"] == "enabled"
+        case = trusted_case if model == "trustedrouter/trusted" else "ok"
+        if case == "503":
+            return httpx.Response(503, json={"error": {"message": "No verified route"}})
+        route = lower if case == "lower_tier" else ep
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {
+                "content": "" if case == "reasoning_only" else "PONG", "reasoning_content": "PONG",
+            }}],
+            "usage": {} if case == "absent_receipt" else {"provider_usage": {
+                "selected_provider": route.provider, "selected_model": route.model_id,
+                "selected_endpoint": route.id, "usage_type": "Credits",
+            }},
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        samples = await _run_inference_sdk_probes(
+            client, SyntheticTarget("canonical", _REGIONAL_API, "us-east4"),
+            monitor_region="us-east4", api_key=_API_KEY, model=_MODEL,
+            billing_semaphore=asyncio.Semaphore(2), control_plane_base_url="https://control.example",
+        )
+    assert sorted(seen) == ["trustedrouter/confidential", "trustedrouter/trusted"]
+    by_type = {s.probe_type: s for s in samples}
+    assert by_type["confidential_alias_pong"].status == "up"
+    assert by_type["trusted_alias_pong"].status == ("up" if trusted_case == "ok" else "down")
 
 _API_KEY = "sk-test-monitor"
 _MODEL = "trustedrouter/monitor"

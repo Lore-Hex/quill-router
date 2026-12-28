@@ -54,6 +54,11 @@ class _FakeTogetherModelsResponse:
                     "pricing": {"input": 3.00, "output": 7.00},
                 },
                 {
+                    "id": "elorian-labs/glimpse-1.0",
+                    "type": "chat",
+                    "pricing": {"input": 0.60, "output": 3, "cached_input": 0.06},
+                },
+                {
                     "id": "Qwen/Qwen3.5-9B",
                     "display_name": "Qwen3.5 9B",
                     "type": "chat",
@@ -77,6 +82,7 @@ class _FakeTogetherEndpointsResponse:
                     "state": "STARTED",
                 }
                 for model in (
+                    "elorian-labs/glimpse-1.0",
                     "meta-llama/Llama-3.3-70B-Instruct-Turbo",
                     "moonshotai/Kimi-K2.7-Code",
                     "zai-org/GLM-5.2",
@@ -224,6 +230,15 @@ def test_together_excludes_deployable_but_non_serverless_models(
 
     assert "deepseek/deepseek-v4-pro" in result.prices
     assert "deepseek/deepseek-r1-0528" not in result.prices
+
+
+def test_glimpse_uses_priced_native_endpoint(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setenv("TOGETHER_API_KEY", "test")
+    monkeypatch.setattr(together.httpx, "Client", _FakeTogetherClient)
+    price = together.fetch().prices["elorian/glimpse"]
+    assert together.UPSTREAM_ID_MAP["elorian/glimpse"] == "elorian-labs/glimpse-1.0"
+    assert (price.prompt_micro_per_m, price.completion_micro_per_m) == (600_000, 3_000_000)
+    assert price.tiers[0].prompt_cached_micro_per_m == 60_000
 
 
 def test_together_probe_retains_callable_expected_model_omitted_from_feed(

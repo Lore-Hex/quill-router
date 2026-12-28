@@ -43,6 +43,10 @@ class BenchmarkDef:
 # Controlled vocabulary of benchmarks we cite. Adding a key here makes it
 # renderable; a score row whose benchmark_key is not in this map is dropped.
 BENCHMARK_DEFS: dict[str, BenchmarkDef] = {
+    "epoch_eci": BenchmarkDef(
+        "epoch_eci", "Epoch Capabilities Index (ECI)", "Intelligence", "index",
+        "https://epoch.ai/eci",
+    ),
     "swe_bench_verified": BenchmarkDef(
         "swe_bench_verified", "SWE-bench Verified", "Coding", "percent",
         "https://www.swebench.com/",
@@ -133,6 +137,33 @@ def _raw_scores() -> list[dict[str, Any]]:
     return rows if isinstance(rows, list) else []
 
 
+@dataclass(frozen=True)
+class EpochScore:
+    name: str
+    score: float
+    low: float
+    high: float
+    retrieved: str
+
+
+@lru_cache(maxsize=1)
+def _epoch_scores() -> dict[str, EpochScore]:
+    data = json.loads(_DATA_PATH.with_name("epoch_eci.json").read_text(encoding="utf-8"))
+    scores = {}
+    for row in data["scores"]:
+        score = EpochScore(row["model"], row["score"], row["low"], row["high"], data["retrieved"])
+        for model_id in row["ids"]:
+            if model_id in scores:
+                raise ValueError(f"Ambiguous Epoch checkpoint for {model_id}")
+            scores[model_id] = score
+    return scores
+
+
+def epoch_eci(model_id: str) -> EpochScore | None:
+    """Model capability, not a route measurement or an inherited family grade."""
+    return _epoch_scores().get(model_id)
+
+
 def scores_for_model(model_id: str) -> list[dict[str, Any]]:
     """Renderable, sourced benchmark rows for one model, grouped by category.
 
@@ -167,9 +198,25 @@ def scores_for_model(model_id: str) -> list[dict[str, Any]]:
                 "config_note": row.get("config_note"),
             }
         )
+    if eci := epoch_eci(model_id):
+        definition = BENCHMARK_DEFS["epoch_eci"]
+        out.append({
+            "label": definition.label,
+            "category": definition.category,
+            "about_url": definition.about_url,
+            "score": eci.score,
+            "unit": definition.unit,
+            "display": str(eci.score),
+            "source_name": "Epoch AI",
+            "source_url": definition.about_url,
+            "source_class": "B",
+            "reproducible": False,
+            "as_of_date": eci.retrieved,
+            "config_note": f"{eci.name}. Credible interval: {eci.low} to {eci.high}.",
+        })
     out.sort(key=lambda r: (r["category"], r["label"]))
     return out
 
 
 def models_with_scores() -> set[str]:
-    return {str(row.get("model_id")) for row in _raw_scores() if row.get("model_id")}
+    return {str(row.get("model_id")) for row in _raw_scores() if row.get("model_id")} | set(_epoch_scores())

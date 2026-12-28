@@ -1,6 +1,6 @@
 """Execute the combined mutation inventory on disposable copies, never the worktree.
 
-Every mutant runs all protocol tests, including the entire literal corpus.
+Every mutant runs the protocol tests, including the literal corpus, until one fails.
 A mutant is red only on a test failure. Compile/import/setup failures are
 build-broken, never evidence of a killed mutant. Equivalent survivors require
 an explicit, reviewable explanation in the pinned inventory and output table.
@@ -36,12 +36,13 @@ def main() -> None:
     original = (ROOT / MODULE).read_text()
     rows = []
     sys.dont_write_bytecode = True
-    with tempfile.TemporaryDirectory(prefix='astra-spec-mutations-', dir='/private/tmp') as tmp:
+    with tempfile.TemporaryDirectory(prefix='astra-spec-mutations-') as tmp:
         target = Path(tmp)
         (target / MODULE).parent.mkdir(parents=True)
         shutil.copytree(ROOT / 'tests/fixtures/speculation_v1', target / 'tests/fixtures/speculation_v1')
         shutil.copyfile(ROOT / 'tests/test_speculation_protocol.py', target / 'tests/test_speculation_protocol.py')
         shutil.copyfile(ROOT / 'tests/speculation_equality_rules.json', target / 'tests/speculation_equality_rules.json')
+        sys.path.insert(0, str(ROOT))  # For tests.speculation_equality_work.
         tests = load('speculation_mutation_tests', target / 'tests/test_speculation_protocol.py')
         rules = tests.RULES
         cases = {c['name']: c for c in tests.CASES}
@@ -61,8 +62,8 @@ def main() -> None:
                 corpus.append((name, test, ()))
 
         def run_corpus():
-            failures = []
-            for name, test, args in corpus:
+            """The first failure, if any, and how many tests ran."""
+            for count, (name, test, args) in enumerate(corpus, 1):
                 mutant = tests.protocol
                 try:
                     # Inventory completeness describes the original guards, not
@@ -72,17 +73,19 @@ def main() -> None:
                         tests.protocol = original_protocol
                     test(*args)
                 except (AssertionError, pytest.fail.Exception) as exc:
-                    failures.append(('red', name, str(exc)))
+                    return ('red', name, str(exc)), count
+                except OSError as exc:
+                    return ('build-broken', name, repr(exc)), count
                 except Exception as exc:
-                    failures.append(('red', name, 'test raised ' + repr(exc)))
+                    return ('red', name, 'test raised ' + repr(exc)), count
                 finally:
                     tests.protocol = mutant
-            return failures
+            return None, len(corpus)
 
         # Confirm ALL tests in the unmodified harness before trying any mutants.
-        assert not run_corpus()
+        failure, _ = run_corpus()
+        assert failure is None, failure
         for rule in rules:
-            failures = []
             tests_run = 0
             code = original
             wire.write_bytes(original_wire)
@@ -103,10 +106,9 @@ def main() -> None:
             except Exception as exc:
                 status, assertion = 'build-broken', repr(exc)
             else:
-                failures = run_corpus()
-                tests_run = len(corpus)
-                if failures:
-                    status, failed_test, assertion = failures[0]
+                failure, tests_run = run_corpus()
+                if failure:
+                    status, failed_test, assertion = failure
                     assertion = failed_test + ': ' + assertion
             row = {'guard': rule['guard'], 'literal': rule['literal_case'], 'result': status, 'assertion': assertion,
                    'tests_run': tests_run}

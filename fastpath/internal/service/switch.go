@@ -2,9 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync/atomic"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // workspaceSwitch is the node's copy of the fast path's switch,
@@ -18,9 +22,10 @@ import (
 // switch admits for no workspace. The store refuses a grant, and revokes the
 // leases, of a workspace turned off, whatever a node's copy says.
 type workspaceSwitch struct {
-	read  func(context.Context) (map[string]bool, time.Time, error)
-	every time.Duration
-	clock func() time.Time
+	read    func(context.Context) (map[string]bool, time.Time, error)
+	every   time.Duration
+	attempt time.Duration
+	clock   func() time.Time
 
 	copy atomic.Pointer[switchCopy]
 }
@@ -40,10 +45,25 @@ func (w *workspaceSwitch) Enabled(workspace string) bool {
 }
 
 // refresh reads the switch, and takes what it read as of the read's start.
+// With attempt set, the first try runs under that bound inside ctx, and a
+// timeout while ctx still has time runs one more try under the rest of ctx.
 // One refresh runs at a time: the first before serving, then run's.
 func (w *workspaceSwitch) refresh(ctx context.Context) error {
 	started := w.clock()
-	got, _, err := w.read(ctx)
+	var got map[string]bool
+	var err error
+	if w.attempt <= 0 {
+		got, _, err = w.read(ctx)
+	} else {
+		actx, cancel := context.WithTimeout(ctx, w.attempt)
+		got, _, err = w.read(actx)
+		cancel()
+		if err != nil && ctx.Err() == nil &&
+			(errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
+			started = w.clock()
+			got, _, err = w.read(ctx)
+		}
+	}
 	if err != nil {
 		return err
 	}

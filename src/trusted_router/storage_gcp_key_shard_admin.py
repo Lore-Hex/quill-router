@@ -7,9 +7,11 @@ authorized requests can settle normally after new shards are added.
 
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import dataclass, field
 from typing import Any
 
+from trusted_router.pool_budget import POOL_OPEN_KIND
 from trusted_router.spend_windows import utcnow, window_floors
 from trusted_router.storage_gcp_codec import json_body
 from trusted_router.storage_gcp_counters import (
@@ -18,6 +20,7 @@ from trusted_router.storage_gcp_counters import (
     key_usage_shard_count,
     partition_key_limit,
 )
+from trusted_router.storage_gcp_key_limit_mirror import write_key_limit_rows
 from trusted_router.storage_gcp_legacy_reservations import (
     legacy_reservation_snapshot,
 )
@@ -27,6 +30,23 @@ from trusted_router.storage_models import (
     iso_now,
     workspace_billing_paused,
 )
+
+_POOL_OPEN_REASON = "Pool orders booked to this key are still open; reshard after they end"
+
+
+def _pool_orders_open(record: Any) -> bool:
+    """Whether a ``pool_budget.POOL_OPEN_KIND`` record counts open orders.
+
+    Pool holds a key only while it has one counter shard, and each order's
+    close takes its refund back off that shard: spreading the usage over the
+    shards anew would leave a close taking another order's or request's
+    usage, and even a split that keeps every row's usage where it is would
+    give the key shares that a limit set or cut can leave larger than the
+    room the whole key has (``pool_budget.holdable``). So no reshard runs
+    while any are open.
+    """
+    return record is not None and int(record.get("open") or 0) > 0
+
 
 _KEY_RESHARD_COLUMNS = (
     "key_hash",
@@ -48,6 +68,10 @@ _KEY_RESHARD_COLUMNS = (
     "source_updated_at",
     "updated_at",
 )
+
+# How far ahead of this process's clock that of one that books usage can be
+# (clocksApart in fastpath/internal/store/keyusage.go).
+_CLOCKS_APART = dt.timedelta(minutes=1)
 
 
 @dataclass
@@ -153,6 +177,13 @@ def inspect_key_usage_reshard(
     if key is None:
         result.reasons.append("API key not found")
         return result
+    if key.budget_strict:
+        # storage_gcp_counters.key_usage_shard_count: a strict key has
+        # exactly one counter shard, and every authorize of it reads that.
+        # Refused before anything is written, not left to the post-commit
+        # verification, which would see the new count only once committed.
+        result.reasons.append("strict window budgets require one key counter shard; never reshard a strict key")
+        return result
     workspace = store.get_workspace(key.workspace_id)
     if workspace is None:
         result.reasons.append("workspace not found")
@@ -194,6 +225,8 @@ def inspect_key_usage_reshard(
             result.reasons.append(f"typed key has reserved={reserved}; wait for drain")
         if typed_open != 0:
             result.reasons.append(f"{typed_open} open typed reservations; wait for drain")
+    if _pool_orders_open(store._read_entity(POOL_OPEN_KIND, key_hash, dict)):
+        result.reasons.append(_POOL_OPEN_REASON)
     if result.legacy_open_reservations != 0:
         result.reasons.append(
             f"{result.legacy_open_reservations} open legacy reservations; wait for drain"
@@ -222,14 +255,17 @@ def reshard_key_usage(
         return status
     target_count = status.target_shard_count
     pt = store._param_types
+    refused = changed_meanwhile = "atomic key reshard preconditions changed; workspace remains paused"
 
     def txn(transaction: Any) -> dict[str, int] | None:
+        nonlocal refused
+        refused = changed_meanwhile
         # Derive floors per transaction attempt so a calendar-boundary crossing
         # (including one during an abort retry) cannot rewrite a current window
         # to a stale floor.
         floors = window_floors(utcnow())
         key = store._read_entity_tx(transaction, "api_key", key_hash, ApiKey)
-        if key is None:
+        if key is None or key.budget_strict:
             return None
         workspace = store._read_entity_tx(
             transaction,
@@ -277,12 +313,40 @@ def reshard_key_usage(
             )
             if open_typed != 0 or reserved != 0:
                 return None
+        if _pool_orders_open(store._read_entity_tx(transaction, POOL_OPEN_KIND, key_hash, dict)):
+            refused = _POOL_OPEN_REASON
+            return None
+
+        # Each row follows the latest start below. One that no clock wrote, further
+        # ahead than clocks are apart or not where a window begins, would cost the
+        # others the usage of the window that is now.
+        if any(
+            start is not None
+            and (start >= utcnow() + _CLOCKS_APART or window_floors(start)[window] != start
+                 # Which no datetime's comparison has.
+                 or getattr(start, "nanosecond", 0) % 1000)
+            for row in rows
+            for window, start in (("daily", row[10]), ("weekly", row[12]), ("monthly", row[14]))
+        ):
+            refused = "a usage window of the key starts where none does; mend its row first"
+            return None
+
+        # A settle that this waited for, or whose clock is ahead, can have turned
+        # a window past its floor. The latest start is the window's, so that what
+        # the settle booked stays, and nothing of the window before it is added.
+        starts = {
+            window: max(
+                [floors[window]]
+                + [row[start_index] for row in rows if row[start_index] is not None]
+            )
+            for window, start_index in (("daily", 10), ("weekly", 12), ("monthly", 14))
+        }
 
         def window_total(usage_index: int, start_index: int, window: str) -> int:
             return sum(
                 int(row[usage_index] or 0)
                 for row in rows
-                if row[start_index] is not None and row[start_index] >= floors[window]
+                if row[start_index] is not None and row[start_index] >= starts[window]
             )
 
         day_usage = window_total(9, 10, "daily")
@@ -305,7 +369,7 @@ def reshard_key_usage(
                 return [
                     int(row[usage_index] or 0)
                     if row[start_index] is not None
-                    and row[start_index] >= floors[window]
+                    and row[start_index] >= starts[window]
                     else 0
                     for row in rows
                 ] + [0] * (target_count - current_count)
@@ -328,8 +392,11 @@ def reshard_key_usage(
             include_byok=key.include_byok_in_limit,
         )
         commit_timestamp = store._spanner.COMMIT_TIMESTAMP
-        transaction.insert_or_update(
-            table=KEY_LIMIT_TABLE,
+        write_key_limit_rows(
+            transaction,
+            pt,
+            key_hash=key_hash,
+            mutation="insert_or_update",
             columns=_KEY_RESHARD_COLUMNS,
             values=[
                 (
@@ -344,11 +411,11 @@ def reshard_key_usage(
                     key.limit_weekly_microdollars,
                     key.limit_monthly_microdollars,
                     day_parts[shard],
-                    floors["daily"],
+                    starts["daily"],
                     week_parts[shard],
-                    floors["weekly"],
+                    starts["weekly"],
                     month_parts[shard],
-                    floors["monthly"],
+                    starts["monthly"],
                     commit_timestamp,
                     commit_timestamp,
                 )
@@ -386,9 +453,7 @@ def reshard_key_usage(
 
     changed = store._run_in_transaction(txn)
     if changed is None:
-        status.reasons.append(
-            "atomic key reshard preconditions changed; workspace remains paused"
-        )
+        status.reasons.append(refused)
         return status
     verified = inspect_key_usage_reshard(
         store,

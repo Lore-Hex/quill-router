@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import datetime as dt
@@ -10,23 +11,28 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from typing import Any, TypeVar, cast
+from collections.abc import Callable, Sequence
+from typing import Any, Literal, TypeVar, cast
 
-from trusted_router import phone_verification
+from trusted_router import phone_verification, pool_budget
 from trusted_router import storage_gcp_credit_transfer as spanner_credit_transfer
 from trusted_router.creator_identity import local_creator_username, validate_creator_username
 from trusted_router.credit_refusal_read import HEAL as HEAL_READ
 from trusted_router.credit_refusal_read import REBALANCE as REBALANCE_READ
-from trusted_router.credit_refusal_read import CreditRefusalRead
+from trusted_router.credit_refusal_read import CreditRefusalRead, LeaseUnderFloor
 from trusted_router.custom_model_billing import (
     user_model_authorization_id_from_payout_event_id,
 )
 from trusted_router.custom_model_markup_billing import (
     custom_model_markup_authorization_id_from_payout_event_id,
 )
+from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GATEWAY_BOOT_KIND, GatewayBoot
-from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS, check_auto_refill_settings
+from trusted_router.money import (
+    DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
+    check_auto_refill_settings,
+    require_remembered_refusal_id,
+)
 from trusted_router.operational_analytics_freshness import (
     BACKEND_DIRECT,
     BACKEND_SPANNER,
@@ -48,6 +54,13 @@ from trusted_router.receipt_keys import (
     receipt_key_kid_collides,
     with_receipt_attestation_sha256,
 )
+from trusted_router.refill_claim import (
+    RefillClaim,
+    decide_claim,
+    lift_decline_stop,
+    record_result,
+    refill_now,
+)
 from trusted_router.routable_payouts import (
     EARNINGS_CASHOUT_EXTERNAL_KIND,
     EARNINGS_CASHOUT_IDEMPOTENCY_KIND,
@@ -60,6 +73,8 @@ from trusted_router.routable_payouts import (
     payout_entity_id,
     validate_routable_release_status,
 )
+from trusted_router.safe_logging import safe_log
+from trusted_router.scopes import batch_marked
 from trusted_router.security import lookup_hash_api_key, verify_api_key
 from trusted_router.spend_windows import KeyLimitReserveResult
 from trusted_router.storage import (
@@ -106,18 +121,24 @@ from trusted_router.storage import (
     normalize_provider_access_slug,
 )
 from trusted_router.storage_auth_context import build_session_auth_context
+from trusted_router.storage_codec import fits_a_row
+from trusted_router.storage_design_jobs import spanner_design_jobs
 from trusted_router.storage_errors import (
     CreditHeadroomRaced,
     CreditRebalanceBusy,
+    LeasedAuthorizationSettled,
     LeasedOutcomeUnknown,
     StoreConflict,
     StoreUnavailable,
+    ZeroReapAuthorizationSettled,
     is_duplicate_key_error,
+    is_precondition_error,
     is_transient_store_error,
 )
 from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
 from trusted_router.storage_gcp_attribution import SpannerAcquisitionAttribution
 from trusted_router.storage_gcp_auth_sessions import SpannerAuthSessions
+from trusted_router.storage_gcp_batch_dml import DmlStatement
 from trusted_router.storage_gcp_broadcast import SpannerBroadcastDestinations
 from trusted_router.storage_gcp_byok import SpannerByok
 from trusted_router.storage_gcp_channel_failover import (
@@ -127,7 +148,10 @@ from trusted_router.storage_gcp_channel_failover import (
 )
 from trusted_router.storage_gcp_codec import (
     SIGNUP_CREDIT_DOMAIN_KIND,
+    STARTER_SESSION_KIND,
     email_domain,
+    starter_session_holder,
+    starter_session_needs_write,
 )
 from trusted_router.storage_gcp_codec import (
     generation_workspace_id as _generation_workspace_id,
@@ -145,7 +169,9 @@ from trusted_router.storage_gcp_counter_dml import (
     credit_credit_shard,
     debit_credit_shard,
     debit_workspace_credit,
+    delete_entity_dml,
     insert_entity_dml_at,
+    lock_key_row_statement,
     update_entity_body_dml,
 )
 from trusted_router.storage_gcp_counters import (
@@ -185,6 +211,7 @@ from trusted_router.storage_gcp_operational_analytics_outbox import (
 )
 from trusted_router.storage_gcp_rate_limits import SpannerRateLimits
 from trusted_router.storage_gcp_request_records import (
+    AuthorizationDataError,
     read_gateway_authorization,
     read_gateway_authorization_by_gateway_request_id,
 )
@@ -212,6 +239,7 @@ from trusted_router.storage_key_usage import (
     chat_browser_key_index_expired,
     chat_browser_key_index_id,
     chat_browser_key_index_prefix,
+    freeze_chat_browser_keys,
     is_users_chat_browser_key,
 )
 from trusted_router.storage_models import (
@@ -219,6 +247,9 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_ATTACHED,
     EMAIL_ATTACH_MISSING_USER,
     EMAIL_ATTACH_TAKEN,
+    MANAGER_ROLES,
+    TOPUP_FAILURE_EMAIL_USER_KIND,
+    TOPUP_FAILURE_NOTICE_KIND,
     ApiKeyAuthContext,
     AppMarkupPayout,
     BedrockGroupBuyAggregate,
@@ -232,11 +263,23 @@ from trusted_router.storage_models import (
     SessionAuthContext,
     SettleOutboxRow,
     SocialRewardEnrollment,
+    TopupFailureEmailClaim,
+    TopupFailureEmailUser,
+    TopupFailureNotice,
     TypedFinalizeResult,
     UserModelPayout,
     _is_expired,
+    apply_topup_failure_email_claim,
+    apply_topup_failure_email_release,
+    apply_topup_failure_notice,
+    apply_topup_session_expired,
+    can_claim_topup_failure_notice,
     document_pause_causes,
+    format_topup_failure_timestamp,
+    merge_gateway_boot,
+    owner_workspace_record,
     shard_pause_causes,
+    topup_failure_recipient_eligible,
 )
 from trusted_router.storage_models import decode_auth_record as _auth_record
 from trusted_router.storage_operational_analytics import (
@@ -246,6 +289,17 @@ from trusted_router.storage_operational_analytics_reads import (
     OperationalAnalyticsReads,
     create_operational_analytics_client,
 )
+from trusted_router.storage_pool_book_marks import (
+    POOL_BOOK_MARK_KIND,
+    POOL_ROUNDS_PAUSE_ID,
+    POOL_ROUNDS_PAUSE_KIND,
+    check_pool_book_id,
+    parse_pool_book_mark,
+    parse_pool_rounds_pause,
+    pool_book_mark_body,
+    pool_rounds_pause_body,
+)
+from trusted_router.storage_user_access import apply_user_block
 from trusted_router.trust_ownership import (
     TRUST_OWNER_MUTATION_BUDGET,
     TRUST_REPLICATED_COLUMN_COUNT,
@@ -259,9 +313,11 @@ from trusted_router.trust_reconciliation import (
 )
 from trusted_router.trust_tiers import compute_trust_tier, payment_or_grant_event
 from trusted_router.types import IdentityVerificationStatus, UsageType
+from trusted_router.workspace_billing_gate import GatePass, ungated, workspace_billing_gate
 
 T = TypeVar("T")
 log = logging.getLogger(__name__)
+_LEASED_REPLAY_MISMATCH_LOCK = threading.Lock()
 
 
 class _AuthorizationReplay(Exception):
@@ -388,7 +444,7 @@ _SESSION_AUTH_CONTEXT_SQL = """
 
 _API_KEY_AUTH_CONTEXT_SQL = """
     /* api_key_auth_context */
-    SELECT key_record.body, workspace_record.body
+    SELECT key_record.body, workspace_record.body, creator_record.body
     FROM tr_entities AS lookup_record
     JOIN tr_entities AS key_record
       ON key_record.kind='api_key'
@@ -396,6 +452,9 @@ _API_KEY_AUTH_CONTEXT_SQL = """
     LEFT JOIN tr_entities AS workspace_record
       ON workspace_record.kind='workspace'
      AND workspace_record.id=JSON_VALUE(key_record.body, '$.workspace_id')
+    LEFT JOIN tr_entities AS creator_record
+      ON creator_record.kind='user'
+     AND creator_record.id=JSON_VALUE(key_record.body, '$.creator_user_id')
     WHERE lookup_record.kind='api_key_lookup'
       AND lookup_record.id=@lookup_hash
 """
@@ -441,6 +500,15 @@ def _iso_timestamp(value: dt.datetime) -> str:
     if value.tzinfo is None:
         value = value.replace(tzinfo=dt.UTC)
     return value.astimezone(dt.UTC).isoformat().replace("+00:00", "Z")
+
+
+# Per-page RPC deadline for the deploy-time receipt-key projection backfill.
+RECEIPT_KEY_BACKFILL_PAGE_TIMEOUT_SECONDS = 30.0
+
+
+def _unkept_generation(authorization_id: str) -> StoreUnavailable:
+    log.error("zero-reap settle makes no generation that can be kept authorization_id=%s", authorization_id)
+    return StoreUnavailable("Zero-reap settle's generation has a number that no row can hold")
 
 
 class SpannerStore(OperationalAnalyticsReads):
@@ -572,6 +640,7 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         self._rebalance_last_attempt: dict[str, float] = {}
         self._rebalance_last_attempt_lock = threading.Lock()
+        self.leased_replay_reservation_mismatches = 0
         io = SpannerIO(
             database=self._database,
             spanner_module=self._spanner,
@@ -627,6 +696,7 @@ class SpannerStore(OperationalAnalyticsReads):
         self.user_model_store = SpannerUserProvidedModels(io)
         self.broadcast_store = SpannerBroadcastDestinations(io)
         self.video_job_store = SpannerVideoJobs(io)
+        self.design_jobs = spanner_design_jobs(io)
         # Durable settle outbox (docs/design/durable-settle-outbox.md). Native
         # table, so it takes the raw database + param_types like the counter DML
         # rather than the entity IO. Dormant until settle_outbox_enabled + the
@@ -846,9 +916,10 @@ class SpannerStore(OperationalAnalyticsReads):
         credit_domain_limit: int | None = None,
     ) -> User:
         if social_rewards_issuer is not None and (
-            not social_rewards_issuer.strip() or trial_credit_microdollars != 150_000
+            not social_rewards_issuer.strip()
+            or not 0 < (trial_credit_microdollars or 0) <= DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
         ):
-            raise ValueError("social rewards enrollment requires the 150000 signup grant")
+            raise ValueError("social rewards enrollment requires an eligible ordinary signup grant")
         normalized_email = _normalize_email(email or user_id)
 
         def txn(transaction: Any) -> User:
@@ -946,6 +1017,23 @@ class SpannerStore(OperationalAnalyticsReads):
             prefix=f"{user_id}#",
         )
 
+    def list_provider_access_for_provider(self, provider: str) -> list[ProviderAccessGrant]:
+        """List every portal access grant for one provider, ordered by user id.
+
+        Reads the rows of one ``kind`` (the leading column of ``tr_entities``'s
+        primary key), of which there is one per person with portal access.
+        """
+        slug = normalize_provider_access_slug(provider)
+        grants = self._list_entities(
+            "provider_access",
+            cls=ProviderAccessGrant,
+            suffix=f"#{slug}",
+        )
+        return sorted(
+            (grant for grant in grants if grant.provider == slug),
+            key=lambda grant: grant.user_id,
+        )
+
     def revoke_provider_access(self, user_id: str, provider: str) -> bool:
         normalized_provider = normalize_provider_access_slug(provider)
         entity_id = f"{user_id}#{normalized_provider}"
@@ -976,8 +1064,19 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         workspace = self.list_workspaces_for_user(user.id)[0]
         if workspace_name:
-            workspace.name = workspace_name
-            self._write_entity("workspace", workspace.id, workspace)
+            # A concurrent workspace claim must survive a delayed signup.
+            workspace_id = workspace.id
+
+            def rename(transaction: Any) -> Workspace:
+                current = self._read_entity_tx(transaction, "workspace", workspace_id, Workspace)
+                if (current is None or current.id != workspace_id or current.owner_user_id != user.id
+                        or current.deleted or batch_marked(current)):
+                    raise ValueError("Workspace is unavailable")
+                current.name = workspace_name
+                self._write_entity_tx(transaction, "workspace", workspace_id, current)
+                return current
+
+            workspace = self._run_in_transaction(rename)
         raw_key, api_key = self.create_api_key(
             workspace_id=workspace.id,
             name="Signup key",
@@ -1231,6 +1330,9 @@ class SpannerStore(OperationalAnalyticsReads):
             return None
         return workspace
 
+    def get_workspace_for_owner_check(self, workspace_id: str) -> Workspace | None:
+        return owner_workspace_record(self._read_entity("workspace", workspace_id, Workspace))
+
     def update_workspace(
         self,
         workspace_id: str,
@@ -1239,9 +1341,10 @@ class SpannerStore(OperationalAnalyticsReads):
         deleted: bool | None = None,
         billing_paused: bool | None = None,
         billing_pause_reason: str | None = None,
+        origin_policy: str | None = None,
     ) -> Workspace | None:
         return self._run_in_transaction(lambda transaction: self._update_workspace_tx(
-            transaction, workspace_id, name=name, deleted=deleted,
+            transaction, workspace_id, name=name, deleted=deleted, origin_policy=origin_policy,
             billing_paused=billing_paused, billing_pause_reason=billing_pause_reason,
         ))
 
@@ -1249,6 +1352,7 @@ class SpannerStore(OperationalAnalyticsReads):
         self, transaction: Any, workspace_id: str, *, name: str | None = None,
         deleted: bool | None = None, billing_paused: bool | None = None,
         billing_pause_reason: str | None = None,
+        origin_policy: str | None = None,
     ) -> Workspace | None:
         workspace = self._read_entity_tx(transaction, "workspace", workspace_id, Workspace)
         if workspace is None:
@@ -1320,6 +1424,8 @@ class SpannerStore(OperationalAnalyticsReads):
                 )
         if name is not None:
             workspace.name = name
+        if origin_policy is not None:
+            workspace.origin_policy = origin_policy
         if deleted is not None:
             workspace.deleted = deleted
         if billing_paused is not None:
@@ -2020,6 +2126,71 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         return randomized_credit_shards(count)
 
+    def _credit_row_gate(
+        self, workspace_id: str | None, kind: str, *, writes_credit_row: bool,
+    ) -> contextlib.AbstractContextManager[GatePass]:
+        """The workspace's process-local turn for one credit-row transaction.
+
+        Applies only when all of these hold; otherwise the body runs at once:
+
+        * the gate is on (``workspace_billing_gate_width``);
+        * the transaction writes the workspace's credit row. A BYOK-only
+          reserve holds no credit and neither does its settle, so two of
+          them have no row to take turns on;
+        * this process knows the workspace to have exactly one credit shard,
+          so the row is the one every such transaction writes. The count is
+          only peeked, never loaded. A sharded workspace spreads its
+          transactions over rows by design, and a count this process has
+          not loaded is not guessed: its settles would otherwise take turns
+          across rows and spend each other's budget. The settle does not
+          know its shard before it reads the reservation, so the count is
+          what there is to go on; the workspace's next reserve loads it;
+        * the caller has a Spanner deadline to wait inside (every request
+          path; not the settle-outbox drain, whose applies already take
+          turns).
+
+        The caller's transaction is the body of the ``with`` and runs the
+        same with or without a slot (workspace_billing_gate.py).
+        """
+        settings = self.trust_settings
+        width = getattr(settings, "workspace_billing_gate_width", 0)
+        wait_ms = getattr(settings, "workspace_billing_gate_wait_ms", 0)
+        max_waiters = getattr(settings, "workspace_billing_gate_max_waiters", 0)
+        if (
+            not workspace_id
+            or not writes_credit_row
+            or type(width) is not int or width <= 0
+            or type(wait_ms) is not int or wait_ms <= 0
+            or type(max_waiters) is not int or max_waiters <= 0
+        ):
+            return ungated()
+        if self._credit_shard_counts.peek(workspace_id) != 1:
+            return ungated()
+        from trusted_router.storage_gcp_io import shared_rpc_budget_remaining
+
+        budget_seconds = shared_rpc_budget_remaining()
+        if budget_seconds is None:
+            return ungated()
+        return workspace_billing_gate(
+            workspace_id,
+            width=width,
+            max_waiters=max_waiters,
+            wait_seconds=wait_ms / 1000,
+            budget_seconds=budget_seconds,
+            kind=kind,
+            # A settle, refund or finalize completes a request that already
+            # holds credit, and has the shorter budget: it goes before a
+            # waiting reserve, which is new work.
+            first=kind != "authorize",
+        )
+
+    @staticmethod
+    def _holds_credit(authorization: Any) -> bool:
+        """Whether this authorization's settle writes the credit row: its
+        hold is on credit (any credit candidate), not BYOK-only."""
+        usage_type = getattr(authorization, "usage_type", None)
+        return usage_type is not None and UsageType.coerce(usage_type) == UsageType.CREDITS
+
     def _heal_stale_debt_mark(
         self,
         workspace_id: str,
@@ -2106,26 +2277,48 @@ class SpannerStore(OperationalAnalyticsReads):
     def add_members(
         self, workspace_id: str, emails: list[str], role: str = "member"
     ) -> list[Member]:
-        members: list[Member] = []
-        with self._database.batch() as batch:
-            for email in emails:
-                user = self.ensure_user(email)
-                member = Member(workspace_id=workspace_id, user_id=user.id, role=role)
-                self._write_entity_batch(batch, "member", _member_id(workspace_id, user.id), member)
-                members.append(member)
-        return members
+        users = [self.ensure_user(email) for email in emails]
+
+        def txn(transaction: Any) -> list[Member]:
+            # One read and at most one mutation per row: a mutation is not
+            # visible to the transaction's later reads, so a repeated email
+            # (or a case variant) must not read and write its row again.
+            resolved: dict[str, Member] = {}
+            for user_id in dict.fromkeys(user.id for user in users):
+                member_key = _member_id(workspace_id, user_id)
+                existing = self._read_entity_tx(transaction, "member", member_key, Member)
+                if existing is not None and existing.role in MANAGER_ROLES:
+                    resolved[user_id] = existing  # an add never rewrites a manager (MANAGER_ROLES)
+                    continue
+                member = Member(workspace_id=workspace_id, user_id=user_id, role=role)
+                self._write_entity_tx(transaction, "member", member_key, member)
+                resolved[user_id] = member
+            return [resolved[user.id] for user in users]
+
+        return self._run_in_transaction(txn)
 
     def remove_members(self, workspace_id: str, user_ids: list[str]) -> None:
-        ids: list[str] = []
+        removed: list[str] = []
         for identifier in user_ids:
             user_id = self._resolve_user_identifier(identifier)
             if user_id is not None:
-                ids.append(_member_id(workspace_id, user_id))
-        if ids:
-            self._delete_entities("member", ids)
+                removed.append(user_id)
+        # Each user once: an id and an email naming one user would put one key
+        # in the delete twice and freeze that user's keys twice.
+        removed = list(dict.fromkeys(removed))
+        if removed:
+            self._delete_entities("member", [_member_id(workspace_id, user_id) for user_id in removed])
+        for user_id in removed:
+            freeze_chat_browser_keys(self, workspace_id, user_id)
 
     def list_members(self, workspace_id: str) -> list[Member]:
         return self._list_entities("member", prefix=f"{workspace_id}#", cls=Member)
+
+    def _user_can_manage_tx(self, transaction: Any, user_id: str, workspace_id: str) -> bool:
+        member = self._read_entity_tx(
+            transaction, "member", _member_id(workspace_id, user_id), Member
+        )
+        return member is not None and member.role in MANAGER_ROLES
 
     def user_can_manage(self, user_id: str, workspace_id: str) -> bool:
         member = self._read_entity("member", _member_id(workspace_id, user_id), Member)
@@ -2140,6 +2333,22 @@ class SpannerStore(OperationalAnalyticsReads):
     def close_user_account(self, user_id: str) -> User | None:
         from trusted_router.storage_account_closure import close_spanner
         return close_spanner(self, user_id)
+
+    def set_user_blocked(
+        self, user_id: str, *, blocked: bool, operator_identity: str, reason: str
+    ) -> bool:
+        def txn(transaction: Any) -> bool:
+            return apply_user_block(
+                self._read_entity_tx(transaction, "user", user_id, User),
+                blocked=blocked,
+                operator_identity=operator_identity,
+                reason=reason,
+                write=lambda kind, key, value: self._write_entity_tx(
+                    transaction, kind, key, value
+                ),
+            )
+
+        return self._run_in_transaction(txn)
 
     def find_user_by_email(self, email: str) -> User | None:
         record = self._read_entity("email_user", _normalize_email(email), dict)
@@ -2549,6 +2758,17 @@ class SpannerStore(OperationalAnalyticsReads):
 
         return self._run_in_transaction(txn)
 
+    def set_user_paypal_payer_match(self, user_id: str, matches: bool) -> User | None:
+        def txn(transaction: Any) -> User | None:
+            user = self._read_entity_tx(transaction, "user", user_id, User)
+            if user is None or user.paypal_payer_email_matches is matches:
+                return user
+            user.paypal_payer_email_matches = matches
+            self._write_entity_tx(transaction, "user", user.id, user)
+            return user
+
+        return self._run_in_transaction(txn)
+
     def clear_user_phone(self, user_id: str) -> User | None:
         def txn(transaction: Any) -> User | None:
             user = self._read_entity_tx(transaction, "user", user_id, User)
@@ -2579,6 +2799,7 @@ class SpannerStore(OperationalAnalyticsReads):
         spawn_cloud: str | None = None,
         client_app_id: str = "",
         scopes: list[str] | None = None,
+        raw_code: str | None = None,
     ) -> tuple[str, OAuthAuthorizationCode]:
         return self.oauth_code_store.create(
             workspace_id=workspace_id,
@@ -2596,6 +2817,7 @@ class SpannerStore(OperationalAnalyticsReads):
             spawn_cloud=spawn_cloud,
             client_app_id=client_app_id,
             scopes=scopes,
+            raw_code=raw_code,
         )
 
     def consume_oauth_authorization_code(self, raw_code: str) -> OAuthAuthorizationCode | None:
@@ -2666,6 +2888,7 @@ class SpannerStore(OperationalAnalyticsReads):
         limit_monthly_microdollars: int | None = None,
         budget_alert_only: bool = False,
         budget_strict: bool = False,
+        python_admission_only: bool = False,
         tags: dict[str, str] | None = None,
         scopes: list[str] | None = None,
         app_id: str = "",
@@ -2689,6 +2912,7 @@ class SpannerStore(OperationalAnalyticsReads):
             limit_monthly_microdollars=limit_monthly_microdollars,
             budget_alert_only=budget_alert_only,
             budget_strict=budget_strict,
+            python_admission_only=python_admission_only,
             tags=tags,
             scopes=scopes,
             app_id=app_id,
@@ -2850,7 +3074,7 @@ class SpannerStore(OperationalAnalyticsReads):
         )
 
     def api_key_auth_context(self, raw_key: str) -> ApiKeyAuthContext | None:
-        """Resolve and verify an API key with its workspace in one strong RPC."""
+        """Resolve and verify an API key with its workspace and creator in one strong RPC."""
         lookup_hash = lookup_hash_api_key(raw_key)
         with self._database.snapshot() as snapshot:
             rows = list(
@@ -2868,7 +3092,12 @@ class SpannerStore(OperationalAnalyticsReads):
         workspace = _auth_record(str(rows[0][1]), Workspace) if rows[0][1] is not None else None
         if workspace is not None and workspace.deleted:
             workspace = None
-        return ApiKeyAuthContext(api_key=api_key, workspace=workspace)
+        creator = _auth_record(str(rows[0][2]), User) if rows[0][2] is not None else None
+        return ApiKeyAuthContext(
+            api_key=api_key,
+            workspace=workspace,
+            creator_disabled=creator is not None and creator.disabled,
+        )
 
     def list_keys(self, workspace_id: str) -> list[ApiKey]:
         return self.api_keys.list_for_workspace(workspace_id)
@@ -2994,17 +3223,6 @@ class SpannerStore(OperationalAnalyticsReads):
             key_hint=key_hint,
             encrypted_secret=encrypted_secret,
         )
-
-    def save_byok_provider(self, config: ByokProviderConfig) -> ByokProviderConfig:
-        return self.byok_store.save(config)
-
-    def mutate_byok_provider(
-        self,
-        workspace_id: str,
-        provider: str,
-        change: Callable[[ByokProviderConfig | None], ByokProviderConfig | None],
-    ) -> ByokProviderConfig | None:
-        return self.byok_store.mutate(workspace_id, provider, change)
 
     def list_byok_providers(self, workspace_id: str) -> list[ByokProviderConfig]:
         return self.byok_store.list_for_workspace(workspace_id)
@@ -3326,6 +3544,9 @@ class SpannerStore(OperationalAnalyticsReads):
             lease_owner=lease_owner,
         )
 
+    def design_purchases(self) -> DesignJobs:
+        return self.design_jobs
+
     def prepare_video_job(self, job: VideoJob) -> tuple[VideoJob, bool]:
         return self.video_job_store.prepare(job)
 
@@ -3362,11 +3583,13 @@ class SpannerStore(OperationalAnalyticsReads):
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = frozenset(),
     ) -> list[VideoJob]:
         return self.video_job_store.claim_due(
             lease_owner=lease_owner,
             limit=limit,
             lease_seconds=lease_seconds,
+            excluded_models=excluded_models,
         )
 
     def update_video_job(
@@ -3435,6 +3658,10 @@ class SpannerStore(OperationalAnalyticsReads):
             )
             credited_fact_event_ids: tuple[str, ...] = ()
             if not trust_event_inserted:
+                if provenance.source == "gift_card":
+                    # No backfill can know the intended recipient of a bearer
+                    # gift. Never adopt an unrelated workspace's payment fact.
+                    return False, ()
                 # The guarded insert found a fact for this provider and
                 # PaymentIntent under another event id. Two cases, and only the
                 # stripe_event marker tells them apart:
@@ -3460,7 +3687,9 @@ class SpannerStore(OperationalAnalyticsReads):
                     is not None
                 ):
                     return False, ()
-                log.warning(
+                safe_log(
+                    log,
+                    logging.WARNING,
                     "credit.uncredited_trust_fact_credited provider=%s payment_ref=%s "
                     "fact_event_id=%s event_id=%s",
                     trust_event.provider,
@@ -3528,11 +3757,10 @@ class SpannerStore(OperationalAnalyticsReads):
             self._alert_unrecovered_principal(result)
         return credited
 
-    @staticmethod
-    def _alert_unrecovered_principal(result: AdverseTrustResult) -> None:
+    def _alert_unrecovered_principal(self, result: AdverseTrustResult) -> None:
         from trusted_router.services.trust_recovery import alert_unrecovered_principal
 
-        alert_unrecovered_principal(result)
+        alert_unrecovered_principal(result, self)
 
     def record_adverse_trust_event(self, event: AdverseTrustEvent) -> AdverseTrustResult:
         now = dt.datetime.now(dt.UTC).replace(microsecond=0)
@@ -3572,7 +3800,9 @@ class SpannerStore(OperationalAnalyticsReads):
 
         result = self._run_in_transaction(txn)
         if result.outcome in {"stale", "illegal"}:
-            log.warning(
+            safe_log(
+                log,
+                logging.WARNING,
                 "trust.adverse_transition_%s provider=%s adverse_ref=%s status=%s",
                 result.outcome,
                 event.provider,
@@ -3598,6 +3828,9 @@ class SpannerStore(OperationalAnalyticsReads):
                 param_types={"older_than": self._param_types.TIMESTAMP},
             )
             return tuple(TrustInboxRow(*row) for row in rows)
+
+    def credit_event_recorded(self, event_id: str) -> bool:
+        return self._read_entity("stripe_event", event_id, dict) is not None
 
     def credit_workspace_once(
         self, workspace_id: str, amount_microdollars: int, event_id: str,
@@ -3783,6 +4016,144 @@ class SpannerStore(OperationalAnalyticsReads):
             },
         )
 
+    def _hold_pool_key_tx(
+        self, tx: Any, workspace_id: str, key_hash: str, amount: int,
+    ) -> dict[str, Any]:
+        """Book a Pool order to its key in the debit's transaction.
+
+        Returns the budget the hold marker remembers, or raises KeyRefused to
+        roll the debit back. Every shard is read (the lifetime limit is
+        checked for the whole key), so every shard is locked first.
+        """
+        key = self._read_entity_tx(tx, "api_key", key_hash, ApiKey)
+        needed = pool_budget.counters_needed(key, workspace_id, key_hash)
+        rows = self._pool_counters_tx(tx, key_hash, list(range(needed))) if needed else []
+        budget = pool_budget.reserve(key, rows, workspace_id, key_hash, amount, pool_budget.clock())
+        if budget is None:
+            raise pool_budget.KeyRefused
+        self._write_pool_counters_tx(tx, key_hash, rows, set(pool_budget.part_shards(budget)))
+        if budget["booked"]:
+            self._note_pool_open_tx(tx, key_hash, 1)
+        return budget
+
+    def _note_pool_open_tx(self, tx: Any, key_hash: str, change: int) -> None:
+        """Count a Pool order booked to the key (+1) or closed (-1), in that
+        hold's or close's transaction (``pool_budget.POOL_OPEN_KIND``)."""
+        kind = pool_budget.POOL_OPEN_KIND
+        record = self._read_entity_tx(tx, kind, key_hash, dict)
+        count = (0 if record is None else int(record.get("open") or 0)) + change
+        if count < 0:
+            log.error("pool_budget.open_count_negative key_hash=%s", key_hash)
+            count = 0
+        now = dt.datetime.now(dt.UTC)
+        if record is None:
+            if count:
+                insert_entity_dml_at(tx, self._param_types, kind, key_hash, _json_body({"open": count}), now)
+        elif count == 0:
+            delete_entity_dml(tx, self._param_types, kind, key_hash)
+        elif update_entity_body_dml(
+            tx, self._param_types, kind, key_hash, _json_body({"open": count}), now,
+        ) != 1:
+            raise RuntimeError("Pool open count disappeared")
+
+    def _remember_refusal_tx(self, tx: Any, workspace_id: str, event_id: str) -> str:
+        """Record a refused guarded debit unless the id already has an answer."""
+        marker = self._read_entity_tx(tx, "stripe_event", event_id, dict)
+        if marker is not None:
+            return "refused" if marker.get("outcome") == "refused" else "duplicate"
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        insert_entity_dml_at(
+            tx,
+            self._param_types,
+            "stripe_event",
+            event_id,
+            _json_body(
+                {"created_at": _iso_timestamp(now), "workspace_id": workspace_id, "outcome": "refused"}
+            ),
+            now,
+        )
+        return "refused"
+
+    def _pool_counters_tx(
+        self, tx: Any, key_hash: str, shards: list[int],
+    ) -> list[pool_budget.Counter]:
+        """Lock, in shard order, then read the key's counter rows ``shards``.
+
+        One hinted single-row lock each (lock_key_row_statement), in one batch
+        RPC, so the writes that follow never upgrade a shared lock. A missing
+        row matches nothing; the caller decides what that means.
+        """
+        from trusted_router.storage_gcp_batch_dml import execute_batch_dml
+
+        pt = self._param_types
+        execute_batch_dml(
+            tx,
+            [lock_key_row_statement(pt, key_hash, shard) for shard in shards],
+            [(0, 1)] * len(shards),
+        )
+        counters = []
+        for shard in shards:
+            for row in tx.execute_sql(
+                "SELECT shard, limit_micro, usage, byok_usage, reserved, include_byok, "
+                "day_start, day_usage, week_start, week_usage, month_start, month_usage "
+                "FROM tr_key_limit WHERE key_hash=@kh AND shard=@shard",
+                params={"kh": key_hash, "shard": shard},
+                param_types={"kh": pt.STRING, "shard": pt.INT64},
+            ):
+                counters.append(pool_budget.Counter.from_row(row))
+        return counters
+
+    def _write_pool_counters_tx(
+        self, tx: Any, key_hash: str, rows: list[pool_budget.Counter], shards: set[int],
+    ) -> None:
+        """Write back usage and window usage of the rows locked and read in
+        this transaction: a Pool order is booked as usage, never as
+        ``reserved`` (pool_budget)."""
+        pt = self._param_types
+        for row in rows:
+            if row.shard not in shards:
+                continue
+            params: dict[str, Any] = {"kh": key_hash, "shard": row.shard, "usage": row.usage}
+            types = {"kh": pt.STRING, "shard": pt.INT64, "usage": pt.INT64}
+            for name in pool_budget.WINDOWS:
+                params[name], params[name + "_usage"] = row.windows[name]
+                types[name], types[name + "_usage"] = pt.TIMESTAMP, pt.INT64
+            if tx.execute_update(
+                "UPDATE tr_key_limit SET usage=@usage, "
+                "day_start=@daily, day_usage=@daily_usage, week_start=@weekly, week_usage=@weekly_usage, "
+                "month_start=@monthly, month_usage=@monthly_usage, updated_at=CURRENT_TIMESTAMP() "
+                "WHERE key_hash=@kh AND shard=@shard", params=params, param_types=types,
+            ) != 1:
+                raise RuntimeError("lost Pool key counter")
+
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None:
+        def finish(tx: Any) -> None:
+            marker = self._read_entity_tx(tx, "stripe_event", event_id, dict)
+            budget = pool_budget.pending(marker, workspace_id, key_hash, held, actual)
+            if budget is None:
+                return
+            key = self._read_entity_tx(tx, "api_key", key_hash, ApiKey)
+            # Spanner keeps a deleted key's rows for settlements in flight.
+            shards = pool_budget.settle_shards(key, budget, held, actual, rows_outlive_key=True)
+            if shards:
+                rows = self._pool_counters_tx(tx, key_hash, shards)
+                changed = pool_budget.settle(rows, budget, held, actual)
+                self._write_pool_counters_tx(tx, key_hash, rows, changed)
+            if budget["booked"]:
+                self._note_pool_open_tx(tx, key_hash, -1)
+            budget["actual"] = actual
+            # DML, like every other write here: these transactions never mix
+            # in mutations (storage_gcp_counter_dml).
+            if update_entity_body_dml(
+                tx, self._param_types, "stripe_event", event_id, _json_body(marker),
+                dt.datetime.now(dt.UTC),
+            ) != 1:
+                raise RuntimeError("Pool hold marker disappeared")
+
+        self._run_in_transaction(finish)
+
     def debit_workspace_guarded(
         self,
         workspace_id: str,
@@ -3792,15 +4163,46 @@ class SpannerStore(OperationalAnalyticsReads):
         kind: str,
         custom_model_id: str | None = None,
         authorization_id: str | None = None,
+        remember_refusal: bool = False,
+        pool_key_hash: str | None = None,
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
+        if pool_key_hash is not None:
+            pool_budget.require_pool_hold(kind, remember_refusal, pool_key_hash)
+        if remember_refusal:
+            require_remembered_refusal_id(event_id, kind)
 
-        def txn(transaction: Any) -> tuple[str, int]:
-            if self._read_entity_tx(transaction, "stripe_event", event_id, dict) is not None:
-                return "duplicate", 1
+        class _GuardedDebitInvariantError(RuntimeError):
+            """Rollback if shard zero still rejects after an in-transaction rebalance."""
+
+        def attempt(transaction: Any, *, final: bool) -> tuple[str, int]:
+            marker = self._read_entity_tx(transaction, "stripe_event", event_id, dict)
+            if marker is not None:
+                # A remembered refusal answers "refused" for ever; any other
+                # marker means the id was already used by a completed operation.
+                refused = marker.get("outcome") == "refused"
+                return ("refused" if refused else "duplicate"), 1
             account = self._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
             shard_count = 1 if account is None else credit_shard_count(account)
             now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+
+            def record_refusal() -> tuple[str, int]:
+                insert_entity_dml_at(
+                    transaction,
+                    self._param_types,
+                    "stripe_event",
+                    event_id,
+                    _json_body(
+                        {
+                            "created_at": _iso_timestamp(now),
+                            "workspace_id": workspace_id,
+                            "outcome": "refused",
+                        }
+                    ),
+                    now,
+                )
+                return "refused", shard_count
+
             if not debit_workspace_credit(
                 transaction,
                 self._param_types,
@@ -3808,7 +4210,66 @@ class SpannerStore(OperationalAnalyticsReads):
                 amount,
                 now=now,
             ):
-                return "insufficient", shard_count
+                # The conditional debit of shard zero changed no row (short or
+                # absent). Without remember_refusal, keep the old behaviour
+                # (never record anything). With remember_refusal and no credit
+                # account entity, record the refusal at once. On a multi-shard
+                # account, the first attempt returns "insufficient" so the outer
+                # code can rebalance in a separate transaction and retry. When a
+                # credit account exists and either it has one shard or this is
+                # the final attempt, read every configured shard row via
+                # rebalance_credit_tx in this same transaction before deciding:
+                # INSUFFICIENT records the refusal, INCOMPLETE returns
+                # "insufficient" without recording, and MOVED/NOT_NEEDED retries
+                # the shard-zero debit in this transaction.
+                if not remember_refusal:
+                    return "insufficient", shard_count
+                if account is None:
+                    return record_refusal()
+                if not final and shard_count > 1:
+                    return "insufficient", shard_count
+
+                from trusted_router import (
+                    storage_gcp_credit_rebalance as rebalance_mod,
+                )
+
+                rebalance = rebalance_mod.rebalance_credit_tx(
+                    transaction,
+                    self._param_types,
+                    workspace_id=workspace_id,
+                    shard_count=shard_count,
+                    target_shard=0,
+                    estimate=amount,
+                )
+                outcome = rebalance["outcome"]
+                if outcome == rebalance_mod.RebalanceOutcome.INSUFFICIENT:
+                    return record_refusal()
+                if outcome == rebalance_mod.RebalanceOutcome.INCOMPLETE:
+                    return "insufficient", shard_count
+                if outcome in (
+                    rebalance_mod.RebalanceOutcome.MOVED,
+                    rebalance_mod.RebalanceOutcome.NOT_NEEDED,
+                ):
+                    if not debit_workspace_credit(
+                        transaction,
+                        self._param_types,
+                        workspace_id,
+                        amount,
+                        now=now,
+                    ):
+                        raise _GuardedDebitInvariantError(
+                            "shard zero rejected debit after in-transaction rebalance"
+                        )
+                else:  # pragma: no cover - closed outcome set
+                    raise _GuardedDebitInvariantError(
+                        f"unexpected rebalance outcome: {outcome!r}"
+                    )
+            accepted: dict[str, Any] = {"created_at": _iso_timestamp(now), "workspace_id": workspace_id}
+            if pool_key_hash is not None:
+                # After the credit row, as every transaction that takes both.
+                accepted["pool_budget"] = self._hold_pool_key_tx(
+                    transaction, workspace_id, pool_key_hash, amount,
+                )
             self._insert_credit_movement_tx(
                 transaction,
                 account_id=workspace_id,
@@ -3824,24 +4285,36 @@ class SpannerStore(OperationalAnalyticsReads):
                 self._param_types,
                 "stripe_event",
                 event_id,
-                _json_body({"created_at": _iso_timestamp(now), "workspace_id": workspace_id}),
+                _json_body(accepted),
                 now,
             )
             return "accepted", shard_count
 
-        status, shard_count = self._run_in_transaction(txn)
-        if status == "insufficient" and shard_count > 1:
-            from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
+        def txn(transaction: Any) -> tuple[str, int]:
+            return attempt(transaction, final=False)
 
-            rebalance_mod.rebalance_credit_for_estimate(
-                self._database,
-                self._param_types,
-                workspace_id=workspace_id,
-                shard_count=shard_count,
-                target_shard=0,
-                estimate=amount,
-            )
-            status, _ = self._run_in_transaction(txn)
+        def txn_last(transaction: Any) -> tuple[str, int]:
+            return attempt(transaction, final=True)
+
+        try:
+            status, shard_count = self._run_in_transaction(txn)
+            if status == "insufficient" and shard_count > 1:
+                from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
+
+                rebalance_mod.rebalance_credit_for_estimate(
+                    self._database,
+                    self._param_types,
+                    workspace_id=workspace_id,
+                    shard_count=shard_count,
+                    target_shard=0,
+                    estimate=amount,
+                )
+                status, _ = self._run_in_transaction(txn_last)
+        except pool_budget.KeyRefused:
+            # The debit rolled back with the key hold; remember the refusal.
+            return str(self._run_in_transaction(
+                lambda transaction: self._remember_refusal_tx(transaction, workspace_id, event_id)
+            ))
         return status
 
     def credit_user_earnings(
@@ -4461,6 +4934,8 @@ class SpannerStore(OperationalAnalyticsReads):
             )
             if existing is None:
                 return None
+            if increment_attempts and not existing.can_submit_payable():
+                return existing
             payable_id = routable_payable_id or existing.routable_payable_id
             link: dict[str, Any] | None = None
             if payable_id:
@@ -4579,6 +5054,8 @@ class SpannerStore(OperationalAnalyticsReads):
                 return "not_found", None
             if existing.balance_status == "released":
                 return "duplicate", existing
+            if state == "rejected" and routable_status is None and not existing.can_release_rejected_create():
+                return "unconfirmed", existing
             now = dt.datetime.now(dt.UTC).replace(microsecond=0)
             pt = self._param_types
             updated_rows = transaction.execute_update(
@@ -4846,6 +5323,9 @@ class SpannerStore(OperationalAnalyticsReads):
             account = self._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
             if account is None:
                 return None
+            if enabled and not account.auto_refill_enabled:
+                # Turning auto-refill back on is the owner asking to try the card again.
+                lift_decline_stop(account, end_wait=True)
             account.auto_refill_enabled = enabled
             account.auto_refill_threshold_microdollars = max(0, threshold_microdollars)
             account.auto_refill_amount_microdollars = max(0, amount_microdollars)
@@ -4860,6 +5340,7 @@ class SpannerStore(OperationalAnalyticsReads):
         *,
         customer_id: str,
         payment_method_id: str | None = None,
+        reset_declines: Literal["", "keep_wait", "now"] = "",
     ) -> CreditAccount | None:
         def txn(transaction: Any) -> CreditAccount | None:
             account = self._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
@@ -4867,6 +5348,9 @@ class SpannerStore(OperationalAnalyticsReads):
                 return None
             account.stripe_customer_id = customer_id
             if payment_method_id is not None:
+                if reset_declines and payment_method_id != account.stripe_payment_method_id:
+                    # The owner saved a different card: try automatic charges again.
+                    lift_decline_stop(account, end_wait=reset_declines == "now")
                 account.stripe_payment_method_id = payment_method_id
             self._write_entity_tx(transaction, "credit", workspace_id, account)
             return account
@@ -4887,22 +5371,241 @@ class SpannerStore(OperationalAnalyticsReads):
 
         return self._run_in_transaction(txn)
 
+    def claim_auto_refill(
+        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+    ) -> tuple[str, str | None]:
+        ws = expected.workspace_id
+
+        def txn(transaction: Any) -> tuple[str, str | None]:
+            account = self._read_entity_tx(transaction, "credit", ws, CreditAccount)
+            if not account:
+                return "no_account", None
+            current = self._read_entity_tx(transaction, "refill_claim", ws, RefillClaim)
+            used = self._read_entity_tx(transaction, "refill_trigger", candidate, dict)
+            # The balance the check compared (typed_refill_balance): what
+            # open fast-path leases hold unspent is not counted as spent.
+            # The leases are read first, in the order the fast-path auditor's
+            # commit takes them, then the credit rows.
+            held = self._lease_held_from(transaction, ws)
+            credits, usage, reserved = self._refill_balance_from(transaction, ws, account)
+            reserved -= held
+            reason, claim = decide_claim(
+                account, expected, (credits, usage, reserved), current,
+                candidate=candidate, used=used is not None, payload_hash=payload_hash,
+                now=refill_now(),
+            )
+            if claim:
+                self._write_entity_tx(transaction, "refill_claim", ws, claim)
+                if current is None or claim.key != current.key:
+                    self._write_entity_tx(transaction, "refill_trigger", claim.key, {"workspace_id": ws})
+                account.last_auto_refill_at = claim.dispatched_at
+                account.last_auto_refill_status = "pending"
+                self._write_entity_tx(transaction, "credit", ws, account)
+            return reason, claim.key if claim else None
+
+        return self._run_in_transaction(txn)
+
     def record_auto_refill_outcome(
         self,
         workspace_id: str,
         *,
         status: str,
+        attempt_key: str | None = None,
     ) -> CreditAccount | None:
         def txn(transaction: Any) -> CreditAccount | None:
             account = self._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
             if account is None:
                 return None
-            account.last_auto_refill_at = iso_now()
-            account.last_auto_refill_status = status
-            self._write_entity_tx(transaction, "credit", workspace_id, account)
+            current = self._read_entity_tx(transaction, "refill_claim", workspace_id, RefillClaim)
+            changed, claim = record_result(
+                account, current, key=attempt_key, status=status, stamp=iso_now(),
+            )
+            if changed:
+                if claim:
+                    self._write_entity_tx(transaction, "refill_claim", workspace_id, claim)
+                self._write_entity_tx(transaction, "credit", workspace_id, account)
             return account
 
         return self._run_in_transaction(txn)
+
+    def record_topup_failure(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str | None,
+        failure_event_created: int,
+        failure_event_id: str | None,
+        credit_amount_microdollars: int | None,
+        credits_at_failure_microdollars: int,
+        reason: str,
+        initiating_user_id: str | None,
+        initiating_user_invalid: bool = False,
+        failed_at: str | None = None,
+    ) -> TopupFailureNotice | None:
+        stamp = failed_at or format_topup_failure_timestamp(failure_event_created)
+
+        def txn(transaction: Any) -> TopupFailureNotice | None:
+            existing = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice
+            )
+            updated = apply_topup_failure_notice(
+                existing,
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                failure_event_created=failure_event_created,
+                failure_event_id=failure_event_id,
+                credit_amount_microdollars=credit_amount_microdollars,
+                credits_at_failure_microdollars=credits_at_failure_microdollars,
+                reason=reason,
+                initiating_user_id=initiating_user_id,
+                initiating_user_invalid=initiating_user_invalid,
+                failed_at=stamp,
+            )
+            if updated is None:
+                return None
+            self._write_entity_tx(transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated)
+            return updated
+
+        return self._run_in_transaction(txn)
+
+    def record_topup_session_expired(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str,
+        now: dt.datetime,
+        current_credits_microdollars: int,
+    ) -> bool:
+        def txn(transaction: Any) -> bool:
+            existing = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice
+            )
+            notice, changed, should_enqueue = apply_topup_session_expired(
+                existing,
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                now=now,
+                current_credits_microdollars=current_credits_microdollars,
+            )
+            if changed:
+                self._write_entity_tx(transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, notice)
+            return should_enqueue
+
+        return self._run_in_transaction(txn)
+
+    def get_topup_failure_notice(self, workspace_id: str) -> TopupFailureNotice | None:
+        return self._read_entity(TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice)
+
+    def claim_topup_failure_email(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        now: dt.datetime,
+        *,
+        expected_failure_event_id: str | None,
+        expected_recipient_email: str,
+    ) -> TopupFailureEmailClaim | None:
+        def txn(transaction: Any) -> TopupFailureEmailClaim | None:
+            notice = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice
+            )
+            if not can_claim_topup_failure_notice(
+                notice,
+                payment_intent_id=payment_intent_id,
+                expected_failure_event_id=expected_failure_event_id,
+                user_id=user_id,
+                now=now,
+            ):
+                return None
+            workspace = self._read_entity_tx(transaction, "workspace", workspace_id, Workspace)
+            if workspace is None or workspace.deleted:
+                return None
+            if not self._user_can_manage_tx(transaction, user_id, workspace_id):
+                return None
+            user = self._read_entity_tx(transaction, "user", user_id, User)
+            if not topup_failure_recipient_eligible(user, expected_recipient_email):
+                return None
+            account = self._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
+            if account is None:
+                return None
+            current_credits, _, _ = self._refill_balance_from(transaction, workspace_id, account)
+            if not can_claim_topup_failure_notice(
+                notice,
+                payment_intent_id=payment_intent_id,
+                expected_failure_event_id=expected_failure_event_id,
+                user_id=user_id,
+                now=now,
+                current_credits_microdollars=current_credits,
+            ):
+                return None
+            existing_user = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, TopupFailureEmailUser
+            )
+            claimed = apply_topup_failure_email_claim(
+                notice,
+                existing_user,
+                user_id,
+                payment_intent_id,
+                now,
+                current_credits,
+                expected_failure_event_id=expected_failure_event_id,
+            )
+            if claimed is None:
+                return None
+            updated_notice, updated_user, claim = claimed
+            self._write_entity_tx(
+                transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated_notice
+            )
+            self._write_entity_tx(
+                transaction, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, updated_user
+            )
+            return claim
+
+        from google.cloud.spanner_v1 import TransactionOptions
+
+        # Optimistic: a courtesy email must not hold read locks that a payment,
+        # refund or settlement would wait on. A conflicting commit aborts and
+        # retries the claim instead.
+        return self._run_in_transaction(
+            txn,
+            read_lock_mode=TransactionOptions.ReadWrite.ReadLockMode.OPTIMISTIC,
+        )
+
+    def release_topup_failure_email_claim(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        *,
+        claim_token: str,
+        previous_last_sent_at: str | None,
+    ) -> None:
+        def txn(transaction: Any) -> None:
+            notice = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice
+            )
+            existing_user = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, TopupFailureEmailUser
+            )
+            updated_notice, updated_user = apply_topup_failure_email_release(
+                notice,
+                existing_user,
+                workspace_id=workspace_id,
+                payment_intent_id=payment_intent_id,
+                claim_token=claim_token,
+                previous_last_sent_at=previous_last_sent_at,
+            )
+            if updated_notice is not None:
+                self._write_entity_tx(
+                    transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated_notice
+                )
+            if updated_user is not None:
+                self._write_entity_tx(
+                    transaction, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, updated_user
+                )
+
+        self._run_in_transaction(txn)
 
     def reserve(
         self,
@@ -4950,6 +5653,7 @@ class SpannerStore(OperationalAnalyticsReads):
         app_id: str = "",
         app_markup_basis_points: int = 0,
         receipt_fee_basis_points: int = 0,
+        rampart_fee_basis_points: int = 0,
         app_owner_user_id: str = "",
         custom_model_id: str | None = None,
         custom_model_revision: int | None = None,
@@ -4994,6 +5698,7 @@ class SpannerStore(OperationalAnalyticsReads):
             app_id=app_id,
             app_markup_basis_points=app_markup_basis_points,
             receipt_fee_basis_points=receipt_fee_basis_points,
+            rampart_fee_basis_points=rampart_fee_basis_points,
             app_owner_user_id=app_owner_user_id,
             custom_model_id=custom_model_id,
             custom_model_revision=custom_model_revision,
@@ -5021,7 +5726,12 @@ class SpannerStore(OperationalAnalyticsReads):
             trust_eligibility_enabled=bool(self.trust_settings is not None and self.trust_settings.spend_lease_trust_eligibility_enabled),
         )
 
-    def get_gateway_authorization(self, authorization_id: str) -> GatewayAuthorization | None:
+    def _get_gateway_authorization(
+        self,
+        authorization_id: str,
+        *,
+        require_reservation_match: bool = False,
+    ) -> GatewayAuthorization | None:
         # Settlement and durable-outbox recovery consume this state. A stale
         # authorization could replay terminal work, so this point read is strong.
         with self._database.snapshot() as snapshot:
@@ -5029,10 +5739,14 @@ class SpannerStore(OperationalAnalyticsReads):
                 snapshot,
                 self._param_types,
                 authorization_id,
+                require_reservation_match=require_reservation_match,
             )
         if typed is not None:
             return typed
         return self.api_keys.get_gateway_authorization(authorization_id)
+
+    def get_gateway_authorization(self, authorization_id: str) -> GatewayAuthorization | None:
+        return self._get_gateway_authorization(authorization_id)
 
     def get_gateway_authorization_by_gateway_request_id(
         self, gateway_request_id: str
@@ -5099,7 +5813,12 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         if getattr(self.trust_settings, "async_settle_protection", False):
             kwargs.setdefault("async_fence", True)
-        return typed_finalize_atomic(self._database, self._param_types, **kwargs)
+        frozen = kwargs.get("authorization")
+        with self._credit_row_gate(
+            getattr(frozen, "workspace_id", None), "frozen_finalize",
+            writes_credit_row=self._holds_credit(frozen),
+        ):
+            return typed_finalize_atomic(self._database, self._param_types, **kwargs)
 
     def typed_finalize_gateway_authorization(
         self,
@@ -5184,37 +5903,42 @@ class SpannerStore(OperationalAnalyticsReads):
         async_options: dict[str, Any] = (
             {"async_fence": True} if getattr(self.trust_settings, "async_settle_protection", False) else {}
         )
-        spanner_start = time.perf_counter()
-        result = typed_finalize_atomic(
-            self._database,
-            self._param_types,
-            **async_options,
-            reservation_id=authorization.credit_reservation_id,
-            authorization_id=authorization_id,
-            success=success,
-            actual_micro=actual_microdollars,
-            settled_usage_type=str(actual_usage_type),
-            now=dt.datetime.now(dt.UTC),
-            authorization=authorization,
-            auth_body_settled=_json_body(authorization),
-            generation_writes=generation_writes,
-            generation=generation,
-            persist_generation_record=getattr(
-                self,
-                "_generation_records_enabled",
-                False,
-            ),
-            operational_analytics_outbox=getattr(
-                self,
-                "_operational_analytics_outbox",
-                None,
-            ),
-            user_model_payout=user_model_payout,
-            app_markup_payout=app_markup_payout,
-            custom_model_markup_payout=custom_model_markup_payout,
-            settle_outbox_done=settle_outbox_done,
-        )
-        spanner_ms = (time.perf_counter() - spanner_start) * 1000
+        # The gate's wait is before the clock: spanner_ms stays time in Spanner.
+        with self._credit_row_gate(
+            authorization.workspace_id, "finalize",
+            writes_credit_row=self._holds_credit(authorization),
+        ):
+            spanner_start = time.perf_counter()
+            result = typed_finalize_atomic(
+                self._database,
+                self._param_types,
+                **async_options,
+                reservation_id=authorization.credit_reservation_id,
+                authorization_id=authorization_id,
+                success=success,
+                actual_micro=actual_microdollars,
+                settled_usage_type=str(actual_usage_type),
+                now=dt.datetime.now(dt.UTC),
+                authorization=authorization,
+                auth_body_settled=_json_body(authorization),
+                generation_writes=generation_writes,
+                generation=generation,
+                persist_generation_record=getattr(
+                    self,
+                    "_generation_records_enabled",
+                    False,
+                ),
+                operational_analytics_outbox=getattr(
+                    self,
+                    "_operational_analytics_outbox",
+                    None,
+                ),
+                user_model_payout=user_model_payout,
+                app_markup_payout=app_markup_payout,
+                custom_model_markup_payout=custom_model_markup_payout,
+                settle_outbox_done=settle_outbox_done,
+            )
+            spanner_ms = (time.perf_counter() - spanner_start) * 1000
         if result["outcome"] == SettleOutcome.ERROR:
             raise RuntimeError("typed finalize failed: release row-count != 1")
         if result["outcome"] == SettleOutcome.SETTLED:
@@ -5265,6 +5989,72 @@ class SpannerStore(OperationalAnalyticsReads):
             activity_indexed=False,
         )  # already_settled / not_found
 
+    leased_replay_reservation_mismatches: int = 0
+
+    def _record_leased_replay_reservation_mismatch(
+        self,
+        *,
+        workspace_id: str,
+        authorization_id: str,
+        scope_reservation_id: str | None,
+        stored_reservation_id: str | None,
+    ) -> None:
+        with _LEASED_REPLAY_MISMATCH_LOCK:
+            self.leased_replay_reservation_mismatches = (
+                getattr(self, "leased_replay_reservation_mismatches", 0) + 1
+            )
+        log.error(
+            "authorization replay reservation mismatch workspace_id=%s "
+            "authorization_id=%s scope_reservation_id=%s stored_reservation_id=%s",
+            workspace_id,
+            authorization_id,
+            scope_reservation_id,
+            stored_reservation_id,
+        )
+
+    def _read_checked_replay_authorization(
+        self,
+        *,
+        workspace_id: str,
+        authorization_id: str,
+        scope_reservation_id: str | None,
+        commit_could_be_sent: bool = True,
+    ) -> GatewayAuthorization | None:
+        """Read a replayed authorization strictly and verify its typed column,
+        payload, and idempotency scope all name the same reservation."""
+        try:
+            stored = self._get_gateway_authorization(
+                authorization_id,
+                require_reservation_match=True,
+            )
+        except AuthorizationDataError as data_exc:
+            self._record_leased_replay_reservation_mismatch(
+                workspace_id=workspace_id,
+                authorization_id=authorization_id,
+                scope_reservation_id=scope_reservation_id,
+                stored_reservation_id=None,
+            )
+            raise LeasedOutcomeUnknown(
+                authorization_id,
+                reason="replay_reservation_mismatch",
+                commit_could_be_sent=commit_could_be_sent,
+            ) from data_exc
+        if stored is None:
+            return None
+        if not scope_reservation_id or stored.credit_reservation_id != scope_reservation_id:
+            self._record_leased_replay_reservation_mismatch(
+                workspace_id=workspace_id,
+                authorization_id=authorization_id,
+                scope_reservation_id=scope_reservation_id,
+                stored_reservation_id=stored.credit_reservation_id,
+            )
+            raise LeasedOutcomeUnknown(
+                authorization_id,
+                reason="replay_reservation_mismatch",
+                commit_could_be_sent=commit_could_be_sent,
+            )
+        return stored
+
     def _authorize_gateway_leased(
         self,
         *,
@@ -5278,6 +6068,9 @@ class SpannerStore(OperationalAnalyticsReads):
         expires_at: Any,
         fastpath_envelope: str,
         fastpath_end_of_life: str | None,
+        fastpath_lease_id: str | None = None,
+        fastpath_mark: Callable[[GatewayAuthorization], str | None] | None = None,
+        fastpath_reservation_id: str | None = None,
         created_at: dt.datetime | None,
         window_decision: Any,
     ) -> tuple[Any, GatewayAuthorization | None]:
@@ -5290,16 +6083,29 @@ class SpannerStore(OperationalAnalyticsReads):
         answers the stored authorization as today's does, REPLAY or
         IDEMPOTENCY_MISMATCH by fingerprint, and two attempts at once
         conflict on the scope's unique index. The caller gives back the
-        hold it took for a replay. The row expires as today's does, so a
-        leased authorization abandoned with no terminal gets today's
-        lifecycle (the reaper finalizes it released, holding nothing; the
-        lease ends the hold at its end of life), while a pending outbox
-        intent keeps the reaper off it; the leased finalize claims it with
-        the records.
+        hold it took for a replay; a conflict with this attempt's own rows
+        (a commit the client ran again after losing the first answer) is
+        no replay but this authorization, ACCEPTED with its hold kept. Any
+        other failure once a commit could have been sent reads our row back
+        the same way: ACCEPTED if our row landed and is not settled,
+        LeasedOutcomeUnknown (hold kept) otherwise; a failure before then is
+        raised, and the caller gives the hold back. The
+        row expires as today's does. Abandoned with no terminal, it is ended
+        as its lease ended it: the lease's owner releases the hold uncharged,
+        or reaps its last heartbeat, once its end of life and the owner's
+        grace have passed, and the leased rows' pass
+        (settle_outbox_drain.reconcile_expired_leases) asks and records that.
+        A pending or dead outbox intent keeps that pass off it; the leased
+        finalize claims it with the records.
         """
         from google.api_core.exceptions import AlreadyExists
 
-        from trusted_router.storage_gcp_authorize import AuthorizeOutcome, AuthorizeVerdict
+        from trusted_router.services import fastpath_marks
+        from trusted_router.storage_gcp_authorize import (
+            AuthorizeOutcome,
+            AuthorizeVerdict,
+            _LeaseRefused,
+        )
         from trusted_router.storage_gcp_batch_dml import execute_batch_dml
         from trusted_router.storage_gcp_counter_dml import (
             read_reservation_by_idempotency,
@@ -5307,6 +6113,7 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         from trusted_router.storage_gcp_keys import _gateway_authorization_idempotency_index_id
         from trusted_router.storage_gcp_request_records import (
+            check_lease_admit_tx,
             gateway_authorization_insert_statement,
         )
 
@@ -5321,7 +6128,7 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         pt = self._param_types
 
-        def replay() -> tuple[Any, GatewayAuthorization | None] | None:
+        def replay(*, commit_could_be_sent: bool) -> tuple[Any, GatewayAuthorization | None] | None:
             if scope is None:
                 return None
             with self._database.snapshot() as snapshot:
@@ -5330,21 +6137,67 @@ class SpannerStore(OperationalAnalyticsReads):
                 return None
             if existing["idempotency_fingerprint"] != idempotency_fingerprint:
                 return AuthorizeVerdict(AuthorizeOutcome.IDEMPOTENCY_MISMATCH, rate_limit=window_decision), None
-            stored = self.get_gateway_authorization(str(existing["authorization_id"]))
+            existing_auth_id = str(existing["authorization_id"])
+            scope_reservation_id = (
+                str(existing["reservation_id"])
+                if existing["reservation_id"] is not None
+                else None
+            )
+            stored = self._read_checked_replay_authorization(
+                workspace_id=workspace_id,
+                authorization_id=existing_auth_id,
+                scope_reservation_id=scope_reservation_id,
+                commit_could_be_sent=commit_could_be_sent,
+            )
             if stored is None:
                 return None
             return AuthorizeVerdict(AuthorizeOutcome.REPLAY, rate_limit=window_decision), stored
 
-        replayed = replay()
+        replayed = replay(commit_could_be_sent=False)
         if replayed is not None:
             return replayed
         when = created_at if created_at is not None else dt.datetime.now(dt.UTC)
-        reservation_id = str(uuid.uuid4())
+        # Made for this attempt too, where its caller told the lease of it.
+        reservation_id = fastpath_reservation_id or str(uuid.uuid4())
         authorization = build_authorization(authorization_id, reservation_id)
         authorization.fastpath_envelope = fastpath_envelope
         authorization.fastpath_end_of_life = fastpath_end_of_life
         authorization.created_at = when.isoformat().replace("+00:00", "Z")
+        if fastpath_mark is not None and fastpath_lease_id is not None:
+            authorization.lease_mark = fastpath_mark(authorization)
+            authorization.lease_id = fastpath_lease_id if authorization.lease_mark is not None else None
+        expires_at = fastpath_marks.reservation_expires_at(
+            authorization, default=expires_at,
+        )
+        # Whether a run of the callback has finished its statements. The
+        # client sends a commit only after a run returns, so until one has,
+        # nothing of ours can have applied and a failure is the request's
+        # alone. Once one has, a commit may have applied whatever the error
+        # (a lost answer, a resent commit refused, a code that leaves the
+        # outcome open), and a later run's error proves nothing about it. The
+        # mark is conservative: a run can finish its statements and still
+        # send no commit (the call's RPC budget spent first, refused by the
+        # client locally); that failure reads back too, and its 503 keeps a
+        # hold nothing used. The lease guard reads first in each run, so the
+        # same mark decides its refusals and its failed reads: before any run
+        # finished its statements they are the request's alone, and the
+        # caller gives the hold back; after one has, an earlier run's commit
+        # may have applied before a census raised admit_floor or the lease
+        # retired, so our row is read back before deciding.
+        commit_could_be_sent = False
+
         def txn(transaction: Any) -> None:
+            nonlocal commit_could_be_sent
+            if fastpath_lease_id is not None:
+                refusal = check_lease_admit_tx(
+                    transaction,
+                    pt,
+                    workspace_id=workspace_id,
+                    lease_id=fastpath_lease_id,
+                    created_at=when,
+                )
+                if refusal is not None:
+                    raise _LeaseRefused(refusal)
             statements = [
                 reservation_insert_statement(
                     pt,
@@ -5362,34 +6215,93 @@ class SpannerStore(OperationalAnalyticsReads):
                     idempotency_fingerprint=idempotency_fingerprint,
                     expires_at=expires_at,
                 ),
-                gateway_authorization_insert_statement(pt, authorization, created_at=when),
+                gateway_authorization_insert_statement(
+                    pt, authorization, created_at=when, lease_id=fastpath_lease_id,
+                ),
             ]
             execute_batch_dml(transaction, statements, [(1,)] * len(statements))
+            commit_could_be_sent = True
+
+        def own_row() -> GatewayAuthorization | None:
+            """This attempt's authorization, if a commit of ours applied: the
+            row under our id that names the reservation this call wrote (a
+            fresh id no other insert writes) and is not settled, as Go's
+            own-id check reads it (docs/design/fast-admission-e2-decide.md
+            section 8.4). A leased authorization is a typed row only, so one
+            strong read of it, not get_gateway_authorization's fallback to
+            the legacy entity store, which cannot hold our row and whose
+            failure would keep the hold of an attempt that lost. The read is
+            strict: a row whose typed reservation_id and payload
+            credit_reservation_id disagree, or whose payload cannot be read,
+            is not known to be ours. A read that fails, or a row the strict
+            read refuses, leaves the outcome unknown: LeasedOutcomeUnknown,
+            and the caller keeps the hold, as for any outcome not known.
+            """
+            try:
+                with self._database.snapshot() as snapshot:
+                    landed = read_gateway_authorization(
+                        snapshot, pt, authorization_id, require_reservation_match=True,
+                    )
+            except Exception as read_exc:
+                raise LeasedOutcomeUnknown(authorization_id) from read_exc
+            if landed is None or landed.credit_reservation_id != reservation_id or landed.settled:
+                return None
+            return landed
 
         try:
             run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_authorize_leased")
+        except _LeaseRefused as refused:
+            if not commit_could_be_sent:
+                # No run finished its statements, so nothing of ours applied:
+                # the refusal answers, and the caller gives the hold back.
+                return AuthorizeVerdict(refused.outcome, rate_limit=window_decision), None
+            landed = own_row()
+            if landed is None:
+                raise LeasedOutcomeUnknown(authorization_id) from refused
+            return AuthorizeVerdict(AuthorizeOutcome.ACCEPTED, rate_limit=window_decision), landed
         except AlreadyExists:
-            # The scope's row landed first (a concurrent attempt, on either
-            # path): its authorization answers, and the caller gives this
-            # hold back.
-            replayed = replay()
+            # Either our own rows, landed by a run of the callback before
+            # this one whose commit applied (this run's inserts meet what it
+            # wrote), or the scope's row of another attempt (a concurrent
+            # one, on either path), landed first. Our own rows are this
+            # authorization, admitted: it goes on, keeping its hold (Go's
+            # Landed). Another attempt's row answers as a replay, and the
+            # caller gives this hold back; our insert can never apply
+            # beside it. Before any commit could be sent, the row is not ours,
+            # so a failed checked replay lets the caller release this attempt's
+            # fresh hold; after the mark, our own row may exist, so it stays.
+            if commit_could_be_sent:
+                landed = own_row()
+                if landed is not None:
+                    return AuthorizeVerdict(AuthorizeOutcome.ACCEPTED, rate_limit=window_decision), landed
+            replayed = replay(commit_could_be_sent=commit_could_be_sent)
             if replayed is None:
                 raise
             return replayed
         except Exception as exc:
-            if not is_transient_store_error(exc):
+            if not commit_could_be_sent:
+                # No commit was sent, so nothing of ours applied: the caller
+                # gives the hold back (a transient error answers 503). This
+                # covers a failed lease guard read too.
                 raise
-            # The commit's outcome is unknown: a deadline or a lost answer
-            # can follow a commit that applied, or one still in flight. A
-            # row read back is this authorization, admitted. No row proves
+            # A commit may have applied, so its outcome is unknown, whatever
+            # the error: a deadline or a lost answer can follow a commit that
+            # applied, or one still in flight; the client resends a commit
+            # whose stream broke, and a resend refused (NotFound,
+            # FailedPrecondition, PermissionDenied, Unauthenticated) may
+            # follow a first commit that applied; Spanner answers UNKNOWN
+            # when it has lost track of a commit's outcome (read to learn
+            # it, its Commit reference says); and a run of the callback
+            # after a lost answer may fail on its own, its lease guard read
+            # included. Go reads back or answers Unknown for all of these
+            # (docs/design/fast-admission-e2-decide.md section 8.4). A row of
+            # ours read back is this authorization, admitted. No row proves
             # nothing (a read does not fence a commit that lands after it),
-            # and a read that fails (the route's budget spent at a deadline)
-            # neither: the caller keeps the hold, which a row that lands
-            # uses and the lease ends uncharged at its end of life otherwise.
-            try:
-                landed = self.get_gateway_authorization(authorization_id)
-            except Exception as read_exc:
-                raise LeasedOutcomeUnknown(authorization_id) from read_exc
+            # nor does a row that is not ours, nor a read that fails (the
+            # route's budget spent at a deadline): the caller keeps the hold,
+            # which a row that lands uses; otherwise the lease's owner
+            # releases it uncharged after its end of life and grace.
+            landed = own_row()
             if landed is None:
                 raise LeasedOutcomeUnknown(authorization_id) from exc
             return AuthorizeVerdict(AuthorizeOutcome.ACCEPTED, rate_limit=window_decision), landed
@@ -5444,6 +6356,62 @@ class SpannerStore(OperationalAnalyticsReads):
             raise ValueError("leased key configuration missing")
         return key_usage_shard_count(key)
 
+    @staticmethod
+    def _zero_reap_generation(authorization_id: str, generation: Generation) -> Generation:
+        """Bind a zero-reap settle's generation id to the authorization at zero cost."""
+        from trusted_router.storage_models import generation_id_for_authorization
+
+        return dataclasses.replace(
+            generation,
+            id=generation_id_for_authorization(authorization_id),
+            total_cost_microdollars=0,
+            app_markup_microdollars=0,
+            custom_model_markup_microdollars=0,
+        )
+
+    def _zero_reap_record_outboxes(self) -> tuple[Any, Any | None]:
+        """Return the activity and optional benchmark outboxes needed for zero-reap records."""
+        persist_generation = bool(getattr(self, "_generation_records_enabled", False))
+        activity_outbox = getattr(self, "_operational_analytics_outbox", None)
+        if activity_outbox is not None and not callable(
+            getattr(activity_outbox, "activity_insert_statement", None)
+        ):
+            activity_outbox = None
+        if not persist_generation or activity_outbox is None:
+            raise StoreUnavailable("zero-reap settle recording capability unavailable")
+        benchmark_outbox = self.generation_store.analytics_outbox
+        if benchmark_outbox is not None and not callable(
+            getattr(benchmark_outbox, "enqueue_statement", None)
+        ):
+            benchmark_outbox = None
+        return activity_outbox, benchmark_outbox
+
+    def _zero_reap_settle_record_statements(
+        self,
+        generation: Generation,
+        *,
+        terminal_at: dt.datetime,
+        activity_outbox: Any,
+        benchmark_outbox: Any | None,
+    ) -> list[DmlStatement]:
+        """Build the generation, activity and benchmark inserts for a zero-reap settle.
+
+        Shared by settle-first and settle-after-mark paths so both orders write
+        the exact same records and enforce the same outbox capability checks.
+        """
+        from trusted_router.storage_gcp_generation_records import generation_insert_statement
+
+        benchmark = self.generation_store.benchmark_sample(generation)
+        if benchmark is not None and benchmark_outbox is None:
+            raise StoreUnavailable("zero-reap settle recording capability unavailable")
+        statements: list[DmlStatement] = [
+            generation_insert_statement(self._param_types, generation, terminal_at=terminal_at),
+            activity_outbox.activity_insert_statement(generation),
+        ]
+        if benchmark is not None and benchmark_outbox is not None:
+            statements.append(benchmark_outbox.enqueue_statement(benchmark))
+        return statements
+
     def typed_finalize_leased_result(
         self,
         authorization_id: str,
@@ -5456,6 +6424,10 @@ class SpannerStore(OperationalAnalyticsReads):
         refund_benchmark: ProviderBenchmarkSample | None = None,
         mark_intent: str | None = None,
         outcome: str | None = None,
+        start_retention: bool = False,
+        unless_intent: bool = False,
+        zero_reap: bool = False,
+        reap_snapshot: Any | None = None,
     ) -> tuple[TypedFinalizeResult, GatewayAuthorization] | None:
         """The pilot's finalize: the records of a terminal whose money the
         fast path booked (docs/design/fast-admission-pilot.md). ONE commit
@@ -5463,34 +6435,74 @@ class SpannerStore(OperationalAnalyticsReads):
         the generation record, the activity row and the benchmark, and
         resolves the pending settle-outbox intent of kind `mark_intent` (the
         route's own; the drain resolves its row itself afterwards), which
-        arms the row's retention as the outbox does; it claims no
-        reservation, releases no hold, books no credit usage and pays no
+        arms retention on the authorization and its zero-hold scope row as
+        the outbox does; it claims the zero-hold scope row (when present),
+        releases no credit or key hold, books no credit usage and pays no
         markup, since the lease did the booking and the pilot's cohort has
         no markups. It books the charge to the key's usage and window
         counters, as today's settle does for a key that held nothing (the
         design's §4.6 has the auditor do this once the control plane leaves
         the hot path). None when the authorization is not a leased one or is
-        settled already (the caller answers the stored disposition).
+        settled already (the caller answers the stored disposition). Raises
+        LeasedAuthorizationSettled when another terminal of the hold commits
+        between that read and this commit.
 
         `outcome` reaped_snapshot records a lease's reap of a stream's last
-        snapshot (docs/design/fast-admission-streams.md sections 6.3, 6.4):
-        with no generation given, the snapshot's own, built from the row at
-        the lease's charge, as the reaper builds it; the key books the
-        charge, as the reaper's booking does."""
+        snapshot from `reap_snapshot` (counts, endpoint and charge), never from
+        the row's heartbeat fields; the key books the charge, as the reaper's
+        booking does.
+
+        `zero_reap` stamps `zero_reap_at` with the commit timestamp as the last
+        touch of `tr_gateway_authorization` in the transaction. It records only
+        the refund and the mark and takes no `generation` (raises `ValueError`
+        if given one); a settle writes its zero-cost records separately through
+        `typed_record_zero_reap_settle`.
+
+        `start_retention` is for a caller with no intent to resolve, the
+        reaper's reconcile: the commit starts both rows' retention, as an
+        intent's resolution does, unless an intent of theirs is pending or
+        dead, whose resolution then does.
+
+        `unless_intent` is the reaper's too: an intent of the authorization's
+        that is pending or dead, read in the commit's own transaction, writes
+        these records itself, so nothing is written and the answer is None.
+        The reaper's scan passes over such a row, but an intent can be written
+        after the scan; without this its apply would find the row settled and
+        park."""
+        from trusted_router.services.fastpath_settle import compose_leased_finalization
         from trusted_router.storage_gcp_authorize import (
             _log_missing_key_releases,
             _release_key_or_skip_deleted,
         )
         from trusted_router.storage_gcp_batch_dml import execute_batch_dml
-        from trusted_router.storage_gcp_counter_dml import claim_reservation_statement
+        from trusted_router.storage_gcp_counter_dml import (
+            claim_reservation_statement,
+            complete_reservation_retention,
+        )
         from trusted_router.storage_gcp_generation_records import generation_insert_statement
         from trusted_router.storage_gcp_request_records import (
+            complete_gateway_authorization_retention,
             gateway_authorization_settled_statement,
+            gateway_authorization_zero_reap_mark_statement,
+            read_gateway_authorization,
         )
-        from trusted_router.storage_gcp_settle_outbox import mark_done_unleased_tx
+        from trusted_router.storage_gcp_settle_outbox import GUARD_COUNT_SQL, mark_done_unleased_tx
+
+        actual_usage_type = UsageType.coerce(selected_usage_type)
+        if zero_reap and (
+            success
+            or int(actual_microdollars) != 0
+            or actual_usage_type != UsageType.CREDITS
+            or generation is not None
+            or outcome not in (None, "refunded")
+            or reap_snapshot is not None
+        ):
+            raise ValueError("zero_reap requires an uncharged Credits refund with no generation")
+        if reap_snapshot is not None and (outcome != "reaped_snapshot" or not success):
+            raise ValueError("reap_snapshot is only valid for a reaped_snapshot finalize")
 
         authorization = (
-            copy.deepcopy(authorization_snapshot)
+            authorization_snapshot
             if authorization_snapshot is not None
             else self.get_gateway_authorization(authorization_id)
         )
@@ -5503,36 +6515,36 @@ class SpannerStore(OperationalAnalyticsReads):
             getattr(activity_outbox, "activity_insert_statement", None)
         ):
             activity_outbox = None
-        actual_usage_type = UsageType.coerce(selected_usage_type)
         if outcome == "reaped_snapshot" and success and generation is None:
+            if reap_snapshot is None:
+                raise ValueError("reaped_snapshot leased finalize requires reap_snapshot")
+            if int(actual_microdollars) != int(reap_snapshot.charge):
+                raise ValueError("reaped_snapshot actual_microdollars must match reap_snapshot.charge")
             from trusted_router.storage_gcp_authorize import snapshot_generation
 
-            generation = snapshot_generation(authorization, actual_micro=int(actual_microdollars))
-        authorization.record_finalization(
+            generation = snapshot_generation(authorization, snapshot=reap_snapshot)
+        now = dt.datetime.now(dt.UTC)
+        composed = compose_leased_finalization(
+            authorization,
             success=success,
             actual_microdollars=actual_microdollars,
-            selected_usage_type=actual_usage_type,
+            selected_usage_type=selected_usage_type,
             generation=generation,
             outcome=outcome,
+            refund_benchmark=refund_benchmark,
         )
-        benchmark = (
-            # A reaped snapshot is no measured request: no benchmark, as the
-            # reaper writes none.
-            None
-            if outcome == "reaped_snapshot"
-            else self.generation_store.benchmark_sample(generation)
-            if success and generation is not None
-            else refund_benchmark if not success else None
-        )
+        authorization = composed.authorization
+        actual_usage_type = composed.usage_type
+        generation = composed.generation
+        benchmark = composed.benchmark
         benchmark_outbox = self.generation_store.analytics_outbox
-        now = dt.datetime.now(dt.UTC)
         pt = self._param_types
         persist_generation = bool(getattr(self, "_generation_records_enabled", False))
         # The key's usage, by the settled usage type as today's settle books
         # it; a refund books nothing. The scope row holds nothing on the key
         # and records shard zero. Pick the usage shard before the transaction;
         # retries reuse it, and a removed shard uses the existing zero fallback.
-        key_usage = int(actual_microdollars) if success else 0
+        key_usage = composed.key_usage
         key_shard = (
             leased_key_usage_shard(
                 authorization_id, self._leased_key_usage_shard_count(authorization.key_hash),
@@ -5546,10 +6558,25 @@ class SpannerStore(OperationalAnalyticsReads):
             "key_shard": key_shard,
         }
         missing_key_releases: list[dict[str, Any]] = []
+        batch_lost_auth_guard = False
 
-        def txn(transaction: Any) -> None:
+        def txn(transaction: Any) -> bool:
+            nonlocal batch_lost_auth_guard
+            batch_lost_auth_guard = False
             missing_key_releases.clear()
-            statements = [gateway_authorization_settled_statement(pt, authorization)]
+            if unless_intent:
+                outstanding = list(transaction.execute_sql(
+                    GUARD_COUNT_SQL, params={"aid": authorization_id}, param_types={"aid": pt.STRING},
+                ))
+                if int(outstanding[0][0]) > 0:
+                    return False
+            first_count: list[int] = []
+
+            def _record_first_count(actual: Sequence[int]) -> None:
+                if actual:
+                    first_count.append(actual[0])
+
+            statements: list[DmlStatement] = [gateway_authorization_settled_statement(pt, authorization)]
             counts: list[tuple[int, ...]] = [(1,)]
             if authorization.credit_reservation_id:
                 # The scope row, holding nothing, claimed with the records so
@@ -5569,30 +6596,261 @@ class SpannerStore(OperationalAnalyticsReads):
             if benchmark is not None and benchmark_outbox is not None:
                 statements.append(benchmark_outbox.enqueue_statement(benchmark))
                 counts.append((1,))
-            execute_batch_dml(transaction, statements, counts)
+            try:
+                execute_batch_dml(
+                    transaction, statements, counts, check_prefix=_record_first_count,
+                )
+            except Exception as exc:
+                batch_lost_auth_guard = (
+                    bool(first_count)
+                    and first_count[0] == 0
+                    and (is_precondition_error(exc) or is_duplicate_key_error(exc))
+                )
+                raise
             if key_usage > 0:
                 _count, warning = _release_key_or_skip_deleted(
                     transaction, pt, key_release, key_usage,
-                    book_to_byok=actual_usage_type == UsageType.BYOK,
+                    book_to_byok=composed.book_to_byok,
                 )
                 if warning is not None:
                     missing_key_releases.append(warning)
             if mark_intent is not None:
                 # The route's pending intent, resolved in this commit, and
-                # with it the row's retention as the outbox keeps it: armed
-                # only once no sibling intent is outstanding, and no
-                # reservation retention, since a lease has none. The drain's
-                # row is its own to mark, afterwards, by the same rule.
+                # with it retention on the authorization and its zero-hold
+                # scope reservation as the outbox keeps it: armed only once
+                # no sibling intent is outstanding. The drain's row is its
+                # own to mark, afterwards, by the same rule.
                 if not mark_done_unleased_tx(
                     transaction, pt, authorization_id=authorization_id, intent_kind=mark_intent,
                 ):
                     raise RuntimeError(f"leased finalize found no pending {mark_intent} intent")
+            elif start_retention:
+                # Guarded by the intents as the outbox's own resolution is:
+                # with one outstanding these touch nothing.
+                if authorization.credit_reservation_id:
+                    complete_reservation_retention(
+                        transaction, pt, str(authorization.credit_reservation_id), terminal_at=now,
+                    )
+                complete_gateway_authorization_retention(transaction, pt, authorization_id, terminal_at=now)
+            if zero_reap:
+                # Last write to tr_gateway_authorization so no later statement
+                # reads the table after storing a commit timestamp.
+                mark_sql, mark_params, mark_types = gateway_authorization_zero_reap_mark_statement(
+                    pt, authorization_id,
+                )
+                if transaction.execute_update(mark_sql, params=mark_params, param_types=mark_types) != 1:
+                    raise RuntimeError("leased finalize failed to stamp zero_reap_at")
+            return True
 
-        run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_settle_leased")
+        try:
+            if not run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_settle_leased"):
+                return None
+        except Exception as lost:
+            if batch_lost_auth_guard:
+                with self._database.snapshot() as snapshot:
+                    live = read_gateway_authorization(snapshot, pt, authorization_id)
+                if live is not None and live.settled:
+                    if live.zero_reap_at is not None:
+                        raise ZeroReapAuthorizationSettled(live) from None
+                    raise LeasedAuthorizationSettled(live) from lost
+            raise
         _log_missing_key_releases({"missing_key_releases": list(missing_key_releases)})
         return (
             TypedFinalizeResult(finalized=True, activity_indexed=True, request_record_typed=True),
             authorization,
+        )
+
+    def typed_record_zero_reap_settle(
+        self,
+        authorization_id: str,
+        *,
+        generation: Generation,
+        mark_intent: str | None = None,
+        intent_payload_hash: str | None = None,
+        expected_lease_owner: str | None = None,
+        expected_intent_inputs: tuple[Any, ...] | None = None,
+        now: dt.datetime | None = None,
+    ) -> tuple[TypedFinalizeResult, GatewayAuthorization] | None:
+        """Write a delayed settle's zero-cost records on a zero-reaped row.
+
+        One transaction reads the live row, always reads the settle outbox
+        intent (rebuilding the generation from any pending intent's current
+        validated body while keeping permission to mark done separate),
+        updates the authorization under the SQL guard (settled=true,
+        zero_reap_at IS NOT NULL, finalized_generation_id IS NULL), and writes
+        the generation, activity row, benchmark sample and matching unleased
+        pending intent done-mark. Leaves out the settled=false update, the
+        scope row claim and key usage. Returns None and writes nothing when the
+        guard does not match.
+        """
+        from trusted_router.services.fastpath_settle import let_in
+        from trusted_router.services.settle_outbox_apply import frozen_generation_for_row
+        from trusted_router.storage_errors import (
+            ZeroReapAsyncIntentPresent,
+            ZeroReapIntentConflict,
+            ZeroReapIntentLeaseLost,
+            ZeroReapIntentSuperseded,
+        )
+        from trusted_router.storage_gcp_batch_dml import execute_batch_dml
+        from trusted_router.storage_gcp_request_records import (
+            gateway_authorization_zero_reap_settle_statement,
+            read_gateway_authorization,
+        )
+        from trusted_router.storage_gcp_settle_outbox import (
+            _iso_now as outbox_iso_now,
+        )
+        from trusted_router.storage_gcp_settle_outbox import (
+            frozen_intent_inputs,
+            intent_lease_active,
+            mark_done_unleased_tx,
+            read_settle_outbox_row,
+        )
+
+        if mark_intent not in (None, "settle"):
+            raise ValueError(
+                f"typed_record_zero_reap_settle only supports mark_intent='settle', got {mark_intent!r}"
+            )
+        mark_settle_intent = mark_intent == "settle"
+
+        recorded = self._zero_reap_generation(authorization_id, generation)
+        activity_outbox, benchmark_outbox = self._zero_reap_record_outboxes()
+        timestamp = now if now is not None else dt.datetime.now(dt.UTC)
+        pt = self._param_types
+
+        def txn(transaction: Any) -> tuple[GatewayAuthorization, bool | None] | None:
+            live = read_gateway_authorization(transaction, pt, authorization_id)
+            if (
+                live is None
+                or not live.settled
+                or live.zero_reap_at is None
+                or live.finalized_generation_id is not None
+            ):
+                return None
+            outbox_marked: bool | None = False if mark_settle_intent else None
+            should_mark_done = False
+            effective_recorded = recorded
+            existing_intent = read_settle_outbox_row(
+                transaction, pt, authorization_id=authorization_id, intent_kind="settle",
+            )
+            if (
+                existing_intent is not None
+                and expected_lease_owner is None
+                and live.lease_mark is not None
+                and existing_intent.status != "release_approved"
+                and (not let_in(live, existing_intent) or existing_intent.status != "pending")
+            ):
+                # An older process's, at what its row never let in, or with nothing
+                # more to do for it: a marked row's settle writes its own records.
+                existing_intent = None
+            if existing_intent is None:
+                if expected_lease_owner is not None:
+                    raise ZeroReapIntentLeaseLost()
+            else:
+                if intent_payload_hash is not None:
+                    if (
+                        existing_intent.async_version != 1
+                        or existing_intent.payload_hash != intent_payload_hash
+                    ):
+                        raise ZeroReapIntentConflict(
+                            "Settlement intent already exists with a different payload"
+                        )
+                elif expected_lease_owner is not None and existing_intent.async_version == 1:
+                    raise ZeroReapIntentConflict(
+                        "Settlement intent already exists with a different payload"
+                    )
+                if existing_intent.status == "release_approved":
+                    raise ZeroReapIntentConflict("Settlement intent has been abandoned")
+                if expected_lease_owner is not None:
+                    check_now = (
+                        (now if now.tzinfo is not None else now.replace(tzinfo=dt.UTC))
+                        if now is not None
+                        else dt.datetime.fromisoformat(outbox_iso_now().replace("Z", "+00:00"))
+                    )
+                    if (
+                        existing_intent.status != "pending"
+                        or existing_intent.lease_owner != expected_lease_owner
+                        or not intent_lease_active(existing_intent, check_now)
+                    ):
+                        raise ZeroReapIntentLeaseLost()
+                    if (
+                        expected_intent_inputs is not None
+                        and frozen_intent_inputs(existing_intent) != expected_intent_inputs
+                    ) or (live.lease_mark is not None and not let_in(live, existing_intent)):
+                        raise ZeroReapIntentSuperseded(existing_intent)
+                elif intent_payload_hash is not None:
+                    if (
+                        existing_intent.status == "pending"
+                        and expected_intent_inputs is not None
+                        and frozen_intent_inputs(existing_intent) != expected_intent_inputs
+                    ):
+                        raise ZeroReapIntentSuperseded(existing_intent)
+                    should_mark_done = (
+                        mark_settle_intent
+                        and existing_intent.status == "pending"
+                        and existing_intent.lease_owner is None
+                    )
+                else:
+                    if existing_intent.async_version == 1:
+                        raise ZeroReapAsyncIntentPresent(existing_intent)
+                    if (
+                        existing_intent.status == "pending"
+                        and expected_intent_inputs is not None
+                        and frozen_intent_inputs(existing_intent) != expected_intent_inputs
+                    ):
+                        raise ZeroReapIntentSuperseded(existing_intent)
+                    should_mark_done = (
+                        mark_settle_intent
+                        and existing_intent.async_version is None
+                        and existing_intent.status == "pending"
+                        and existing_intent.lease_owner is None
+                    )
+                if existing_intent.status == "pending":
+                    try:
+                        rebuilt = frozen_generation_for_row(live, existing_intent)
+                    except OverflowError as unkept:  # a time that has no whole number of milliseconds
+                        if live.lease_mark is None:
+                            raise
+                        raise _unkept_generation(authorization_id) from unkept
+                    if rebuilt is None:
+                        raise StoreUnavailable(
+                            "Pending settlement intent body is invalid"
+                        )
+                    effective_recorded = self._zero_reap_generation(authorization_id, rebuilt)
+            if live.lease_mark is not None and not fits_a_row(vars(effective_recorded)):
+                # Whichever settle it is made of: this one, or the one before it.
+                raise _unkept_generation(authorization_id)
+            statements = self._zero_reap_settle_record_statements(
+                effective_recorded,
+                terminal_at=timestamp,
+                activity_outbox=activity_outbox,
+                benchmark_outbox=benchmark_outbox,
+            )
+            updated_auth = copy.deepcopy(live)
+            updated_auth.record_zero_reap_generation(effective_recorded)
+            sql, params, types = gateway_authorization_zero_reap_settle_statement(pt, updated_auth)
+            if transaction.execute_update(sql, params=params, param_types=types) != 1:
+                return None
+            execute_batch_dml(transaction, statements, [(1,)] * len(statements))
+            if should_mark_done and mark_settle_intent:
+                outbox_marked = mark_done_unleased_tx(
+                    transaction, pt, authorization_id=authorization_id, intent_kind="settle",
+                )
+            return updated_auth, outbox_marked
+
+        committed = run_in_transaction_with_retry(
+            self._database, txn, transaction_tag="tr_settle_zero_reap",
+        )
+        if committed is None:
+            return None
+        updated, outbox_marked = committed
+        return (
+            TypedFinalizeResult(
+                finalized=True,
+                activity_indexed=activity_outbox is not None,
+                request_record_typed=True,
+                outbox_marked=outbox_marked,
+            ),
+            updated,
         )
 
     def typed_settle_one_commit_result(
@@ -5684,8 +6942,11 @@ class SpannerStore(OperationalAnalyticsReads):
         ):
             return None
 
+        gate_wait_seconds = 0.0
+
         @spanner_rpc_budget(ONE_COMMIT_SETTLE_BUDGET_SECONDS)
         def attempt() -> dict[str, Any] | None:
+            nonlocal gate_wait_seconds
             if not _outbox_table_available(self._database, self._param_types):
                 return None
             actual_usage_type = UsageType.coerce(selected_usage_type)
@@ -5705,35 +6966,42 @@ class SpannerStore(OperationalAnalyticsReads):
             async_options: dict[str, Any] = (
                 {"async_fence": True} if getattr(self.trust_settings, "async_settle_protection", False) else {}
             )
-            return cast(dict[str, Any], typed_finalize_atomic(
-                self._database,
-                self._param_types,
-                **async_options,
-                reservation_id=str(authorization.credit_reservation_id),
-                authorization_id=authorization_id,
-                success=success,
-                actual_micro=actual_microdollars,
-                settled_usage_type=str(actual_usage_type),
-                now=dt.datetime.now(dt.UTC),
-                outbox_available=True,
-                authorization=authorization,
-                auth_body_settled=_json_body(authorization),
-                # The one-commit shape never takes the legacy-record branch.
-                generation_writes=[],
-                generation=generation,
-                persist_generation_record=getattr(self, "_generation_records_enabled", False),
-                operational_analytics_outbox=activity_outbox,
-                user_model_payout=user_model_payout,
-                app_markup_payout=app_markup_payout,
-                custom_model_markup_payout=custom_model_markup_payout,
-                settle_outbox_intent=settle_intent,
-                intent_initial_delay_seconds=intent_initial_delay_seconds,
-                benchmark_statement=(
-                    benchmark_outbox.enqueue_statement(benchmark)
-                    if benchmark is not None and benchmark_outbox is not None
-                    else None
-                ),
-            ))
+            # Waiting for the workspace's turn spends this attempt's budget,
+            # never more than a quarter of it; the commit is the same either way.
+            with self._credit_row_gate(
+                authorization.workspace_id, "settle_one_commit",
+                writes_credit_row=self._holds_credit(authorization),
+            ) as turn:
+                gate_wait_seconds = turn.wait_seconds
+                return cast(dict[str, Any], typed_finalize_atomic(
+                    self._database,
+                    self._param_types,
+                    **async_options,
+                    reservation_id=str(authorization.credit_reservation_id),
+                    authorization_id=authorization_id,
+                    success=success,
+                    actual_micro=actual_microdollars,
+                    settled_usage_type=str(actual_usage_type),
+                    now=dt.datetime.now(dt.UTC),
+                    outbox_available=True,
+                    authorization=authorization,
+                    auth_body_settled=_json_body(authorization),
+                    # The one-commit shape never takes the legacy-record branch.
+                    generation_writes=[],
+                    generation=generation,
+                    persist_generation_record=getattr(self, "_generation_records_enabled", False),
+                    operational_analytics_outbox=activity_outbox,
+                    user_model_payout=user_model_payout,
+                    app_markup_payout=app_markup_payout,
+                    custom_model_markup_payout=custom_model_markup_payout,
+                    settle_outbox_intent=settle_intent,
+                    intent_initial_delay_seconds=intent_initial_delay_seconds,
+                    benchmark_statement=(
+                        benchmark_outbox.enqueue_statement(benchmark)
+                        if benchmark is not None and benchmark_outbox is not None
+                        else None
+                    ),
+                ))
 
         spanner_start = time.perf_counter()
         try:
@@ -5761,7 +7029,8 @@ class SpannerStore(OperationalAnalyticsReads):
             "typed finalize timing authorization_id=%s spanner_ms=%.1f "
             "index_ms=%.1f attempts=%d",
             authorization_id,
-            (time.perf_counter() - spanner_start) * 1000,
+            # Time in Spanner: the wait for the workspace's turn is not part.
+            (time.perf_counter() - spanner_start - gate_wait_seconds) * 1000,
             0.0,
             result.get("attempts", 1),
         )
@@ -5794,6 +7063,7 @@ class SpannerStore(OperationalAnalyticsReads):
         app_id: str = "",
         app_markup_basis_points: int = 0,
         receipt_fee_basis_points: int = 0,
+        rampart_fee_basis_points: int = 0,
         app_owner_user_id: str = "",
         key_usage_shards: int = 1,
         skip_key_limit: bool = False,
@@ -5820,12 +7090,17 @@ class SpannerStore(OperationalAnalyticsReads):
         stage_d_prompt_tokens: int | None = None,
         stage_d_max_output_tokens: int | None = None,
         stage_d_boot_kid: str | None = None,
+        peanut_open_ms: int | None = None,
         invocation_nonce: str | None = None,
         gateway_request_id: str | None = None,
         created_at: dt.datetime | None = None,
         fastpath_envelope: str | None = None,
         fastpath_end_of_life: str | None = None,
+        fastpath_lease_id: str | None = None,
+        fastpath_mark: Callable[[GatewayAuthorization], str | None] | None = None,
+        fastpath_reservation_id: str | None = None,
         lease_headroom_503: bool = False,
+        lease_headroom_floor: int = 0,
     ) -> tuple[str, GatewayAuthorization | None]:
         """Route-facing typed authorize. Runs the atomic conditional-DML authorize
         (holds + reservation + gateway_authorization DML-insert) and returns
@@ -5844,7 +7119,18 @@ class SpannerStore(OperationalAnalyticsReads):
         snapshot, which re-reads the rows and the leases on every hit and
         answers 503 while leases hold the shortfall, 402 once the balance is
         exhausted, and lets the request through once the headroom is back.
-        Off, nothing is read for it and every answer is as before."""
+        Off, nothing is read for it and every answer is as before.
+
+        `lease_headroom_floor` (fastpath_lease_headroom_503_floor_micro, the
+        fast path nodes' floor) keeps lease_headroom for a workspace the fast
+        path can still fund: one whose headroom, counting what its leases
+        hold, is under the floor is answered insufficient_credits, as with
+        `lease_headroom_503` off, and the verdict carries the amounts read
+        (AuthorizeVerdict.lease_under_floor). Zero compares nothing. It
+        changes which refusal is returned and nothing else: both write no
+        row and hold nothing, and both keep the workspace remembered."""
+        if fastpath_envelope is None and fastpath_lease_id is not None:
+            raise ValueError("fastpath_lease_id requires fastpath_envelope")
         from trusted_router.storage_gcp_authorize import (
             EXHAUSTED,
             HEADROOM,
@@ -5887,7 +7173,7 @@ class SpannerStore(OperationalAnalyticsReads):
                     # removed. Do not let the fresh reservation reach the hold
                     # DML with an authorization object tied to the old hold.
                     # The typed signal below rebuilds once, then the atomic
-                    # transaction's first read returns the stored winner.
+                    # transaction's idempotency guard returns the winner.
                     raise _AuthorizationReplay(authorization_id)
                 return existing
             built = GatewayAuthorization(
@@ -5910,6 +7196,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 app_id=app_id,
                 app_markup_basis_points=app_markup_basis_points,
                 receipt_fee_basis_points=receipt_fee_basis_points,
+                rampart_fee_basis_points=rampart_fee_basis_points or None,
                 app_owner_user_id=app_owner_user_id,
                 custom_model_id=custom_model_id,
                 custom_model_revision=custom_model_revision,
@@ -5936,6 +7223,11 @@ class SpannerStore(OperationalAnalyticsReads):
                 invocation_nonce=invocation_nonce,
                 gateway_request_id=gateway_request_id,
             )
+            if (peanut_open_ms is not None and fastpath_envelope is None
+                    and self.request_record_write_mode == "typed"):
+                from trusted_router.peanut_open import prepare_opening
+
+                prepare_opening(built, peanut_open_ms)
             built_authorizations[authorization_id] = built
             return built
 
@@ -5998,11 +7290,12 @@ class SpannerStore(OperationalAnalyticsReads):
 
         if fastpath_envelope is not None:
             # The fast path's pilot: the request is held under a lease the
-            # front door granted (the envelope), so no credit or key is
-            # reserved and no tr_reservation row exists; the authorization
-            # row alone is written, for the settle to price and record. It
-            # skips the synchronous headroom check below too: the lease's
-            # room, not the unleased balance, admitted it.
+            # front door granted (the envelope), so no credit or key counter
+            # hold is taken in Spanner; _authorize_gateway_leased inserts the
+            # zero-hold tr_reservation scope row alongside the authorization
+            # row, for the settle to price and record. It skips the
+            # synchronous headroom check below too: the lease's room, not the
+            # unleased balance, admitted it.
             return self._authorize_gateway_leased(
                 build_authorization=build_authorization,
                 authorization_id=authorization_id,
@@ -6014,6 +7307,9 @@ class SpannerStore(OperationalAnalyticsReads):
                 expires_at=expires_at,
                 fastpath_envelope=fastpath_envelope,
                 fastpath_end_of_life=fastpath_end_of_life,
+                fastpath_lease_id=fastpath_lease_id,
+                fastpath_mark=fastpath_mark,
+                fastpath_reservation_id=fastpath_reservation_id,
                 created_at=created_at,
                 window_decision=window_decision,
             )
@@ -6026,17 +7322,21 @@ class SpannerStore(OperationalAnalyticsReads):
                 estimate=hold,
                 idempotency_scope=scope,
                 lease_aware=lease_headroom_503,
+                lease_floor=lease_headroom_floor,
             )
             if credit_verdict == EXHAUSTED:
                 from trusted_router.storage_gcp_authorize import AuthorizeVerdict
 
                 # With the snapshot the refusal stands on, for the edge's
-                # decide shadow (credit_refusal_read.py).
+                # decide shadow (credit_refusal_read.py), and, when leases
+                # hold the shortfall of a workspace under the nodes' floor,
+                # that snapshot's lease-aware amounts.
                 return (
                     AuthorizeVerdict(
                         AuthorizeOutcome.INSUFFICIENT_CREDITS,
                         rate_limit=window_decision,
                         credit_read=getattr(credit_verdict, "credit_read", None),
+                        lease_under_floor=getattr(credit_verdict, "lease_under_floor", None),
                     ),
                     None,
                 )
@@ -6060,43 +7360,51 @@ class SpannerStore(OperationalAnalyticsReads):
 
         def run_authorize(candidates: tuple[int, ...]) -> dict[str, Any]:
             def invoke() -> dict[str, Any]:
-                return authorize_atomic(
-                    self._database,
-                    self._param_types,
-                    workspace_id=workspace_id,
-                    key_hash=key_hash,
-                    estimate=estimate,
-                    reservation=reservation,
-                    trust_settings=self.trust_settings,
-                    has_credit_candidate=has_credit_candidate,
-                    reservation_usage_type=str(usage),
-                    idempotency_scope=scope,
-                    idempotency_fingerprint=idempotency_fingerprint,
-                    expires_at=expires_at,
-                    created_at=created_at,
-                    build_authorization=build_authorization,
-                    build_auth_body=build_body,
-                    request_record_write_mode=self.request_record_write_mode,
-                    # Retain `candidates` in full outside this transaction for the
-                    # lock-free aggregate check and cold rebalance below. A depleted
-                    # workspace must never make one rejected transaction lock every
-                    # configured shard.
-                    credit_shard_candidates=bounded_credit_shard_candidates(candidates),
-                    key_shard_candidates=key_shard_candidates,
-                    skip_key_limit=skip_key_limit,
-                    speculate_key_limit=speculate_key_limit,
-                    strict_budget=strict_budget,
-                    enforce_strict_windows=not strict_budget_alert_only,
-                    authorization_id=authorization_id,
-                )
+                # The workspace's turn for its credit row. A BYOK-only
+                # reserve writes no credit row. A strict-budget authorize
+                # already takes turns on its key's own slot and holds it
+                # here; it is not made to wait a second time.
+                with self._credit_row_gate(
+                    workspace_id, "authorize",
+                    writes_credit_row=has_credit_candidate and not strict_budget,
+                ):
+                    return authorize_atomic(
+                        self._database,
+                        self._param_types,
+                        workspace_id=workspace_id,
+                        key_hash=key_hash,
+                        estimate=estimate,
+                        reservation=reservation,
+                        trust_settings=self.trust_settings,
+                        has_credit_candidate=has_credit_candidate,
+                        reservation_usage_type=str(usage),
+                        idempotency_scope=scope,
+                        idempotency_fingerprint=idempotency_fingerprint,
+                        expires_at=expires_at,
+                        created_at=created_at,
+                        build_authorization=build_authorization,
+                        build_auth_body=build_body,
+                        request_record_write_mode=self.request_record_write_mode,
+                        # Retain `candidates` in full outside this transaction for the
+                        # lock-free aggregate check and cold rebalance below. A depleted
+                        # workspace must never make one rejected transaction lock every
+                        # configured shard.
+                        credit_shard_candidates=bounded_credit_shard_candidates(candidates),
+                        key_shard_candidates=key_shard_candidates,
+                        skip_key_limit=skip_key_limit,
+                        speculate_key_limit=speculate_key_limit,
+                        strict_budget=strict_budget,
+                        enforce_strict_windows=not strict_budget_alert_only,
+                        authorization_id=authorization_id,
+                    )
 
             try:
                 return invoke()
             except _AuthorizationReplay as replay:
                 # authorize_atomic builds its response object before opening
                 # the transaction. Drop that stale object and enter once more:
-                # the transaction's first operation is the scoped idempotency
-                # read, so a winner replays before any new key/credit hold DML.
+                # the scoped read or a unique-index collision returns the
+                # winner without committing any new key or credit hold.
                 built_authorizations.pop(replay.authorization_id, None)
                 return invoke()
 
@@ -6111,8 +7419,8 @@ class SpannerStore(OperationalAnalyticsReads):
         # authorize transaction, so a read from before a retried transaction
         # never speaks for that transaction's refusal. None when the last
         # refusal was followed by none, and then the 402 names no read. The
-        # lease read after a final refusal (_lease_held_after_refusal) is not
-        # one it names.
+        # lease read after a final refusal (_lease_verdict_after_refusal) is
+        # not one it names.
         credit_read: CreditRefusalRead | None = None
 
         def note_credit_read(read: CreditRefusalRead | None) -> None:
@@ -6413,6 +7721,9 @@ class SpannerStore(OperationalAnalyticsReads):
         outcome = result["outcome"]
         if outcome == AuthorizeOutcome.KEY_LIMIT_EXCEEDED and not skip_key_limit:
             self._lifetime_cap_exhausted_keys.add(key_hash)
+        # The lease-aware amounts of a 402 that leases would have made the
+        # 503 were the workspace not under the nodes' floor; None otherwise.
+        lease_under_floor: LeaseUnderFloor | None = None
         if outcome == AuthorizeOutcome.INSUFFICIENT_CREDITS and has_credit_candidate:
             # Final here: a multi-shard miss without proven aggregate exhaustion
             # raised StoreUnavailable above instead of returning a 402.
@@ -6420,21 +7731,25 @@ class SpannerStore(OperationalAnalyticsReads):
             # precheck's lock-free snapshot, which tells an exhausted balance
             # (402) from one held in leases (503) on every hit.
             self._insufficient_credit_workspaces.add(workspace_id)
-            if lease_headroom_503 and self._lease_held_after_refusal(
-                workspace_id, hold, strict_deadline,
-            ):
+            if lease_headroom_503:
                 # One snapshot, on the refusal path alone: the rows still
-                # cannot cover the hold and live leases hold the rest. Any
-                # other verdict, a read failure included, keeps today's 402.
-                from trusted_router.storage_gcp_authorize import AuthorizeVerdict
-
-                return (
-                    AuthorizeVerdict(
-                        AuthorizeOutcome.LEASE_HEADROOM,
-                        rate_limit=getattr(outcome, "rate_limit", None) or window_decision,
-                    ),
-                    None,
+                # cannot cover the hold and live leases hold the rest, for a
+                # workspace at or above the nodes' floor. Any other verdict,
+                # a read failure included, keeps today's 402.
+                lease_verdict = self._lease_verdict_after_refusal(
+                    workspace_id, hold, strict_deadline, lease_headroom_floor,
                 )
+                if lease_verdict == LEASE_HELD:
+                    from trusted_router.storage_gcp_authorize import AuthorizeVerdict
+
+                    return (
+                        AuthorizeVerdict(
+                            AuthorizeOutcome.LEASE_HEADROOM,
+                            rate_limit=getattr(outcome, "rate_limit", None) or window_decision,
+                        ),
+                        None,
+                    )
+                lease_under_floor = getattr(lease_verdict, "lease_under_floor", None)
         authorization: GatewayAuthorization | None = None
         if outcome == AuthorizeOutcome.ACCEPTED:
             # authorize_atomic stamps one client timestamp onto both the object
@@ -6444,27 +7759,44 @@ class SpannerStore(OperationalAnalyticsReads):
             authorization = built_authorizations[result["authorization_id"]]
         elif outcome == AuthorizeOutcome.REPLAY:
             # A replay must respond from the winner's stored authorization, not
-            # this call's provisional object.
-            authorization = self.get_gateway_authorization(result["authorization_id"])
+            # this call's provisional object, and its typed column, payload, and
+            # scope reservation must all agree.
+            scope_reservation_id = (
+                str(result["reservation_id"])
+                if result.get("reservation_id") is not None
+                else None
+            )
+            authorization = self._read_checked_replay_authorization(
+                workspace_id=workspace_id,
+                authorization_id=str(result["authorization_id"]),
+                scope_reservation_id=scope_reservation_id,
+                commit_could_be_sent=False,
+            )
         from trusted_router.storage_gcp_authorize import AuthorizeVerdict
 
         verdict = AuthorizeVerdict(
             outcome,
             rate_limit=getattr(outcome, "rate_limit", None) or window_decision,
             credit_read=credit_read if outcome == AuthorizeOutcome.INSUFFICIENT_CREDITS else None,
+            lease_under_floor=(
+                lease_under_floor if outcome == AuthorizeOutcome.INSUFFICIENT_CREDITS else None
+            ),
         )
         return verdict, authorization
 
-    def _lease_held_after_refusal(
-        self, workspace_id: str, hold: int, strict_deadline: float | None,
-    ) -> bool:
-        """Whether a refused hold's shortfall sits in the fast path's leases
-        (fastpath_lease_headroom_503): the lease-aware precheck's snapshot,
-        under a strict key's budget when the transaction ran under one (its
-        deadline, not a fresh one). False on any failure: today's 402."""
+    def _lease_verdict_after_refusal(
+        self, workspace_id: str, hold: int, strict_deadline: float | None, lease_floor: int = 0,
+    ) -> str:
+        """The lease-aware precheck's verdict on a refused hold
+        (fastpath_lease_headroom_503): LEASE_HELD when its shortfall sits in
+        the fast path's leases of a workspace at or above `lease_floor`;
+        EXHAUSTED with the amounts read when only the floor keeps it from
+        that. One snapshot, under a strict key's budget when the transaction
+        ran under one (its deadline, not a fresh one). DEFER on any failure.
+        Every verdict but LEASE_HELD keeps today's 402."""
         from contextlib import nullcontext
 
-        from trusted_router.storage_gcp_authorize import LEASE_HELD, credit_exhaustion_precheck
+        from trusted_router.storage_gcp_authorize import DEFER, credit_exhaustion_precheck
         from trusted_router.storage_gcp_io import spanner_rpc_deadline
 
         try:
@@ -6475,14 +7807,15 @@ class SpannerStore(OperationalAnalyticsReads):
                     workspace_id=workspace_id,
                     estimate=hold,
                     lease_aware=True,
-                ) == LEASE_HELD
+                    lease_floor=lease_floor,
+                )
         except Exception:
             log.warning(
                 "lease headroom read failed after a refusal; keeping the 402 workspace=%s",
                 workspace_id,
                 exc_info=True,
             )
-            return False
+            return DEFER
 
     def reap_expired_reservations(self, *, now: Any, limit: int = 100) -> int:
         from trusted_router.storage_gcp_authorize import (
@@ -6516,6 +7849,18 @@ class SpannerStore(OperationalAnalyticsReads):
                 None,
             ),
         )
+
+    def expired_leased_authorizations(
+        self,
+        *,
+        now: Any,
+        limit: int,
+    ) -> list[tuple[str, int]]:
+        from trusted_router.storage_gcp_authorize import (
+            expired_leased_authorizations as _expired_leased,
+        )
+
+        return _expired_leased(self._database, self._param_types, now=now, limit=limit)
 
     def typed_key_usage(
         self,
@@ -6576,6 +7921,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 "weekly": current_window_usage(6, 7, "weekly"),
                 "monthly": current_window_usage(8, 9, "monthly"),
             },
+            "window_starts": floors,
         }
 
     def typed_credit_snapshot(self, workspace_id: str) -> tuple[int, int, int] | None:
@@ -6585,7 +7931,6 @@ class SpannerStore(OperationalAnalyticsReads):
         without a metadata account returns None. Any missing active typed shard
         is ledger corruption and fails closed; JSON money is never consulted.
         """
-        pt = self._param_types
         # This exact snapshot also feeds auto-refill decisions. Do not reuse the
         # allow-stale authorize cache here: after a split, a stale smaller count
         # could understate available credit and charge a card prematurely.
@@ -6593,15 +7938,69 @@ class SpannerStore(OperationalAnalyticsReads):
             account = self._read_entity_from(snapshot, "credit", workspace_id, CreditAccount)
             if account is None:
                 return None
-            shard_count = credit_shard_count(account)
-            rows = list(
-                snapshot.execute_sql(
-                    "SELECT shard, total_credits, total_usage, reserved FROM tr_credit_balance "
-                    "WHERE workspace_id=@pk AND shard>=0 AND shard<@shard_count ORDER BY shard",
-                    params={"pk": workspace_id, "shard_count": shard_count},
-                    param_types={"pk": pt.STRING, "shard_count": pt.INT64},
-                )
+            return self._refill_balance_from(snapshot, workspace_id, account)
+
+    def typed_refill_balance(self, workspace_id: str) -> tuple[int, int] | None:
+        """An auto-refill's two balances, read in one snapshot.
+
+        The first is credits less usage less what is reserved, as
+        typed_credit_snapshot's counters give it. The second is what the
+        workspace's open and draining fast-path leases still hold of what is
+        reserved: a lease reserves headroom it has not spent
+        (fastpath/internal/store/grant.go). The balance the threshold is
+        compared with is their sum, so a busy workspace's card is not
+        charged while most of its balance sits unspent in a lease;
+        claim_auto_refill decides on the same sum in its transaction. A
+        charge a lease's owner has decided and its auditor has not booked
+        still counts in the sum as unspent, and may pass what the lease
+        holds (the owner stores that shortfall later), so a check waits for
+        its booking first: services/refill_followups.booking_evidence reads
+        the front door's disposition, which answers settled once the
+        auditor's commit that books the charge has landed. One snapshot, so
+        a booking, grant or return between the reads is neither counted
+        twice nor missed. A workspace without a metadata account returns
+        None.
+        """
+        with self._database.snapshot(multi_use=True) as snapshot:
+            account = self._read_entity_from(snapshot, "credit", workspace_id, CreditAccount)
+            if account is None:
+                return None
+            held = self._lease_held_from(snapshot, workspace_id)
+            credits, usage, reserved = self._refill_balance_from(snapshot, workspace_id, account)
+            return credits - usage - reserved, held
+
+    def _lease_held_from(self, reader: Any, workspace_id: str) -> int:
+        # The statement credit_exhaustion_precheck reads for the same term:
+        # each live lease's donors' remaining allocation, two index seeks
+        # bounded to the workspace's live leases, then their donors by key.
+        rows = list(
+            reader.execute_sql(
+                "/* fastpath_lease_held_of */ "
+                "SELECT COALESCE(SUM(d.allocation - d.consumed), 0) "
+                "FROM tr_lease@{FORCE_INDEX=tr_lease_by_state} AS l "
+                "JOIN tr_lease_donor AS d "
+                "ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id "
+                "WHERE l.state IN ('open', 'draining') AND l.workspace_id=@ws",
+                params={"ws": workspace_id},
+                param_types={"ws": self._param_types.STRING},
             )
+        )
+        # An aggregate with COALESCE: always one row, never NULL.
+        return max(0, int(rows[0][0]))
+
+    def _refill_balance_from(
+        self, reader: Any, workspace_id: str, account: CreditAccount,
+    ) -> tuple[int, int, int]:
+        pt = self._param_types
+        shard_count = credit_shard_count(account)
+        rows = list(
+            reader.execute_sql(
+                "SELECT shard, total_credits, total_usage, reserved FROM tr_credit_balance "
+                "WHERE workspace_id=@pk AND shard>=0 AND shard<@shard_count ORDER BY shard",
+                params={"pk": workspace_id, "shard_count": shard_count},
+                param_types={"pk": pt.STRING, "shard_count": pt.INT64},
+            )
+        )
         if not rows:
             raise RuntimeError(
                 f"missing authoritative tr_credit_balance rows for workspace {workspace_id}"
@@ -6721,7 +8120,17 @@ class SpannerStore(OperationalAnalyticsReads):
             existing = read_reservation_by_idempotency(snapshot, self._param_types, scope)
         if existing is None:
             return None
-        return self.get_gateway_authorization(existing["authorization_id"])
+        scope_reservation_id = (
+            str(existing["reservation_id"])
+            if existing["reservation_id"] is not None
+            else None
+        )
+        return self._read_checked_replay_authorization(
+            workspace_id=workspace_id,
+            authorization_id=str(existing["authorization_id"]),
+            scope_reservation_id=scope_reservation_id,
+            commit_could_be_sent=False,
+        )
 
     def reserve_key_limit(
         self,
@@ -6756,6 +8165,9 @@ class SpannerStore(OperationalAnalyticsReads):
     # Generations + activity + benchmarks delegate to storage_gcp_generations.
     def add_generation(self, generation: Generation) -> None:
         self.generation_store.add(generation)
+
+    def record_prepaid_generation(self, generation: Generation) -> bool:
+        return self.generation_store.record_prepaid(generation)
 
     def record_client_events_batch(self, payload: dict[str, Any]) -> None:
         outbox = self._operational_analytics_outbox
@@ -6839,6 +8251,17 @@ class SpannerStore(OperationalAnalyticsReads):
             cutoff=cutoff,
             per_route_limit=per_route_limit,
             limit=limit,
+        )
+
+    def provider_account_refusal_samples(
+        self,
+        *,
+        cutoff: str,
+        per_route_limit: int,
+        limit: int,
+    ) -> list[ProviderBenchmarkSample]:
+        return self._require_operational_analytics().account_refusal_samples(
+            cutoff=cutoff, per_route_limit=per_route_limit, limit=limit,
         )
 
     def public_analytics_snapshot(self, name: str) -> dict[str, Any] | None:
@@ -7120,6 +8543,46 @@ class SpannerStore(OperationalAnalyticsReads):
             now=now,
         )
 
+    def put_ephemeral_marker(
+        self,
+        *,
+        namespace: str,
+        subject: str,
+        value: str,
+        ttl_seconds: int,
+        now: dt.datetime | None = None,
+    ) -> None:
+        self.rate_limit_store.put_marker(
+            namespace=namespace, subject=subject, value=value, ttl_seconds=ttl_seconds, now=now,
+        )
+
+    def get_ephemeral_marker(
+        self, *, namespace: str, subject: str, now: dt.datetime | None = None,
+    ) -> str | None:
+        return self.rate_limit_store.get_marker(namespace=namespace, subject=subject, now=now)
+
+    def get_pool_book_mark(self, book_id: str) -> int | None:
+        validated_id = check_pool_book_id(book_id)
+        row = self._read_entity(POOL_BOOK_MARK_KIND, validated_id, dict)
+        if row is None:
+            return None
+        return parse_pool_book_mark(row)
+
+    def put_pool_book_mark(self, book_id: str, mark: int) -> None:
+        validated_id = check_pool_book_id(book_id)
+        body = pool_book_mark_body(mark)
+        self._write_entity(POOL_BOOK_MARK_KIND, validated_id, body)
+
+    def get_pool_rounds_paused(self) -> bool:
+        row = self._read_entity(POOL_ROUNDS_PAUSE_KIND, POOL_ROUNDS_PAUSE_ID, dict)
+        if row is None:
+            return False
+        return parse_pool_rounds_pause(row)
+
+    def put_pool_rounds_paused(self, paused: bool) -> None:
+        body = pool_rounds_pause_body(paused)
+        self._write_entity(POOL_ROUNDS_PAUSE_KIND, POOL_ROUNDS_PAUSE_ID, body)
+
     # Wallet/verification/email-block delegations. The actual logic lives in
     # storage_gcp_wallet_challenges / _verification_tokens / _email_blocks
     # so this module stays focused on the core ledger. Mirrors InMemoryStore.
@@ -7138,8 +8601,10 @@ class SpannerStore(OperationalAnalyticsReads):
             raw_nonce=raw_nonce,
         )
 
-    def consume_wallet_challenge(self, raw_nonce: str) -> WalletChallenge | None:
-        return self.wallet_challenges.consume(raw_nonce)
+    def consume_wallet_challenge(
+        self, raw_nonce: str, *, accepts: Callable[[WalletChallenge], bool] | None = None,
+    ) -> WalletChallenge | None:
+        return self.wallet_challenges.consume(raw_nonce, accepts=accepts)
 
     def create_verification_token(
         self,
@@ -7190,6 +8655,32 @@ class SpannerStore(OperationalAnalyticsReads):
 
     def record_sns_message_once(self, message_id: str) -> bool:
         return self.email_blocks.record_message_once(message_id)
+
+    def claim_starter_session(
+        self, session_key: str, workspace_id: str, *, now: int, window_seconds: int, record: bool = True,
+    ) -> str | None:
+        # A plain read answers the common cases (this workspace already holds the
+        # session, or another one does) without a read-write transaction.
+        claim = self._read_entity(STARTER_SESSION_KIND, session_key, dict)
+        holder = starter_session_holder(claim, workspace_id, now=now, window_seconds=window_seconds)
+        if (
+            not record
+            or holder is not None
+            or not starter_session_needs_write(claim, workspace_id, now=now, window_seconds=window_seconds)
+        ):
+            return holder
+
+        def txn(transaction: Any) -> str | None:
+            current = self._read_entity_tx(transaction, STARTER_SESSION_KIND, session_key, dict)
+            found = starter_session_holder(current, workspace_id, now=now, window_seconds=window_seconds)
+            if found is None and starter_session_needs_write(current, workspace_id, now=now, window_seconds=window_seconds):
+                self._write_entity_tx(
+                    transaction, STARTER_SESSION_KIND, session_key,
+                    {"workspace_id": workspace_id, "at": now},
+                )
+            return found
+
+        return self._run_in_transaction(txn)
 
     def claim_retirement_notices(
         self, workspace_id: str, retirement_ids: list[str], *, occurred_at: str,
@@ -7259,6 +8750,13 @@ class SpannerStore(OperationalAnalyticsReads):
 
         self._run_in_transaction(txn)
 
+    def managed_key_promoted(self, provider: str, generation: str) -> bool:
+        return self._read_entity("managed_key_promotion", f"{provider}#{generation}", dict) is not None
+
+    def record_managed_key_promotion(self, provider: str, generation: str) -> None:
+        # Same value on all deliveries. No inverse operation or TTL.
+        self._write_entity("managed_key_promotion", f"{provider}#{generation}", {"promoted": True})
+
     def record_webhook_event_once(self, source: str, event_id: str) -> bool:
         entity_id = f"{source}#{event_id}"
 
@@ -7275,6 +8773,9 @@ class SpannerStore(OperationalAnalyticsReads):
             return True
 
         return self._run_in_transaction(txn)
+
+    def webhook_event_recorded(self, source: str, event_id: str) -> bool:
+        return self._read_entity("webhook_event", f"{source}#{event_id}", dict) is not None
 
     def _resolve_user_identifier(self, identifier: str) -> str | None:
         user = self._read_entity("user", identifier, User)
@@ -7472,6 +8973,10 @@ class SpannerStore(OperationalAnalyticsReads):
                     "after": self._param_types.STRING,
                     "limit": self._param_types.INT64,
                 },
+                # A deploy step runs this; a read with no deadline once hung the
+                # deploy for hours (2026-11-24). Seek on (kind, id), low priority.
+                timeout=RECEIPT_KEY_BACKFILL_PAGE_TIMEOUT_SECONDS,
+                request_options={"priority": "PRIORITY_LOW"},
             )
             known = {field.name for field in dataclasses.fields(ReceiptKey)}
             updated: list[str] = []
@@ -7512,25 +9017,7 @@ class SpannerStore(OperationalAnalyticsReads):
             existing = self._read_entity_tx(
                 transaction, GATEWAY_BOOT_KIND, record.kid, GatewayBoot
             )
-            if existing is not None and (
-                existing.jwk != record.jwk
-                or existing.image_digest != record.image_digest
-                or existing.attestation_kind != record.attestation_kind
-            ):
-                raise ValueError("spend-lease boot kid collision")
-            merged = record
-            if existing is not None:
-                merged = dataclasses.replace(
-                    existing,
-                    approved=existing.approved or record.approved,
-                    verified=existing.verified or record.verified,
-                    image_digest=record.image_digest or existing.image_digest,
-                    # Replaced, never merged: a declaration can be withdrawn.
-                    declares_usage_heartbeat=record.declares_usage_heartbeat,
-                    declares_stream_open_heartbeat=record.declares_stream_open_heartbeat,
-                    declares_idempotency_key_source=record.declares_idempotency_key_source,
-                    declares_settle_outbox=record.declares_settle_outbox,
-                )
+            merged = merge_gateway_boot(existing, record)
             self._write_entity_tx(transaction, GATEWAY_BOOT_KIND, record.kid, merged)
             return merged
 
@@ -7602,14 +9089,18 @@ class SpannerStore(OperationalAnalyticsReads):
         with self._database.snapshot() as snapshot:
             return self._read_entity_from(snapshot, kind, entity_id, cls)
 
-    def _run_in_transaction(self, func: Any, *, attempts: int = 8) -> Any:
+    def _run_in_transaction(
+        self, func: Any, *, attempts: int = 8, read_lock_mode: Any = None
+    ) -> Any:
         """Bounded ABORTED-retry wrapper around Spanner run_in_transaction.
 
         Thin instance shim over storage_gcp_io.run_in_transaction_with_retry so
         the store's many call sites stay terse; the shared helper documents the
         hot-row-contention rationale and the caller-idempotency contract.
         """
-        return run_in_transaction_with_retry(self._database, func, attempts=attempts)
+        return run_in_transaction_with_retry(
+            self._database, func, attempts=attempts, read_lock_mode=read_lock_mode
+        )
 
     def _read_entity_tx(
         self, transaction: Any, kind: str, entity_id: str, cls: type[T]
@@ -7637,18 +9128,7 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         if not rows:
             return None
-        data = json.loads(rows[0][0])
-        if cls is dict:
-            return data
-        if dataclasses.is_dataclass(cls):
-            known = {f.name for f in dataclasses.fields(cls)}
-            unknown = data.keys() - known
-            if unknown:
-                # Forward/back-compat: newer releases may persist fields this
-                # class does not know yet; drop extras instead of 500ing.
-                data = {key: value for key, value in data.items() if key in known}
-            return cls(**data)
-        return cls(**data)
+        return _entity_from_body(json.loads(rows[0][0]), cls)
 
     def _list_entities(
         self,
@@ -7683,7 +9163,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 params=params,
                 param_types=param_types,
             )
-            return [cls(**json.loads(row[0])) for row in rows]
+            return [_entity_from_body(json.loads(row[0]), cls) for row in rows]
 
     def _write_entity(self, kind: str, entity_id: str, value: Any) -> None:
         with self._database.batch() as batch:
@@ -7715,3 +9195,19 @@ class SpannerStore(OperationalAnalyticsReads):
             self.entity_table,
             self._spanner.KeySet(keys=[(kind, entity_id) for entity_id in entity_ids]),
         )
+
+
+def _entity_from_body(data: Any, cls: type[T]) -> T:
+    """Build an entity from its stored JSON body.
+
+    Forward/back-compat: a row may carry fields this release's class does not
+    know (written by a newer release, or by a removed feature, such as the
+    multi-key BYOK fields `default_key_id` and `additional_keys`). Extras are
+    dropped instead of failing the read; point reads and lists agree."""
+    if cls is dict:
+        return cast(T, data)
+    if dataclasses.is_dataclass(cls):
+        known = {f.name for f in dataclasses.fields(cls)}
+        if data.keys() - known:
+            data = {key: value for key, value in data.items() if key in known}
+    return cls(**data)

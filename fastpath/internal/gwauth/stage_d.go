@@ -8,6 +8,7 @@ package gwauth
 // (_gateway_stage_d_payload).
 
 import (
+	"encoding/json"
 	"slices"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
@@ -17,6 +18,11 @@ import (
 // StageDOK is the reason of a stream Stage D lets in: the enclave
 // heartbeats it, and the row carries its pricing snapshot.
 const StageDOK = "ok"
+
+// StageDLeasedNotStreaming is the reason of a leased request that does not
+// stream and froze its candidates' prices on its row
+// (stage_d.NOT_STREAMING_SNAPSHOT_REASON).
+const StageDLeasedNotStreaming = "leased_not_streaming"
 
 // The pricing document's constants (stage_d.py).
 const (
@@ -46,6 +52,16 @@ type StageDRequest struct {
 	TypedSettlement bool
 }
 
+// IsChatOrResponsesRoute reports whether routeType, stripped as Python's
+// Pydantic schema strips strings, is chat.completions or responses.
+func IsChatOrResponsesRoute(routeType *string) bool {
+	if routeType == nil {
+		return false
+	}
+	rt := strip(*routeType)
+	return rt == "chat.completions" || rt == "responses"
+}
+
 // StageDReasonOf is _stage_d_eligibility_reason (gateway.py), in its order,
 // with the policy's settings (§4's stage_d object) and the request's facts.
 // The edge reaches it only with an accepted boot and, for a stream past the
@@ -66,7 +82,7 @@ func StageDReasonOf(s StageDSettings, q StageDRequest) string {
 		return "heartbeat_undeclared"
 	case !q.Stream:
 		return "not_streaming"
-	case q.RouteType == nil || (strip(*q.RouteType) != "chat.completions" && strip(*q.RouteType) != "responses"):
+	case !IsChatOrResponsesRoute(q.RouteType):
 		return "route"
 	case !q.CreditsOnly:
 		return "mixed_usage_type"
@@ -107,16 +123,47 @@ func pricingSnapshot(candidates []Candidate, at int64) (string, []any, error) {
 		}
 		out[i] = pricingCandidate(p)
 	}
-	document := pyjson.Object{
-		{Key: "candidates", Value: out},
-		{Key: "kind", Value: "endpoint"},
-		{Key: "v", Value: pricingDocumentVersion},
-	}
-	canonical, err := pyjson.Canonical(document)
+	text, err := pricingText(out)
 	if err != nil {
 		return "", nil, composeErr("the pricing snapshot: %v", err)
 	}
-	return string(canonical), out, nil
+	return text, out, nil
+}
+
+// pricingText is the canonical text of candidates' frozen prices.
+func pricingText(candidates []any) (string, error) {
+	canonical, err := pyjson.Canonical(pyjson.Object{
+		{Key: "candidates", Value: candidates},
+		{Key: "kind", Value: "endpoint"},
+		{Key: "v", Value: pricingDocumentVersion},
+	})
+	return string(canonical), err
+}
+
+// FrozenEndpoints are the endpoints that a row's pricing_snapshot has prices
+// for, in its order. It has none unless the text is, to the byte, what both that
+// admit a stream write. That is more than Python's settle asks of it
+// (billing_pricing_snapshot in stage_d.py), which reads other spellings of the
+// same prices too.
+func FrozenEndpoints(snapshot string) []string {
+	var document struct {
+		Candidates []routingsnapshot.Price `json:"candidates"`
+	}
+	if json.Unmarshal([]byte(snapshot), &document) != nil {
+		return nil
+	}
+	var endpoints []string
+	var prices []any
+	for _, p := range document.Candidates {
+		if !pricingCandidateValid(p) || slices.Contains(endpoints, p.EndpointID) {
+			return nil
+		}
+		endpoints, prices = append(endpoints, p.EndpointID), append(prices, pricingCandidate(p))
+	}
+	if text, err := pricingText(prices); err != nil || text != snapshot {
+		return nil
+	}
+	return endpoints
 }
 
 // pricingCandidateValid is billing_pricing_snapshot's check of one

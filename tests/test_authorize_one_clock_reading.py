@@ -139,6 +139,7 @@ def _authorize(client: TestClient, key: dict) -> str:
             "estimated_input_tokens": 1_000_000,
             "max_output_tokens": 1,
             "provider": {"only": [_HOST]},
+            "region": "us-central1",
         },
     )
     assert authorized.status_code == 200, authorized.text

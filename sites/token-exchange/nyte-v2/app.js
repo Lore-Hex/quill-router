@@ -27,11 +27,11 @@ nav.querySelectorAll('a').forEach(a=>{if(a.getAttribute('href')===active){a.setA
 // Footer columns mark the current page too; sell pages are listed only there.
 document.querySelectorAll('.footer-links a').forEach(a=>{if(a.getAttribute('href')===active)a.setAttribute('aria-current','page');});
 // Products menu: copy the agent setup prompt. Mirrors the quick start on /confidential#start.
-const AGENT_PROMPT='Add the New York Token Exchange confidential API to this project. Use the OpenAI SDK with base_url https://api.confidential.nytokenexchange.com/v1 and model nyte/auto. Read the key from the TR_API_KEY environment variable; if it is missing, ask me to create one at https://trustedrouter.com/console/api-keys. Require confidential routing on every request with extra_body={"provider": {"min_privacy": "confidential"}}. Setup guide: https://trustedrouter.com/docs/agent-setup. Then send one test request and show me the reply.';
+const AGENT_PROMPT='Add the TrustedRouter confidential API, offered on the New York Token Exchange, to this project. Use the OpenAI SDK with base_url https://api.confidential.trustedrouter.com/v1 and model trustedrouter/auto. Read the key from the TR_API_KEY environment variable; if it is missing, ask me to create one at https://trustedrouter.com/console/api-keys. Require confidential routing on every request with extra_body={"provider": {"min_privacy": "confidential"}}. Setup guide: https://trustedrouter.com/docs/agent-setup. Then send one test request and show me the reply.';
 nav.querySelectorAll('.nav-prompt').forEach(button=>button.addEventListener('click',async()=>{
  const status=button.parentElement.querySelector('.nav-prompt-status');
  try{await navigator.clipboard.writeText(AGENT_PROMPT);status.textContent='Setup prompt copied. Paste it into your agent.';}
- catch{status.textContent='Copy unavailable here. The prompt is in the quick start on the Confidential API page.';}
+ catch{status.textContent='Copy unavailable here. The prompt is in the quick start on the TrustedRouter page.';}
  setTimeout(()=>{status.textContent='';},4000);
 }));
 const updateNew=()=>{
@@ -66,12 +66,26 @@ if(landing && landing!==document.body && landing.tagName!=='DIALOG' && navType==
 }
 // Menu "Buyer deck": open the form over the current page instead of going to the home page.
 nav.querySelector('a[href="/#deck"]')?.addEventListener('click',e=>{if(!dialog)return;e.preventDefault();closeMenu();dialog.showModal();});
+// Only the pre-v3 rollback bodies (home.html, api.html) still have a data-open="deck" button.
 document.querySelectorAll('[data-open="deck"]').forEach(b=>b.addEventListener('click',()=>dialog.showModal()));
 dialog?.querySelector('[data-close]')?.addEventListener('click',()=>dialog.close());
 dialog?.addEventListener('click',e=>{if(e.target===dialog)dialog.close();});
-const video=document.getElementById('filmVid');
-document.getElementById('filmPlay')?.addEventListener('click',()=>{video.controls=true;video.play().catch(()=>{document.getElementById('film').classList.remove('playing');});});
-video?.addEventListener('playing',()=>{document.getElementById('film').classList.add('playing');window.TokenExchangeAnalytics?.track('nyte.video_played');},{once:true});
+// Sign-up box: Start free, Get your API key and Sign in stay real links to the console. A plain click
+// opens the box instead; a middle click, a modifier click or no script follows the link.
+const signup=document.getElementById('m-signup');
+let signupOpener=null;
+document.querySelectorAll('a[data-signup]').forEach(link=>link.addEventListener('click',e=>{
+ if(!signup || e.button!==0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)return;
+ e.preventDefault();closeMenu();
+ signupOpener=link;signup.dataset.mode=link.dataset.signup;
+ // Name the box by the heading that shows; the other heading is hidden.
+ signup.setAttribute('aria-labelledby',link.dataset.signup==='key'?'signupT-key':'signupT-signin');
+ if(!signup.open)signup.showModal();
+}));
+signup?.querySelector('[data-close]')?.addEventListener('click',()=>signup.close());
+signup?.addEventListener('click',e=>{if(e.target===signup)signup.close();});
+// The phone menu's Sign in is hidden once the menu closes; focus returns to the menu button then.
+signup?.addEventListener('close',()=>{(signupOpener?.getClientRects().length?signupOpener:menu).focus();signupOpener=null;});
 })();
 /* The brochure form is TrustedRouter's email-gated download, posted there from this
    domain; the server allows the exchange origins. Without JavaScript the button stays
@@ -233,7 +247,7 @@ document.querySelectorAll('.geo-scroll').forEach(container => {
 });
 
 /* Shared anonymous catalogue transport. Model IDs come from NYTE's CORS-enabled API;
-   the homepage count and provider catalogue retain their existing public origin. */
+   the provider catalogue keeps its existing public origin. */
 window.NYTECatalog = {
   async read(endpoint) {
     const origin = endpoint === 'models' ? 'https://api.nytokenexchange.com' : 'https://trustedrouter.com';
@@ -248,53 +262,6 @@ window.NYTECatalog = {
     } finally { clearTimeout(timeout); }
   },
 };
-
-/* Read the public catalogue at runtime; never substitute a build-time snapshot. */
-(() => {
-  'use strict';
-  const models = document.querySelector('[data-catalog-models]');
-  const providers = document.querySelector('[data-catalog-providers]');
-  if (!models || !providers) return;
-  const interval = 60000;
-  const count = value => Number.isSafeInteger(value) && value >= 0;
-  const clear = element => { element.textContent = '—'; };
-  const read = async (endpoint, element, select) => {
-    try {
-      const value = select(await window.NYTECatalog.read(endpoint));
-      if (!count(value)) throw new Error('Invalid catalogue count');
-      element.textContent = value.toLocaleString('en-US');
-    } catch {
-      clear(element);
-    }
-  };
-  let busy = false;
-  let expires = 0;
-  const refresh = async () => {
-    if (busy) return;
-    busy = true;
-    await Promise.all([
-      read('models/count', models, payload => payload?.data?.count),
-      read('providers', providers, payload => {
-        if (!Array.isArray(payload?.data) || payload.data.some(provider =>
-          !provider || typeof provider.id !== 'string' ||
-          !['active', 'blocked'].includes(provider.routing_status))) return NaN;
-        return new Set(payload.data.filter(provider => provider.routing_status === 'active')
-          .map(provider => provider.id)).size;
-      }),
-    ]);
-    expires = Date.now() + interval;
-    busy = false;
-  };
-  const expire = () => {
-    if (Date.now() >= expires) { clear(models); clear(providers); }
-  };
-  setInterval(() => { expire(); if (!document.hidden) void refresh(); }, interval);
-  document.addEventListener('visibilitychange', () => {
-    expire();
-    if (!document.hidden) void refresh();
-  });
-  void refresh();
-})();
 
 /* Keep the mobile Cowork hero steady when browser chrome changes viewport height.
    Width changes still refresh its size for rotation and responsive previews. */

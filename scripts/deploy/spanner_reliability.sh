@@ -16,7 +16,7 @@ BACKUP_WORKFLOW="${TR_SPANNER_BACKUP_WORKFLOW:-tr-spanner-cross-project-backup}"
 BACKUP_REGION="${TR_SPANNER_BACKUP_REGION:-us-central1}"
 BACKUP_SERVICE_ACCOUNT="${TR_SPANNER_BACKUP_SERVICE_ACCOUNT:-tr-spanner-backup-copy}"
 BACKUP_SERVICE_ACCOUNT_EMAIL="${BACKUP_SERVICE_ACCOUNT}@${PROJECT_ID}.iam.gserviceaccount.com"
-ALERT_EMAIL="${TR_SPANNER_ALERT_EMAIL:-security@trustedrouter.com}"
+ALERT_EMAIL="${TR_SPANNER_ALERT_EMAIL:-ops-alerts@nytex.com}"
 ALERT_CHANNEL_DISPLAY_NAME="TrustedRouter Spanner on-call"
 APPLY=0
 
@@ -72,10 +72,14 @@ ensure_source_protection() {
       --enable-drop-protection \
       --quiet
   fi
-  if [ "$retention" != "7d" ]; then
+  # One day, not seven (2026-11-29): reads step over every version kept in
+  # the range they scan, and queue-shaped indexes fill with deleted entries.
+  # See "Version retention and queue-shaped indexes" in
+  # docs/spanner-reliability.md. Older restores use the backups below.
+  if [ "$retention" != "1d" ]; then
     run source_gc spanner databases ddl update "$SPANNER_DATABASE_ID" \
       --instance="$SPANNER_INSTANCE_ID" \
-      --ddl="ALTER DATABASE \`${SPANNER_DATABASE_ID}\` SET OPTIONS (version_retention_period = '7d')"
+      --ddl="ALTER DATABASE \`${SPANNER_DATABASE_ID}\` SET OPTIONS (version_retention_period = '1d')"
   fi
   if ! source_gc spanner backup-schedules describe incremental-every-4h \
       --instance="$SPANNER_INSTANCE_ID" \
@@ -221,6 +225,7 @@ ensure_alerts() {
         --policy-from-file="$policy_file" \
         --set-notification-channels="$channel"
     fi
+    [ "$APPLY" -eq 0 ] || require_alert_policy_on source_gc "$display_name"
   done
 }
 

@@ -29,14 +29,16 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import TypeAdapter
 
+from scripts.fastpath import vector_files
 from trusted_router.catalog_data import MONITOR_MODEL_ID
 from trusted_router.catalog_registry import MODELS
 from trusted_router.gateway_boot import BOOT_AUTH_DOMAIN
 from trusted_router.receipt_keys import b64url_encode
-from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_MODELS
+from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_MODELS, NOT_STREAMING_SNAPSHOT_REASON
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / "fastpath" / "testdata" / "authorize_cases_v1.json"
@@ -121,19 +123,86 @@ def _cases(outcome: str | None = None) -> list[dict[str, Any]]:
     return [case for case in _load(CASES)["cases"] if outcome is None or case["expect"]["outcome"] == outcome]
 
 
-def test_the_vectors_are_what_the_app_answers_now(tmp_path: Path) -> None:
+def _written(out: Path, committed: Path, *args: str) -> bytes:
+    """What the generator writes below `out` in the place of `committed`, and
+    it writes nothing else there."""
     result = subprocess.run(  # noqa: S603 - fixed repository generator, no shell or caller input
-        [sys.executable, str(GENERATOR), "--out", str(tmp_path)],
+        [sys.executable, str(GENERATOR), "--out", str(out), *args],
         env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, cwd=ROOT,
         capture_output=True, text=True, timeout=900, check=False,
     )
     assert result.returncode == 0, result.stderr[-4000:]
-    for committed in (CASES, FINGERPRINTS):
-        fresh = tmp_path / committed.relative_to(ROOT)
-        assert committed.read_bytes() == fresh.read_bytes(), (
-            f"{committed.relative_to(ROOT)} is stale: run "
-            "`uv run python scripts/fastpath/authorize_vectors.py` and check the Go edge against it"
-        )
+    fresh = out / committed.relative_to(ROOT)
+    assert [path for path in out.rglob("*") if path.is_file()] == [fresh]
+    return fresh.read_bytes()
+
+
+def _stale(committed: Path) -> str:
+    return (f"{committed.relative_to(ROOT)} is stale: run "
+            "`uv run python scripts/fastpath/authorize_vectors.py` and check the Go edge against it")
+
+
+@pytest.mark.parametrize("part", [1, 2, 3])
+def test_the_vectors_are_what_the_app_answers_now(tmp_path: Path, part: int) -> None:
+    """Each part asks the app every third case, and compares the file with
+    the other cases taken out: its head, its layout and those cases."""
+    # One case a line (the generator's _lines): the head, a line that opens the list, the cases, the end.
+    lines = CASES.read_bytes().decode().split("\n")
+    before, rows, after = lines[:2], lines[2:-2], lines[-2:]
+    assert len(rows) == len(_cases()) and all(row.endswith("},") for row in rows[:-1])
+    own = [row.removesuffix(",") for row in rows[part - 1::3]]
+    expected = "\n".join([*before, ",\n".join(own), *after])
+    assert _written(tmp_path, CASES, "cases", "--part", f"{part}/3") == expected.encode(), _stale(CASES)
+
+
+def test_the_fingerprints_are_what_the_app_answers_now(tmp_path: Path) -> None:
+    assert _written(tmp_path, FINGERPRINTS, "fingerprints") == FINGERPRINTS.read_bytes(), _stale(FINGERPRINTS)
+
+
+def test_the_generator_writes_all_its_files_or_the_ones_named(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # As it is run for new files, but without the renders, which take minutes.
+    renders = {"a": (Path("x/a.json"), lambda: "a é\n"),
+               "b": (Path("b.json"), lambda part=1, parts=1: f"{part} of {parts}")}
+
+    def written(directory: Path) -> dict[str, bytes]:
+        return {path.relative_to(directory).as_posix(): path.read_bytes()
+                for path in directory.rglob("*") if path.is_file()}
+
+    root, out = tmp_path / "root", tmp_path / "out"
+    vector_files.write([], renders, root)
+    assert written(root) == {"x/a.json": "a é\n".encode(), "b.json": b"1 of 1"}
+    vector_files.write(["--out", str(out), "b", "--part", "2/3"], renders, root)
+    assert written(out) == {"b.json": b"2 of 3"}
+    capsys.readouterr()
+    vector_files.write(["--print", "a"], renders, tmp_path / "none")
+    assert capsys.readouterr().out == "a é\n" and not (tmp_path / "none").exists()
+    linked = tmp_path / "linked"  # Leads to the repository's file by another way.
+    linked.symlink_to(tmp_path / "none", target_is_directory=True)
+    for refused in (["c"], ["--part", "1/2"], ["a", "b", "--part", "1/2"], ["b", "--print", "--part", "0/3"],
+                    ["b", "--print", "--part", "4/3"], ["b", "--part", "2/3"],
+                    ["b", "--part", "2/3", "--out", str(tmp_path / "x/../none")],
+                    ["b", "--part", "2/3", "--out", str(linked)]):
+        with pytest.raises(SystemExit):
+            vector_files.write(refused, renders, tmp_path / "none")
+    assert not (tmp_path / "none").exists()
+    # A part does not get into a file of the repository by another name.
+    other, elsewhere = tmp_path / "other", tmp_path / "ROOT"
+    other.mkdir()
+    if elsewhere.exists():  # A disk to which it is the same directory.
+        with pytest.raises(SystemExit):
+            vector_files.write(["b", "--part", "2/3", "--out", str(elsewhere)], renders, root)
+    for name, link in (("b.json", "symlink_to"), ("b.json", "hardlink_to"), ("b.json.tmp", "hardlink_to")):
+        getattr(other / name, link)(root / "x/a.json")
+        vector_files.write(["b", "--part", "2/3", "--out", str(other)], renders, root)
+        assert (other / "b.json").read_bytes() == b"2 of 3" and not (other / "b.json").is_symlink()
+        (other / "b.json").unlink()
+    (other / "x").symlink_to(root / "x", target_is_directory=True)
+    with pytest.raises(SystemExit):
+        vector_files.write(["a", "--part", "2/3", "--out", str(other)], renders, root)
+    (other / "x").unlink()
+    assert written(other) == {"b.json.tmp": "a é\n".encode()}  # The one it did not make.
+    assert written(root) == {"x/a.json": "a é\n".encode(), "b.json": b"1 of 1"}
 
 
 def test_retired_creator_vectors_always_pass_to_python_for_rejection() -> None:
@@ -175,12 +244,20 @@ def test_the_cases_name_their_snapshot_and_policy() -> None:
     # policy adds as the publisher would: the edge's streams
     # (docs/design/fast-admission-streams.md section 5.4) with the
     # async-settle object whose typed_records is Stage D's settlement backend.
-    # A stream's ceiling beside its hold (section 12.4, PR 4) is the third.
-    optional = {"fastpath_edge_streams", "async_settle", "fastpath_stream_ceiling"}
+    # A stream's ceiling beside its hold (section 12.4, PR 4) is the third,
+    # whether a strict key with no limit may stream on a lease
+    # (docs/design/fast-admission-e2-strict-keys.md section 10) the fourth, and
+    # whose settles are marked (docs/design/fast-admission-terminals.md section
+    # 4.1) the last.
+    optional = {"fastpath_edge_streams", "async_settle", "fastpath_stream_ceiling", "fastpath_strict_streams",
+                "fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent",
+                "fastpath_heartbeat_mark_workspaces", "fastpath_heartbeat_mark_percent",
+                "fastpath_not_streaming_percent"}
     for case in vectors["cases"]:
         assert set(case["policy_patch"]) <= set(policy) | optional, case["name"]
         assert case["policy_patch"].get("fastpath_edge_streams", True) is True, case["name"]
         assert case["policy_patch"].get("fastpath_stream_ceiling", True) is True, case["name"]
+        assert case["policy_patch"].get("fastpath_strict_streams", True) is True, case["name"]
         effective = {**policy, **case["policy_patch"]}
         assert effective["issued_at"] * 1_000_000 < case["at_us"] < effective["not_after"] * 1_000_000, case["name"]
         assert case["labels"] == sorted(case["labels"]), case["name"]
@@ -221,7 +298,10 @@ def test_every_answer_agrees_with_its_rows_and_inputs() -> None:
         assert authorization["created_at_us"] == case["at_us"], name
         assert "created_at_us" not in reservation and reservation["created_at"] == "commit_timestamp", name
         assert payload["created_at"] == _instant(case["at_us"]), name
-        assert reservation["expires_at_us"] - case["at_us"] == 7_200_000_000, name
+        if authorization.get("lease_mark") == "settle,hb":
+            assert reservation["expires_at_us"] - case["admitted"]["end_of_life_us"] == 300_000_000, name
+        else:
+            assert reservation["expires_at_us"] - case["at_us"] == 7_200_000_000, name
         assert authorization["settled"] is False and authorization["terminal_at_us"] is None, name
         # The scope row holds nothing, unsharded, credits.
         assert (reservation["credit_reserved_micro"], reservation["key_reserved_micro"]) == (0, 0), name
@@ -251,7 +331,10 @@ def test_every_answer_agrees_with_its_rows_and_inputs() -> None:
         assert payload["candidate_endpoint_ids"] == [c["endpoint_id"] for c in data["route_candidates"]], name
         assert payload["endpoint_id"] == data["endpoint_id"] == data["route_candidates"][0]["endpoint_id"], name
         assert expect["decide_region"] == data["region"] == payload["region"], name
-        assert payload["stage_d_reason"] == data["stage_d"]["reason"], name
+        if payload["stage_d_reason"] == NOT_STREAMING_SNAPSHOT_REASON:
+            assert data["stage_d"]["eligible"] is False and data["stage_d"]["reason"] != "ok", name
+        else:
+            assert payload["stage_d_reason"] == data["stage_d"]["reason"], name
         _stage_d_members(name, json.loads(case["request"]["body"]), data, authorization, payload)
         assert f"stage_d.{data['stage_d']['reason']}" in case["labels"], name
         assert data["tags"] == payload.get("tags", {}), name
@@ -280,6 +363,15 @@ def _stage_d_members(name: str, body: dict[str, Any], data: dict[str, Any], auth
     assert eligible is (body.get("stream") is True), name
     if not eligible:
         assert "candidate_prices" not in data and "cap_micro" not in data, name
+        if payload["stage_d_reason"] == NOT_STREAMING_SNAPSHOT_REASON:
+            snapshot = authorization["pricing_snapshot"]
+            assert snapshot == payload["pricing_snapshot"], name
+            document = json.loads(snapshot)
+            assert snapshot == json.dumps(document, sort_keys=True, separators=(",", ":")), name
+            assert (document["v"], document["kind"]) == (1, "endpoint"), name
+            assert [c["endpoint_id"] for c in document["candidates"]] == payload["candidate_endpoint_ids"], name
+            assert authorization["heartbeat_seq"] == payload["heartbeat_seq"] == 0, name
+            return
         assert authorization["pricing_snapshot"] is None and authorization["heartbeat_seq"] is None, name
         assert "pricing_snapshot" not in payload and "heartbeat_seq" not in payload, name
         return
@@ -342,7 +434,7 @@ def test_every_section_3_reason_records_pythons_answer() -> None:
             # Composed by the edge for the shadow alone: Python's leased
             # answer recorded beside it (streams section 8.4).
             assert expect["shadow"]["status"] == 200, case["name"]
-        assert ("shadow" in expect) <= (expect["reason"] == "body.stream"), case["name"]
+        assert ("shadow" in expect) <= (expect["reason"] in {"body.stream", "key.budget_strict", "key.key_cap"}), case["name"]
     # Each cause of body.unparseable and each tags.merged_invalid has a case.
     names = {case["name"] for case in passes}
     for name in ("body.unparseable:bom", "body.unparseable:depth_129", "body.unparseable:int_4001_digits",
@@ -355,6 +447,126 @@ def test_every_section_3_reason_records_pythons_answer() -> None:
     leased = {case["expect"]["reason"] for case in passes if case["expect"]["python"]["leased"]}
     assert {"body.float", "body.tags", "body.dict_key_strip", "candidates.estimated_usage",
             "workspace.broadcast", "header.settlement_async", "body.unparseable"} <= leased
+
+
+def test_the_strict_key_cases_record_pythons_strict_path() -> None:
+    """docs/design/fast-admission-e2-strict-keys.md section 7: Python's route
+    answers a limitless strict key on its strict path, unleased, its 200
+    recorded for the edge to match byte for byte under
+    fastpath_pilot_strict_keys (Stage D disabled, the estimate held on the
+    key), with the key's tr_key_limit row as Python's world held it; and
+    402s the same key when that row is missing or mirrors a limit."""
+    cases = {case["name"]: case for case in _cases("pass")}
+    limitless = cases["pass:key.budget_strict"]
+    expect = limitless["expect"]
+    assert expect["python"] == {"leased": False, "reservation_microdollars": expect["shadow"]["reservation_microdollars"],
+                                "status": 200, "type": None}
+    shadow = expect["shadow"]
+    data = json.loads(shadow["response"])["data"]
+    assert data["stage_d"]["reason"] == "stage_d_disabled"
+    assert shadow["reservation_row"]["key_reserved_micro"] == shadow["estimate_microdollars"] > 0
+    assert limitless["key_limit_row"] == dict.fromkeys(
+        ("day_limit_micro", "limit_micro", "month_limit_micro", "week_limit_micro"))
+    no_row, mirrored = cases["pass:key.budget_strict:no_row"], cases["pass:key.budget_strict:mirror_limit"]
+    assert no_row["key_limit_row"] is None
+    assert mirrored["key_limit_row"]["limit_micro"] == 1
+    for case in (no_row, mirrored):
+        assert case["expect"]["reason"] == "key.budget_strict"
+        assert case["expect"]["python"] == {"leased": False, "status": 402, "type": "key_limit_exceeded"}
+        assert "shadow" not in case["expect"]
+    sharded = cases["pass:key.budget_strict:two_shards"]
+    assert json.loads(sharded["key"]["key_body"])["usage_shard_count"] == 2
+    assert sharded["expect"]["reason"] == "key.budget_strict"
+    assert sharded["expect"]["python"] == {"leased": False, "status": 500, "type": None}
+    assert sharded["key_limit_row"] == limitless["key_limit_row"] and "shadow" not in sharded["expect"]
+    # Section 10: the same key's stream, with fastpath_strict_streams and
+    # without it. Python never leases it; with the switch its 200 and row are a
+    # Stage D stream's, its frozen prices among them.
+    for name, reason in (("stream", "ok"), ("stream_disabled", "stage_d_disabled")):
+        streamed = cases[f"pass:key.budget_strict:{name}"]
+        assert ("fastpath_strict_streams" in streamed["policy_patch"]) is (reason == "ok")
+        assert streamed["expect"]["python"]["leased"] is False
+        stage_d = json.loads(streamed["expect"]["shadow"]["response"])["data"]["stage_d"]
+        assert (stage_d["reason"], stage_d["eligible"]) == (reason, reason == "ok")
+        row = streamed["expect"]["shadow"]["authorization_row"]
+        assert json.loads(row["payload"])["stage_d_reason"] == reason
+        assert (row["pricing_snapshot"] is not None) is (reason == "ok") is (row["heartbeat_seq"] == 0)
+        assert streamed["key_limit_row"] == limitless["key_limit_row"]
+    capped = cases["pass:key.key_cap:strict"]
+    assert capped["expect"]["reason"] == "key.key_cap" and capped["key_limit_row"]["limit_micro"] == 10_000_000
+    # Only strict keys carry the row.
+    assert all(("key_limit_row" in case) == json.loads(case["key"]["key_body"])["budget_strict"]
+               for case in _cases("pass") + _cases("answer") if case["key"]["key_body"] is not None)
+
+
+def test_the_capped_key_cases_record_pythons_key_hold() -> None:
+    """docs/design/fast-admission-e2-soft-caps.md section 7: Python's route
+    answers a key with a lifetime cap on today's path, unleased, holding the
+    estimate on the key; its 200 is recorded for the edge to match byte for
+    byte under fastpath_pilot_soft_caps, with the key's tr_key_limit rows as
+    Python's world held them before the request. The room those rows leave is
+    what Python's own reserve statement reads: the cases either side of one
+    hold answer 200 and 402."""
+    cases = {case["name"]: case for case in _cases("pass") if case["name"].startswith("pass:key.key_cap")}
+    assert len(cases) == 16
+    capped = {name: case for name, case in cases.items() if name != "pass:key.key_cap:strict"}
+    for name, case in capped.items():
+        expect, rows = case["expect"], case["key_cap_rows"]
+        assert expect["reason"] == "key.key_cap", name
+        key = json.loads(case["key"]["key_body"])
+        assert key["limit_microdollars"] == 10_000_000 and not key["budget_strict"], name
+        assert [row["shard"] for row in rows] == list(range(len(rows))), name
+        python = expect["python"]
+        assert not python["leased"], name
+        if python["status"] != 200:
+            assert python == {"leased": False, "status": 402, "type": "key_limit_exceeded"}, name
+            assert "shadow" not in expect, name
+            continue
+        shadow = expect["shadow"]
+        estimate = shadow["estimate_microdollars"]
+        assert estimate == 2_640, name
+        reservation = shadow["reservation_row"]
+        # Python's hold on the key is the estimate, on the row it reserved
+        # from; none where that row carries no limit.
+        held = reservation["key_reserved_micro"]
+        row = rows[reservation["key_shard"]]
+        assert held == (0 if row["limit_micro"] is None else estimate), name
+        if held:
+            room = row["limit_micro"] - row["usage"] - (row["byok_usage"] if row["include_byok"] else 0) - row["reserved"]
+            assert room >= estimate, name
+    # Each side of one hold, and of ten.
+    def room(name: str) -> int:
+        row = capped[name]["key_cap_rows"][0]
+        return int(row["limit_micro"] - row["usage"] - row["reserved"])
+
+    assert room("pass:key.key_cap:one_hold") == 2_640 and capped["pass:key.key_cap:one_hold"]["expect"]["python"]["status"] == 200
+    assert room("pass:key.key_cap:under_one_hold") == 2_639
+    assert capped["pass:key.key_cap:under_one_hold"]["expect"]["python"]["status"] == 402
+    assert room("pass:key.key_cap:ten_holds") == 26_400 and room("pass:key.key_cap:under_ten_holds") == 26_399
+    assert room("pass:key.key_cap:held") == 26_399 and capped["pass:key.key_cap:held"]["key_cap_rows"][0]["reserved"] > 0
+    # No row is Python's KEY_MISSING, a 402 of the same type.
+    assert capped["pass:key.key_cap:no_row"]["key_cap_rows"] == []
+    assert capped["pass:key.key_cap:no_row"]["expect"]["python"]["status"] == 402
+    # BYOK usage counts only when the row says so.
+    assert capped["pass:key.key_cap:byok_counted"]["key_cap_rows"][0]["include_byok"] is True
+    excluded = capped["pass:key.key_cap:byok_excluded"]["key_cap_rows"][0]
+    assert excluded["include_byok"] is False and excluded["byok_usage"] > excluded["limit_micro"]
+    # Two shards: the store's own partition of the cap, and Python finds
+    # room on the other row when one is spent.
+    two = capped["pass:key.key_cap:two_shards"]["key_cap_rows"]
+    assert [row["limit_micro"] for row in two] == [5_000_000, 5_000_000]
+    spent = capped["pass:key.key_cap:two_shards:one_spent"]
+    assert spent["key_cap_rows"][0]["usage"] == 5_000_000
+    assert spent["expect"]["shadow"]["reservation_row"]["key_shard"] == 1
+    # Windows ride on the same rows.
+    assert capped["pass:key.key_cap:windows"]["key_cap_rows"][0]["day_limit_micro"] == 5_000_000
+    # Only capped keys that are not strict carry the rows.
+    for case in _cases("pass") + _cases("answer"):
+        if case["key"]["key_body"] is None:
+            continue
+        key = json.loads(case["key"]["key_body"])
+        soft_capped = key.get("limit_microdollars") is not None and not key.get("budget_strict")
+        assert ("key_cap_rows" in case) == soft_capped, case["name"]
 
 
 def test_affinity_cases_record_pythons_cold_and_warm_orders() -> None:
@@ -458,7 +670,8 @@ def test_an_insert_whose_outcome_is_unknown_and_not_landed_is_pythons_exact_503(
                                                                     "service_unavailable"), insert
         assert list(response["data"]) == ["timing"] and response["data"]["timing"] == expect["timing"], insert
         assert list(response["data"]["timing"]) == TIMING, insert
-    # Python fails a FailedPrecondition outright, where Go keeps the hold.
+    # Python fails a FailedPrecondition from the statements (before a commit
+    # could be sent) outright, where Go keeps the hold.
     assert cases["failed_precondition"]["expect"]["python"]["status"] == 500
     assert "python" not in cases["aborted"]["expect"]
 
@@ -780,7 +993,7 @@ def test_every_async_case_has_the_shape_its_name_claims() -> None:
         else:
             assert _shape(python["response"]) == claimed, name
     assert seen["B"] >= 10 and seen["A"] >= 12 and seen["none"] >= 8, seen
-    assert edge_ticketed == 8 and seen["C"] == 5 + edge_ticketed, seen
+    assert edge_ticketed == 12 and seen["C"] == 5 + edge_ticketed, seen
     assert seen["affinity.warm_A.cold_B"] == 1, seen
 
 
@@ -829,6 +1042,8 @@ def test_the_async_header_carries_pythons_sets_snapshot_and_policy() -> None:
         # cases carry it or its workspace list.
         assert effective.get("edge_tickets", False) is edge_tickets, name
         assert ("edge_ticket_workspaces" in effective) is (":edge_tickets:listed" in name), name
+        # So is the image member: true or absent, in its own cases alone.
+        assert effective.get("image_input", False) is (":image_input" in name), name
         if edge_tickets:
             # Admission on with the edge asking for the ticket: the case
             # records Python's own signed shape C once, in the 200 alone.
@@ -920,7 +1135,7 @@ def test_the_async_header_carries_pythons_sets_snapshot_and_policy() -> None:
             assert case["expect"]["outcome"] == "answer" and case["expect"]["async_shape"] in ("A", "B"), name
             data = json.loads(case["expect"]["response"])["data"]
             assert data["async_eligible"] is False, name
-    assert named == 1 and other == 3 and excluded == 4 and ticketed == 8 and leased == 11
+    assert named == 1 and other == 3 and excluded == 4 and ticketed == 12 and leased == 11
     # The edge's async switch off is a pass with Python's admission-off answer.
     (off,) = [case for case in vectors["cases"] if case["expect"].get("reason") == "async.off"
               and ":leased" not in case["name"]]
@@ -1089,7 +1304,24 @@ def test_an_eligible_ticket_carries_the_requests_nonce() -> None:
         else:
             assert "invocation_nonce" not in data, case["name"]
     assert eligible == ["answer:async.C:edge_tickets:eligible", "answer:async.C:edge_tickets:eligible:read_back",
-                        "answer:async.C:edge_tickets:eligible:stream"]
+                        "answer:async.C:edge_tickets:eligible:stream",
+                        "answer:async.C:edge_tickets:image_input:eligible",
+                        "answer:async.C:edge_tickets:image_input:eligible:responses",
+                        "answer:async.C:edge_tickets:image_input:eligible:stream"]
+
+
+def test_the_image_setting_changes_an_answers_async_members_alone() -> None:
+    """The same request with an image, with async_settle_image_input off and
+    on: Python's 200 is the same but for its ids, its timing and the members
+    of async settle, so its models, prices and hold are the same."""
+    by_name = {case["name"]: case for case in _load(ASYNC_CASES)["cases"]}
+    off = by_name["answer:async.A:input_modalities:text+image"]
+    on = by_name["answer:async.B:image_input:text+image"]
+    assert json.loads(off["request"]["body"]) == json.loads(on["request"]["body"])
+    before, after = (json.loads(case["expect"]["response"])["data"] for case in (off, on))
+    per_request = {"authorization_id", "generation_id", "credit_reservation_id", "timing"}
+    differing = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
+    assert differing - per_request == {"billing_snapshot", "billing_snapshot_hash"}
 
 
 def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
@@ -1100,7 +1332,7 @@ def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
     by_name = {case["name"]: case for case in _load(ASYNC_CASES)["cases"]}
     plain = json.loads(by_name["answer:async.B:single:openai/gpt-4.1"]["expect"]["response"])["data"]
     streamed_bodies = [case for case in by_name.values() if json.loads(case["request"]["body"]).get("stream") is True]
-    assert len(streamed_bodies) == 15
+    assert len(streamed_bodies) == 16
     # And for a leased answer's stream (G15 "Leased answers"): Python's
     # leased answer to it in a workspace admission covers is the same.
     for name in ("answer:async.B:stream", "pass:body.stream:async.B:member_absent", "answer:async.B:leased:stream",
@@ -1131,3 +1363,53 @@ def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
     assert member_absent["python"]["leased"] and member_absent["shadow"]["status"] == 200
     shadow_row = json.loads(member_absent["shadow"]["authorization_row"]["payload"])
     assert shadow_row["heartbeat_seq"] == 0 and "billing_snapshot" not in shadow_row
+
+
+def test_hosted_decide_vectors_are_the_real_app_answers():
+    target = ROOT / "fastpath/testdata/authorize_hosted_decide_v1.json"
+    result = subprocess.run(  # noqa: S603 - fixed local generator
+        [sys.executable, str(GENERATOR), "--print", "hosted"],
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, cwd=ROOT,
+        capture_output=True, timeout=900, check=False,
+    )
+    assert result.returncode == 0, "hosted generator failed"
+    assert target.read_bytes() == result.stdout, "hosted vectors are stale"
+    cases = {case["name"]: case for case in json.loads(result.stdout)["cases"]}
+    for name, case in cases.items():
+        if case["expect"]["outcome"] == "answer":
+            response = json.loads(case["expect"]["response"])["data"]
+            assert response["stage_d"]["eligible"] is False
+            if "settlement_ticket" in response:
+                from trusted_router.detached_jws import b64decode
+                claims = json.loads(b64decode(response["settlement_ticket"].split(".")[1]))
+                assert claims["route_type"] == "decide" and claims["streamed"] is False
+        if ":A:" in name:
+            assert case["expect"]["async_shape"] == "A"
+    for name in ("pass:hosted:stream", "pass:native:stream"):
+        assert cases[name]["expect"]["python"]["async_shape"] == "B"
+
+
+@pytest.mark.parametrize(
+    "golden", sorted(path.name for path in (ROOT / "fastpath/testdata").glob("*.json")),
+)
+def test_no_golden_spells_a_schema_change_carrier(golden):
+    """Every generated golden, not only the hosted one: any of them can hold a
+    ticket or digest whose text spells a token of the carrier scan by chance."""
+    from tests.conformance.spanner_schema_source import ddl_transport_matches
+
+    text = (ROOT / "fastpath/testdata" / golden).read_text()
+    spelled = [text.count("\n", 0, match.start()) + 1 for match in ddl_transport_matches(text)]
+    assert not spelled, (
+        f"lines {spelled} of fastpath/testdata/{golden} spell a carrier token inside generated "
+        "text: change an input of that case in its generator and regenerate"
+    )
+
+
+def test_hosted_decide_nonce_passes_record_python_shapes():
+    cases = {c["name"]: c for c in json.loads(
+        (ROOT / "fastpath/testdata/authorize_hosted_decide_v1.json").read_text())["cases"]}
+    for suffix, shape in (("absent", "A"), ("invalid", "A"), ("out_of_region", "B")):
+        expect = cases[f"pass:hosted:nonce_{suffix}"]["expect"]
+        assert expect["outcome"] == "pass"
+        assert expect["reason"] == "compose.refused"
+        assert expect["python"]["async_shape"] == shape

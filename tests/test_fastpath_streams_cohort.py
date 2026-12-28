@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from tests.fakes.spanner import make_fake_store  # noqa: F401 - the pilot fixtures use it
 from tests.test_edge_policy_publish import Clock, _publisher, _settings, key  # noqa: F401 - key is a fixture
+from tests.test_fastpath_lists import code_of, env_vars_of
 from tests.test_fastpath_pilot_route import WORKSPACE, _body, _pilot, _request, _seed
 from trusted_router.config import Settings
 from trusted_router.edge_policy import parse_edge_policy
@@ -22,6 +23,7 @@ from trusted_router.gateway_boot import GatewayBoot
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services.edge_policy_publisher import edge_streams_on
+from trusted_router.storage_key_patch import KEY_LIMIT_FIELDS
 
 ROOT = Path(__file__).resolve().parents[1]
 T0 = 1_792_368_000
@@ -297,13 +299,109 @@ def test_the_ceiling_setting_is_off_by_default_and_reads_its_environment(monkeyp
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_stream_ceiling is True  # type: ignore[call-arg]
 
 
+def _rollout_has_once(name: str, value: str) -> None:
+    """Among the settings of every region, and nowhere else, however it is written."""
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
+    assert [has for of, has in env_vars_of(rollout) if of == name] == [value]
+    assert re.findall(name, code_of(rollout), re.I) == [name]
+
+
 def test_rollout_renders_the_ceiling_setting_as_a_literal_on() -> None:
     # On since every node runs bd4398c21, which reads the policy member, and
     # PR 3 runs on every owner, front door and auditor
     # (docs/runbooks/fastpath-streams.md, "The ceiling beside the hold"); a
     # literal, so the way back is this line set to false and a deploy.
-    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
-    assert re.findall(r'"TR_FASTPATH_STREAM_CEILING=[^"]*"', rollout) == ['"TR_FASTPATH_STREAM_CEILING=true"']
+    _rollout_has_once("TR_FASTPATH_STREAM_CEILING", "true")
+
+
+def test_the_heartbeat_fields_setting_is_off_by_default_and_a_literal_on_in_rollout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TR_FASTPATH_HEARTBEAT_FIELDS", raising=False)
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_fields is False  # type: ignore[call-arg]
+    monkeypatch.setenv("TR_FASTPATH_HEARTBEAT_FIELDS", "true")
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_fields is True  # type: ignore[call-arg]
+    _rollout_has_once("TR_FASTPATH_HEARTBEAT_FIELDS", "true")
+
+
+@pytest.mark.parametrize(
+    ("limits", "on", "reason"),
+    [
+        ({}, True, "ok"),
+        ({}, False, "stage_d_disabled"),
+        *(({field: 10_000_000}, True, "stage_d_disabled") for field in KEY_LIMIT_FIELDS),
+        ({"limit_daily_microdollars": 10_000_000, "budget_alert_only": True}, True, "stage_d_disabled"),
+    ],
+    ids=["no_limit", "no_limit_switch_off", *KEY_LIMIT_FIELDS, "alert_only"],
+)
+def test_a_strict_keys_stream_joins_stage_d_only_with_no_limit_and_the_switch(
+    door: Any, limits: dict[str, Any], on: bool, reason: str,
+) -> None:
+    """docs/design/fast-admission-e2-strict-keys.md section 10. Python's own
+    pilot leases no strict key either way: the key's hold stays on its row."""
+    store, _database, _key = _seed()
+    _declared_boot(store, declares=True)
+    _raw, strict = store.api_keys.create(
+        workspace_id=WORKSPACE, name="strict", creator_user_id="user-pilot", budget_strict=True, **limits,
+    )
+    data = gateway._authorize_gateway_sync(
+        _request(), _body(strict.hash, stream=True), _stream_settings(fastpath_strict_streams=on),
+    )["data"]
+    assert data["stage_d"] == {"eligible": reason == "ok", "reason": reason}
+    authorization = store.get_gateway_authorization(data["authorization_id"])
+    assert authorization is not None and authorization.stage_d_reason == reason
+    assert (authorization.pricing_snapshot is not None) is (reason == "ok")
+    assert authorization.fastpath_envelope is None and door.seen == []
+
+
+@pytest.mark.parametrize(
+    ("strict", "stream", "off", "on"),
+    [
+        (False, True, "ok", "ok"),
+        (False, False, "not_streaming", "not_streaming"),
+        # Not leased for its stream, so only the word for it changes.
+        (True, False, "stage_d_disabled", "not_streaming"),
+    ],
+)
+def test_the_strict_streams_switch_freezes_no_other_requests_prices(
+    door: Any, strict: bool, stream: bool, off: str, on: str,
+) -> None:
+    """The differential: a key that is not strict is answered with the switch as
+    without it, and a strict key's request that does not stream gets the reason
+    that an uncapped key's gets, and no prices on its row."""
+    for switch, reason in ((False, off), (True, on)):
+        store, _database, _key = _seed()
+        _declared_boot(store, declares=True)
+        _raw, api_key = store.api_keys.create(
+            workspace_id=WORKSPACE, name="key", creator_user_id="user-pilot", budget_strict=strict,
+        )
+        data = gateway._authorize_gateway_sync(
+            _request(), _body(api_key.hash, stream=stream), _stream_settings(fastpath_strict_streams=switch),
+        )["data"]
+        assert data["stage_d"] == {"eligible": reason == "ok", "reason": reason}
+        authorization = store.get_gateway_authorization(data["authorization_id"])
+        assert authorization is not None
+        assert (authorization.pricing_snapshot is not None) is (reason == "ok")
+
+
+def test_the_heartbeat_rules_setting_is_off_by_default_and_requires_heartbeat_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TR_FASTPATH_HEARTBEAT_FIELDS", raising=False)
+    monkeypatch.delenv("TR_FASTPATH_HEARTBEAT_RULES", raising=False)
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_rules is False  # type: ignore[call-arg]
+    monkeypatch.setenv("TR_FASTPATH_HEARTBEAT_RULES", "true")
+    with pytest.raises(ValueError, match="require fastpath_heartbeat_fields"):
+        Settings(_env_file=None, environment="test", sentry_dsn=None)  # type: ignore[call-arg]
+    monkeypatch.setenv("TR_FASTPATH_HEARTBEAT_FIELDS", "true")
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_rules is True  # type: ignore[call-arg]
+
+
+def test_the_heartbeat_rules_setting_is_a_literal_on_in_rollout_beside_the_fields() -> None:
+    # Step 9's switch, on since every node takes Tell and Check. A literal, so no
+    # revision inherits it, and once, beside the fields it needs.
+    _rollout_has_once("TR_FASTPATH_HEARTBEAT_RULES", "true")
+    _rollout_has_once("TR_FASTPATH_HEARTBEAT_FIELDS", "true")
 
 
 def test_the_admission_passes_a_ceiling_only_when_there_is_one(monkeypatch: pytest.MonkeyPatch) -> None:

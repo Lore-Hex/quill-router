@@ -41,12 +41,17 @@ type AsyncRequest struct {
 	// V1 is whether the header list is exactly ["async-v1"].
 	V1       bool
 	Streamed bool
+	// InvocationNonce is needed when Python signs a decide ticket.
+	InvocationNonce *string
 	// Undeclared is body.model_extra non-empty: any top-level member the
 	// schema does not declare, one whose value is null included.
 	Undeclared bool
 	// InputModalities is "input_modalities" in body.model_fields_set:
 	// present, null included.
 	InputModalities bool
+	// TextAndImages is that member holding at least one name, and none but
+	// "text" and "image".
+	TextAndImages bool
 	// RouteType and ServiceTier are the stripped strings; nil when absent
 	// or null.
 	RouteType, ServiceTier *string
@@ -121,6 +126,9 @@ var ordinaryParameters = map[string]bool{
 	"top_k": true, "top_a": true, "min_p": true, "repetition_penalty": true,
 	"prediction": true, "prompt_cache_key": true, "service_tier": true,
 }
+
+// ticketNonce is async_settle_ticket.TicketClaims.invocation_nonce.
+var ticketNonce = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // identity is billing_snapshot.Identity: 1 to 512 characters of this set.
 var identity = regexp.MustCompile(`^[A-Za-z0-9_./:@+\-]{1,512}$`)
@@ -199,6 +207,9 @@ func privateTierBasis(candidates []Candidate) bool {
 // inputExcludesCache is provider_contracts.provider_input_excludes_cache
 // over its two keys: the provider slug, and the model id for a reseller.
 func inputExcludesCache(provider, model string) bool {
+	if provider == "azure" && (model == "anthropic/claude-opus-5.6" || model == "anthropic/claude-sonnet-5.6") {
+		return true
+	}
 	return slices.Contains(cacheExclusiveInputProviders, provider) ||
 		(slices.Contains(cacheExclusiveInputResellers, provider) &&
 			strings.HasPrefix(model, cacheExclusiveInputPublisherPrefix))
@@ -237,9 +248,10 @@ func asyncAdditions(in *AsyncInput, candidates []Candidate, at int64) (Async, er
 	switch {
 	case r.Undeclared:
 		return falseOnly(AsyncReasonUndeclared), nil
-	case r.RouteType == nil || (*r.RouteType != "chat.completions" && *r.RouteType != "responses"):
+	case r.RouteType == nil || (*r.RouteType != "chat.completions" && *r.RouteType != "responses" &&
+		!(*r.RouteType == "decide" && in.Policy.SupportsDecide())):
 		return falseOnly(AsyncReasonRouteType), nil
-	case r.InputModalities:
+	case r.InputModalities && !(in.Policy.TakesImages() && r.TextAndImages && *r.RouteType != "decide"):
 		return falseOnly(AsyncReasonInputModalities), nil
 	}
 	for _, p := range r.RequestedParameters {
@@ -286,6 +298,12 @@ func asyncAdditions(in *AsyncInput, candidates []Candidate, at int64) (Async, er
 	// region, which the policy publishes as one fact.
 	if !in.Policy.TicketAuthority {
 		return falseOnly(AsyncReasonTicketAuthority), nil
+	}
+	// Python may stop before signing; its negotiation regions are not published.
+	// A decide ticket without a valid nonce therefore needs Python.
+	if in.WantTicket && r.RouteType != nil && *r.RouteType == "decide" &&
+		(r.InvocationNonce == nil || !ticketNonce.MatchString(*r.InvocationNonce)) {
+		return Async{}, composeErr("decide ticket requires a valid nonce")
 	}
 	canonical, err := pyjson.Canonical(snapshot)
 	if err != nil {

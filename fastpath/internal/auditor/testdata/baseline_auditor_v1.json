@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "source": "Captured from unmodified auditor code before PR 1a stage 3 edits.",
+  "holds": {
+    "hb_first_legacy_out_ceil_floor": {
+      "row_json": "{\"AuthorizationID\":\"a\",\"Estimate\":100,\"Ceiling\":200,\"Deadline\":\"2026-10-08T12:03:00Z\",\"Listed\":false,\"SnapshotSeq\":1,\"SnapshotHash\":\"41GVm7WN+7iZAb8nxGV6YWuc59eCpwLfG9PErI3T+bo=\",\"SnapshotUsage\":\"eyJvdXQiOjQwfQ==\",\"RunningCharge\":150,\"SnapshotOwnerSeq\":1,\"ReapBasis\":\"eyJtb2RlbCI6Im0ifQ==\",\"Boot\":null}",
+      "usage_hex": "7b226f7574223a34307d",
+      "usage_nil": false,
+      "write_bytes": 12622,
+      "write_mutations": 56
+    },
+    "hb_first_tokens": {
+      "row_json": "{\"AuthorizationID\":\"a\",\"Estimate\":100,\"Ceiling\":null,\"Deadline\":\"2026-10-08T12:01:00Z\",\"Listed\":false,\"SnapshotSeq\":1,\"SnapshotHash\":\"41GVm7WN+7iZAb8nxGV6YWuc59eCpwLfG9PErI3T+bo=\",\"SnapshotUsage\":\"eyJ0b2tlbnMiOjF9\",\"RunningCharge\":10,\"SnapshotOwnerSeq\":1,\"ReapBasis\":\"dGVybXM=\",\"Boot\":\"Ym9vdC0x\"}",
+      "usage_hex": "7b22746f6b656e73223a317d",
+      "usage_nil": false,
+      "write_bytes": 12618,
+      "write_mutations": 56
+    },
+    "hb_second_tokens": {
+      "row_json": "{\"AuthorizationID\":\"a\",\"Estimate\":100,\"Ceiling\":null,\"Deadline\":\"2026-10-08T12:01:00Z\",\"Listed\":false,\"SnapshotSeq\":2,\"SnapshotHash\":\"CYQXKDQtSYZYC/Bvh32A6SY0CR1IlraZf/TTClUoRko=\",\"SnapshotUsage\":\"eyJ0b2tlbnMiOjJ9\",\"RunningCharge\":20,\"SnapshotOwnerSeq\":2,\"ReapBasis\":\"dGVybXM=\",\"Boot\":\"Ym9vdC0x\"}",
+      "usage_hex": "7b22746f6b656e73223a327d",
+      "usage_nil": false,
+      "write_bytes": 12618,
+      "write_mutations": 56
+    },
+    "manifest_merge_newer_existing": {
+      "row_json": "{\"AuthorizationID\":\"b\",\"Estimate\":100,\"Ceiling\":null,\"Deadline\":\"2026-10-08T12:01:00Z\",\"Listed\":true,\"SnapshotSeq\":2,\"SnapshotHash\":\"V6WsA34Ukk4h4E7NraEcBxvXrj4ss5JdpUkCO0CKSkI=\",\"SnapshotUsage\":\"eyJ0b2tlbnMiOjJ9\",\"RunningCharge\":20,\"SnapshotOwnerSeq\":2,\"ReapBasis\":\"dGVybXM=\",\"Boot\":\"Ym9vdC0x\"}",
+      "usage_hex": "7b22746f6b656e73223a327d",
+      "usage_nil": false,
+      "write_bytes": 12618,
+      "write_mutations": 56
+    },
+    "manifest_no_snap": {
+      "row_json": "{\"AuthorizationID\":\"a\",\"Estimate\":100,\"Ceiling\":null,\"Deadline\":\"2026-10-08T12:01:00Z\",\"Listed\":true,\"SnapshotSeq\":null,\"SnapshotHash\":null,\"SnapshotUsage\":null,\"RunningCharge\":null,\"SnapshotOwnerSeq\":null,\"ReapBasis\":null,\"Boot\":\"Ym9vdC0x\"}",
+      "usage_hex": "",
+      "usage_nil": true,
+      "write_bytes": 13150,
+      "write_mutations": 74
+    },
+    "manifest_with_snap": {
+      "row_json": "{\"AuthorizationID\":\"b\",\"Estimate\":100,\"Ceiling\":null,\"Deadline\":\"2026-10-08T12:01:00Z\",\"Listed\":true,\"SnapshotSeq\":1,\"SnapshotHash\":\"ivmUf3AiAQVrpobGnhi91/4qZcnuYcm2G6x55mMfBDE=\",\"SnapshotUsage\":\"eyJvdXQiOjQwfQ==\",\"RunningCharge\":10,\"SnapshotOwnerSeq\":1,\"ReapBasis\":\"dGVybXM=\",\"Boot\":\"Ym9vdC0x\"}",
+      "usage_hex": "7b226f7574223a34307d",
+      "usage_nil": false,
+      "write_bytes": 13150,
+      "write_mutations": 74
+    }
+  },
+  "chunks": {
+    "handoff_legacy": "[{\"a\":\"a\",\"est\":100,\"deadline\":\"2026-10-08T12:01:00Z\",\"boot\":\"Ym9vdC0x\"},{\"a\":\"b\",\"est\":100,\"deadline\":\"2026-10-08T12:01:00Z\",\"boot\":\"Ym9vdC0x\",\"hb\":{\"gseq\":1,\"hash\":\"ivmUf3AiAQVrpobGnhi91/4qZcnuYcm2G6x55mMfBDE=\",\"usage\":\"eyJvdXQiOjQwfQ==\",\"run\":10,\"deadline\":\"2026-10-08T12:01:00Z\"},\"snap\":1,\"basis\":\"dGVybXM=\"}]"
+  },
+  "winners": {
+    "drain_reap_legacy": {
+      "winner_json": "{\"a\":\"rp\",\"kind\":\"reap\",\"charge\":10,\"from_drain\":true,\"record_id\":\"reap-rp\",\"work\":{\"v\":1,\"est\":100,\"digest\":\"eW6Ax+W/ikjLYD8inu7FeOxyRD2/43cQzIDeZyKMZxM=\",\"snap\":1,\"money\":\"eyJjaGFyZ2UiOjEwLCJlc3QiOjEwMH0=\",\"cause\":\"reap\"}}",
+      "work_json": "{\"v\":1,\"est\":100,\"digest\":\"eW6Ax+W/ikjLYD8inu7FeOxyRD2/43cQzIDeZyKMZxM=\",\"snap\":1,\"money\":\"eyJjaGFyZ2UiOjEwLCJlc3QiOjEwMH0=\",\"cause\":\"reap\"}"
+    },
+    "drain_reap_zero": {
+      "winner_json": "{\"a\":\"rz\",\"kind\":\"reap\",\"charge\":0,\"from_drain\":true,\"record_id\":\"reap-rz\",\"work\":{\"v\":1,\"est\":100,\"digest\":\"ST6gtrriAeJIsFcssQDtkN6aNI2W+bnEmBMUdeQ2dq0=\",\"money\":\"eyJjaGFyZ2UiOjAsImVzdCI6MTAwfQ==\",\"cause\":\"reap\"}}",
+      "work_json": "{\"v\":1,\"est\":100,\"digest\":\"ST6gtrriAeJIsFcssQDtkN6aNI2W+bnEmBMUdeQ2dq0=\",\"money\":\"eyJjaGFyZ2UiOjAsImVzdCI6MTAwfQ==\",\"cause\":\"reap\"}"
+    },
+    "drain_refund_with_boot": {
+      "winner_json": "{\"a\":\"rf\",\"kind\":\"refund\",\"charge\":0,\"from_drain\":true,\"record_id\":\"d-rf\",\"work\":{\"v\":1,\"est\":100,\"boot\":\"Ym9vdC0x\",\"money\":\"e30=\",\"cause\":\"unreachable\"}}",
+      "work_json": "{\"v\":1,\"est\":100,\"boot\":\"Ym9vdC0x\",\"money\":\"e30=\",\"cause\":\"unreachable\"}"
+    },
+    "drain_settle_with_snap_seq": {
+      "winner_json": "{\"a\":\"st\",\"kind\":\"settle\",\"charge\":5,\"from_drain\":true,\"record_id\":\"d-st\",\"work\":{\"v\":1,\"est\":10,\"digest\":\"Vq9L3nCkeufQ8euzDkXtM2Fl1cnsALqakjEeM6QlbXQ=\",\"snap\":3,\"money\":\"eyJtIjoxfQ==\",\"cause\":\"past_cutoff\"}}",
+      "work_json": "{\"v\":1,\"est\":10,\"digest\":\"Vq9L3nCkeufQ8euzDkXtM2Fl1cnsALqakjEeM6QlbXQ=\",\"snap\":3,\"money\":\"eyJtIjoxfQ==\",\"cause\":\"past_cutoff\"}"
+    },
+    "owner_reap_legacy": {
+      "winner_json": "{\"a\":\"c\",\"kind\":\"reap\",\"charge\":10,\"record_id\":\"o5\",\"work\":{\"v\":1,\"est\":100,\"digest\":\"zexKkwameRYz+dSrCG/w09UCwHf4vE/wVlQVBUgOEYM=\",\"snap\":4}}",
+      "work_json": "{\"v\":1,\"est\":100,\"digest\":\"zexKkwameRYz+dSrCG/w09UCwHf4vE/wVlQVBUgOEYM=\",\"snap\":4}"
+    },
+    "owner_reap_zero_charge_legacy": {
+      "winner_json": "{\"a\":\"d\",\"kind\":\"reap\",\"charge\":0,\"record_id\":\"o7\",\"work\":{\"v\":1,\"est\":100,\"digest\":\"NLYYvxYt+AcDS0+iISshl4Efy4ri8dLOvZFFejLAvT0=\",\"snap\":6}}",
+      "work_json": "{\"v\":1,\"est\":100,\"digest\":\"NLYYvxYt+AcDS0+iISshl4Efy4ri8dLOvZFFejLAvT0=\",\"snap\":6}"
+    },
+    "owner_refund": {
+      "winner_json": "{\"a\":\"b\",\"kind\":\"refund\",\"charge\":0,\"record_id\":\"o2\",\"work\":{\"v\":1,\"est\":100,\"boot\":\"Ym9vdC0x\"}}",
+      "work_json": "{\"v\":1,\"est\":100,\"boot\":\"Ym9vdC0x\"}"
+    },
+    "owner_release": {
+      "winner_json": "{\"a\":\"e\",\"kind\":\"release\",\"charge\":0,\"record_id\":\"o8\",\"work\":{\"v\":1,\"est\":100,\"boot\":\"Ym9vdC1l\"}}",
+      "work_json": "{\"v\":1,\"est\":100,\"boot\":\"Ym9vdC1l\"}"
+    },
+    "owner_settle": {
+      "winner_json": "{\"a\":\"a\",\"kind\":\"settle\",\"charge\":40,\"record_id\":\"o1\",\"work\":{\"v\":1,\"est\":100,\"digest\":\"qcQClzjM7VEtNuV0uZORQt6jl/SYf1ngZ+XviBSea0A=\"}}",
+      "work_json": "{\"v\":1,\"est\":100,\"digest\":\"qcQClzjM7VEtNuV0uZORQt6jl/SYf1ngZ+XviBSea0A=\"}"
+    }
+  },
+  "reap_records": {
+    "legacy_out_ceil_boot": {
+      "body": "{\"v\":1,\"lease\":\"lease-1\",\"a\":\"a2\",\"est\":100,\"ceil\":200,\"charge\":150,\"at\":\"2026-10-08T12:05:00Z\",\"gseq\":1,\"hash\":\"MMhDyhK3c+MK+6aaLsuAyi7pDjSFXGXMGj07C4vtxHg=\",\"usage\":\"eyJvdXQiOjQwfQ==\",\"snap\":1,\"basis\":\"eyJtb2RlbCI6Im0ifQ==\",\"boot\":\"Ym9vdC0x\"}",
+      "digest_hex": "4f633bb5e880dd56ce5f91a9444ae05794444360cd2039ff0a9defad3cbcd08b",
+      "row_digest_hex": "4f633bb5e880dd56ce5f91a9444ae05794444360cd2039ff0a9defad3cbcd08b",
+      "row_money": "{\"charge\":150,\"est\":100,\"ceil\":200}",
+      "row_charge": 150,
+      "row_owner_seq": 1
+    },
+    "legacy_tokens": {
+      "body": "{\"v\":1,\"lease\":\"lease-1\",\"a\":\"a1\",\"est\":100,\"charge\":10,\"at\":\"2026-10-08T12:05:00Z\",\"gseq\":2,\"hash\":\"178wArSwanf9VdDnifJpMnwc5GmAJyOUhefOvOaVaiw=\",\"usage\":\"eyJ0b2tlbnMiOjQyfQ==\",\"snap\":3,\"basis\":\"dGVybXM=\"}",
+      "digest_hex": "52cd92186e5632f6edb26205ea8e3929f78dedd33b7604077c2bec4ce9383d1d",
+      "row_digest_hex": "52cd92186e5632f6edb26205ea8e3929f78dedd33b7604077c2bec4ce9383d1d",
+      "row_money": "{\"charge\":10,\"est\":100}",
+      "row_charge": 10,
+      "row_owner_seq": 3
+    },
+    "legacy_zero_charge": {
+      "body": "{\"v\":1,\"lease\":\"lease-1\",\"a\":\"a3\",\"est\":100,\"charge\":0,\"at\":\"2026-10-08T12:05:00Z\",\"gseq\":1,\"hash\":\"r0aYGAhAylkFOkHijv1QGPcvOHK0iWneiwvmM/lSOY4=\",\"usage\":\"eyJ0b2tlbnMiOjB9\",\"snap\":1,\"basis\":\"dGVybXM=\"}",
+      "digest_hex": "9934b81e05a1f6bdce507a6adcee517ab89568af5f18813a2a53f386b9533890",
+      "row_digest_hex": "9934b81e05a1f6bdce507a6adcee517ab89568af5f18813a2a53f386b9533890",
+      "row_money": "{\"charge\":0,\"est\":100}",
+      "row_charge": 0,
+      "row_owner_seq": 1
+    },
+    "zero_reap_no_boot": {
+      "body": "{\"v\":1,\"lease\":\"lease-1\",\"a\":\"a5\",\"est\":100,\"charge\":0,\"at\":\"2026-10-08T12:05:00Z\"}",
+      "digest_hex": "ba39ce8bbe9e14da0e8d658fab911d649794d29a4da663469911008ff0b61b74",
+      "row_digest_hex": "ba39ce8bbe9e14da0e8d658fab911d649794d29a4da663469911008ff0b61b74",
+      "row_money": "{\"charge\":0,\"est\":100}",
+      "row_charge": 0,
+      "row_owner_seq": 0
+    },
+    "zero_reap_with_boot": {
+      "body": "{\"v\":1,\"lease\":\"lease-1\",\"a\":\"a4\",\"est\":100,\"charge\":0,\"at\":\"2026-10-08T12:05:00Z\",\"boot\":\"Ym9vdC0x\"}",
+      "digest_hex": "e1e94d2b32657a72accd685b750b41001836db40df5e68aa40caa9ecb9fe04fb",
+      "row_digest_hex": "e1e94d2b32657a72accd685b750b41001836db40df5e68aa40caa9ecb9fe04fb",
+      "row_money": "{\"charge\":0,\"est\":100}",
+      "row_charge": 0,
+      "row_owner_seq": 0
+    }
+  }
+}

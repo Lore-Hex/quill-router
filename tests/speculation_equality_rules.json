@@ -28,9 +28,9 @@
     "literal_case": "response_nested_order"
   },
   {
-    "guard": "_equal:id(left) in seen_left or id(right) in seen_right => False",
+    "guard": "_equal:(left and id(left) in seen_left) or (right and id(right) in seen_right) => False",
     "function": "_equal",
-    "before": "id(left) in seen_left or id(right) in seen_right",
+    "before": "(left and id(left) in seen_left) or (right and id(right) in seen_right)",
     "after": "False",
     "literal_case": "test_equality_rings"
   },

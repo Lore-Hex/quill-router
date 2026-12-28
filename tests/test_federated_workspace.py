@@ -764,6 +764,35 @@ class TestAFederatedKeyStopsServingWhenItGoesStale:
         assert expired.status_code == 503, expired.text
         assert expired.headers.get("Retry-After") == "5"
 
+    def test_hash_only_lookup_checks_age_and_requires_a_configured_directory(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from fastapi import HTTPException
+
+        from trusted_router.routes.internal import gateway as gateway_routes
+
+        client, calls = self._revocable_client(
+            monkeypatch, answers=[
+                httpx.Response(200, json={"data": HOME_RECORD}),
+                httpx.Response(503, json={"error": {"message": "down"}}),
+            ],
+        )
+        _authorize(client, HOME_RECORD["lookup_hash"])
+        self._age_the_cached_key(federation.HARD_TTL_SECONDS + 1)
+        assert federation.HARD_TTL_SECONDS <= 900
+        for configured in (True, False):
+            if not configured:
+                monkeypatch.setattr(
+                    gateway_routes, "get_settings",
+                    lambda: Settings(environment="test", federation_home_token=""),
+                )
+            with pytest.raises(HTTPException) as exc:
+                gateway_routes._api_key_for_gateway_lookup(
+                    api_key_hash=HOME_RECORD["key_hash"], api_key_lookup_hash=None,
+                )
+            assert exc.value.status_code == 503
+        assert calls[0] == 2
+
     def test_a_locally_issued_key_is_never_age_checked(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

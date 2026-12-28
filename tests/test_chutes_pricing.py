@@ -10,6 +10,7 @@ import pytest
 
 from scripts.pricing.base import ModelPrice
 from scripts.pricing.providers import chutes
+from tests.provider_holds import row_taken_down_by_refresh
 
 GLM = "zai-org/GLM-5.2-TEE"
 KIMI = "moonshotai/Kimi-K2.6-TEE"
@@ -204,14 +205,44 @@ def test_bad_prices_do_not_poison_other_models(
     assert model_id in chutes._DISCOVERED_MANIFEST_ROWS
     chutes.write_provider_manifest(result)
     published = _manifest_rows(path)[model_id]
-    if field == "input_cache_read":
-        assert result.prices[model_id].tiers[0].prompt_cached_micro_per_m is None
-        assert "cached_input_token_price_per_m" not in published
-    else:
-        assert model_id not in result.prices
-        assert published["routable"] is False
-        assert published["routable_reason"] == "awaiting-price"
-        assert "input_token_price_per_m" not in published
+    # Chutes states all three for every model: without the cached one, cached
+    # tokens would cost as much as fresh input.
+    assert model_id not in result.prices
+    assert published["routable"] is False
+    assert published["routable_reason"] == "awaiting-price"
+    assert "input_token_price_per_m" not in published
+
+
+@pytest.mark.parametrize("bad_price", ["NaN", None])
+@pytest.mark.parametrize("taken_down", [{}, {"routable": False, "routable_reason": "delisted-upstream"}])
+def test_a_published_price_stays_until_a_full_new_one_is_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad_price: object, taken_down: dict[str, Any],
+) -> None:
+    path = _manifest(monkeypatch, tmp_path)
+    # Enough others that the mass-prune guard has nothing to do with it.
+    rows = [_row(f"FutureVendor/Model-{n}B-TEE") for n in range(20)]
+    _serve(monkeypatch, _catalog(*rows))
+    chutes.write_provider_manifest(chutes.fetch())
+    model_id = "futurevendor/model-7b"
+    manifest = json.loads(path.read_text())
+    next(row for row in manifest["models"] if row["id"] == model_id).update(taken_down)
+    path.write_text(json.dumps(manifest))
+    before = _manifest_rows(path)
+    rows[7]["pricing"] = {"prompt": "9", "completion": "9", "input_cache_read": bad_price}
+    rows[8]["pricing"]["prompt"] = "0.25"
+    _serve(monkeypatch, _catalog(*rows))
+    result = chutes.fetch()
+    assert result.price_holds.keys() == {model_id} and model_id in result.notes[-1]
+    chutes.write_provider_manifest(result)
+    after = _manifest_rows(path)
+    prices = [key for key in before[model_id] if "price" in key]
+    assert len(prices) == 3 and all(after[model_id][key] == before[model_id][key] for key in prices)
+    assert after[model_id].get("routable", True)
+    assert after["futurevendor/model-8b"]["input_token_price_per_m"] == 250_000
+    rows[7]["pricing"]["input_cache_read"] = "0.9"
+    _serve(monkeypatch, _catalog(*rows))
+    chutes.write_provider_manifest(chutes.fetch())
+    assert _manifest_rows(path)[model_id]["cached_input_token_price_per_m"] == 900_000
 
 
 def test_each_fetch_replaces_discovery_and_exact_upstream_state(
@@ -300,11 +331,13 @@ def test_two_fresh_misses_delist_and_relist_preserves_operator_hold(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     path = _manifest(monkeypatch, tmp_path)
+    # Start before Kimi's operator hold, then exercise both kinds of relisting.
+    kimi_id = chutes._NATIVE_TO_MODEL_ID[KIMI]
+    monkeypatch.delitem(chutes._OPERATOR_HOLD_REASONS, kimi_id, raising=False)
     payload = _catalog(_row(QWEN), _row("FutureVendor/Steady-TEE"))
     _serve(monkeypatch, payload)
     chutes.write_provider_manifest(chutes.fetch())
     payload["data"] = [_row(GLM), _row(QWEN), _row("FutureVendor/Steady-TEE")]
-    kimi_id = chutes._NATIVE_TO_MODEL_ID[KIMI]
     chutes.write_provider_manifest(chutes.fetch())
     first = _manifest_rows(path)[kimi_id]
     assert first["missing_since"]
@@ -337,7 +370,8 @@ def test_invalid_price_removes_old_price_but_does_not_mark_model_delisted(
 ) -> None:
     path = _manifest(monkeypatch, tmp_path)
     native_id = "Qwen/Qwen3-32B-TEE"
-    payload = _catalog(_row(native_id))
+    # Keep three active rows: losing one of two would trigger the mass-prune guard.
+    payload = _catalog(_row("FutureVendor/Steady-TEE"), _row(native_id))
     _serve(monkeypatch, payload)
     chutes.write_provider_manifest(chutes.fetch())
     payload["data"][-1]["pricing"]["prompt"] = "NaN"
@@ -420,9 +454,11 @@ def test_operator_held_prices_cannot_reappear_in_the_shared_snapshot(
     model_id = chutes._NATIVE_TO_MODEL_ID[QWEN]
     assert model_id in result.prices
     assert model_id not in _index_provider_prices({"chutes": result})
-    assert set(_index_provider_prices({"chutes": result})) == {"z-ai/glm-5.2", "moonshotai/kimi-k2.6"}
+    assert "moonshotai/kimi-k2.6" in result.prices
+    assert set(_index_provider_prices({"chutes": result})) == {"z-ai/glm-5.2"}
 
 
+@pytest.mark.live_catalog
 def test_committed_chutes_snapshot_routes_match_their_manifest_model_and_price() -> None:
     rows = _manifest_rows(chutes.MANIFEST_PATH)
     snapshot_path = chutes.MANIFEST_PATH.parent.parent / "openrouter_snapshot.json"
@@ -433,7 +469,9 @@ def test_committed_chutes_snapshot_routes_match_their_manifest_model_and_price()
             if endpoint.get("tr_provider_slug") != "chutes":
                 continue
             row = rows[model["id"]]
-            assert row.get("routable") is not False
+            # The refresh writes the snapshot before its unserved-route step
+            # runs, so a route that step has just held is still listed here.
+            assert row.get("routable") is not False or row_taken_down_by_refresh(row)
             assert row["confidential_compute"] is True
             assert endpoint["model_id"] == row["upstream_id"]
             assert chutes._canonical_model_id(endpoint["model_id"]) == model["id"]
@@ -448,6 +486,7 @@ def test_committed_chutes_snapshot_routes_match_their_manifest_model_and_price()
     assert not seen.intersection(chutes._OPERATOR_HOLD_REASONS)
 
 
+@pytest.mark.live_catalog
 def test_committed_chutes_catalog_excludes_holds_for_credits_and_byok() -> None:
     from tests import catalog_vehicles
 
@@ -462,3 +501,44 @@ def test_committed_chutes_catalog_excludes_holds_for_credits_and_byok() -> None:
         assert row.get("routable") is not False
         assert endpoint.upstream_id == row["upstream_id"]
         assert endpoint.model_id not in chutes._OPERATOR_HOLD_REASONS
+
+
+@pytest.mark.parametrize(("model_id", "native_id"), [
+    ("qwen/qwen3.5-397b-a17b", "Qwen/Qwen3.5-397B-A17B-TEE"),
+    ("qwen/qwen3.5-27b", "Qwen/Qwen3.5-27B-TEE"),
+    ("deepseek/deepseek-v3.2", "deepseek-ai/DeepSeek-V3.2-TEE"),
+    ("deepseek/deepseek-v4-flash-0731", "deepseek-ai/DeepSeek-V4-Flash-0731-TEE"),
+    ("moonshotai/kimi-k2.6", KIMI),
+    ("dealignai/glm-5.3-flash-uncensored", "dealignai/GLM-5.3-Flash-UNCENSORED-TEE"),
+    ("moonshotai/kimi-k3", "moonshotai/Kimi-K3-TEE"),
+])
+def test_unavailable_tee_routes_stay_held_even_if_relisted(
+    model_id: str, native_id: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from trusted_router.provider_contracts import (
+        OPERATOR_HELD_PROVIDER_MODELS,
+        provider_route_reviewed_hold,
+    )
+
+    # The refresh's hold and the registry state one decision: a held route is
+    # held on purpose, not drifted, and the two are lifted together.
+    assert chutes._OPERATOR_HOLD_REASONS[model_id] == "provider-route-unavailable"
+    assert ("chutes", model_id) in OPERATOR_HELD_PROVIDER_MODELS
+    assert provider_route_reviewed_hold("chutes", model_id, native_id)
+    assert not provider_route_reviewed_hold("chutes", "z-ai/glm-5.2", GLM)
+    assert not provider_route_reviewed_hold("parasail", model_id)
+    committed = _manifest_rows(chutes.MANIFEST_PATH)[model_id]
+    assert committed["upstream_id"] == native_id
+    assert committed["routable"] is False
+    assert committed["routable_reason"] == "provider-route-unavailable"
+
+    path = _manifest(monkeypatch, tmp_path)
+    _serve(monkeypatch, {"data": [_row(GLM), _row(native_id)]})
+    result = chutes.fetch()
+    assert model_id in result.prices
+    assert result.price_index_model_ids == {"z-ai/glm-5.2"}
+    chutes.write_provider_manifest(result)
+    rows = _manifest_rows(path)
+    assert rows[model_id]["routable"] is False
+    assert rows[model_id]["routable_reason"] == "provider-route-unavailable"
+    assert rows["z-ai/glm-5.2"].get("routable", True)

@@ -1,0 +1,218 @@
+{
+ "byok": [
+  {
+   "params": {
+    "actual": {
+     "type": "INT64",
+     "value": 200
+    },
+    "day_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-14T00:00:00Z"
+    },
+    "hold": {
+     "type": "INT64",
+     "value": 0
+    },
+    "kh": {
+     "type": "STRING",
+     "value": "key-vec-1"
+    },
+    "month_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-01T00:00:00Z"
+    },
+    "shard": {
+     "type": "INT64",
+     "value": 0
+    },
+    "week_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-12T00:00:00Z"
+    }
+   },
+   "sql": "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET reserved = reserved - @hold, byok_usage = byok_usage + @actual, day_usage = COALESCE(day_usage, 0) + IF(include_byok, @actual, 0), week_usage = COALESCE(week_usage, 0) + IF(include_byok, @actual, 0), month_usage = COALESCE(month_usage, 0) + IF(include_byok, @actual, 0) WHERE key_hash=@kh AND shard=@shard AND reserved >= @hold AND day_start IS NOT NULL AND day_start >= @day_floor AND week_start IS NOT NULL AND week_start >= @week_floor AND month_start IS NOT NULL AND month_start >= @month_floor"
+  },
+  {
+   "params": {
+    "actual": {
+     "type": "INT64",
+     "value": 200
+    },
+    "day_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-14T00:00:00Z"
+    },
+    "hold": {
+     "type": "INT64",
+     "value": 0
+    },
+    "kh": {
+     "type": "STRING",
+     "value": "key-vec-1"
+    },
+    "month_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-01T00:00:00Z"
+    },
+    "shard": {
+     "type": "INT64",
+     "value": 0
+    },
+    "week_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-12T00:00:00Z"
+    }
+   },
+   "sql": "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET reserved = reserved - @hold, byok_usage = byok_usage + @actual, day_usage = IF(day_start IS NULL OR day_start < @day_floor, IF(include_byok, @actual, 0), COALESCE(day_usage, 0) + IF(include_byok, @actual, 0)), day_start = IF(day_start IS NULL OR day_start < @day_floor, @day_floor, day_start), week_usage = IF(week_start IS NULL OR week_start < @week_floor, IF(include_byok, @actual, 0), COALESCE(week_usage, 0) + IF(include_byok, @actual, 0)), week_start = IF(week_start IS NULL OR week_start < @week_floor, @week_floor, week_start), month_usage = IF(month_start IS NULL OR month_start < @month_floor, IF(include_byok, @actual, 0), COALESCE(month_usage, 0) + IF(include_byok, @actual, 0)), month_start = IF(month_start IS NULL OR month_start < @month_floor, @month_floor, month_start) WHERE key_hash=@kh AND shard=@shard AND reserved >= @hold"
+  }
+ ],
+ "credits": [
+  {
+   "params": {
+    "actual": {
+     "type": "INT64",
+     "value": 200
+    },
+    "day_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-14T00:00:00Z"
+    },
+    "hold": {
+     "type": "INT64",
+     "value": 0
+    },
+    "kh": {
+     "type": "STRING",
+     "value": "key-vec-1"
+    },
+    "month_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-01T00:00:00Z"
+    },
+    "shard": {
+     "type": "INT64",
+     "value": 0
+    },
+    "week_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-12T00:00:00Z"
+    }
+   },
+   "sql": "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET reserved = reserved - @hold, usage = usage + @actual, day_usage = COALESCE(day_usage, 0) + @actual, week_usage = COALESCE(week_usage, 0) + @actual, month_usage = COALESCE(month_usage, 0) + @actual WHERE key_hash=@kh AND shard=@shard AND reserved >= @hold AND day_start IS NOT NULL AND day_start >= @day_floor AND week_start IS NOT NULL AND week_start >= @week_floor AND month_start IS NOT NULL AND month_start >= @month_floor"
+  },
+  {
+   "params": {
+    "actual": {
+     "type": "INT64",
+     "value": 200
+    },
+    "day_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-14T00:00:00Z"
+    },
+    "hold": {
+     "type": "INT64",
+     "value": 0
+    },
+    "kh": {
+     "type": "STRING",
+     "value": "key-vec-1"
+    },
+    "month_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-01T00:00:00Z"
+    },
+    "shard": {
+     "type": "INT64",
+     "value": 0
+    },
+    "week_floor": {
+     "type": "TIMESTAMP",
+     "value": "2026-10-12T00:00:00Z"
+    }
+   },
+   "sql": "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET reserved = reserved - @hold, usage = usage + @actual, day_usage = IF(day_start IS NULL OR day_start < @day_floor, @actual, COALESCE(day_usage, 0) + @actual), day_start = IF(day_start IS NULL OR day_start < @day_floor, @day_floor, day_start), week_usage = IF(week_start IS NULL OR week_start < @week_floor, @actual, COALESCE(week_usage, 0) + @actual), week_start = IF(week_start IS NULL OR week_start < @week_floor, @week_floor, week_start), month_usage = IF(month_start IS NULL OR month_start < @month_floor, @actual, COALESCE(month_usage, 0) + @actual), month_start = IF(month_start IS NULL OR month_start < @month_floor, @month_floor, month_start) WHERE key_hash=@kh AND shard=@shard AND reserved >= @hold"
+  }
+ ],
+ "key_hash": "key-vec-1",
+ "micro": 200,
+ "now": "2026-10-14T12:00:05Z",
+ "shards": [
+  {
+   "authorization_id": "gwa-vec-older",
+   "shard": 0,
+   "shards": 1
+  },
+  {
+   "authorization_id": "gwa-vec-older",
+   "shard": 0,
+   "shards": 2
+  },
+  {
+   "authorization_id": "gwa-vec-older",
+   "shard": 2,
+   "shards": 7
+  },
+  {
+   "authorization_id": "gwa-vec-older",
+   "shard": 12,
+   "shards": 16
+  },
+  {
+   "authorization_id": "gwa-vec-older",
+   "shard": 44,
+   "shards": 64
+  },
+  {
+   "authorization_id": "gwa-vec-minimal",
+   "shard": 0,
+   "shards": 1
+  },
+  {
+   "authorization_id": "gwa-vec-minimal",
+   "shard": 1,
+   "shards": 2
+  },
+  {
+   "authorization_id": "gwa-vec-minimal",
+   "shard": 4,
+   "shards": 7
+  },
+  {
+   "authorization_id": "gwa-vec-minimal",
+   "shard": 9,
+   "shards": 16
+  },
+  {
+   "authorization_id": "gwa-vec-minimal",
+   "shard": 25,
+   "shards": 64
+  },
+  {
+   "authorization_id": "gwa-\u00e9",
+   "shard": 0,
+   "shards": 1
+  },
+  {
+   "authorization_id": "gwa-\u00e9",
+   "shard": 0,
+   "shards": 2
+  },
+  {
+   "authorization_id": "gwa-\u00e9",
+   "shard": 5,
+   "shards": 7
+  },
+  {
+   "authorization_id": "gwa-\u00e9",
+   "shard": 0,
+   "shards": 16
+  },
+  {
+   "authorization_id": "gwa-\u00e9",
+   "shard": 48,
+   "shards": 64
+  }
+ ]
+}

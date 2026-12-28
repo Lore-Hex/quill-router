@@ -37,6 +37,7 @@ os.environ.setdefault("TR_SPANNER_INSTANCE_ID", "trusted-router-nam6")
 os.environ.setdefault("TR_SPANNER_DATABASE_ID", "trusted-router")
 
 from trusted_router.config import Settings
+from trusted_router.job_exit import run_job
 from trusted_router.storage import create_store
 from trusted_router.storage_gcp_counter_reconcile import audit_typed_invariants
 from trusted_router.storage_gcp_counters import MAX_CREDIT_SHARDS
@@ -410,4 +411,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # The store's grpc channel can hang Python's own exit after the work is
+    # done (trusted_router.job_exit); run_job bounds it.
+    run_job(main)

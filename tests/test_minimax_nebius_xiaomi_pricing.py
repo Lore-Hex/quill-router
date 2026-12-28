@@ -47,6 +47,35 @@ def test_minimax_parser_reads_official_token_plan_tiers() -> None:
     }
 
 
+@pytest.mark.parametrize("standard", [True, False])
+def test_m4_launch_page_preserves_only_standard_legacy_tariffs(*, standard: bool) -> None:
+    page = """
+| **MiniMax-M4** | $0.80 | $3.10 | $0.05 |
+> [accordion] Legacy Models
+> > [tab] Standard
+> > | **MiniMax-M3** <= 512k input tokens | ~~$0.60~~ $0.30 | $1.20 | $0.06 |
+> > | **MiniMax-M3** > 512k input tokens | $0.60 | $2.40 | $0.12 |
+> > [tab] Priority
+> > | **MiniMax-M3** <= 512k input tokens | $0.45 | $1.80 | $0.09 |
+> > | **MiniMax-M3** > 512k input tokens | $0.90 | $3.60 | $0.18 |
+"""
+    prices = minimax_parser.parse(page if standard else page.replace("[tab] Standard", "[tab] Other"))
+    assert prices["minimax/minimax-m4"] == {
+        "prompt_micro_per_m": 800_000,
+        "completion_micro_per_m": 3_100_000,
+        "prompt_cached_micro_per_m": 50_000,
+    }
+    if standard:
+        assert prices["minimax/minimax-m3"] == {"tiers": [
+            {"max_prompt_tokens": 512_000, "prompt_micro_per_m": 300_000,
+             "completion_micro_per_m": 1_200_000, "prompt_cached_micro_per_m": 60_000},
+            {"max_prompt_tokens": None, "prompt_micro_per_m": 600_000,
+             "completion_micro_per_m": 2_400_000, "prompt_cached_micro_per_m": 120_000},
+        ]}
+    else:
+        assert "minimax/minimax-m3" not in prices
+
+
 def test_minimax_parser_normalizes_future_flat_price_rows() -> None:
     prices = minimax_parser.parse("MiniMax-M4 $0.4/ M tokens $1.6/ M tokens $0.08/ M tokens")
 
@@ -97,6 +126,13 @@ def test_minimax_live_discovery_requires_new_model_before_manifest_write(
 
     assert captured["required_models"] == frozenset({"minimax/minimax-m4"})
     assert set(result.prices) == {"minimax/minimax-m3", "minimax/minimax-m4"}
+    minimax.write_provider_manifest(result)
+    rows = {row["id"]: row for row in json.loads(manifest.read_text())["models"]}
+    m4 = rows["minimax/minimax-m4"]
+    assert m4["upstream_id"] == "MiniMax-M4"
+    assert (m4["context_length"], m4["max_output_tokens"]) == (1_000_000, 262_144)
+    assert m4["input_modalities"] == ["text", "image"]
+    assert set(m4["supported_parameters"]) == {"tools", "reasoning_effort"}
 
 
 def test_minimax_marks_the_windows_its_api_reports(
@@ -466,3 +502,80 @@ def test_nebius_fetch_uses_verbose_pricing_and_skips_embeddings(
     assert "nvidia/Nemotron-3-Ultra-550b-a55b" not in ids
     assert ids.count(kimi) == 1
     assert "moonshotai/Kimi-K3" not in ids
+
+
+def _nebius_listing(*model_ids: str) -> dict:
+    return {
+        "data": [
+            {
+                "id": model_id,
+                "name": model_id,
+                "created": 1,
+                "context_length": 131072,
+                "architecture": {"modality": "text->text"},
+                "pricing": {"prompt": "0.00000015", "completion": "0.0000006"},
+            }
+            for model_id in model_ids
+        ]
+    }
+
+
+def test_nebius_sells_a_new_model_only_after_it_answers(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    listing = _nebius_listing("openai/gpt-oss-120b", "example-lab/Listed-Only")
+
+    class Listing:
+        def __init__(self, **_kwargs) -> None:  # noqa: ANN003
+            return None
+
+        def __enter__(self) -> Listing:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def get(self, *_args, **_kwargs) -> _FakeResponse:  # noqa: ANN002, ANN003
+            return _FakeResponse(listing)
+
+    manifest = tmp_path / "nebius.json"
+    manifest.write_text(
+        '{"models": [{"id": "openai/gpt-oss-120b", "upstream_id": "openai/gpt-oss-120b"}]}\n',
+        encoding="utf-8",
+    )
+    asked: list[str] = []
+    answers = {"example-lab/Listed-Only": False}
+
+    def probe(*, model: str, **_kwargs) -> bool:  # noqa: ANN003
+        asked.append(model)
+        return answers[model]
+
+    monkeypatch.setattr(nebius.httpx, "Client", Listing)
+    monkeypatch.setattr(nebius, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(nebius, "EXPECTED_MODELS", ["openai/gpt-oss-120b"])
+    monkeypatch.setattr(nebius, "probe_openai_chat", probe)
+
+    def refresh() -> tuple[ProviderPricingResult, dict[str, dict]]:
+        result = nebius.fetch()
+        nebius.write_provider_manifest(result)
+        rows = json.loads(manifest.read_text(encoding="utf-8"))["models"]
+        return result, {row["upstream_id"]: row for row in rows}
+
+    # Listed with a price, but it answers "model not found": kept off sale.
+    result, rows = refresh()
+    new = rows["example-lab/Listed-Only"]
+    assert (new["routable"], new["routable_reason"]) == (False, "provider-canary-failed")
+    assert new["id"] in result.prices and new["id"] in result.price_holds
+    assert new["id"] in result.price_holds[new["id"]]
+    assert result.price_index_model_ids == {"openai/gpt-oss-120b"}
+
+    # It is asked again on the next refresh, and goes on sale once it answers.
+    answers["example-lab/Listed-Only"] = True
+    result, rows = refresh()
+    new = rows["example-lab/Listed-Only"]
+    assert new["routable"] is True and "routable_reason" not in new
+    assert result.price_holds == {}
+    assert result.price_index_model_ids == set(result.prices)
+
+    # A model on sale is not asked again, and one that always was never is.
+    refresh()
+    assert asked == ["example-lab/Listed-Only"] * 2
+    assert "routable" not in rows["openai/gpt-oss-120b"]

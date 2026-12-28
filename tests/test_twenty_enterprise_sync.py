@@ -87,3 +87,46 @@ def test_crm_failure_never_acknowledges(monkeypatch):
                              subscription=transport.CRM_SUBSCRIPTION, batch=1)
     assert session.post.call_count == 1
     assert session.post.call_args.args[0] == transport.CRM_SUBSCRIPTION + ":pull"
+
+
+@pytest.mark.parametrize(
+    ("replies", "acked", "code"),
+    [
+        # An unclear contact waits; the request behind it still goes in.
+        ([find(person(), person()), find(person(["BUYER_DECK"]))], 1, 1),
+        # Twenty itself failing stops the run: every request would fail alike.
+        ([500], 0, 1),
+        ([find(person(["BUYER_DECK"])), find(person(["BUYER_DECK"]))], 2, 0),
+    ],
+)
+def test_one_unclear_contact_does_not_hold_up_the_queue(monkeypatch, capsys, replies, acked, code):
+    import base64
+    from unittest.mock import MagicMock
+
+    from trusted_router import storage_gcp_enterprise_requests as transport
+
+    waiting = [
+        {"ackId": f"ack-{n}", "message": {"data": base64.b64encode(record().model_dump_json().encode()).decode()}}
+        for n in range(2)
+    ]
+    acks = []
+
+    def post(url, **kwargs):
+        if url.endswith(":pull"):
+            batch = [waiting.pop(0)] if waiting else []
+            return Mock(status_code=200, json=lambda: {"receivedMessages": batch})
+        acks.extend(kwargs["json"]["ackIds"])
+        return Mock(status_code=200)
+
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.post.side_effect = post
+    client, calls = client_for(*replies)
+    monkeypatch.setattr(transport, "queue_session", lambda: session)
+    monkeypatch.setattr(crm.httpx, "Client", lambda **_: client)
+    monkeypatch.setenv("TR_TWENTY_ENTERPRISE_KEY", "example")
+
+    assert crm.main() == code
+
+    assert (len(acks), len(calls)) == (acked, len(replies))
+    assert "@" not in capsys.readouterr().out

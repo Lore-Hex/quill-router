@@ -21,6 +21,7 @@ from trusted_router.catalog_ingest import _supplemental_provider_models_and_endp
 from trusted_router.catalog_privacy import endpoint_meets_privacy_requirement
 from trusted_router.pricing import _customer_price
 from trusted_router.provider_contracts import provider_model_operator_held
+from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.provider_manifest_policy import EXPIRING_PROVIDER_MANIFEST_SLUGS
 from trusted_router.services.inference_errors import default_provider_secret_ref
 
@@ -151,6 +152,7 @@ def _catalog(
 ) -> DirectOpenAIProvider:
     monkeypatch.setenv("CONFIDENTIAL_AI_API_KEY", "test-only-key")
     monkeypatch.setattr(confidential_ai, "fetch_html", lambda url: html)
+    monkeypatch.setattr(confidential_ai, "fetch_json", lambda url: {"data": []})
 
     def fetch(url, *, extra_headers):
         assert url == confidential_ai.URL
@@ -168,6 +170,67 @@ def _catalog(
     return DirectOpenAIProvider(
         replace(confidential_ai.CATALOG.spec), manifest_path=tmp_path / "confidential-ai.json"
     )
+
+
+def _offer():
+    return {
+        "id": confidential_ai.NATIVE_1214,
+        "hugging_face_id": confidential_ai.NATIVE_1214,
+        "is_ready": True,
+        "input_modalities": [{"type": "text", "pricing": [
+            {"type": "cached_prompt", "unit": "token", "cost_usd": "0.0000000021"},
+            {"type": "prompt", "unit": "token", "cost_usd": "0.00000021"},
+        ]}],
+        "output_modalities": [{"type": "text", "streaming": True, "pricing": [
+            {"type": "completion", "unit": "token", "cost_usd": "0.0000011"},
+        ]}],
+    }
+
+
+@pytest.mark.parametrize("listed,ready", [(False, True), (True, False), (True, "false")])
+def test_1214_requires_both_catalogs(tmp_path, monkeypatch, listed, ready):
+    rows = [{"id": NATIVE_FLASH}]
+    if listed:
+        rows.append({"id": confidential_ai.NATIVE_1214})
+    catalog = _catalog(tmp_path, monkeypatch, rows=rows)
+    offer = {**_offer(), "is_ready": ready}
+    monkeypatch.setattr(confidential_ai, "fetch_json", lambda url: {"data": [offer]})
+    assert set(catalog.fetch().prices) == {FLASH}
+    assert catalog.upstream_id_map[FLASH] == NATIVE_FLASH
+
+
+def test_1214_exact_tariff_stays_held_until_gateway_qualification(tmp_path, monkeypatch):
+    model, native = confidential_ai.FLASH_1214, confidential_ai.NATIVE_1214
+    catalog = _catalog(tmp_path, monkeypatch, rows=[{"id": native}])
+    monkeypatch.setattr(confidential_ai, "fetch_json", lambda url: {"data": [_offer()]})
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: pytest.fail("held"))
+    result = catalog.fetch()
+    assert result.prices == {model: ModelPrice(210_000, 1_100_000, prompt_cached_micro_per_m=2100)}
+    catalog.write_provider_manifest(result)
+    row, = json.loads(catalog.manifest_path.read_text())["models"]
+    assert (row["id"], row["upstream_id"]) == (model, native)
+    assert row["routable"] is False
+    assert row["routable_reason"] == "provider-route-unavailable"
+
+
+@pytest.mark.parametrize("bad", ["identity", "unit", "duplicate", "missing", "overpriced", "precision"])
+def test_invalid_1214_offer_never_inherits_a_family_price(bad):
+    offer = _offer()
+    prices = offer["input_modalities"][0]["pricing"]
+    if bad == "identity":
+        offer["hugging_face_id"] = NATIVE_FLASH
+    elif bad == "unit":
+        prices[0]["unit"] = "million"
+    elif bad == "duplicate":
+        prices.append(prices[0])
+    elif bad == "missing":
+        prices.pop(0)
+    elif bad == "overpriced":
+        prices[0]["cost_usd"] = "0.01"
+    else:
+        prices[0]["cost_usd"] = "0.0000000000001"
+    with pytest.raises(RuntimeError, match="confidential-ai"):
+        confidential_ai._flash_offer({"data": [offer]})
 
 
 def test_discovery_publishes_only_available_priced_canary_and_preserves_pending(
@@ -272,11 +335,17 @@ def test_reviewed_missing_price_does_not_block_other_provider_refreshes(monkeypa
     assert not any(warning.startswith("confidential-ai:") for warning in warnings)
 
 
-def test_live_manifest_builds_credits_route_with_cache_billing_and_zdr_not_e2e() -> None:
+@pytest.mark.live_catalog
+def test_live_manifest_preserves_cache_billing_and_scopes_attestation() -> None:
     # Each routable row of the committed manifest, and nothing else, becomes
     # one Credits route; a row the refresh tombstoned is simply not expected.
     manifest = json.loads(confidential_ai.MANIFEST_PATH.read_text(encoding="utf-8"))
-    rows = {row["id"]: row for row in manifest["models"] if row.get("routable") is not False}
+    # A row past its scheduled retirement (1017 from 2026-12-25) builds no route.
+    rows = {
+        row["id"]: row for row in manifest["models"]
+        if row.get("routable") is not False
+        and not provider_model_retired(confidential_ai.SLUG, row["id"], row["upstream_id"])
+    }
     _models, endpoints = _supplemental_provider_models_and_endpoints()
     matches = [e for e in endpoints.values() if e.provider == confidential_ai.SLUG]
     assert sorted(endpoint.model_id for endpoint in matches) == sorted(rows)
@@ -296,7 +365,23 @@ def test_live_manifest_builds_credits_route_with_cache_billing_and_zdr_not_e2e()
             row["cached_input_token_price_per_m"]
         )
         assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_ZERO_RETENTION)
-        assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
+        qualified = endpoint.model_id == FLASH and endpoint.upstream_id == NATIVE_FLASH
+        assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL) is qualified
+
+
+@pytest.mark.parametrize("field", ["provider_zero_data_retention", "provider_confidential_compute"])
+def test_attestation_cannot_replace_compute_or_retention(monkeypatch, field):
+    from trusted_router.catalog_data import ModelEndpoint
+
+    provider = PROVIDERS["confidential-ai"]
+    assert provider.provider_e2ee is False
+    endpoint = ModelEndpoint(
+        id=f"{FLASH}@confidential-ai/prepaid", provider="confidential-ai", model_id=FLASH,
+        upstream_id=NATIVE_FLASH, usage_type="Credits", input_modalities=("text",),
+    )
+    assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
+    monkeypatch.setitem(PROVIDERS, provider.slug, replace(provider, **{field: False}))
+    assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
 
 
 def test_hourly_refresh_has_narrow_secret_binding() -> None:

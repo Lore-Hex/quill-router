@@ -134,8 +134,27 @@ echo __TR_RUNCMD_OK__" --query "value[0].message" -o tsv 2>&1)" || {
   printf '%s' "$out" | grep -vE "^\s*$|__TR_RUNCMD_OK__|^\[stdout\]|^\[stderr\]" || true
 }
 
+# Every secret version this script creates carries an expiry. Key Vault has no
+# vault-level default and a new version inherits nothing from the previous one,
+# so a secret set without --expires never expires and fails the compliance scan.
+# 180 days is the maximum credential age in the key management procedure.
+#
+# The date is a rotation deadline, not a kill switch: Key Vault still serves an
+# expired secret (verified against trquillkv on 2026-12-14), so a late rotation
+# fails a compliance check and does not lock the node out of its own password.
+SECRET_LIFETIME_DAYS=180
+
+secret_expiry() {
+  python3 -c '
+import sys
+from datetime import datetime, timedelta, timezone
+days = int(sys.argv[1])
+print((datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+' "$SECRET_LIFETIME_DAYS"
+}
+
 ensure_password_secret() {
-  local secret_name="$1" pw_file lookup_error
+  local secret_name="$1" pw_file lookup_error expires
   say "ClickHouse password in ${VAULT}/${secret_name}"
   if lookup_error="$(az keyvault secret show --vault-name "$VAULT" -n "$secret_name" \
     --query id -o tsv 2>&1 >/dev/null)"; then
@@ -150,13 +169,17 @@ ensure_password_secret() {
       rm -f "$pw_file"
       die "could not generate the ClickHouse password"
     fi
+    if ! expires="$(secret_expiry)" || [ -z "$expires" ]; then
+      shred -u "$pw_file" 2>/dev/null || rm -f "$pw_file"
+      die "could not compute an expiry for ${VAULT}/${secret_name}; refusing to create a non-expiring secret"
+    fi
     if ! az keyvault secret set --vault-name "$VAULT" -n "$secret_name" \
-      --file "$pw_file" --encoding utf-8 -o none; then
+      --file "$pw_file" --encoding utf-8 --expires "$expires" -o none; then
       shred -u "$pw_file" 2>/dev/null || rm -f "$pw_file"
       die "could not create ${VAULT}/${secret_name}"
     fi
     shred -u "$pw_file" 2>/dev/null || rm -f "$pw_file"
-    echo "  created"
+    echo "  created, expires ${expires}"
   fi
 }
 

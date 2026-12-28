@@ -285,8 +285,12 @@ func TestAWorkspaceTurnedOffIsDoneOnlyOnceNothingIsLeft(t *testing.T) {
 	}
 	status("draining", WorkspaceStatus{Draining: 1, LeaseReserved: 10, CreditReserved: 10}, false)
 	zero := int64(0)
+	w, err := NewAuthorizationID(ref.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	got, _, err := s.Commit(ctx, []CommitRequest{{Ref: ref, Boundary: &Boundary{S: 0, T: time.Now()},
-		HoldsListedSeq: &zero}})
+		HoldsListedSeq: &zero, Winners: []Winner{{AuthorizationID: w, Kind: "refund", RecordID: "o1"}}}})
 	if err != nil || len(got) != 1 || got[0].Refused != "" {
 		t.Fatalf("S's commit: %+v %v", got, err)
 	}
@@ -299,7 +303,7 @@ func TestAWorkspaceTurnedOffIsDoneOnlyOnceNothingIsLeft(t *testing.T) {
 	if err != nil || closed.Refused != "" || closed.Released != 10 {
 		t.Fatalf("the close: %+v %v", closed, err)
 	}
-	status("closed", WorkspaceStatus{Closed: 1, PendingPacks: 1}, false)
+	status("closed", WorkspaceStatus{Closed: 1, ClosedUnretired: 1, PendingPacks: 1}, false)
 	a, err := NewAuthorizationID(ref.LeaseID)
 	if err != nil {
 		t.Fatal(err)
@@ -309,7 +313,7 @@ func TestAWorkspaceTurnedOffIsDoneOnlyOnceNothingIsLeft(t *testing.T) {
 	if err := s.StageRecord(ctx, staged); err != nil {
 		t.Fatal(err)
 	}
-	status("a record staged", WorkspaceStatus{Closed: 1, PendingPacks: 1, Staged: 1}, false)
+	status("a record staged", WorkspaceStatus{Closed: 1, ClosedUnretired: 1, PendingPacks: 1, Staged: 1}, false)
 	if ok, err := s.MarkPackDone(ctx, ref, got[0].NewVersion); err != nil || !ok {
 		t.Fatalf("the pack's work: %v %v", ok, err)
 	}
@@ -348,7 +352,7 @@ func TestDoneNamesEachThingLeft(t *testing.T) {
 		t.Fatalf("nothing of the fast path left: done %v, %v", done, why)
 	}
 	for _, left := range []WorkspaceStatus{{Enabled: true}, {Open: 1}, {Open: 1, Revoked: 1}, {Draining: 1},
-		{LeaseReserved: 1}, {LeaseReserved: -1}, {PendingPacks: 1}, {Staged: 1}} {
+		{ClosedUnretired: 1}, {LeaseReserved: 1}, {LeaseReserved: -1}, {PendingPacks: 1}, {Staged: 1}} {
 		if done, why := left.Done(); done || len(why) != 1 {
 			t.Errorf("%+v: done %v, %v; want one reason", left, done, why)
 		}

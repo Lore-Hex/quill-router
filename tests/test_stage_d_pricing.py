@@ -4,6 +4,8 @@ import random
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import pytest
+
 from trusted_router.catalog import (
     MODEL_ENDPOINTS,
     ModelEndpoint,
@@ -107,6 +109,12 @@ def _legacy_catalog_cost(
     default_cached, creation_rate = cache_token_prices_microdollars(
         endpoint.provider, input_rate
     )
+    # These are new endpoints with explicit five-minute writes at 1x.
+    # Keep the oracle independent of the runtime's model-to-tariff map.
+    if endpoint.provider == "tencent" and endpoint.model_id in {
+        "moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k3.1-pro-highspeed",
+    }:
+        creation_rate = input_rate
     cached_rate = (
         rates.prompt_cached_price_microdollars_per_million_tokens
         if rates.prompt_cached_price_microdollars_per_million_tokens is not None
@@ -129,6 +137,7 @@ def _legacy_catalog_cost(
     return max(cost, 1) if positive else 0
 
 
+@pytest.mark.live_catalog
 def test_pricing_document_is_equivalent_to_every_catalog_endpoint() -> None:
     for raw_endpoint in MODEL_ENDPOINTS.values():
         endpoint = effective_endpoint(raw_endpoint, at=EFFECTIVE_AT)

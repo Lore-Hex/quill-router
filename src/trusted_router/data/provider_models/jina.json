@@ -125,9 +125,10 @@
       "id": "jina-ai/jina-embedding-b-en-v1",
       "upstream_id": "jina-embedding-b-en-v1",
       "context_length": 512,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 50000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "routable_reason": "provider-canary-failed"
     },
     {
       "display_name": "Jina AI: Jina Embeddings v2 Base Code",
@@ -366,11 +367,59 @@
       "routable": true,
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Jina AI: Jina Embeddings v5.1 Omni Nano",
+      "title": "jina-embeddings-v5.1-omni-nano",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text",
+        "audio",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "jina-ai/jina-embeddings-v5.1-omni-nano",
+      "upstream_id": "jina-embeddings-v5.1-omni-nano",
+      "context_length": 8192,
+      "routable": true,
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Jina AI: Jina Embeddings v5.1 Omni Small",
+      "title": "jina-embeddings-v5.1-omni-small",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text",
+        "audio",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "jina-ai/jina-embeddings-v5.1-omni-small",
+      "upstream_id": "jina-embeddings-v5.1-omni-small",
+      "context_length": 32768,
+      "routable": true,
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 0
     }
   ],
   "source": "https://api.jina.ai/v1/models",
   "pricing_source": "https://api.jina.ai/v1/models",
-  "generated_at": "2026-11-18T15:01:40Z",
+  "generated_at": "2026-12-28T21:46:49Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 17
+  "model_count": 19
 }

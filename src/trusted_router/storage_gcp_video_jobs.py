@@ -8,6 +8,7 @@ from trusted_router.storage_models import VideoJob, iso_now
 from trusted_router.storage_video_jobs import (
     VIDEO_CONTENT_RETENTION_SECONDS,
     VIDEO_SUBMISSION_TIMEOUT_SECONDS,
+    _is_due,
 )
 
 
@@ -114,6 +115,7 @@ class SpannerVideoJobs:
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = frozenset(),
     ) -> list[VideoJob]:
         pointers = self._io.list_entities("video_job_due", cls=dict, limit=max(limit * 10, limit))
         now = iso_now()
@@ -130,7 +132,7 @@ class SpannerVideoJobs:
 
             def txn(transaction: Any, *, candidate_id: str = job_id) -> VideoJob | None:
                 job = self._io.read_entity_tx(transaction, "video_job", candidate_id, VideoJob)
-                if job is None or not _is_due(job, now):
+                if job is None or not _is_due(job, now, excluded_models):
                     return None
                 job.lease_owner = lease_owner
                 job.leased_until = lease_until
@@ -231,11 +233,3 @@ def _iso_after_seconds(seconds: int) -> str:
         .isoformat()
         .replace("+00:00", "Z")
     )
-
-
-def _is_due(job: VideoJob, now: str) -> bool:
-    pollable = job.status in {"submitting", "pending", "in_progress"}
-    cleanup_due = job.status == "completed" and job.cleaned_at is None
-    if not (pollable or cleanup_due) or job.next_poll_at > now:
-        return False
-    return not job.leased_until or job.leased_until <= now

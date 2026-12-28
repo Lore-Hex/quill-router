@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import json
+import logging
+from itertools import groupby
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -310,8 +314,9 @@ def test_regions_endpoint_and_gateway_authorize_include_routing_metadata() -> No
 
 
 def test_gateway_authorize_honors_models_and_provider_filters(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="trusted_router.provider_choice")
     # Which hosts list these models today is provider state.
     serve_on_fixture_route(
         monkeypatch, "mistralai/mistral-small-2603", "mistral", author="mistral", usage_type="BYOK"
@@ -330,7 +335,7 @@ def test_gateway_authorize_honors_models_and_provider_filters(
         configured = local_client.put(
             f"/v1/byok/providers/{provider}",
             headers={"x-trustedrouter-user": "alice@example.com"},
-            json={"secret_ref": f"env://{provider.upper()}_API_KEY"},
+            json={"api_key": "synthetic-byok-routing-key"},
         )
         assert configured.status_code == 201, configured.text
 
@@ -361,6 +366,7 @@ def test_gateway_authorize_honors_models_and_provider_filters(
             "model": "deepseek/deepseek-v4-flash",
             "models": ["openai/gpt-5.4-nano", "mistralai/mistral-small-2603"],
             "provider": {"order": ["deepseek"], "usage": "byok", "allow_fallbacks": False},
+            "idempotency_key": "provider-choice-replay-test",
             "estimated_input_tokens": 10,
             "max_output_tokens": 4,
         },
@@ -370,6 +376,19 @@ def test_gateway_authorize_honors_models_and_provider_filters(
     pinned_data = pinned.json()["data"]
     assert pinned_data["model"] == "deepseek/deepseek-v4-flash"
     assert pinned_data["provider"] == "deepseek"
+    replay = local_client.post("/v1/internal/gateway/authorize", content=pinned.request.content,
+                               headers={"Content-Type": "application/json"})
+    assert replay.json()["data"]["idempotent_replay"] is True
+    events = [json.loads(r.getMessage().removeprefix("gateway.provider_choice "))
+              for r in caplog.records if r.name == "trusted_router.provider_choice"]
+    assert events == [
+        {"v": 1, "source": "python", "generation_id": data["generation_id"], "primary": "mistral",
+         "eligible_providers": 2, "params": {"order": ["mistral"], "ignore": ["openai"], "usage": "byok",
+             "models": ["mistralai/mistral-small-2603", "deepseek/deepseek-v4-flash"]}},
+        {"v": 1, "source": "python", "generation_id": pinned_data["generation_id"], "primary": "deepseek",
+         "eligible_providers": 1, "params": {"order": ["deepseek"], "usage": "byok", "allow_fallbacks": False,
+             "models": ["openai/gpt-5.4-nano", "mistralai/mistral-small-2603"]}},
+    ]
     assert [item["model"] for item in pinned_data["route_candidates"]] == [
         "deepseek/deepseek-v4-flash",
     ]
@@ -391,7 +410,7 @@ def test_gateway_authorize_top_level_no_fallbacks_ignores_stale_alternatives(
     configured = local_client.put(
         "/v1/byok/providers/deepinfra",
         headers={"x-trustedrouter-user": "alice@example.com"},
-        json={"secret_ref": "env://DEEPINFRA_API_KEY"},
+        json={"api_key": "synthetic-byok-routing-key"},
     )
     assert configured.status_code == 201, configured.text
 
@@ -453,7 +472,7 @@ def test_gateway_no_fallbacks_selects_an_eligible_provider_for_exact_model(
     configured = local_client.put(
         f"/v1/byok/providers/{eligible_provider}",
         headers={"x-trustedrouter-user": "exact-model@example.com"},
-        json={"secret_ref": f"env://{eligible_provider.upper()}_API_KEY"},
+        json={"api_key": "synthetic-byok-routing-key"},
     )
     assert configured.status_code == 201, configured.text
 
@@ -511,16 +530,14 @@ def test_gateway_authorize_expands_fast_router_pool(monkeypatch: pytest.MonkeyPa
     expected_models = list(FAST_MODEL_ORDER)
     assert data["model"] == expected_models[0]
     assert data["provider"] == route_candidates[0]["provider"]
-    assert [item["model"] for item in route_candidates] == expected_models
-    assert {item["provider"] for item in route_candidates} == {
-        MODELS[model_id].provider for model_id in expected_models
-    }
+    # Each model's hosts together, in the pool's order.
+    assert [model for model, _ in groupby(item["model"] for item in route_candidates)] == expected_models
 
 
 @pytest.mark.provider_health
 def test_fast_router_pool_has_a_model_to_route_to() -> None:
-    """Live provider state: Cerebras serves the pool. provider-catalog-health.yml
-    reports it hourly, and the price refresh does not wait on it."""
+    """Live provider state: provider-catalog-health.yml reports it hourly, and
+    the price refresh does not wait on it."""
     assert [model_id for model_id in FAST_MODEL_ORDER if model_id in MODELS]
 
 

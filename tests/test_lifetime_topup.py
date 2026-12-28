@@ -67,6 +67,7 @@ def test_stripe_checkout_stamps_initiator_and_replay_accrues_once(
                     "payment_intent": "pi_lifetime_card",
                     "payment_status": "paid",
                     "amount_total": int(metadata["charge_amount_cents"]),
+                    "currency": "usd",
                     "metadata": metadata,
                 }
             },
@@ -94,6 +95,7 @@ def test_legacy_stripe_ach_event_falls_back_to_workspace_owner(
                 "id": "cs_legacy_ach",
                 "payment_intent": "pi_legacy_ach",
                 "amount_total": 300,
+                "currency": "usd",
                 "metadata": {
                     "workspace_id": workspace.id,
                     "payment_method": "ach",
@@ -121,6 +123,7 @@ def test_auto_refill_webhook_accrues_to_workspace_owner_without_initiator(
         "data": {
             "object": {
                 "id": "pi_lifetime_auto_refill",
+                "currency": "usd",
                 "amount": 200,
                 "metadata": {
                     "workspace_id": workspace.id,

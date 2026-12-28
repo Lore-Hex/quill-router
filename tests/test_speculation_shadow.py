@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG, HOLD, no_waiting
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import BootAuthHeader, boot_auth_digest
 from trusted_router.services import speculation_shadow as shadow
@@ -178,17 +179,19 @@ def test_submit_does_not_wait_for_worker_io():
     store = ReferenceStore()
     entered = threading.Event()
     release = threading.Event()
+    gave_up = []
     def blocked():
         entered.set()
-        release.wait(0.5)
+        if not release.wait(HOLD):
+            gave_up.append(True)
     store.ready = blocked
     dispatcher = shadow.Dispatcher(store, "p")
     dispatcher.start()
     try:
-        assert entered.wait(2)
-        start = time.monotonic()
-        dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
-        assert time.monotonic() - start < 0.1
+        assert entered.wait(HANG)
+        with no_waiting():
+            dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
+        assert not gave_up, "the submit waited for the worker"
     finally:
         release.set()
         dispatcher.close()
@@ -587,7 +590,7 @@ def test_native_source_combiner_is_conservative(case):
         yield Snapshot()
     backend = SimpleNamespace(_database=SimpleNamespace(snapshot=snapshot), _param_types=param_types,
         get_key_by_lookup_hash=lambda lookup: key,
-        _read_entity_from=lambda snap, kind, pk, cls: {"api_key_lookup": {"key_id": "k"}, "api_key": key, "credit": SimpleNamespace(shard_count=count), "workspace": SimpleNamespace()}[kind])
+        _read_entity_from=lambda snap, kind, pk, cls: {"api_key_lookup": {"key_id": "k"}, "api_key": key, "credit": SimpleNamespace(shard_count=count), "workspace": SimpleNamespace(id="w")}[kind])
     settings = Settings(environment="test")
     store = SpannerSpeculationShadow(backend, settings)
     reference = ReferenceStore()
@@ -1484,7 +1487,7 @@ def test_continuation_claim_is_atomic():
     capability = shadow.Continuation(observation)
     barrier = threading.Barrier(8)
     def claim():
-        barrier.wait(timeout=10)
+        barrier.wait(timeout=HANG)
         return capability.claim()
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: claim(), range(8)))

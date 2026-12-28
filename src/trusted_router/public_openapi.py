@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.dependencies.models import Dependant
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import Response
 from fastapi.routing import APIRoute
@@ -24,6 +25,48 @@ INFERENCE_API_SERVERS: tuple[dict[str, str], ...] = (
 HTTP_METHODS = frozenset({"delete", "get", "head", "options", "patch", "post", "put", "trace"})
 
 
+def catalog_pricing_responses() -> dict[str, Any]:
+    """Document the additive pricing fields without filtering catalog responses."""
+    rates = {
+        "prompt": {"type": "string", "description": "USD per input token."},
+        "completion": {"type": "string", "description": "USD per output token."},
+        "input_cache_read": {"type": "string", "description": "USD per cached input token, when declared."},
+    }
+    pricing = {
+        "type": "object",
+        "additionalProperties": True,
+        "properties": {
+            **rates,
+            "tiers": {
+                "type": "array",
+                "minItems": 2,
+                "description": (
+                    "Ordered customer token prices, present for routes with multiple tiers; "
+                    "the tier is chosen by total prompt tokens including cached tokens "
+                    "(cache reads and cache creation)."
+                ),
+                "items": {
+                    "type": "object",
+                    "required": ["max_prompt_tokens", "prompt", "completion"],
+                    "properties": {
+                        "max_prompt_tokens": {
+                            "anyOf": [{"type": "integer"}, {"type": "null"}],
+                            "description": "Inclusive prompt-token bound; null for the final tier.",
+                        },
+                        **rates,
+                    },
+                },
+            },
+        },
+    }
+    return {"200": {"content": {"application/json": {"schema": {
+        "type": "object",
+        "properties": {"data": {"type": "array", "items": {
+            "type": "object", "properties": {"pricing": pricing},
+        }}},
+    }}}}}
+
+
 def inference_servers() -> list[dict[str, str]]:
     return [dict(server) for server in INFERENCE_API_SERVERS]
 
@@ -33,6 +76,33 @@ def document_router_server(router: APIRouter) -> None:
     for route in router.routes:
         if isinstance(route, APIRoute):
             route.openapi_extra = {**(route.openapi_extra or {}), "servers": inference_servers()}
+
+
+# Schema metadata only: authentication continues to be enforced by the existing
+# dependencies and handlers. Public catalog/pages and unsupported stubs stay public.
+BEARER_SECURITY: list[dict[str, list[str]]] = [{"BearerAuth": []}]
+
+
+def _requires_bearer(dependant: Dependant) -> bool:
+    call = dependant.call
+    if (
+        getattr(call, "__module__", "") == "trusted_router.auth"
+        and getattr(call, "__qualname__", "") in {
+            "require_management", "require_inference_key", "require_authenticated",
+            "require_scope.<locals>.dependency",
+        }
+    ):
+        return True
+    return any(_requires_bearer(child) for child in dependant.dependencies)
+
+
+def _document_authentication(router: Any) -> None:
+    for route in router.routes:
+        # FastAPI >= 0.141 keeps included routers nested instead of flattening.
+        if hasattr(route, "original_router"):
+            _document_authentication(route.original_router)
+        elif isinstance(route, APIRoute) and _requires_bearer(route.dependant):
+            route.openapi_extra = {**(route.openapi_extra or {}), "security": BEARER_SECURITY}
 
 
 def install_operation_servers(app: FastAPI, api: APIRouter) -> None:
@@ -48,7 +118,17 @@ def install_operation_servers(app: FastAPI, api: APIRouter) -> None:
     def openapi() -> dict[str, Any]:
         if app.openapi_schema is not None:
             return app.openapi_schema
+        _document_authentication(app)
         schema = original_openapi()
+        schema.setdefault("components", {}).setdefault("securitySchemes", {})["BearerAuth"] = {
+            "type": "http",
+            "scheme": "bearer",
+            "bearerFormat": "TrustedRouter API key",
+            "description": (
+                "Send Authorization: Bearer <TrustedRouter API key>. Management operations "
+                "require a management key or management session; inference requires an inference key."
+            ),
+        }
         api_paths = get_openapi(title=app.title, version=app.version, routes=api.routes)["paths"]
         for path, path_item in schema["paths"].items():
             for method, operation in path_item.items():

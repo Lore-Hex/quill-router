@@ -22,13 +22,17 @@ import uuid
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Never, TypeVar, cast
+from typing import Any, ClassVar, Literal, Never, TypeVar, cast
 
 import psycopg
+from psycopg import pq
+from psycopg.abc import AdaptContext, Buffer
+from psycopg.abc import Loader as PsycopgLoader
+from psycopg.adapt import Loader
 from psycopg.types.numeric import Int8
 from psycopg_pool import ConnectionPool
 
-from trusted_router import credit_transfer
+from trusted_router import credit_transfer, pool_budget
 from trusted_router.creator_identity import validate_creator_username
 from trusted_router.credit_transfer import (
     CreditTransferConflict,
@@ -42,8 +46,12 @@ from trusted_router.custom_model_billing import (
 from trusted_router.custom_model_markup_billing import (
     custom_model_markup_authorization_id_from_payout_event_id,
 )
+from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GATEWAY_BOOT_KIND, GatewayBoot
-from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
+from trusted_router.money import (
+    DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
+    require_remembered_refusal_id,
+)
 from trusted_router.operational_analytics_freshness import (
     BACKEND_DIRECT,
     BACKEND_POSTGRES,
@@ -55,6 +63,7 @@ from trusted_router.postgres_dsn import (
     aws_dsql_connection_details,
     dsql_token_is_admin,
 )
+from trusted_router.prepaid_usage import checked_prepaid_generation
 from trusted_router.receipt_keys import (
     RECEIPT_KEY_KIND,
     ReceiptKeyWriteOutcome,
@@ -76,6 +85,7 @@ from trusted_router.routable_payouts import (
     payout_entity_id,
     validate_routable_release_status,
 )
+from trusted_router.safe_logging import safe_log
 from trusted_router.scopes import validate_api_key_scopes
 from trusted_router.security import (
     hash_api_key,
@@ -105,14 +115,22 @@ from trusted_router.storage_errors import (
 )
 from trusted_router.storage_gcp_codec import (
     SIGNUP_CREDIT_DOMAIN_KIND,
+    STARTER_SESSION_KIND,
     byok_id,
     email_domain,
     member_id,
     normalize_email,
+    starter_session_holder,
+    starter_session_needs_write,
     workspace_key_id,
 )
 from trusted_router.storage_gcp_counters import credit_shard_count, distribute_credit_amount
-from trusted_router.storage_key_patch import TYPED_LIMIT_PATCH_FIELDS, apply_key_patch
+from trusted_router.storage_key_patch import (
+    TYPED_LIMIT_PATCH_FIELDS,
+    StrictKeyFirstLimit,
+    apply_key_patch,
+    has_spend_limit,
+)
 from trusted_router.storage_key_usage import (
     CHAT_BROWSER_KEY_INDEX_KIND,
     api_key_from_json,
@@ -131,6 +149,9 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_MISSING_USER,
     EMAIL_ATTACH_TAKEN,
     FUTURE_SAMPLE_SKEW_SECONDS,
+    MANAGER_ROLES,
+    TOPUP_FAILURE_EMAIL_USER_KIND,
+    TOPUP_FAILURE_NOTICE_KIND,
     AcquisitionAttribution,
     ActivationReminderTask,
     AdverseTrustEvent,
@@ -172,6 +193,9 @@ from trusted_router.storage_models import (
     SocialRewardEnrollment,
     SyntheticProbeSample,
     SyntheticRollup,
+    TopupFailureEmailClaim,
+    TopupFailureEmailUser,
+    TopupFailureNotice,
     TrustEvent,
     TrustInboxRow,
     TrustOverride,
@@ -183,14 +207,23 @@ from trusted_router.storage_models import (
     Workspace,
     _is_byok,
     _is_expired,
+    apply_topup_failure_email_claim,
+    apply_topup_failure_email_release,
+    apply_topup_failure_notice,
+    apply_topup_session_expired,
+    can_claim_topup_failure_notice,
     document_pause_causes,
     federated_api_key_from_record,
     federated_workspace_from_record,
+    format_topup_failure_timestamp,
     iso_now,
+    merge_gateway_boot,
     normalize_provider_access_role,
     normalize_provider_access_slug,
+    owner_workspace_record,
     refreshed_shadow,
     shard_pause_causes,
+    topup_failure_recipient_eligible,
     utcnow,
 )
 from trusted_router.storage_oauth_apps import apply_oauth_app_patch
@@ -198,10 +231,22 @@ from trusted_router.storage_operational_analytics_reads import (
     OperationalAnalyticsReads,
     create_operational_analytics_client,
 )
+from trusted_router.storage_pool_book_marks import (
+    POOL_BOOK_MARK_KIND,
+    POOL_ROUNDS_PAUSE_ID,
+    POOL_ROUNDS_PAUSE_KIND,
+    check_pool_book_id,
+    parse_pool_book_mark,
+    parse_pool_rounds_pause,
+    pool_book_mark_body,
+    pool_rounds_pause_body,
+)
 from trusted_router.storage_postgres_group_buy import PostgresBedrockGroupBuy
 from trusted_router.storage_postgres_operational_analytics_outbox import (
     PostgresOperationalAnalyticsOutbox,
 )
+from trusted_router.storage_rate_limits import marker_entity_id, marker_row, marker_value
+from trusted_router.storage_user_access import apply_user_block
 from trusted_router.storage_video_jobs import (
     VIDEO_CONTENT_RETENTION_SECONDS,
     VIDEO_SUBMISSION_TIMEOUT_SECONDS,
@@ -251,6 +296,21 @@ T = TypeVar("T")
 log = logging.getLogger(__name__)
 
 _AWS_DSQL_IAM_AUTH = "aws-dsql"
+
+# When the network drops a connection without closing it, Linux keeps
+# resending for about 15 minutes before the caller hears of it. On December 19,
+# 2026 that held Azure's monitor loop, and its status page, for that long.
+# tcp_user_timeout bounds sent data the server never acknowledges; keepalives
+# bound a wait for a reply on a connection with nothing left to send. Neither
+# limits a slow query: the server's kernel answers while the query runs. These
+# are client socket options, so Aurora DSQL never sees them.
+_DEAD_CONNECTION_KWARGS = {
+    "keepalives": 1,
+    "keepalives_idle": 10,
+    "keepalives_interval": 5,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 25_000,  # milliseconds; the keepalives take 25 s too
+}
 
 # SQLSTATEs meaning "the server rolled your transaction back whole; replaying
 # it is the correct response". _run_transaction retries exactly these.
@@ -321,6 +381,57 @@ def _int8_param(value: int | None) -> Int8 | None:
     """
 
     return None if value is None else Int8(value)
+
+
+_TIMESTAMPTZ_OID = psycopg.postgres.types["timestamptz"].oid
+
+
+def _default_timestamptz_loader(fmt: pq.Format) -> type[PsycopgLoader]:
+    loader = psycopg.adapters.get_loader(_TIMESTAMPTZ_OID, fmt)
+    if loader is None:
+        raise RuntimeError(f"psycopg has no timestamptz loader for format {fmt!r}")
+    return loader
+
+
+class _UtcTimestamptzLoader(Loader):
+    """Delegate TIMESTAMPTZ parsing to psycopg and convert the result to UTC.
+
+    psycopg decodes TIMESTAMPTZ in the session's time zone, which changes string
+    formatting and breaks Python datetime comparison, hashing, and arithmetic
+    across DST transitions because aware datetimes sharing one ZoneInfo compare
+    by wall clock and ignore fold. Converting client-side avoids issuing
+    ``SET TIME ZONE`` (backends such as Aurora DSQL reject session GUCs and this
+    store also runs through PGAdapter). Connections already in UTC skip
+    registration so psycopg's default C loaders run untouched.
+    """
+
+    _inner_cls: ClassVar[type[PsycopgLoader]]
+
+    def __init__(self, oid: int, context: AdaptContext | None = None) -> None:
+        super().__init__(oid, context)
+        self._inner = self._inner_cls(oid, context)
+
+    def load(self, data: Buffer) -> dt.datetime:
+        value = cast(dt.datetime, self._inner.load(data))
+        return value.astimezone(dt.UTC)
+
+
+class _UtcTimestamptzTextLoader(_UtcTimestamptzLoader):
+    format = pq.Format.TEXT
+    _inner_cls = _default_timestamptz_loader(pq.Format.TEXT)
+
+
+class _UtcTimestamptzBinaryLoader(_UtcTimestamptzLoader):
+    format = pq.Format.BINARY
+    _inner_cls = _default_timestamptz_loader(pq.Format.BINARY)
+
+
+def _configure_utc_timestamptz(conn: psycopg.Connection[Any]) -> None:
+    """Register UTC TIMESTAMPTZ loaders when the session is not already UTC."""
+    if conn.info.timezone is dt.UTC:
+        return
+    conn.adapters.register_loader(_TIMESTAMPTZ_OID, _UtcTimestamptzTextLoader)
+    conn.adapters.register_loader(_TIMESTAMPTZ_OID, _UtcTimestamptzBinaryLoader)
 
 
 class _IamTokenConnectionPool(ConnectionPool):
@@ -459,7 +570,7 @@ _SESSION_AUTH_CONTEXT_SQL = """
 
 _API_KEY_AUTH_CONTEXT_SQL = """
     /* api_key_auth_context */
-    SELECT key_record.body, workspace_record.body
+    SELECT key_record.body, workspace_record.body, creator_record.body
     FROM tr_entities AS lookup_record
     JOIN tr_entities AS key_record
       ON key_record.kind = 'api_key'
@@ -467,6 +578,9 @@ _API_KEY_AUTH_CONTEXT_SQL = """
     LEFT JOIN tr_entities AS workspace_record
       ON workspace_record.kind = 'workspace'
      AND workspace_record.id = key_record.body ->> 'workspace_id'
+    LEFT JOIN tr_entities AS creator_record
+      ON creator_record.kind = 'user'
+     AND creator_record.id = key_record.body ->> 'creator_user_id'
     WHERE lookup_record.kind = 'api_key_lookup'
       AND lookup_record.id = %s
 """
@@ -591,6 +705,15 @@ def _video_due_id(job: VideoJob) -> str:
     return f"{job.next_poll_at}#{job.id}"
 
 
+#: Statement bound for the best-effort starter-session gate (services/starter_session_gate.py).
+STARTER_SESSION_STATEMENT_MS = 500
+
+
+# How many times an add inserts a member row that a concurrent removal keeps
+# taking away before it gives up (PostgresStore._add_member_tx).
+_MEMBER_INSERT_ATTEMPTS = 3
+
+
 class PostgresStore(OperationalAnalyticsReads):
     """Psycopg-backed Store implementation for the first portability increment."""
 
@@ -622,6 +745,9 @@ class PostgresStore(OperationalAnalyticsReads):
         if transaction_attempts < 1:
             raise ValueError("transaction_attempts must be positive")
         self._transaction_attempts = transaction_attempts
+        from trusted_router.storage_design_jobs import postgres_design_jobs
+
+        self.design_jobs = postgres_design_jobs(self)
         self._record_read_backend = record_read_backend
         self._operational_analytics = (
             create_operational_analytics_client(
@@ -654,9 +780,11 @@ class PostgresStore(OperationalAnalyticsReads):
         if not postgres_iam_auth:
             self._pool = ConnectionPool(
                 conninfo=dsn,
+                kwargs=dict(_DEAD_CONNECTION_KWARGS),
                 min_size=pool_min_size,
                 max_size=pool_max_size,
                 open=True,
+                configure=_configure_utc_timestamptz,
             )
         elif postgres_iam_auth == _AWS_DSQL_IAM_AUTH:
             hostname, region = _aws_dsql_connection_details(
@@ -670,9 +798,11 @@ class PostgresStore(OperationalAnalyticsReads):
                     region,
                     admin=dsql_token_is_admin(dsn),
                 ),
+                kwargs=dict(_DEAD_CONNECTION_KWARGS),
                 min_size=pool_min_size,
                 max_size=pool_max_size,
                 open=True,
+                configure=_configure_utc_timestamptz,
             )
         else:
             raise ValueError(
@@ -1117,25 +1247,21 @@ class PostgresStore(OperationalAnalyticsReads):
                 GatewayBoot,
                 for_update=True,
             )
-            if existing is not None and (
-                existing.jwk != record.jwk
-                or existing.image_digest != record.image_digest
-                or existing.attestation_kind != record.attestation_kind
-            ):
-                raise ValueError("spend-lease boot kid collision")
-            merged = record
-            if existing is not None:
-                merged = dataclasses.replace(
-                    existing,
-                    approved=existing.approved or record.approved,
-                    verified=existing.verified or record.verified,
-                    image_digest=record.image_digest or existing.image_digest,
-                    # Replaced, never merged: a declaration can be withdrawn.
-                    declares_usage_heartbeat=record.declares_usage_heartbeat,
-                    declares_stream_open_heartbeat=record.declares_stream_open_heartbeat,
-                    declares_idempotency_key_source=record.declares_idempotency_key_source,
-                    declares_settle_outbox=record.declares_settle_outbox,
+            if existing is None:
+                # FOR UPDATE locks no absent row, so insert once first and
+                # re-read the winning row under FOR UPDATE on conflict.
+                if self._insert_entity_once_tx(conn, GATEWAY_BOOT_KIND, record.kid, record):
+                    return record
+                existing = self._read_entity_tx(
+                    conn,
+                    GATEWAY_BOOT_KIND,
+                    record.kid,
+                    GatewayBoot,
+                    for_update=True,
                 )
+                if existing is None:
+                    raise StoreConflict("gateway boot row missing after insert conflict")
+            merged = merge_gateway_boot(existing, record)
             self._write_entity_tx(conn, GATEWAY_BOOT_KIND, record.kid, merged)
             return merged
 
@@ -1548,9 +1674,10 @@ class PostgresStore(OperationalAnalyticsReads):
         credit_domain_limit: int | None = None,
     ) -> User:
         if social_rewards_issuer is not None and (
-            not social_rewards_issuer.strip() or trial_credit_microdollars != 150_000
+            not social_rewards_issuer.strip()
+            or not 0 < (trial_credit_microdollars or 0) <= DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
         ):
-            raise ValueError("social rewards enrollment requires the 150000 signup grant")
+            raise ValueError("social rewards enrollment requires an eligible ordinary signup grant")
         normalized_email = normalize_email(email or user_id)
 
         def ensure(conn: Any) -> User:
@@ -1656,6 +1783,29 @@ class PostgresStore(OperationalAnalyticsReads):
                 )
                 for row in rows
             ]
+
+        return self._run_transaction(read)
+
+    def list_provider_access_for_provider(self, provider: str) -> list[ProviderAccessGrant]:
+        normalized_provider = normalize_provider_access_slug(provider)
+        known = {field.name for field in dataclasses.fields(ProviderAccessGrant)}
+
+        def read(conn: Any) -> list[ProviderAccessGrant]:
+            rows = conn.execute(
+                "SELECT body FROM tr_entities "
+                "WHERE kind = 'provider_access' "
+                "ORDER BY id",
+            ).fetchall()
+            grants: list[ProviderAccessGrant] = []
+            for row in rows:
+                data = json.loads(row[0]) if isinstance(row[0], str) else dict(row[0])
+                grant = ProviderAccessGrant(
+                    **{key: value for key, value in data.items() if key in known}
+                )
+                if grant.provider == normalized_provider:
+                    grants.append(grant)
+            grants.sort(key=lambda grant: grant.user_id)
+            return grants
 
         return self._run_transaction(read)
 
@@ -1807,6 +1957,9 @@ class PostgresStore(OperationalAnalyticsReads):
             return None
         return workspace
 
+    def get_workspace_for_owner_check(self, workspace_id: str) -> Workspace | None:
+        return owner_workspace_record(self._read_entity("workspace", workspace_id, Workspace))
+
     def update_workspace(
         self,
         workspace_id: str,
@@ -1815,9 +1968,10 @@ class PostgresStore(OperationalAnalyticsReads):
         deleted: bool | None = None,
         billing_paused: bool | None = None,
         billing_pause_reason: str | None = None,
+        origin_policy: str | None = None,
     ) -> Workspace | None:
         return self._run_transaction(lambda conn: self._update_workspace_tx(
-            conn, workspace_id, name=name, deleted=deleted,
+            conn, workspace_id, name=name, deleted=deleted, origin_policy=origin_policy,
             billing_paused=billing_paused, billing_pause_reason=billing_pause_reason,
         ))
 
@@ -1825,6 +1979,7 @@ class PostgresStore(OperationalAnalyticsReads):
         self, conn: Any, workspace_id: str, *, name: str | None = None,
         deleted: bool | None = None, billing_paused: bool | None = None,
         billing_pause_reason: str | None = None,
+        origin_policy: str | None = None,
     ) -> Workspace | None:
         workspace = self._read_entity_tx(
             conn, "workspace", workspace_id, Workspace, for_update=True
@@ -1881,6 +2036,8 @@ class PostgresStore(OperationalAnalyticsReads):
             workspace.deleted = deleted
         if name is not None:
             workspace.name = name
+        if origin_policy is not None:
+            workspace.origin_policy = origin_policy
         if billing_paused is not None:
             causes = set(workspace.billing_pause_causes)
             if billing_paused:
@@ -2244,12 +2401,40 @@ class PostgresStore(OperationalAnalyticsReads):
         emails: list[str],
         role: str = "member",
     ) -> list[Member]:
-        members = [Member(workspace_id, self.ensure_user(email).id, role) for email in emails]
+        users = [self.ensure_user(email) for email in emails]
+
         def txn(conn: Any) -> list[Member]:
-            for member in members:
-                self._write_entity_tx(conn, "member", member_id(workspace_id, member.user_id), member)
-            return members
+            # Each row once, locked in id order, so two adds naming the same
+            # users in different orders cannot deadlock.
+            resolved = {
+                user_id: self._add_member_tx(conn, workspace_id, user_id, role)
+                for user_id in sorted({user.id for user in users})
+            }
+            return [resolved[user.id] for user in users]
+
         return self._run_transaction(txn)
+
+    def _add_member_tx(self, conn: Any, workspace_id: str, user_id: str, role: str) -> Member:
+        member_key = member_id(workspace_id, user_id)
+        member = Member(workspace_id, user_id, role)
+        # FOR UPDATE locks no absent row under READ COMMITTED, so a manager row
+        # another transaction commits after the read would be overwritten by an
+        # upsert. Insert only while the row is absent; when the insert finds
+        # one, read it again, now locked. A row removed in between leaves
+        # nothing to lock, so try again, a few times, and never write a row
+        # this transaction has not locked.
+        for _attempt in range(_MEMBER_INSERT_ATTEMPTS):
+            existing = self._read_entity_tx(conn, "member", member_key, Member, for_update=True)
+            if existing is not None:
+                break
+            if self._insert_entity_once_tx(conn, "member", member_key, member):
+                return member
+        else:
+            raise StoreConflict("member row kept vanishing between its insert and its read")
+        if existing.role in MANAGER_ROLES:
+            return existing  # an add never rewrites a manager (MANAGER_ROLES)
+        self._write_entity_tx(conn, "member", member_key, member)
+        return member
 
     def remove_members(self, workspace_id: str, user_ids: list[str]) -> None:
         self._not_implemented("remove_members")
@@ -2268,8 +2453,13 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(operation)
 
+    def _user_can_manage_tx(self, conn: Any, user_id: str, workspace_id: str) -> bool:
+        member = self._read_entity_tx(conn, "member", member_id(workspace_id, user_id), Member)
+        return member is not None and member.role in MANAGER_ROLES
+
     def user_can_manage(self, user_id: str, workspace_id: str) -> bool:
-        self._not_implemented("user_can_manage")
+        member = self._read_entity("member", member_id(workspace_id, user_id), Member)
+        return member is not None and member.role in MANAGER_ROLES
 
     def user_is_member(self, user_id: str, workspace_id: str) -> bool:
         self._not_implemented("user_is_member")
@@ -2280,6 +2470,20 @@ class PostgresStore(OperationalAnalyticsReads):
     def close_user_account(self, user_id: str) -> User | None:
         from trusted_router.storage_account_closure import close_postgres
         return close_postgres(self, user_id)
+
+    def set_user_blocked(
+        self, user_id: str, *, blocked: bool, operator_identity: str, reason: str
+    ) -> bool:
+        def txn(conn: Any) -> bool:
+            return apply_user_block(
+                self._read_entity_tx(conn, "user", user_id, User, for_update=True),
+                blocked=blocked,
+                operator_identity=operator_identity,
+                reason=reason,
+                write=lambda kind, key, value: self._write_entity_tx(conn, kind, key, value),
+            )
+
+        return self._run_transaction(txn)
 
     def find_user_by_email(self, email: str) -> User | None:
         record = self._read_entity("email_user", normalize_email(email), dict)
@@ -2662,6 +2866,17 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(txn)
 
+    def set_user_paypal_payer_match(self, user_id: str, matches: bool) -> User | None:
+        def txn(conn: Any) -> User | None:
+            user = self._read_entity_tx(conn, "user", user_id, User, for_update=True)
+            if user is None or user.paypal_payer_email_matches is matches:
+                return user
+            user.paypal_payer_email_matches = matches
+            self._write_entity_tx(conn, "user", user.id, user)
+            return user
+
+        return self._run_transaction(txn)
+
     def clear_user_phone(self, user_id: str) -> User | None:
         self._not_implemented("clear_user_phone")
 
@@ -2913,7 +3128,9 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(create)
 
-    def consume_wallet_challenge(self, raw_nonce: str) -> WalletChallenge | None:
+    def consume_wallet_challenge(
+        self, raw_nonce: str, *, accepts: Callable[[WalletChallenge], bool] | None = None,
+    ) -> WalletChallenge | None:
         lookup_hash = lookup_hash_api_key(raw_nonce)
 
         def consume(conn: Any) -> WalletChallenge | None:
@@ -2961,6 +3178,8 @@ class PostgresStore(OperationalAnalyticsReads):
                 raw_nonce=raw_nonce,
                 scope_id=scope_id,
             ):
+                return None
+            if accepts is not None and not accepts(record):
                 return None
             record.consumed_at = iso_now()
             self._write_entity_tx(
@@ -3043,8 +3262,9 @@ class PostgresStore(OperationalAnalyticsReads):
         spawn_cloud: str | None = None,
         client_app_id: str = "",
         scopes: list[str] | None = None,
+        raw_code: str | None = None,
     ) -> tuple[str, OAuthAuthorizationCode]:
-        raw = new_api_key(prefix="auth_code")
+        raw = raw_code or new_api_key(prefix="auth_code")
         code = OAuthAuthorizationCode(
             hash=new_key_id(prefix="oauth"),
             salt=new_hash_salt(),
@@ -3198,6 +3418,41 @@ class PostgresStore(OperationalAnalyticsReads):
             )
         )
 
+    def claim_starter_session(
+        self, session_key: str, workspace_id: str, *, now: int, window_seconds: int, record: bool = True,
+    ) -> str | None:
+        def peek(conn: Any) -> str | None:
+            # Best-effort gate read on the authorize path: never wait long.
+            if self._supports_statement_timeout:
+                # Integer milliseconds: pgadapter rejects the quoted unit forms.
+                conn.execute(f"SET LOCAL statement_timeout = {STARTER_SESSION_STATEMENT_MS}")
+            current = self._read_entity_tx(conn, STARTER_SESSION_KIND, session_key, dict)
+            return starter_session_holder(current, workspace_id, now=now, window_seconds=window_seconds)
+
+        if not record:
+            return self._run_transaction(peek)
+
+        def txn(conn: Any) -> str | None:
+            if self._supports_statement_timeout:
+                # Integer milliseconds: pgadapter rejects the quoted unit forms.
+                conn.execute(f"SET LOCAL statement_timeout = {STARTER_SESSION_STATEMENT_MS}")
+            # Seed the row before locking it: FOR UPDATE cannot lock an absent
+            # row under READ COMMITTED, so two first claimers would both win.
+            self._insert_entity_once_tx(
+                conn, STARTER_SESSION_KIND, session_key, {"workspace_id": workspace_id, "at": now},
+            )
+            current = self._read_entity_tx(
+                conn, STARTER_SESSION_KIND, session_key, dict, for_update=True,
+            )
+            found = starter_session_holder(current, workspace_id, now=now, window_seconds=window_seconds)
+            if found is None and starter_session_needs_write(current, workspace_id, now=now, window_seconds=window_seconds):
+                self._write_entity_tx(
+                    conn, STARTER_SESSION_KIND, session_key, {"workspace_id": workspace_id, "at": now},
+                )
+            return found
+
+        return self._run_transaction(txn)
+
     def claim_retirement_notices(
         self, workspace_id: str, retirement_ids: list[str], *, occurred_at: str,
     ) -> list[str]:
@@ -3269,6 +3524,14 @@ class PostgresStore(OperationalAnalyticsReads):
 
         self._run_transaction(txn)
 
+    def managed_key_promoted(self, provider: str, generation: str) -> bool:
+        return self._read_entity("managed_key_promotion", f"{provider}#{generation}", dict) is not None
+
+    def record_managed_key_promotion(self, provider: str, generation: str) -> None:
+        self._run_transaction(lambda conn: self._insert_entity_once_tx(
+            conn, "managed_key_promotion", f"{provider}#{generation}", {"promoted": True},
+        ))
+
     def record_webhook_event_once(self, source: str, event_id: str) -> bool:
         return self._run_transaction(
             lambda conn: self._insert_entity_once_tx(
@@ -3279,23 +3542,54 @@ class PostgresStore(OperationalAnalyticsReads):
             )
         )
 
+    def webhook_event_recorded(self, source: str, event_id: str) -> bool:
+        return self._read_entity("webhook_event", f"{source}#{event_id}", dict) is not None
+
     # API keys ---------------------------------------------------------------
 
-    def _write_key_limit_caps_tx(self, conn: Any, key: ApiKey) -> None:
-        """Write cap configuration only for the one supported shard layout.
+    def _write_key_limit_caps_tx(
+        self, conn: Any, key: ApiKey, *, create_if_missing: bool = False
+    ) -> None:
+        """The one writer of tr_key_limit's limit columns on Postgres.
 
         Postgres key-limit rows are single-shard by construction. Keeping all
         cap writes here makes a future or damaged multi-shard layout fail
         closed instead of replicating a full cap across shards or updating no
         row while reporting success.
+
+        It also holds the strict-key rule against the stored row, in the same
+        transaction: a budget_strict key whose row has no limit never gains
+        one (StrictKeyFirstLimit), whatever wrote the entity. With
+        ``create_if_missing`` (key creation, a federated key's first write) a
+        key with no row gets one, inserted with its limits.
         """
-        rows = conn.execute(
-            "SELECT workspace_id, shard FROM tr_key_limit"
-            " WHERE key_hash = %s ORDER BY workspace_id, shard FOR UPDATE",
-            (key.hash,),
-            prepare=False,
-        ).fetchall()
-        layout = [(str(workspace_id), int(shard)) for workspace_id, shard in rows]
+        rows = self._key_limit_caps_rows_tx(conn, key.hash)
+        if not rows and create_if_missing:
+            inserted = conn.execute(
+                "INSERT INTO tr_key_limit"
+                " (workspace_id, key_hash, shard, limit_micro, include_byok,"
+                " day_limit_micro, week_limit_micro, month_limit_micro,"
+                " source_updated_at, updated_at)"
+                " VALUES (%s, %s, 0, %s::bigint, %s, %s::bigint, %s::bigint, %s::bigint,"
+                " CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                " ON CONFLICT (workspace_id, key_hash, shard) DO NOTHING",
+                (
+                    key.workspace_id,
+                    key.hash,
+                    _int8_param(key.limit_microdollars),
+                    key.include_byok_in_limit,
+                    _int8_param(key.limit_daily_microdollars),
+                    _int8_param(key.limit_weekly_microdollars),
+                    _int8_param(key.limit_monthly_microdollars),
+                ),
+                prepare=False,
+            )
+            if inserted.rowcount == 1:
+                return
+            # A concurrent first write inserted the row: hold this write to
+            # the rule against what it wrote.
+            rows = self._key_limit_caps_rows_tx(conn, key.hash)
+        layout = [(str(row[0]), int(row[1])) for row in rows]
         expected = [(key.workspace_id, 0)]
         if layout != expected:
             shards = [shard for _workspace_id, shard in layout]
@@ -3305,6 +3599,9 @@ class PostgresStore(OperationalAnalyticsReads):
                 "shard 0 is required; distributing a cap across shards is not "
                 "implemented on this backend"
             )
+        stored_limit = any(value is not None for value in rows[0][2:])
+        if key.budget_strict and not stored_limit and has_spend_limit(key):
+            raise StrictKeyFirstLimit()
         cursor = conn.execute(
             "UPDATE tr_key_limit SET"
             " limit_micro = %s::bigint, include_byok = %s,"
@@ -3330,6 +3627,20 @@ class PostgresStore(OperationalAnalyticsReads):
                 f"{cursor.rowcount} rows; exactly one row at shard 0 is required"
             )
 
+    @staticmethod
+    def _key_limit_caps_rows_tx(conn: Any, key_hash: str) -> list[Any]:
+        """A key's tr_key_limit rows (workspace, shard, then its four limits),
+        locked for this transaction."""
+        return list(
+            conn.execute(
+                "SELECT workspace_id, shard, limit_micro, day_limit_micro,"
+                " week_limit_micro, month_limit_micro FROM tr_key_limit"
+                " WHERE key_hash = %s ORDER BY workspace_id, shard FOR UPDATE",
+                (key_hash,),
+                prepare=False,
+            ).fetchall()
+        )
+
     def create_api_key(
         self,
         *,
@@ -3347,6 +3658,7 @@ class PostgresStore(OperationalAnalyticsReads):
         limit_monthly_microdollars: int | None = None,
         budget_alert_only: bool = False,
         budget_strict: bool = False,
+        python_admission_only: bool = False,
         tags: dict[str, str] | None = None,
         scopes: list[str] | None = None,
         app_id: str = "",
@@ -3374,6 +3686,7 @@ class PostgresStore(OperationalAnalyticsReads):
             limit_monthly_microdollars=limit_monthly_microdollars,
             budget_alert_only=budget_alert_only,
             budget_strict=budget_strict,
+            python_admission_only=python_admission_only,
             tags=dict(tags or {}),
         )
         key.secret_hash = hash_api_key(raw, key.salt)
@@ -3392,13 +3705,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 workspace_key_id(workspace_id, key.hash),
                 {"key_id": key.hash},
             )
-            conn.execute(
-                "INSERT INTO tr_key_limit "
-                "(workspace_id, key_hash, shard, source_updated_at, updated_at) "
-                "VALUES (%s, %s, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-                (workspace_id, key.hash),
-            )
-            self._write_key_limit_caps_tx(conn, key)
+            self._write_key_limit_caps_tx(conn, key, create_if_missing=True)
 
         self._run_transaction(create)
         return raw, key
@@ -3444,14 +3751,7 @@ class PostgresStore(OperationalAnalyticsReads):
             # fail-closes with KEY_MISSING when a key has a JSON entity but
             # no typed row, which would 402 every federated user. Limits come
             # from the home record; usage and reserved start at zero.
-            conn.execute(
-                "INSERT INTO tr_key_limit"
-                " (workspace_id, key_hash, shard) VALUES (%s, %s, 0)"
-                " ON CONFLICT (workspace_id, key_hash, shard) DO NOTHING",
-                (key.workspace_id, key.hash),
-                prepare=False,
-            )
-            self._write_key_limit_caps_tx(conn, key)
+            self._write_key_limit_caps_tx(conn, key, create_if_missing=True)
             return key
 
         return self._run_transaction(upsert)
@@ -3513,7 +3813,7 @@ class PostgresStore(OperationalAnalyticsReads):
         return None
 
     def api_key_auth_context(self, raw_key: str) -> ApiKeyAuthContext | None:
-        """Resolve and verify an API key with its workspace in one query."""
+        """Resolve and verify an API key with its workspace and creator in one query."""
         lookup_hash = lookup_hash_api_key(raw_key)
 
         def resolve(conn: Any) -> ApiKeyAuthContext | None:
@@ -3529,7 +3829,12 @@ class PostgresStore(OperationalAnalyticsReads):
             workspace = _dataclass_from_json(row[1], Workspace) if row[1] is not None else None
             if workspace is not None and workspace.deleted:
                 workspace = None
-            return ApiKeyAuthContext(api_key=api_key, workspace=workspace)
+            creator = _dataclass_from_json(row[2], User) if row[2] is not None else None
+            return ApiKeyAuthContext(
+                api_key=api_key,
+                workspace=workspace,
+                creator_disabled=creator is not None and creator.disabled,
+            )
 
         return self._run_transaction(resolve)
 
@@ -4327,14 +4632,6 @@ class PostgresStore(OperationalAnalyticsReads):
     ) -> ByokProviderConfig:
         self._not_implemented("upsert_byok_provider")
 
-    def save_byok_provider(self, config: ByokProviderConfig) -> ByokProviderConfig:
-        self._not_implemented("save_byok_provider")
-
-    def mutate_byok_provider(
-        self, workspace_id: str, provider: str, change: Callable[[ByokProviderConfig | None], ByokProviderConfig | None],
-    ) -> ByokProviderConfig | None:
-        self._not_implemented("mutate_byok_provider")
-
     def list_byok_providers(self, workspace_id: str) -> list[ByokProviderConfig]:
         self._not_implemented("list_byok_providers")
 
@@ -4656,6 +4953,9 @@ class PostgresStore(OperationalAnalyticsReads):
 
     # Asynchronous video jobs -----------------------------------------------
 
+    def design_purchases(self) -> DesignJobs:
+        return self.design_jobs
+
     def prepare_video_job(self, job: VideoJob) -> tuple[VideoJob, bool]:
         # Mirrors SpannerVideoJobs.prepare. Idempotent on BOTH keys: an
         # authorization that already has a job returns that job, and so does a
@@ -4754,6 +5054,7 @@ class PostgresStore(OperationalAnalyticsReads):
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = frozenset(),
     ) -> list[VideoJob]:
         # Lease claim. Correctness requirement: two pollers must never claim
         # the same job, or the provider is polled twice and a completion can be
@@ -4777,7 +5078,7 @@ class PostgresStore(OperationalAnalyticsReads):
 
             def claim(conn: Any, *, job_id: str = candidate_id) -> VideoJob | None:
                 job = self._read_entity_tx(conn, "video_job", job_id, VideoJob, for_update=True)
-                if job is None or not _is_due(job, now):
+                if job is None or not _is_due(job, now, excluded_models):
                     return None
                 job.lease_owner = lease_owner
                 job.leased_until = lease_until
@@ -4903,9 +5204,12 @@ class PostgresStore(OperationalAnalyticsReads):
         # below globally unique for lightning:<hash>. A future writer of
         # lightning provenance must restore a global binding first. (PGAdapter
         # cannot use the nullable payment index as an ON CONFLICT target.)
+        # Gifts always insert the global gift_card:<PI> marker first in this
+        # same transaction. The unique payment index still rejects conflicting
+        # provenance, but PGAdapter cannot use it as a conflict target.
         conflict_clause = (
             "ON CONFLICT (provider, original_payment_ref, kind) DO NOTHING"
-            if event.kind == "payment" and event.provider != "lightning"
+            if event.kind == "payment" and event.provider != "lightning" and provenance.source != "gift_card"
             else "ON CONFLICT (workspace_id, event_id) DO NOTHING"
         )
         # The only interpolated fragment is selected from the two fixed conflict
@@ -4991,7 +5295,9 @@ class PostgresStore(OperationalAnalyticsReads):
                 fact_event_id = str(existing[0])
                 if self._read_entity_tx(conn, "stripe_event", fact_event_id, dict) is not None:
                     return False
-                log.warning(
+                safe_log(
+                    log,
+                    logging.WARNING,
                     "credit.uncredited_trust_fact_credited provider=%s payment_ref=%s "
                     "fact_event_id=%s event_id=%s",
                     provenance.provider,
@@ -5031,6 +5337,9 @@ class PostgresStore(OperationalAnalyticsReads):
             return True
 
         return self._run_transaction(credit)
+
+    def credit_event_recorded(self, event_id: str) -> bool:
+        return self._read_entity("stripe_event", event_id, dict) is not None
 
     def credit_workspace_once(
         self,
@@ -5335,7 +5644,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 alert_unrecovered_principal,
             )
 
-            alert_unrecovered_principal(result)
+            alert_unrecovered_principal(result, self)
         return result
 
     def list_stale_trust_inbox(
@@ -5485,6 +5794,74 @@ class PostgresStore(OperationalAnalyticsReads):
             prepare=False,
         )
 
+    @staticmethod
+    def _pool_counters_tx(
+        conn: Any, workspace_id: str, key_hash: str, shards: list[int],
+    ) -> list[pool_budget.Counter]:
+        """Lock, in shard order, and read the key's counter rows ``shards``."""
+        rows = conn.execute(
+            "SELECT shard, limit_micro, usage, byok_usage, reserved, include_byok, "
+            "day_start, day_usage, week_start, week_usage, month_start, month_usage "
+            "FROM tr_key_limit WHERE workspace_id = %s AND key_hash = %s "
+            "AND shard = ANY(%s) ORDER BY shard FOR UPDATE",
+            (workspace_id, key_hash, shards),
+        ).fetchall()
+        return [pool_budget.Counter.from_row(row) for row in rows]
+
+    @staticmethod
+    def _write_pool_counters_tx(
+        conn: Any, workspace_id: str, key_hash: str,
+        rows: list[pool_budget.Counter], shards: set[int],
+    ) -> None:
+        """Write back usage and window usage only: a Pool order is booked as
+        usage, never as ``reserved`` (pool_budget)."""
+        for row in rows:
+            if row.shard not in shards:
+                continue
+            windows: list[Any] = []
+            for name in pool_budget.WINDOWS:
+                start, used = row.windows[name]
+                windows.extend((start, _int8_param(used)))
+            if conn.execute(
+                "UPDATE tr_key_limit SET usage = %s, day_start = %s, day_usage = %s, "
+                "week_start = %s, week_usage = %s, month_start = %s, month_usage = %s, "
+                "updated_at = CURRENT_TIMESTAMP "
+                "WHERE workspace_id = %s AND key_hash = %s AND shard = %s",
+                (_int8_param(row.usage), *windows, workspace_id, key_hash, row.shard),
+                prepare=False,
+            ).rowcount != 1:
+                raise RuntimeError("lost Pool key counter")
+
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None:
+        def finish(conn: Any) -> None:
+            # Decoded once, as stored, without the coercion _read_entity_tx
+            # applies: a damaged body (a number, a list, a JSON string) must
+            # reach pending, which names it.
+            row = conn.execute(
+                "SELECT body::text FROM tr_entities WHERE kind = %s AND id = %s FOR UPDATE",
+                ("stripe_event", event_id),
+            ).fetchone()
+            marker: Any = None if row is None else json.loads(row[0])
+            budget = pool_budget.pending(marker, workspace_id, key_hash, held, actual)
+            if budget is None:
+                return
+            # Postgres deletes the typed rows with the key. Never recreate them:
+            # a missing row is logged and skipped by settle.
+            shards = pool_budget.settle_shards(
+                self._read_entity_tx(conn, "api_key", key_hash, ApiKey, for_update=True),
+                budget, held, actual,
+            )
+            if shards:
+                rows = self._pool_counters_tx(conn, workspace_id, key_hash, shards)
+                changed = pool_budget.settle(rows, budget, held, actual)
+                self._write_pool_counters_tx(conn, workspace_id, key_hash, rows, changed)
+            budget["actual"] = actual
+            self._write_entity_tx(conn, "stripe_event", event_id, marker)
+
+        self._run_transaction(finish)
+
     def debit_workspace_guarded(
         self,
         workspace_id: str,
@@ -5494,18 +5871,30 @@ class PostgresStore(OperationalAnalyticsReads):
         kind: str,
         custom_model_id: str | None = None,
         authorization_id: str | None = None,
+        remember_refusal: bool = False,
+        pool_key_hash: str | None = None,
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
+        if pool_key_hash is not None:
+            pool_budget.require_pool_hold(kind, remember_refusal, pool_key_hash)
+        if remember_refusal:
+            require_remembered_refusal_id(event_id, kind)
 
         def debit(conn: Any) -> str:
+            created_at = iso_now()
             won = self._insert_entity_once_tx(
                 conn,
                 "stripe_event",
                 event_id,
-                {"created_at": iso_now(), "workspace_id": workspace_id},
+                {"created_at": created_at, "workspace_id": workspace_id},
             )
             if not won:
-                return "duplicate"
+                # The id is taken. A remembered refusal answers "refused" for
+                # ever; any other marker belongs to a completed operation.
+                existing = self._read_entity_tx(conn, "stripe_event", event_id, dict)
+                if existing is None:  # pragma: no cover - database invariant
+                    raise StoreConflict("guarded debit lost the marker it conflicted with")
+                return "refused" if existing.get("outcome") == "refused" else "duplicate"
             cursor = conn.execute(
                 "UPDATE tr_credit_balance "
                 "SET total_credits = total_credits - %s, "
@@ -5515,8 +5904,28 @@ class PostgresStore(OperationalAnalyticsReads):
                 (amount, workspace_id, amount),
             )
             if cursor.rowcount != 1:
+                if remember_refusal:
+                    # Keep the marker this transaction just won and say what it
+                    # stands for, in the same transaction as the balance check.
+                    self._write_entity_tx(
+                        conn,
+                        "stripe_event",
+                        event_id,
+                        {
+                            "created_at": created_at,
+                            "workspace_id": workspace_id,
+                            "outcome": "refused",
+                        },
+                    )
+                    return "refused"
                 self._delete_entity_tx(conn, "stripe_event", event_id)
                 return "insufficient"
+            if pool_key_hash is not None:
+                # After the credit row, as every transaction that takes both.
+                budget = self._hold_pool_key_tx(conn, workspace_id, pool_key_hash, amount)
+                self._write_entity_tx(conn, "stripe_event", event_id, {
+                    "created_at": created_at, "workspace_id": workspace_id, "pool_budget": budget,
+                })
             self._insert_credit_movement_tx(
                 conn,
                 CreditMovement(
@@ -5530,7 +5939,49 @@ class PostgresStore(OperationalAnalyticsReads):
             )
             return "accepted"
 
-        return self._run_transaction(debit)
+        try:
+            return str(self._run_transaction(debit))
+        except pool_budget.KeyRefused:
+            # The debit rolled back with the key hold; remember the refusal.
+            return str(self._run_transaction(
+                lambda conn: self._remember_refusal_tx(conn, workspace_id, event_id)
+            ))
+
+    def _hold_pool_key_tx(
+        self, conn: Any, workspace_id: str, key_hash: str, amount: int,
+    ) -> dict[str, Any]:
+        """Book a Pool order to its key in the debit's transaction.
+
+        Returns the budget the hold marker remembers, or raises KeyRefused to
+        roll the debit back.
+        """
+        key = self._read_entity_tx(conn, "api_key", key_hash, ApiKey, for_update=True)
+        needed = pool_budget.counters_needed(key, workspace_id, key_hash)
+        rows = (
+            self._pool_counters_tx(conn, workspace_id, key_hash, list(range(needed)))
+            if needed else []
+        )
+        budget = pool_budget.reserve(key, rows, workspace_id, key_hash, amount, pool_budget.clock())
+        if budget is None:
+            raise pool_budget.KeyRefused
+        self._write_pool_counters_tx(
+            conn, workspace_id, key_hash, rows, set(pool_budget.part_shards(budget)),
+        )
+        return budget
+
+    def _remember_refusal_tx(self, conn: Any, workspace_id: str, event_id: str) -> str:
+        """Record a refused guarded debit unless the id already has an answer."""
+        if self._insert_entity_once_tx(
+            conn,
+            "stripe_event",
+            event_id,
+            {"created_at": iso_now(), "workspace_id": workspace_id, "outcome": "refused"},
+        ):
+            return "refused"
+        existing = self._read_entity_tx(conn, "stripe_event", event_id, dict)
+        if existing is None:  # pragma: no cover - database invariant
+            raise StoreConflict("guarded debit lost the marker it conflicted with")
+        return "refused" if existing.get("outcome") == "refused" else "duplicate"
 
     def credit_user_earnings(
         self,
@@ -6081,6 +6532,8 @@ class PostgresStore(OperationalAnalyticsReads):
             )
             if existing is None:
                 return None
+            if increment_attempts and not existing.can_submit_payable():
+                return existing
             payable_id = routable_payable_id or existing.routable_payable_id
             link: dict[str, Any] | None = None
             if payable_id:
@@ -6182,6 +6635,8 @@ class PostgresStore(OperationalAnalyticsReads):
                 return "not_found", None
             if existing.balance_status == "released":
                 return "duplicate", existing
+            if state == "rejected" and routable_status is None and not existing.can_release_rejected_create():
+                return "unconfirmed", existing
             if not self._release_earnings_balance_tx(
                 conn,
                 user_id,
@@ -6348,27 +6803,31 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(add)
 
-    def typed_credit_snapshot(self, workspace_id: str) -> tuple[int, int, int] | None:
-        def read(conn: Any) -> tuple[int, int, int] | None:
-            account = self._read_entity_tx(conn, "credit", workspace_id, CreditAccount)
-            if account is None:
-                return None
-            shard_count = credit_shard_count(account)
-            rows = conn.execute(
-                "SELECT shard, total_credits, total_usage, reserved "
-                "FROM tr_credit_balance WHERE workspace_id = %s "
-                "AND shard >= 0 AND shard < %s ORDER BY shard",
-                (workspace_id, shard_count),
-            ).fetchall()
-            if [int(row[0]) for row in rows] != list(range(shard_count)):
-                raise ValueError("credit_balance_shard_missing")
-            return (
-                sum(int(row[1]) for row in rows),
-                sum(int(row[2]) for row in rows),
-                sum(int(row[3]) for row in rows),
-            )
+    def _typed_credit_snapshot_tx(
+        self, conn: Any, workspace_id: str
+    ) -> tuple[int, int, int] | None:
+        account = self._read_entity_tx(conn, "credit", workspace_id, CreditAccount)
+        if account is None:
+            return None
+        shard_count = credit_shard_count(account)
+        rows = conn.execute(
+            "SELECT shard, total_credits, total_usage, reserved "
+            "FROM tr_credit_balance WHERE workspace_id = %s "
+            "AND shard >= 0 AND shard < %s ORDER BY shard",
+            (workspace_id, shard_count),
+        ).fetchall()
+        if [int(row[0]) for row in rows] != list(range(shard_count)):
+            raise ValueError("credit_balance_shard_missing")
+        return (
+            sum(int(row[1]) for row in rows),
+            sum(int(row[2]) for row in rows),
+            sum(int(row[3]) for row in rows),
+        )
 
-        return self._run_transaction(read)
+    def typed_credit_snapshot(self, workspace_id: str) -> tuple[int, int, int] | None:
+        return self._run_transaction(
+            lambda conn: self._typed_credit_snapshot_tx(conn, workspace_id)
+        )
 
     def _read_reservation_idempotency_tx(
         self, conn: Any, workspace_id: str, key_hash: str, idempotency_key: str,
@@ -6924,19 +7383,290 @@ class PostgresStore(OperationalAnalyticsReads):
         *,
         customer_id: str,
         payment_method_id: str | None = None,
+        reset_declines: Literal["", "keep_wait", "now"] = "",
     ) -> CreditAccount | None:
         self._not_implemented("set_stripe_customer")
 
     def clear_stripe_payment_method(self, workspace_id: str) -> CreditAccount | None:
         self._not_implemented("clear_stripe_payment_method")
 
+    def claim_auto_refill(
+        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+    ) -> tuple[str, str | None]:
+        self._not_implemented("claim_auto_refill")
+
     def record_auto_refill_outcome(
         self,
         workspace_id: str,
         *,
         status: str,
+        attempt_key: str | None = None,
     ) -> CreditAccount | None:
         self._not_implemented("record_auto_refill_outcome")
+
+    def record_topup_failure(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str | None,
+        failure_event_created: int,
+        failure_event_id: str | None,
+        credit_amount_microdollars: int | None,
+        credits_at_failure_microdollars: int,
+        reason: str,
+        initiating_user_id: str | None,
+        initiating_user_invalid: bool = False,
+        failed_at: str | None = None,
+    ) -> TopupFailureNotice | None:
+        stamp = failed_at or format_topup_failure_timestamp(failure_event_created)
+
+        def txn(conn: Any) -> TopupFailureNotice | None:
+            for _attempt in range(_MEMBER_INSERT_ATTEMPTS):
+                existing = self._read_entity_tx(
+                    conn,
+                    TOPUP_FAILURE_NOTICE_KIND,
+                    workspace_id,
+                    TopupFailureNotice,
+                    for_update=True,
+                )
+                if existing is not None:
+                    break
+                created = apply_topup_failure_notice(
+                    None,
+                    workspace_id,
+                    payment_intent_id=payment_intent_id,
+                    failure_event_created=failure_event_created,
+                    failure_event_id=failure_event_id,
+                    credit_amount_microdollars=credit_amount_microdollars,
+                    credits_at_failure_microdollars=credits_at_failure_microdollars,
+                    reason=reason,
+                    initiating_user_id=initiating_user_id,
+                    initiating_user_invalid=initiating_user_invalid,
+                    failed_at=stamp,
+                )
+                if created is None:
+                    return None
+                if self._insert_entity_once_tx(
+                    conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, created
+                ):
+                    return created
+            else:
+                raise StoreConflict("topup failure notice row kept vanishing between insert and read")
+            updated = apply_topup_failure_notice(
+                existing,
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                failure_event_created=failure_event_created,
+                failure_event_id=failure_event_id,
+                credit_amount_microdollars=credit_amount_microdollars,
+                credits_at_failure_microdollars=credits_at_failure_microdollars,
+                reason=reason,
+                initiating_user_id=initiating_user_id,
+                initiating_user_invalid=initiating_user_invalid,
+                failed_at=stamp,
+            )
+            if updated is None:
+                return None
+            self._write_entity_tx(conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated)
+            return updated
+
+        return self._run_transaction(txn)
+
+    def record_topup_session_expired(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str,
+        now: dt.datetime,
+        current_credits_microdollars: int,
+    ) -> bool:
+        def txn(conn: Any) -> bool:
+            for _attempt in range(_MEMBER_INSERT_ATTEMPTS):
+                existing = self._read_entity_tx(
+                    conn,
+                    TOPUP_FAILURE_NOTICE_KIND,
+                    workspace_id,
+                    TopupFailureNotice,
+                    for_update=True,
+                )
+                if existing is not None:
+                    break
+                created, changed, should_enqueue = apply_topup_session_expired(
+                    None,
+                    workspace_id,
+                    payment_intent_id=payment_intent_id,
+                    now=now,
+                    current_credits_microdollars=current_credits_microdollars,
+                )
+                if not changed:
+                    return should_enqueue
+                if self._insert_entity_once_tx(
+                    conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, created
+                ):
+                    return should_enqueue
+            else:
+                raise StoreConflict("topup failure notice row kept vanishing between insert and read")
+            notice, changed, should_enqueue = apply_topup_session_expired(
+                existing,
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                now=now,
+                current_credits_microdollars=current_credits_microdollars,
+            )
+            if changed:
+                self._write_entity_tx(conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, notice)
+            return should_enqueue
+
+        return self._run_transaction(txn)
+
+    def get_topup_failure_notice(self, workspace_id: str) -> TopupFailureNotice | None:
+        return self._read_entity(TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice)
+
+    def claim_topup_failure_email(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        now: dt.datetime,
+        *,
+        expected_failure_event_id: str | None,
+        expected_recipient_email: str,
+    ) -> TopupFailureEmailClaim | None:
+        def txn(conn: Any) -> TopupFailureEmailClaim | None:
+            notice = self._read_entity_tx(
+                conn,
+                TOPUP_FAILURE_NOTICE_KIND,
+                workspace_id,
+                TopupFailureNotice,
+                for_update=True,
+            )
+            if not can_claim_topup_failure_notice(
+                notice,
+                payment_intent_id=payment_intent_id,
+                expected_failure_event_id=expected_failure_event_id,
+                user_id=user_id,
+                now=now,
+            ):
+                return None
+            # Only this feature's own notice and cooldown rows are locked. The
+            # workspace, user, membership and balance reads are deliberately
+            # unlocked: a courtesy email must never block or deadlock account
+            # closure, a payment or a refund. A change committing between these
+            # reads and the claim's commit is an accepted race.
+            workspace = self._read_entity_tx(conn, "workspace", workspace_id, Workspace)
+            if workspace is None or workspace.deleted:
+                return None
+            user = self._read_entity_tx(conn, "user", user_id, User)
+            if not topup_failure_recipient_eligible(user, expected_recipient_email):
+                return None
+            if not self._user_can_manage_tx(conn, user_id, workspace_id):
+                return None
+            snapshot = self._typed_credit_snapshot_tx(conn, workspace_id)
+            if snapshot is None:
+                return None
+            current_credits = snapshot[0]
+            if not can_claim_topup_failure_notice(
+                notice,
+                payment_intent_id=payment_intent_id,
+                expected_failure_event_id=expected_failure_event_id,
+                user_id=user_id,
+                now=now,
+                current_credits_microdollars=current_credits,
+            ):
+                return None
+            for _attempt in range(_MEMBER_INSERT_ATTEMPTS):
+                existing_user = self._read_entity_tx(
+                    conn,
+                    TOPUP_FAILURE_EMAIL_USER_KIND,
+                    user_id,
+                    TopupFailureEmailUser,
+                    for_update=True,
+                )
+                if existing_user is not None:
+                    break
+                claimed = apply_topup_failure_email_claim(
+                    notice,
+                    None,
+                    user_id,
+                    payment_intent_id,
+                    now,
+                    current_credits,
+                    expected_failure_event_id=expected_failure_event_id,
+                )
+                if claimed is None:
+                    return None
+                updated_notice, created_user, claim = claimed
+                # Insert the per-user row first so losing an absent-row race
+                # never mutates the notice row before the cooldown re-check.
+                if self._insert_entity_once_tx(
+                    conn, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, created_user
+                ):
+                    self._write_entity_tx(
+                        conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated_notice
+                    )
+                    return claim
+            else:
+                raise StoreConflict("topup failure email row kept vanishing between insert and read")
+            claimed = apply_topup_failure_email_claim(
+                notice,
+                existing_user,
+                user_id,
+                payment_intent_id,
+                now,
+                current_credits,
+                expected_failure_event_id=expected_failure_event_id,
+            )
+            if claimed is None:
+                return None
+            updated_notice, updated_user, claim = claimed
+            self._write_entity_tx(conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated_notice)
+            self._write_entity_tx(conn, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, updated_user)
+            return claim
+
+        return self._run_transaction(txn)
+
+    def release_topup_failure_email_claim(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        *,
+        claim_token: str,
+        previous_last_sent_at: str | None,
+    ) -> None:
+        def txn(conn: Any) -> None:
+            notice = self._read_entity_tx(
+                conn,
+                TOPUP_FAILURE_NOTICE_KIND,
+                workspace_id,
+                TopupFailureNotice,
+                for_update=True,
+            )
+            existing_user = self._read_entity_tx(
+                conn,
+                TOPUP_FAILURE_EMAIL_USER_KIND,
+                user_id,
+                TopupFailureEmailUser,
+                for_update=True,
+            )
+            updated_notice, updated_user = apply_topup_failure_email_release(
+                notice,
+                existing_user,
+                workspace_id=workspace_id,
+                payment_intent_id=payment_intent_id,
+                claim_token=claim_token,
+                previous_last_sent_at=previous_last_sent_at,
+            )
+            if updated_notice is not None:
+                self._write_entity_tx(
+                    conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated_notice
+                )
+            if updated_user is not None:
+                self._write_entity_tx(
+                    conn, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, updated_user
+                )
+
+        self._run_transaction(txn)
 
     # Gateway authorizations -------------------------------------------------
 
@@ -6963,6 +7693,7 @@ class PostgresStore(OperationalAnalyticsReads):
         app_id: str = "",
         app_markup_basis_points: int = 0,
         receipt_fee_basis_points: int = 0,
+        rampart_fee_basis_points: int = 0,
         app_owner_user_id: str = "",
         custom_model_id: str | None = None,
         custom_model_revision: int | None = None,
@@ -7027,6 +7758,7 @@ class PostgresStore(OperationalAnalyticsReads):
             app_id=app_id,
             app_markup_basis_points=app_markup_basis_points,
             receipt_fee_basis_points=receipt_fee_basis_points,
+            rampart_fee_basis_points=rampart_fee_basis_points or None,
             app_owner_user_id=app_owner_user_id,
             custom_model_id=custom_model_id,
             custom_model_revision=custom_model_revision,
@@ -7238,6 +7970,21 @@ class PostgresStore(OperationalAnalyticsReads):
                 return False
 
             booked = max(0, int(actual_microdollars)) if success else 0
+            external = authorization.rampart_external_usage(success, selected_usage_type, generation)
+            book_to_byok = _is_byok(selected_usage_type) and external is None
+            def book_external_usage() -> None:
+                if not external:
+                    return
+                # Same finalization marker and transaction as the fee; no second hold.
+                self._release_key_hold_tx(
+                    conn, authorization.key_hash, 0, usage_type=UsageType.BYOK,
+                    window_amount=external, window_is_byok=True,
+                )
+                conn.execute(
+                    "UPDATE tr_key_limit SET byok_usage = byok_usage + %s, updated_at = CURRENT_TIMESTAMP"
+                    " WHERE key_hash = %s AND shard = 0",
+                    (_int8_param(external), authorization.key_hash), prepare=False,
+                )
 
             # 0. DEFERRED settlement: the spend is debt to the home plane's
             #    ledger, not a debit against this plane's balance. The
@@ -7258,7 +8005,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 # the enclave was still free to pick a BYOK endpoint. Debiting
                 # home's ledger for spend the customer already paid a provider
                 # for would charge them twice.
-                owes_home = 0 if _is_byok(selected_usage_type) else booked
+                owes_home = 0 if book_to_byok else booked
                 if owes_home:
                     conn.execute(
                         "INSERT INTO tr_home_settlement_outbox"
@@ -7291,10 +8038,10 @@ class PostgresStore(OperationalAnalyticsReads):
                     # actually SELECTED.
                     usage_type=authorization.usage_type,
                     window_amount=booked,
-                    window_is_byok=_is_byok(selected_usage_type),
+                    window_is_byok=book_to_byok,
                 )
                 if booked:
-                    column = "byok_usage" if _is_byok(selected_usage_type) else "usage"
+                    column = "byok_usage" if book_to_byok else "usage"
                     conn.execute(
                         f"UPDATE tr_key_limit SET {column} = {column} + %s"  # noqa: S608
                         " , updated_at = CURRENT_TIMESTAMP"
@@ -7303,6 +8050,7 @@ class PostgresStore(OperationalAnalyticsReads):
                         prepare=False,
                     )
                 if generation is not None:
+                    book_external_usage()
                     self._write_entity_tx(conn, "generation", generation.id, generation)
                     if self._operational_analytics_outbox is not None:
                         self._operational_analytics_outbox.enqueue_activity_tx(conn, generation)
@@ -7402,14 +8150,14 @@ class PostgresStore(OperationalAnalyticsReads):
                 self._recorded_key_hold(conn, authorization),
                 usage_type=authorization.usage_type,
                 window_amount=booked,
-                window_is_byok=_is_byok(selected_usage_type),
+                window_is_byok=book_to_byok,
             )
 
             # 3. Lifetime key usage. settle_key_limit deliberately does NOT
             #    book this (add_generation owns it on other backends); here
             #    the gateway finalize is that owner.
             if booked:
-                column = "byok_usage" if _is_byok(selected_usage_type) else "usage"
+                column = "byok_usage" if book_to_byok else "usage"
                 conn.execute(
                     f"UPDATE tr_key_limit SET {column} = {column} + %s"  # noqa: S608
                     " , updated_at = CURRENT_TIMESTAMP"
@@ -7425,6 +8173,7 @@ class PostgresStore(OperationalAnalyticsReads):
             #    both commit or neither does. ClickHouse is never in this
             #    transaction — only the durable intent to deliver to it.
             if generation is not None:
+                book_external_usage()
                 self._write_entity_tx(conn, "generation", generation.id, generation)
                 if self._operational_analytics_outbox is not None:
                     self._operational_analytics_outbox.enqueue_activity_tx(conn, generation)
@@ -7559,6 +8308,25 @@ class PostgresStore(OperationalAnalyticsReads):
 
     def add_generation(self, generation: Generation) -> None:
         self._not_implemented("add_generation")
+
+    def record_prepaid_generation(self, generation: Generation) -> bool:
+        """``Store.record_prepaid_generation`` on PostgreSQL.
+
+        The insert-once of the generation entity decides: only when it
+        inserted is the Activity row queued, in the same transaction, so a
+        replay queues nothing even after the drain deleted the first row.
+        """
+        # From here on generation is the fresh record; the caller's object is out of reach.
+        generation = checked_prepaid_generation(generation)
+
+        def operation(conn: Any) -> bool:
+            if not self._insert_entity_once_tx(conn, "generation", generation.id, generation):
+                return False
+            if self._operational_analytics_outbox is not None:
+                self._operational_analytics_outbox.enqueue_activity_tx(conn, generation)
+            return True
+
+        return self._run_transaction(operation)
 
     def record_client_events_batch(self, payload: dict[str, Any]) -> None:
         outbox = self._operational_analytics_outbox
@@ -7706,7 +8474,9 @@ class PostgresStore(OperationalAnalyticsReads):
             # Public pages must not run one historical JSON scan per provider.
             # Range-seek the recent index once, then cap each provider fairly.
             window = " AND indexed_at >= %s::timestamptz" if cutoff is not None else ""
-            params: tuple[Any, ...] = (cutoff,) if cutoff is not None else ()
+            params: tuple[Any, ...] = (
+                (_timestamp_string(cutoff),) if cutoff is not None else ()
+            )
             rows = conn.execute(
                 "WITH ranked AS ("  # noqa: S608 - fixed predicate; all values are bound.
                 "SELECT body, id, indexed_at, ROW_NUMBER() OVER ("
@@ -7756,7 +8526,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 ") SELECT body FROM ranked WHERE route_rank <= %s "
                 "ORDER BY indexed_at DESC, id DESC "
                 "LIMIT %s",
-                (cutoff, max(1, per_route_limit), max(1, limit)),
+                (_timestamp_string(cutoff), max(1, per_route_limit), max(1, limit)),
             ).fetchall()
             samples: list[ProviderBenchmarkSample] = []
             known = {field.name for field in dataclasses.fields(ProviderBenchmarkSample)}
@@ -7771,6 +8541,59 @@ class PostgresStore(OperationalAnalyticsReads):
             return samples
 
         return self._run_transaction(list_samples)
+
+    def provider_account_refusal_samples(
+        self,
+        *,
+        cutoff: str,
+        per_route_limit: int,
+        limit: int,
+    ) -> list[ProviderBenchmarkSample]:
+        def list_refusals(conn: Any) -> list[ProviderBenchmarkSample]:
+            # Same bounded window as provider_route_benchmark_samples: kind plus
+            # a range on indexed_at, the leading columns of tr_entities_recent.
+            # Probe samples only here. This backend records a successful organic
+            # request as a generation row, not a provider_benchmark row, so its
+            # organic recoveries are invisible to this read; counting organic
+            # refusals without them would alert on a provider that already
+            # recovered. Probes carry both outcomes. A route with one 401/403
+            # in the window returns its newest probe Credits samples whatever
+            # their outcome; the per-route cap keeps a busy route from
+            # crowding out a quiet one.
+            rows = conn.execute(
+                "WITH organic AS ("
+                "SELECT body, id, indexed_at FROM tr_entities "
+                "WHERE kind = 'provider_benchmark' "
+                "AND indexed_at >= %s::timestamptz "
+                "AND body ->> 'source' = 'synthetic' "
+                "AND body ->> 'usage_type' = 'Credits'"
+                "), refused AS ("
+                "SELECT DISTINCT body ->> 'provider' AS provider, body ->> 'model' AS model "
+                "FROM organic WHERE body ->> 'error_status' IN ('401', '403')"
+                "), ranked AS ("
+                "SELECT organic.body, organic.id, organic.indexed_at, ROW_NUMBER() OVER ("
+                "PARTITION BY organic.body ->> 'provider', organic.body ->> 'model' "
+                "ORDER BY organic.indexed_at DESC, organic.id DESC) AS route_rank "
+                "FROM organic JOIN refused "
+                "ON refused.provider = organic.body ->> 'provider' "
+                "AND refused.model = organic.body ->> 'model'"
+                ") SELECT body FROM ranked WHERE route_rank <= %s "
+                "ORDER BY indexed_at DESC, id DESC LIMIT %s",
+                (_timestamp_string(cutoff), max(1, per_route_limit), max(1, limit)),
+            ).fetchall()
+            known = {field.name for field in dataclasses.fields(ProviderBenchmarkSample)}
+            samples: list[ProviderBenchmarkSample] = []
+            for row in rows:
+                raw = row[0]
+                data = json.loads(raw) if isinstance(raw, str) else dict(raw)
+                samples.append(
+                    ProviderBenchmarkSample(
+                        **{key: value for key, value in data.items() if key in known}
+                    )
+                )
+            return samples
+
+        return self._run_transaction(list_refusals)
 
     def record_synthetic_probe_sample(self, sample: SyntheticProbeSample) -> None:
         def record(conn: Any) -> None:
@@ -8099,6 +8922,44 @@ class PostgresStore(OperationalAnalyticsReads):
             limit=limit,
         )
 
+    def activity_tag_summary(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        group_by: str | None = None,
+        tag_key: str | None = None,
+        tag_value: str | None = None,
+    ) -> dict[str, Any]:
+        if self._record_read_backend != "clickhouse":
+            self._not_implemented("activity_tag_summary")
+        return super().activity_tag_summary(
+            workspace_id,
+            start_at=start_at,
+            group_by=group_by,
+            tag_key=tag_key,
+            tag_value=tag_value,
+        )
+
+    def activity_tag_events(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        tag_key: str,
+        tag_value: str | None = None,
+        limit: int = 50,
+    ) -> Any:
+        if self._record_read_backend != "clickhouse":
+            self._not_implemented("activity_tag_events")
+        return super().activity_tag_events(
+            workspace_id,
+            start_at=start_at,
+            tag_key=tag_key,
+            tag_value=tag_value,
+            limit=limit,
+        )
+
     def usage_series(
         self,
         workspace_id: str,
@@ -8177,6 +9038,56 @@ class PostgresStore(OperationalAnalyticsReads):
             retry_after_seconds=max(reset_epoch - epoch, 1),
         )
 
+    def put_ephemeral_marker(
+        self,
+        *,
+        namespace: str,
+        subject: str,
+        value: str,
+        ttl_seconds: int,
+        now: dt.datetime | None = None,
+    ) -> None:
+        # One keyed upsert per subject, overwritten in place like the counters.
+        row = marker_row(value, ttl_seconds, now or utcnow())
+        entity_id = marker_entity_id(namespace, subject)
+        self._run_transaction(
+            lambda conn: self._write_entity_tx(conn, "rate_limit", entity_id, row),
+        )
+
+    def get_ephemeral_marker(
+        self, *, namespace: str, subject: str, now: dt.datetime | None = None,
+    ) -> str | None:
+        row = self._read_entity("rate_limit", marker_entity_id(namespace, subject), dict)
+        return marker_value(row, now or utcnow())
+
+    def get_pool_book_mark(self, book_id: str) -> int | None:
+        validated_id = check_pool_book_id(book_id)
+        row = self._read_entity(POOL_BOOK_MARK_KIND, validated_id, dict)
+        if row is None:
+            return None
+        return parse_pool_book_mark(row)
+
+    def put_pool_book_mark(self, book_id: str, mark: int) -> None:
+        validated_id = check_pool_book_id(book_id)
+        body = pool_book_mark_body(mark)
+        self._run_transaction(
+            lambda conn: self._write_entity_tx(conn, POOL_BOOK_MARK_KIND, validated_id, body),
+        )
+
+    def get_pool_rounds_paused(self) -> bool:
+        row = self._read_entity(POOL_ROUNDS_PAUSE_KIND, POOL_ROUNDS_PAUSE_ID, dict)
+        if row is None:
+            return False
+        return parse_pool_rounds_pause(row)
+
+    def put_pool_rounds_paused(self, paused: bool) -> None:
+        body = pool_rounds_pause_body(paused)
+        self._run_transaction(
+            lambda conn: self._write_entity_tx(
+                conn, POOL_ROUNDS_PAUSE_KIND, POOL_ROUNDS_PAUSE_ID, body
+            ),
+        )
+
 
 def _dataclass_from_json(raw: Any, cls: type[T]) -> T:
     data = json.loads(raw) if isinstance(raw, str) else dict(raw)
@@ -8193,7 +9104,7 @@ def _parse_timestamp(value: str) -> dt.datetime:
 
 def _timestamp_string(value: dt.datetime | str) -> str:
     parsed = _parse_timestamp(value) if isinstance(value, str) else _as_utc(value)
-    return parsed.isoformat().replace("+00:00", "Z")
+    return parsed.astimezone(dt.UTC).isoformat().replace("+00:00", "Z")
 
 
 def _rollup_retention_cutoff(now: dt.datetime) -> dt.datetime:

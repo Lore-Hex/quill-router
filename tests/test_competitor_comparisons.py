@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import asdict
 
 import pytest
 from fastapi.testclient import TestClient
@@ -35,6 +36,23 @@ def test_comparison_registry_is_complete_and_evidence_backed() -> None:
         assert all(source.url.startswith("https://") for source in comparison.sources)
         assert all(source.label.strip() for source in comparison.sources)
         assert all(all(cell.strip() for cell in row) for row in comparison.rows)
+
+
+def test_portkey_pricing_requires_a_current_quote(client: TestClient) -> None:
+    comparison = next(item for item in COMPETITOR_COMPARISONS if item.slug == "portkey")
+    data = json.dumps(asdict(comparison))
+    response = client.get(comparison.href)
+    assert response.status_code == 200
+    for text in (data, response.text):
+        assert "$49" not in text
+        assert "$9" not in text
+        assert "10k" not in text
+        assert "100k" not in text
+        assert "No public price list as of November 24, 2026; pricing by quote" in text
+        assert "previously published log-volume tiers are no longer on the public site" in text
+        assert "current terms need confirmation" in text
+        assert "redirects to a sales contact page (checked November 24, 2026)" in text
+    assert "inference on your own provider keys" not in data
 
 
 def test_gateway_comparison_directory_links_every_page(client: TestClient) -> None:
@@ -129,11 +147,8 @@ def test_core_sitemap_contains_every_gateway_comparison_once(client: TestClient)
 
 
 # ---------------------------------------------------------------------------
-# Voice and claims guards. The first generation of these pages shipped with a
-# canned FAQ answer pasted seventeen times, "open source" applied to BUSL-1.1
-# repos, and two claims production could not support ("every OpenRouter model
-# id resolves", "30-day burn rates"). These tests keep each of those from
-# coming back, and hold the articles to the house style guide's hard bans.
+# Guard against canned FAQs, stale license claims, unsupported product claims
+# and violations of the house style guide.
 # ---------------------------------------------------------------------------
 
 _BANNED_WORDS = (
@@ -152,11 +167,10 @@ _BANNED_WORDS = (
 )
 
 _BANNED_CLAIMS = (
-    # BUSL-1.1 is source-available; "open source" may describe competitors,
-    # never the TrustedRouter gateway or control plane.
-    "open-source control plane",
-    "open source control plane",
-    "hosted open-source",
+    # The gateway and control plane no longer have a delayed conversion.
+    "busl-1.1",
+    "business source license",
+    "converting to apache-2.0",
     # Measured 2026-08-16: 168 of 413 OpenRouter ids resolve.
     "every openrouter model id",
     # The status page publishes 5m-24h burn windows; no 30-day burn rate exists.
@@ -212,7 +226,7 @@ def test_article_links_are_https_or_site_relative() -> None:
             assert href.startswith(("https://", "/")), f"{comparison.slug}: {href}"
 
 
-def test_shared_matrix_column_says_source_available() -> None:
+def test_shared_matrix_column_names_apache_license() -> None:
     for comparison in COMPETITOR_COMPARISONS:
         deployment_row = comparison.rows[0]
-        assert "source-available (BUSL-1.1)" in deployment_row[2]
+        assert "Apache-2.0" in deployment_row[2]

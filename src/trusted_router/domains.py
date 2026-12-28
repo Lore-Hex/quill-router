@@ -10,6 +10,7 @@ domain.
 from __future__ import annotations
 
 import re
+from urllib.parse import quote
 
 from fastapi import Request
 
@@ -72,6 +73,43 @@ def request_control_origin(request: Request, settings: Settings) -> str:
     return f"https://{request_control_domain(request, settings)}"
 
 
+def same_control_origin(request: Request, settings: Settings) -> bool:
+    """Browser writes must come from the exact console origin, not another alias."""
+    hosts = request.headers.getlist("host")
+    origins = request.headers.getlist("origin")
+    if len(hosts) != 1 or len(origins) != 1:
+        return False
+    if request.headers.getlist("sec-fetch-site") not in ([], ["same-origin"]):
+        return False
+    local = settings.environment.lower() in {"local", "test"}
+    scheme = request.url.scheme if local else "https"
+    # Browser origin serialization omits a default port even when the
+    # authority forwarded by the load balancer includes it.
+    default_port = ":443" if scheme == "https" else ":80"
+    host = hosts[0].lower().removesuffix(default_port)
+    if not local and host not in configured_control_domains(settings):
+        return False
+    expected = f"{scheme}://{host}"
+    return origins[0].lower() in {expected, expected + default_port}
+
+
+def safe_next_path(value: str | None) -> str | None:
+    """Keep local paths stable through URL parsing and redirects; leave nested queries intact."""
+    if not value or len(value) > 2048 or not value.startswith("/") or value.startswith("//"):
+        return None
+    if "\\" in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return None
+    # A browser resolves dot segments before serializing .pathname. The
+    # resulting path must never become a network-path reference.
+    path = re.split(r"[?#]", value, maxsplit=1)[0]
+    if re.search(r"%(?:25|2f|5c|0[0-9a-f]|1[0-9a-f]|7f)", path, re.I):
+        return None
+    if any(part in {".", ".."} for part in re.sub("%2e", ".", path, flags=re.I).split("/")):
+        return None
+    encoded = quote(value, safe=":/%#?=@[]!$&'()*+,;")
+    return encoded if len(encoded) <= 2048 else None
+
+
 def canonical_public_url(
     settings: Settings,
     path: str = "/",
@@ -118,6 +156,19 @@ def is_status_hostname(settings: Settings, hostname: str) -> bool:
 
 def is_trust_hostname(settings: Settings, hostname: str) -> bool:
     return any(hostname == f"trust.{domain}" for domain in configured_control_domains(settings))
+
+
+def subdomain_signin_origin(settings: Settings, hostname: str) -> str | None:
+    """The apex origin a page on a trust or status host sends sign-in to.
+
+    Control signs in only for an apex origin, so a page served on one of those
+    hosts links its MetaMask entry to the apex sign-in dialog instead of
+    running SIWE there; its OAuth links follow the middleware redirect to the
+    same apex. Any other host gets None and keeps the configured behaviour.
+    """
+    if not (is_trust_hostname(settings, hostname) or is_status_hostname(settings, hostname)):
+        return None
+    return f"https://{control_domain_for_hostname(settings, hostname)}"
 
 
 def status_hostname_for_domain(domain: str) -> str:

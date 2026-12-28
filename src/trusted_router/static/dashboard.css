@@ -79,7 +79,7 @@
 * { box-sizing:border-box; }
 [x-cloak] { display:none !important; }
 html { scroll-behavior:smooth; }
-body { margin:0; font-family:Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+body { margin:0; font-family:var(--tr-font-family-sans, Inter, ui-sans-serif, system-ui, sans-serif); background:var(--bg); color:var(--ink); }
 a { color:var(--blue); text-decoration:none; }
 button, input, select { font:inherit; }
 
@@ -109,6 +109,7 @@ button, input, select { font:inherit; }
 h1 { margin:16px 0 12px; font-size:48px; line-height:1.04; letter-spacing:0; max-width:760px; }
 .lead { color:var(--muted); font-size:18px; line-height:1.55; margin:0 0 20px; max-width:760px; }
 .hero-actions { display:flex; gap:10px; flex-wrap:wrap; margin:20px 0; }
+
 .proof { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:10px; margin-top:22px; }
 .proof-card { background:var(--panel); border:1px solid var(--line); border-radius:var(--tr-square, 8px); padding:12px; min-width:0; }
 .proof-card b { display:block; font-size:14px; margin-bottom:5px; color:var(--inkstrong); }
@@ -153,6 +154,8 @@ code, .mono { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospa
 .site-footer-links a { color:var(--ink); }
 .docs-section { display:grid; gap:18px; }
 .docs-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; }
+.agent-setup .docs-grid { align-items:start; }
+.agent-setup .panel-head { flex-wrap:wrap; }
 .plain-list { margin:0; padding-left:18px; color:var(--muted); line-height:1.6; }
 .plain-list li + li { margin-top:6px; }
 .cta-band { background:var(--code-bg); color:var(--code-ink); border:1px solid var(--code-line); border-radius:var(--tr-square, 8px); padding:18px; display:flex; align-items:center; justify-content:space-between; gap:18px; flex-wrap:wrap; }
@@ -206,8 +209,6 @@ blockquote { margin:0 0 12px; padding-left:14px; border-left:3px solid var(--gre
 .card-label { display:inline-flex; color:var(--green); background:var(--chip-bg); border:1px solid var(--chip-border); border-radius:999px; padding:4px 8px; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.06em; }
 .marketing-card.featured .card-label { color:var(--tr-legacy-7be0b1, #7be0b1); background:var(--tr-legacy-19a06d-1f, rgb(25,160,109,.12)); border-color:var(--tr-legacy-7be0b1-4c, rgb(123,224,177,.3)); }
 .microcopy { font-size:12px !important; color:var(--muted) !important; }
-/* A sign-up note set at a readable 15px, for pages that want it larger than .microcopy. */
-.cta-note.cta-note-readable { font-size:15px; color:var(--muted); }
 .flow-steps { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
 .flow-steps div { background:var(--code-bg); color:var(--code-ink); border:1px solid var(--code-line); border-radius:var(--tr-square, 8px); padding:16px; }
 .flow-steps span { display:inline-grid; place-items:center; width:28px; height:28px; border-radius:50%; color:var(--tr-color-accent-ink); background:var(--tr-legacy-7be0b1, #7be0b1); font-weight:850; font-size:13px; margin-bottom:14px; }
@@ -313,15 +314,6 @@ a.table-note { color:var(--accent); }
 .seo-evidence-foot span { margin-left:auto; color:var(--muted); font-size:11px; }
 .mini-links { display:flex; flex-wrap:wrap; gap:8px; margin-top:6px; font-size:12px; line-height:1.25; }
 .mini-links a { color:var(--blue); }
-.ai-iq-link { display:inline-flex; align-items:center; gap:6px; min-height:32px; padding:5px 8px; border-radius:var(--tr-square, 8px); border:1px solid var(--tr-legacy-4493f8-52, rgb(68,147,248,.32)); background:var(--tr-legacy-4493f8-17, rgb(68,147,248,.09)); color:var(--ink); font-weight:800; font-variant-numeric:tabular-nums; white-space:nowrap; }
-.ai-iq-link strong { color:var(--inkstrong); font-weight:850; }
-.ai-iq-link span { color:var(--muted); font-size:12px; font-weight:750; }
-.ai-iq-link:hover { border-color:var(--blue); color:var(--inkstrong); }
-.ai-iq-callout { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; margin:4px 0 18px; padding:14px 16px; border:1px solid var(--tr-legacy-4493f8-42, rgb(68,147,248,.26)); border-radius:var(--tr-square, 8px); background:linear-gradient(135deg,var(--tr-legacy-4493f8-1f, rgb(68,147,248,.12)),var(--tr-legacy-3fb950-14, rgb(63,185,80,.08))); box-shadow:0 10px 30px var(--shadow); }
-.ai-iq-callout div { display:grid; gap:5px; }
-.ai-iq-callout strong { color:var(--inkstrong); font-size:22px; line-height:1; font-variant-numeric:tabular-nums; }
-.ai-iq-callout span:not(.card-label) { color:var(--muted); font-size:13px; }
-.ai-iq-callout a { min-height:40px; display:inline-flex; align-items:center; justify-content:center; padding:8px 12px; border-radius:var(--tr-square, 8px); border:1px solid var(--line); background:var(--panel); color:var(--blue); font-weight:800; }
 .section-tabs { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0 18px; }
 .section-tabs a { display:inline-flex; align-items:center; min-height:32px; border:1px solid var(--line); border-radius:var(--tr-square, 8px); padding:6px 10px; color:var(--ink); background:var(--panel); font-size:13px; font-weight:700; }
 .section-tabs a.active { color:var(--tr-legacy-ffffff, #fff); background:var(--blue); border-color:var(--blue); }
@@ -731,6 +723,76 @@ input, select { width:100%; border:1px solid var(--line); border-radius:var(--tr
   .region-list { max-height:none; }
 }
 
+/* Per-model performance. Each figure shares column widths across all providers. */
+.performance-links { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }
+.performance-links .btn { min-width:175px; }
+.performance-charts {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:flex-start;
+  gap:24px;
+  margin:24px 0;
+}
+.performance-chart {
+  flex:1 1 440px;
+  min-width:0;
+  margin:0;
+  border-block:1px solid var(--border-default);
+  overflow-wrap:anywhere;
+  font-size:13px;
+  line-height:1.4;
+}
+.performance-chart figcaption {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:baseline;
+  gap:4px 12px;
+  padding:16px 0;
+  color:var(--text-muted);
+}
+.performance-chart h4 { margin:0 auto 0 0; font-size:18px; }
+.performance-chart figcaption span { width:100%; }
+.performance-row {
+  display:flex;
+  gap:10px;
+  align-items:center;
+  padding:6px 0;
+  border-top:1px solid var(--border-hairline);
+}
+.performance-provider { flex:0 0 25%; min-width:0; font-weight:600; }
+.performance-row .rollup-bar-track {
+  position:relative;
+  flex:1;
+  border-radius:0;
+  background:var(--tr-color-surface-selected);
+  color:var(--tr-color-line-strong);
+}
+.performance-row:first-of-type .rollup-bar-track { color:var(--tr-color-accent-base); }
+.performance-row .rollup-bar-fill { min-width:0; background:currentcolor; }
+.performance-row .performance-p95 {
+  position:absolute;
+  left:0;
+  top:0;
+  background:transparent;
+}
+.performance-p95::before {
+  content:"";
+  display:block;
+  height:100%;
+  background:currentcolor;
+  opacity:.4;
+}
+.performance-p95::after {
+  content:"";
+  position:absolute;
+  inset:0 0 0 auto;
+  width:3px;
+  background:var(--tr-color-text-primary);
+}
+.performance-value { width:6em; text-align:right; font-variant-numeric:tabular-nums; }
+.performance-completion .performance-value { width:10em; max-width:44%; }
+.performance-value .lb-sample-count { display:block; margin:0; font-size:12px; }
+
 /* Performance leaderboard tables */
 .leaderboard-page .status-section + .status-section { margin-top:18px; }
 .leaderboard-table-wrap { overflow-x:auto; }
@@ -959,3 +1021,8 @@ input, select { width:100%; border:1px solid var(--line); border-radius:var(--tr
   .video-embed, .video-embed-play { transition:none; }
   .video-embed:hover .video-embed-play { transform:none; }
 }
+/* The starter-credit line under a hero's sign-up button: body size and primary
+   colour so the offer reads as part of the pitch, not as fine print. */
+/* One look wherever the free-tokens line sits (heroes, article bodies, sign-up bands): page
+   rules for paragraphs and notes must not resize or dim it. */
+.hero-free-note { margin:0; font-size:16px !important; font-weight:500; line-height:1.5; color:var(--tr-color-text-primary) !important; }

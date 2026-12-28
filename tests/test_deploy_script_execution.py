@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -48,13 +49,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 import trusted_router.cloud_rollout_completeness as crc
+from tests.patience import HANG
 from trusted_router.config import Settings
 
 from .deploy_script_harness import (
+    _SYNTHETIC_COMBINED_JOB_JSON,
+    DEPLOY_ADDRESS_SECRETS,
     SCRIPT_FIXTURES,
+    SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_JSON,
     DeployScriptHarness,
     HarnessRun,
     ScriptFixture,
@@ -89,8 +95,9 @@ def harness(tmp_path_factory: pytest.TempPathFactory) -> DeployScriptHarness:
         ("rollout.sh", (), {"TR_DEPLOY_NO_TRAFFIC": staged}, "trusted-router")
         for staged in ("0", "1")
     ] + [
-        (f"{surface}_surface.sh", (stage,), {}, f"trusted-router-{surface}")
-        for surface in ("public", "internal")
+        ("public_surface.sh", ("routed",), {}, "trusted-router-public")
+    ] + [
+        ("internal_surface.sh", (stage,), {}, "trusted-router-internal")
         for stage in ("companion", "routed")
     ],
 )
@@ -120,6 +127,10 @@ def test_every_router_deploy_sets_http_liveness_and_gen2(
             "httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=0,"
             "periodSeconds=10,timeoutSeconds=9,failureThreshold=6"
         )
+        # The fast path nodes' internal port is for the tagged services, the public
+        # one not among them (infra/fastpath_door_firewall.tf).
+        tags = [deploy[i + 1] for i, arg in enumerate(deploy) if arg.startswith("--network-tags")]
+        assert tags == ([] if script == "public_surface.sh" else ["tr-fastpath-client"])
         # Preserve Cloud Run's existing TCP startup probe and cold-start budget.
         assert not any(arg.startswith("--startup-probe") for arg in deploy)
 
@@ -432,6 +443,7 @@ def _run_secondary_ramp(
     traffic: str,
     holds: str = "",
     overrides: dict[str, str] | None = None,
+    billing_fails_in: str = "",
 ) -> HarnessRun:
     isolated = DeployScriptHarness(tmp_path / "secondary-ramp")
     isolated.write_script(
@@ -457,7 +469,8 @@ if "--baseline-output" in sys.argv:
         "record='assert_no_billing_5xx.sh'\n"
         "for argument in \"$@\"; do "
         "printf -v record '%s\\t%s' \"$record\" \"$argument\"; done\n"
-        "printf '%s\\n' \"$record\" >>\"$HARNESS_ARGV_LOG\"\n",
+        "printf '%s\\n' \"$record\" >>\"$HARNESS_ARGV_LOG\"\n"
+        + (f'[ "$1" != {billing_fails_in!r} ]\n' if billing_fails_in else ""),
     )
 
     env = {
@@ -473,7 +486,7 @@ if "--baseline-output" in sys.argv:
         "HARNESS_CLOUD_RUN_TRAFFIC": traffic,
         **(overrides or {}),
     }
-    return isolated.run(_RAMP_SECONDARIES, extra_env=env, timeout=30)
+    return isolated.run(_RAMP_SECONDARIES, extra_env=env, timeout=HANG)
 
 
 def _regional_traffic_updates(run: HarnessRun, region: str) -> list[str]:
@@ -513,6 +526,120 @@ def _default_secondary_traffic() -> str:
         "us-east4=trusted-router-01300-useold:100;"
         "southamerica-east1=trusted-router-01300-saold:100"
     )
+
+
+_OPERATOR_NAMED = "trusted-router-turnstile-enforce-20261203210646"
+
+
+def _operator_named_eu_traffic() -> str:
+    return (
+        f"europe-west4={_OPERATOR_NAMED}:100;"
+        "us-east4=trusted-router-01300-useold:100;"
+        "southamerica-east1=trusted-router-01300-saold:100"
+    )
+
+
+def test_secondary_ramp_orders_an_operator_named_serving_revision_by_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2026-12-03: a hand flip served trusted-router-turnstile-enforce-<ts>,
+    # whose name has no ordinal, and the ramp refused. Cloud Run's generation
+    # label orders it: 1301 is older than the 01302 candidate.
+    fixture = SCRIPT_FIXTURES[_RAMP_SECONDARIES]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        _RAMP_SECONDARIES,
+        replace(
+            fixture,
+            responses=(
+                (
+                    rf"run revisions describe {_OPERATOR_NAMED} .*--region=europe-west4"
+                    r".*configurationGeneration",
+                    "1301",
+                ),
+                *fixture.responses,
+            ),
+        ),
+    )
+
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+    )
+
+    assert run.returncode == 0, summarise(run)
+    assert _regional_traffic_updates(run, "europe-west4") == [
+        f"trusted-router-01302-eunew=10,{_OPERATOR_NAMED}=90",
+        f"trusted-router-01302-eunew=50,{_OPERATOR_NAMED}=50",
+        "trusted-router-01302-eunew=100",
+    ]
+
+
+def test_secondary_ramp_refuses_a_revision_whose_order_cannot_be_read(
+    tmp_path: Path,
+) -> None:
+    # No generation label answer: order unknown, so that region is refused
+    # with traffic untouched (never guessed).
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+    )
+
+    assert "cannot parse Cloud Run revision ordinal from " + _OPERATOR_NAMED in run.stdout + run.stderr
+    assert _regional_update_traffic_calls(run, "europe-west4") == []
+
+
+def test_secondary_operator_named_intervention_is_held_without_reading_order(
+    tmp_path: Path,
+) -> None:
+    # A revision the deploy did not expect is a hold, which needs no order:
+    # an unreadable generation label must not turn it into a refusal.
+    run = _run_secondary_ramp(tmp_path, traffic=_operator_named_eu_traffic())
+
+    assert run.returncode == 0, summarise(run)
+    assert "held=europe-west4" in run.stdout
+    assert "cannot parse Cloud Run revision ordinal" not in run.stdout + run.stderr
+    assert _regional_update_traffic_calls(run, "europe-west4") == []
+
+
+def test_secondary_rollback_to_an_operator_named_baseline_needs_no_fresh_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The billing gate fails after the ramp: rolling back to the ramp-time
+    # baseline must not hinge on a second label lookup succeeding.
+    fixture = SCRIPT_FIXTURES[_RAMP_SECONDARIES]
+    label = (
+        rf"run revisions describe {_OPERATOR_NAMED} .*--region=europe-west4"
+        r".*configurationGeneration"
+    )
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        _RAMP_SECONDARIES,
+        replace(fixture, responses=((label, "1301"), *fixture.responses)),
+    )
+
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        holds="us-east4,southamerica-east1",
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+        billing_fails_in="europe-west4",
+    )
+
+    assert run.returncode != 0
+    assert _regional_traffic_updates(run, "europe-west4")[-1] == f"{_OPERATOR_NAMED}=100"
+    lookups = [
+        call
+        for call in run.calls
+        if call[:4] == ["gcloud", "run", "revisions", "describe"]
+        and _OPERATOR_NAMED in call
+        and any("configurationGeneration" in argument for argument in call)
+    ]
+    assert len(lookups) == 1
 
 
 def test_secondary_hold_never_updates_held_region_while_siblings_ramp(
@@ -752,7 +879,7 @@ def test_gcp_no_traffic_warm_preprovisions_and_validates_private_candidate(
     assert deploy[deploy.index("--min-instances") + 1] == "2"
     # Declared autoscaling ceiling per revision (async-settle §5 fleet budget caps = 2x).
     assert deploy[deploy.index("--max-instances") + 1] == "12"
-    assert deploy[deploy.index("--concurrency") + 1] == "8"
+    assert deploy[deploy.index("--concurrency") + 1] == "16"
     assert deploy.count("--no-cpu-throttling") == 1
     assert "--cpu-throttling" not in deploy
     assert "--no-traffic" in deploy
@@ -786,7 +913,7 @@ def test_control_plane_allocates_cpu_for_background_workers(
         assert ("--no-traffic" in deploy) == (no_traffic == "1")
 
 
-def test_rollout_supplies_full_source_revision_for_shadow_evidence(
+def test_rollout_supplies_the_full_source_revision(
     harness: DeployScriptHarness,
 ) -> None:
     run = harness.run("scripts/deploy/rollout.sh")
@@ -824,20 +951,14 @@ def test_rollout_pins_admission_refresh_without_inheritance(
 
 @pytest.mark.parametrize("region", ["us-central1", "us-east4", "europe-west4", "southamerica-east1"])
 @pytest.mark.parametrize("no_traffic", ["0", "1"])
-def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
+def test_rollout_pins_async_settle_for_every_workspace_and_an_empty_shadow_list(
     harness: DeployScriptHarness, region: str, monkeypatch: pytest.MonkeyPatch,
     no_traffic: str,
 ) -> None:
     from unittest.mock import Mock
 
-    from trusted_router import main, storage
-    from trusted_router.config import in_v2_cohort
-    from trusted_router.services import (
-        async_settle,
-        async_settle_shadow,
-        async_settle_shadow_cohort_runtime,
-        async_settle_shadow_health,
-    )
+    from trusted_router import main
+    from trusted_router.services import async_settle
     from trusted_router.services.edge_policy_publisher import admission_workspaces
 
     # Stale inherited values must never leak into the rendered pins.
@@ -846,33 +967,24 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
         extra_env={"TR_DEPLOY_TARGET_REGIONS": region,
                    "TR_DEPLOY_NO_TRAFFIC": no_traffic,
                    "TR_ASYNC_SETTLE_SHADOW_WORKSPACES": "stale-opt-in",
-                   "TR_ASYNC_SETTLE_SHADOW_POLICY": "shadow-v2",
-                   "TR_ASYNC_SETTLE_SHADOW_REGIONS": "southamerica-east1",
-                   "TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION": "us-central1",
-                   "TR_ASYNC_SETTLE_SHADOW_EXPIRES_AT": "2026-11-04T12:00:00Z"},
+                   "TR_ASYNC_SETTLE_SHADOW_POLICY": "shadow-v2"},
     )
     assert run.returncode == 0, summarise(run)
     deploy = next(call for call in run.calls if call[3:5] == ["run", "deploy"])
     rendered = _cloud_run_job_env(deploy)
     assert rendered["TR_SERVING_REGION"] == region
-    # Canary 4 stop gate: all four opt-in pins empty together; the regions stay.
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_WORKSPACES"] == ""
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_REGIONS"] == "us-central1,us-east4,europe-west4"
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_POLICY"] == ""
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION"] == ""
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_EXPIRES_AT"] == ""
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_ATTACHMENT_BUCKET"] == "tr-async-settle-shadow-attachments-quill-cloud-proxy"
+    # The settlement shadow is gone; its two members of the signed edge policy
+    # are reserved, and always empty.
+    assert {name: value for name, value in rendered.items() if "SETTLE_SHADOW" in name} == {
+        "TR_ASYNC_SETTLE_SHADOW_POLICY": "", "TR_ASYNC_SETTLE_SHADOW_WORKSPACES": ""}
     assert rendered["TR_ASYNC_SETTLE_ENABLED"] == "true"
     assert rendered["TR_ASYNC_SETTLE_PROTECTION"] == "true"
     assert rendered["TR_SETTLE_OUTBOX_FAST_DRAIN_ENABLED"] == "false"
     config = Settings(
         environment="test",
         serving_region=rendered["TR_SERVING_REGION"],
-        async_settle_shadow_regions=rendered["TR_ASYNC_SETTLE_SHADOW_REGIONS"],
         async_settle_shadow_policy=rendered["TR_ASYNC_SETTLE_SHADOW_POLICY"],
         async_settle_shadow_workspaces=rendered["TR_ASYNC_SETTLE_SHADOW_WORKSPACES"],
-        async_settle_shadow_health_region=rendered["TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION"],
-        async_settle_shadow_attachment_bucket=rendered["TR_ASYNC_SETTLE_SHADOW_ATTACHMENT_BUCKET"],
         async_settle_pilot_workspaces=rendered["TR_ASYNC_SETTLE_PILOT_WORKSPACES"],
         async_settle_pilot_cap_micro=rendered["TR_ASYNC_SETTLE_PILOT_CAP_MICRO"],
         # All mode and its lists, which give the empty pilot set its meaning
@@ -886,30 +998,12 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
         async_settle_enabled=rendered["TR_ASYNC_SETTLE_ENABLED"],
         async_settle_protection=rendered["TR_ASYNC_SETTLE_PROTECTION"],
         settle_outbox_fast_drain_enabled=rendered["TR_SETTLE_OUTBOX_FAST_DRAIN_ENABLED"],
-        async_settle_shadow_expires_at=rendered["TR_ASYNC_SETTLE_SHADOW_EXPIRES_AT"],
     )
 
-    class ForbiddenBackend:
-        def __getattr__(self, name: str) -> Any:
-            pytest.fail(f"shadow installer selection must not access the backend: {name}")
-
-    backend = ForbiddenBackend()
-    # Run create_app and its real v2 hook; replace backend-dependent installers
-    # so this checks selection without constructing observers or starting workers.
-    monkeypatch.setattr(storage, "typed_billing_store", lambda _: backend)
+    # The application starts with these pins, and installs no shadow.
     monkeypatch.setattr(async_settle, "load_runtime", Mock(return_value=None))
-    v1_install = Mock(side_effect=AssertionError("opting out must not install the v1 observer"))
-    health_install = Mock()
-    cohort_install = Mock()
-    monkeypatch.setattr(async_settle_shadow, "install", v1_install)
-    monkeypatch.setattr(async_settle_shadow_health, "install", health_install)
-    monkeypatch.setattr(async_settle_shadow_cohort_runtime, "install", cohort_install)
-
     app = main.create_app(config, configure_store_arg=False, init_observability=False)
-    v1_install.assert_not_called()
-    health_install.assert_not_called()
-    cohort_install.assert_not_called()
-    assert not hasattr(app.state, "async_settle_shadow")
+    assert not [name for name in vars(app.state)["_state"] if "shadow" in name]
     assert config.async_settle_enabled is True
     assert config.async_settle_admission_enabled is True
     # Every workspace since 2026-11-10: an empty pilot set in all mode, and
@@ -919,7 +1013,7 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
     assert config.async_settle_pilot_workspace_ids == frozenset()
     reserved = config.async_settle_fastpath_reserved_workspace_ids
     assert reserved == frozenset(rendered["TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES"].split(","))
-    assert len(reserved) == 2
+    assert len(reserved) == 3
     assert admission_workspaces(config) == {"admission_excluded_workspaces": sorted(reserved)}
     assert config.async_settle_pilot_cap_micro == 5000000
     assert config.async_settle_protection is True
@@ -928,85 +1022,6 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
     for workspace in ("162e441a-5d13-414f-92bd-7c6cd805faa3", "45819281-0ce9-4811-a0cd-c660ab3a116d",
                       "stale-opt-in", *sorted(reserved)):
         assert config.async_settle_pilot_allows(workspace) is (workspace not in reserved)
-        assert not in_v2_cohort(config.regional_async_settle_shadow_policy(), workspace,
-                               config.async_settle_enabled, config.async_settle_shadow_workspace_ids)
-
-
-@pytest.mark.parametrize("region", ["us-central1", "us-east4", "europe-west4", "southamerica-east1"])
-def test_rendered_shadow_pins_install_only_in_serving_regions(
-    harness: DeployScriptHarness, monkeypatch: pytest.MonkeyPatch, region: str,
-) -> None:
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    from tests.test_async_settle_shadow_observation import fake_store
-    from tests.test_async_settle_ticket import runtime
-    from trusted_router import main, storage
-    from trusted_router.services import (
-        async_settle,
-        async_settle_shadow,
-        async_settle_shadow_cohort_runtime,
-        async_settle_shadow_health,
-    )
-
-    run = harness.run("scripts/deploy/rollout.sh", extra_env={"TR_DEPLOY_TARGET_REGIONS": region})
-    assert run.returncode == 0, summarise(run)
-    deploy = next(call for call in run.calls if call[3:5] == ["run", "deploy"])
-    # Parse the rendered shadow and serving pins through Settings' env loader.
-    # Other deployment secrets/backends are outside this installation test.
-    for name, value in _cloud_run_job_env(deploy).items():
-        if name.startswith("TR_ASYNC_SETTLE_SHADOW_") or name in {
-            "TR_SERVING_REGION", "TR_SOURCE_REVISION", "TR_ASYNC_SETTLE_ENABLED",
-            "TR_ASYNC_SETTLE_PROTECTION", "TR_SETTLE_OUTBOX_FAST_DRAIN_ENABLED",
-            "TR_ASYNC_SETTLE_PILOT_WORKSPACES", "TR_ASYNC_SETTLE_PILOT_CAP_MICRO",
-        }:
-            monkeypatch.setenv(name, value)
-    config = Settings(environment="test", service_surface="internal")
-    config = config.model_copy(update={"environment": "production"})
-    assert config.serving_region == region
-    # Canary 4 is opted out (2026-10-29 API-failure stop gate): no region installs.
-    active = False
-    assert config.effective_async_settle_shadow_policy() == ""
-    assert config.async_settle_shadow_workspace_ids == set()
-    assert config.async_settle_admission_enabled is True
-    # Every workspace since 2026-11-10: the rendered pilot set is empty.
-    assert config.async_settle_pilot_workspace_ids == frozenset()
-    assert config.async_settle_pilot_allows("ws-synthetic-anyone")
-    assert config.async_settle_pilot_cap_micro == 5000000
-    assert config.async_settle_protection is True
-    assert not config.settle_outbox_fast_drain_enabled
-
-    store, database = fake_store()
-    observation = Mock(return_value=store)
-    evidence = Mock(return_value=SimpleNamespace())
-    monkeypatch.setattr(async_settle_shadow_health, "ObservationStore", observation)
-    monkeypatch.setattr(async_settle_shadow_cohort_runtime, "EvidenceStore", evidence)
-    backend = SimpleNamespace(_database=database, request_record_write_mode="typed")
-    monkeypatch.setattr(storage, "typed_billing_store", lambda _: backend)
-    monkeypatch.setattr(async_settle, "load_runtime", Mock(return_value=runtime()))
-    v1 = Mock(side_effect=AssertionError("region exclusion must not fall back to v1"))
-    monkeypatch.setattr(async_settle_shadow, "install", v1)
-    app = main.create_app(config, configure_store_arg=False, init_observability=False)
-    worker = getattr(app.state, "async_settle_shadow_cohort", None)
-    service = getattr(app.state, "async_settle_shadow_observation", None)
-    try:
-        inventory = sorted(name for name in vars(app.state)["_state"] if name.startswith("async_settle_shadow"))
-        # With the policy empty the startup harness still installs its
-        # unprovisioned latch; only an excluded v2 region skips it.
-        assert inventory == (["async_settle_shadow_cohort", "async_settle_shadow_observation",
-                              "async_settle_shadow_startup", "async_settle_shadow_startup_begin"] if active
-                             else ["async_settle_shadow_startup", "async_settle_shadow_startup_begin"])
-        assert observation.call_count == evidence.call_count == int(active)
-        if active:
-            assert service.publisher_eligible() is (region == "us-central1")
-        v1.assert_not_called()
-    finally:
-        if worker is not None:
-            worker.close()
-            worker.worker.join(2)
-        if service is not None:
-            for executor in (service.session_executor, service.publisher_executor, service.evidence_executor):
-                executor.shutdown(wait=True, cancel_futures=True)
 
 
 @pytest.mark.parametrize("revision", ["abc12345", "not-a-commit", "f" * 40])
@@ -1080,6 +1095,32 @@ def _rollout_harness_with_live_primary(
     return DeployScriptHarness(tmp_path / "live-primary-rollout")
 
 
+@pytest.mark.parametrize("suffix", ["", "-terminal-c1"])
+def test_rollout_stops_before_staging_without_a_unique_client_ip_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
+) -> None:
+    script = "scripts/deploy/rollout.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    backend = f"trusted-router-control{suffix}-backend"
+    drift = json.dumps({
+        "loadBalancingScheme": "EXTERNAL_MANAGED",
+        "securityPolicy": "global/securityPolicies/trusted-router-legacy-edge",
+        "customRequestHeaders": [
+            "X-TrustedRouter-Client-IP:{client_ip_address}",
+            "x-trustedrouter-client-ip:{client_ip_address}",
+        ],
+    })
+    monkeypatch.setitem(SCRIPT_FIXTURES, script, replace(fixture, responses=(
+        (rf"backend-services describe {backend} --global --format=json", drift),
+        *fixture.responses,
+    )))
+    isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, _LIVE_PRIMARY_ENV)
+    run = isolated.run(script)
+    assert run.returncode != 0
+    assert f"cannot verify ingress limiter identity on {backend}" in run.stderr
+    assert not any(call[3:5] == ["run", "deploy"] for call in run.calls)
+
+
 def test_rollout_renders_no_bigtable_analytics_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1118,6 +1159,547 @@ def test_rollout_refuses_the_retired_storage_backend(
     assert run.returncode != 0
     assert f"{name}={value} is retired" in run.stderr
     assert not any(call[3:5] == ["run", "deploy"] for call in run.calls)
+
+
+_DEPLOY_ADDRESS_EXPORTED_SENTINELS = {
+    "TR_OPERATOR_IDENTITIES": "ops-exported@example.com,ops-exported-two@example.com",
+    "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL": "preview-exported@example.com",
+    "TR_PARTNER_INQUIRY_EMAIL": "partners-exported@example.com",
+}
+_DEPLOY_ADDRESS_LIVE_SENTINELS = {
+    "TR_OPERATOR_IDENTITIES": "ops-live@example.com,ops-live-two@example.com",
+    "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL": "preview-live@example.com",
+    "TR_PARTNER_INQUIRY_EMAIL": "partners-live@example.com",
+}
+
+
+def _address_tokens(*mappings: dict[str, str]) -> list[str]:
+    return [
+        entry.strip()
+        for mapping in mappings
+        for value in mapping.values()
+        for entry in (value, *value.split(","))
+        if entry.strip()
+    ]
+
+
+def _cloud_run_secrets(call: list[str], flag: str) -> dict[str, str]:
+    raw = call[call.index(flag) + 1]
+    return dict(item.split("=", 1) for item in raw.split(",") if item)
+
+
+def _assert_no_address_literal_in_calls(run: HarnessRun, literals: list[str]) -> None:
+    combined = run.stdout + run.stderr
+    for literal in literals:
+        assert literal not in combined, (literal, combined)
+    for call in run.calls:
+        for argument in call:
+            for literal in literals:
+                assert literal not in argument, (literal, call)
+            assert "@example.com" not in argument, call
+
+
+def _rollout_harness_with_secret_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inventory: str,
+) -> DeployScriptHarness:
+    script = "scripts/deploy/rollout.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        script,
+        replace(
+            fixture,
+            responses=((r"secrets list --format=value\(name\)", inventory), *fixture.responses),
+        ),
+    )
+    return DeployScriptHarness(tmp_path / "rollout-secret-inventory")
+
+
+def test_gift_issuer_pins_keyring_and_sales_from_reviewed_literals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale = {"TR_GIFT_CARD_SALES_ENABLED": "false"}
+    isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **stale})
+    run = isolated.run("scripts/deploy/rollout.sh", extra_env=stale)
+    assert run.returncode == 0, summarise(run)
+    deploys = _gcloud_calls(run, "run", "deploy")
+    assert deploys
+    for deploy in deploys:
+        env = _cloud_run_job_env(deploy)
+        assert env["TR_GIFT_CARD_SALES_ENABLED"] == "true"
+        assert "TR_GIFT_CARD_SECRET" not in env
+        secrets = _cloud_run_secrets(deploy, "--update-secrets")
+        assert ("TR_GIFT_CARD_SECRET", "trustedrouter-gift-card-keyring:1") in secrets.items()
+
+
+def test_rollout_binds_deploy_addresses_as_secrets_with_no_literal_in_any_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Even when caller env and a pre-migration serving revision both carry plain
+    # address values, rollout.sh ignores them and binds the three Secret Manager
+    # references in --update-secrets with none of them in --set-env-vars.
+    isolated = _rollout_harness_with_live_primary(
+        tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **_DEPLOY_ADDRESS_LIVE_SENTINELS},
+    )
+    run = isolated.run(
+        "scripts/deploy/rollout.sh",
+        extra_env={
+            "TR_DEPLOY_TARGET_REGIONS": "us-central1,us-east4",
+            **_DEPLOY_ADDRESS_EXPORTED_SENTINELS,
+        },
+    )
+    assert run.returncode == 0, summarise(run)
+    deploys = [
+        call
+        for call in run.calls
+        if call[0:6] == ["gcloud", "--project", "quill-cloud-proxy", "run", "deploy", "trusted-router"]
+    ]
+    assert len(deploys) == 2
+    for deploy in deploys:
+        assert deploy.index("--set-env-vars") < deploy.index("--update-secrets")
+        rendered_env = _cloud_run_job_env(deploy)
+        updated_secrets = _cloud_run_secrets(deploy, "--update-secrets")
+        removed_secrets = (
+            set(deploy[deploy.index("--remove-secrets") + 1].split(","))
+            if "--remove-secrets" in deploy
+            else set()
+        )
+        for env_name, secret_id in DEPLOY_ADDRESS_SECRETS.items():
+            assert env_name not in rendered_env
+            assert env_name not in removed_secrets
+            assert updated_secrets[env_name] == f"{secret_id}:latest"
+    _assert_no_address_literal_in_calls(
+        run,
+        _address_tokens(_DEPLOY_ADDRESS_EXPORTED_SENTINELS, _DEPLOY_ADDRESS_LIVE_SENTINELS),
+    )
+
+
+def _touched_the_deploy_mutex(run: HarnessRun) -> bool:
+    return any("trusted-router-production.json" in " ".join(call) for call in run.calls)
+
+
+def _mutex_journal_writes(run: HarnessRun) -> list[list[str]]:
+    return [
+        call
+        for call in run.calls
+        if call[:3] == ["gcloud", "storage", "cp"]
+        and len(call) >= 5
+        and call[4].startswith("gs://")
+        and "trusted-router-production.json" in call[4]
+    ]
+
+
+def _run_admit_cloud_preflight_then_acquire(
+    harness: DeployScriptHarness,
+    *,
+    extra_env: dict[str, str] | None = None,
+    github_output: Path,
+) -> HarnessRun:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["admit-cloud"]["steps"]
+    preflight_step = next(
+        (step for step in steps if "rollout_preflight.sh" in str(step.get("run") or "")),
+        None,
+    )
+    assert preflight_step is not None, "admit-cloud is missing a rollout_preflight.sh step"
+    acquire_step = next(step for step in steps if step.get("id") == "acquire_mutex")
+    assert steps.index(preflight_step) < steps.index(acquire_step)
+    assert "if" not in preflight_step
+    assert "continue-on-error" not in preflight_step
+    setup_idx = next(
+        idx for idx, step in enumerate(steps) if "setup-gcloud@" in str(step.get("uses") or "")
+    )
+    assert setup_idx < steps.index(preflight_step)
+
+    runner = harness.write_script(
+        "scripts/deploy/_test_admit_cloud_preflight.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"{preflight_step['run']}\n"
+        "export TR_DEPLOY_MUTEX_OWNER=https://example.com/run/1\n"
+        "export TR_DEPLOY_MUTEX_CLOUD=gcp\n"
+        "export TR_DEPLOY_WAIT_SECONDS=5\n"
+        "export TR_DEPLOY_MUTEX_TTL_SECONDS=600\n"
+        f"{acquire_step['run']}\n",
+    )
+    return harness.run(
+        runner,
+        extra_env={"GITHUB_OUTPUT": str(github_output), **(extra_env or {})},
+    )
+
+
+@pytest.mark.parametrize("missing", sorted(DEPLOY_ADDRESS_SECRETS.values()))
+@pytest.mark.parametrize("with_prefix_decoy", [False, True], ids=["absent", "prefix-decoy"])
+def test_rollout_refuses_missing_deploy_address_secret_before_touching_mutex(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: str,
+    with_prefix_decoy: bool,
+) -> None:
+    present = [secret_id for secret_id in DEPLOY_ADDRESS_SECRETS.values() if secret_id != missing]
+    if with_prefix_decoy:
+        present.append(f"{missing}-extra")
+    isolated = _rollout_harness_with_secret_inventory(tmp_path, monkeypatch, "\n".join(present))
+    run = isolated.run(
+        "scripts/deploy/rollout.sh",
+        # No outer reservation: the rollout would take the deploy mutex itself.
+        omit_env=("TR_DEPLOY_MUTEX_OPERATION",),
+        extra_env=_DEPLOY_ADDRESS_EXPORTED_SENTINELS,
+    )
+    assert run.returncode == 1, summarise(run)
+    assert f"refusing rollout: missing required secret {missing}" in run.stderr
+    for env_name, secret_id in DEPLOY_ADDRESS_SECRETS.items():
+        assert env_name not in run.stderr
+        if secret_id != missing:
+            assert secret_id not in run.stderr
+    assert not any(call[3:5] == ["run", "deploy"] for call in run.calls), run.calls
+    assert not any("update-traffic" in call for call in run.calls), run.calls
+    # Refused before the mutex: nothing was reserved, so nothing is left blocked.
+    assert not _touched_the_deploy_mutex(run), run.calls
+    _assert_no_address_literal_in_calls(run, _address_tokens(_DEPLOY_ADDRESS_EXPORTED_SENTINELS))
+
+
+def test_rollout_without_an_outer_reservation_takes_the_deploy_mutex(
+    tmp_path: Path,
+) -> None:
+    # The control for the refusals above: with every required secret having an
+    # ENABLED latest version and a readable primary revision, rollout.sh
+    # acquires the lease in the journal (generation 0 -> 1), runs the deploy,
+    # and releases it cleanly without leaving a blocked lease.
+    isolated = DeployScriptHarness(tmp_path / "rollout-takes-mutex")
+    mutex_state = tmp_path / "deploy-mutex.json"
+    run = isolated.run(
+        "scripts/deploy/rollout.sh",
+        omit_env=("TR_DEPLOY_MUTEX_OPERATION", "TR_DEPLOY_MUTEX_GENERATION"),
+        extra_env={"HARNESS_DEPLOY_MUTEX_STATE": str(mutex_state)},
+    )
+    assert run.returncode == 0, summarise(run)
+    writes = _mutex_journal_writes(run)
+    assert len(writes) >= 2, (writes, summarise(run))
+    assert any("--if-generation-match=0" in call for call in writes), writes
+    assert "TR_DEPLOY_MUTEX_OPERATION=" in run.stdout, run.stdout
+    assert _gcloud_calls(run, "run", "deploy"), run.calls
+    assert mutex_state.is_file()
+    final_journal = json.loads(mutex_state.read_text(encoding="utf-8"))
+    assert final_journal["leases"] == {}, final_journal
+
+
+@pytest.mark.parametrize("field", ["responses", "failures"])
+@pytest.mark.parametrize("pattern", [r"describe (?:a|b)", r"version \d"])
+def test_fixture_patterns_must_mean_the_same_to_gnu_and_macos_grep(field: str, pattern: str) -> None:
+    value = ((pattern, "reply"),) if field == "responses" else (pattern,)
+    with pytest.raises(ValueError, match="not a POSIX extended regex"):
+        ScriptFixture(**{field: value})
+
+
+@pytest.mark.parametrize("path_kind", ["direct", "workflow"])
+@pytest.mark.parametrize(
+    ("case_id", "responses", "failures", "extra_env", "expected_stderr"),
+    [
+        *(
+            (
+                f"missing-{secret_id}",
+                (
+                    (
+                        r"secrets list --format=value\(name\)",
+                        "\n".join(s for s in DEPLOY_ADDRESS_SECRETS.values() if s != secret_id),
+                    ),
+                ),
+                (),
+                {},
+                f"refusing rollout: missing required secret {secret_id}",
+            )
+            for secret_id in sorted(DEPLOY_ADDRESS_SECRETS.values())
+        ),
+        *(
+            (
+                f"disabled-{secret_id}",
+                ((rf"secrets versions describe latest --secret={secret_id} --format=value\(state\)", "DISABLED"),),
+                (),
+                {},
+                secret_id,
+            )
+            for secret_id in sorted(DEPLOY_ADDRESS_SECRETS.values())
+        ),
+        (
+            "destroyed-latest",
+            ((r"secrets versions describe latest --secret=trustedrouter-operator-identities --format=value\(state\)", "DESTROYED"),),
+            (),
+            {},
+            "trustedrouter-operator-identities",
+        ),
+        (
+            "no-latest-version",
+            (),
+            (r"secrets versions describe latest --secret=trustedrouter-partner-inquiry-email",),
+            {},
+            "trustedrouter-partner-inquiry-email",
+        ),
+        (
+            "inventory-unavailable",
+            (),
+            (r"secrets list --format=value\(name\)",),
+            {},
+            "cannot list optional secret inventory",
+        ),
+        (
+            "traffic-split-80-20",
+            (),
+            (),
+            {"HARNESS_CLOUD_RUN_TRAFFIC": "us-central1=trusted-router-a:80,trusted-router-b:20"},
+            "ambiguous active traffic",
+        ),
+        (
+            "primary-describe-denied",
+            (),
+            (
+                r"run services describe trusted-router .*--format=json"
+                "\tERROR: (gcloud.run.services.describe) PERMISSION_DENIED: denied",
+            ),
+            {"HARNESS_PUBLIC_SURFACE_SMOKE": "0"},
+            "cannot read service trusted-router in us-central1",
+        ),
+        (
+            "primary-revision-describe-denied",
+            (),
+            (
+                r"run revisions describe trusted-router-active .*--format=json"
+                "\tERROR: (gcloud.run.revisions.describe) PERMISSION_DENIED: denied",
+            ),
+            {},
+            "cannot read active revision trusted-router-active in us-central1",
+        ),
+        (
+            "primary-missing-cannot-find",
+            (),
+            (
+                r"run services describe trusted-router .*--format=json"
+                "\tERROR: (gcloud.run.services.describe) Cannot find service [trusted-router]",
+            ),
+            {"HARNESS_PUBLIC_SURFACE_SMOKE": "0"},
+            "the service must already exist",
+        ),
+        (
+            "primary-missing-not-found-brackets",
+            (),
+            (
+                r"run services describe trusted-router .*--format=json"
+                "\tERROR: (gcloud.run.services.describe) NOT_FOUND: Service [trusted-router] was not found",
+            ),
+            {"HARNESS_PUBLIC_SURFACE_SMOKE": "0"},
+            "the service must already exist",
+        ),
+        (
+            "primary-missing-not-found-quotes",
+            (),
+            (
+                r"run services describe trusted-router .*--format=json"
+                "\tERROR: (gcloud.run.services.describe) NOT_FOUND: Service 'trusted-router' was not found",
+            ),
+            {"HARNESS_PUBLIC_SURFACE_SMOKE": "0"},
+            "the service must already exist",
+        ),
+        (
+            "primary-missing-could-not-be-found",
+            (),
+            (
+                r"run services describe trusted-router .*--format=json"
+                "\tERROR: (gcloud.run.services.describe) Service [trusted-router] could not be found.",
+            ),
+            {"HARNESS_PUBLIC_SURFACE_SMOKE": "0"},
+            "the service must already exist",
+        ),
+    ],
+)
+def test_preflight_refuses_before_mutex_on_direct_and_workflow_paths(
+    harness: DeployScriptHarness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path_kind: str,
+    case_id: str,
+    responses: tuple[tuple[str, str], ...],
+    failures: tuple[str, ...],
+    extra_env: dict[str, str],
+    expected_stderr: str,
+) -> None:
+    target = "scripts/deploy/rollout.sh" if path_kind == "direct" else "scripts/deploy/rollout_preflight.sh"
+    base_fixture = SCRIPT_FIXTURES[target]
+    patched = replace(
+        base_fixture,
+        responses=(*responses, *base_fixture.responses),
+        failures=(*failures, *base_fixture.failures),
+    )
+    mutex_state = tmp_path / "deploy-mutex.json"
+    if path_kind == "direct":
+        monkeypatch.setitem(SCRIPT_FIXTURES, target, patched)
+        run = harness.run(
+            target,
+            omit_env=("TR_DEPLOY_MUTEX_OPERATION", "TR_DEPLOY_MUTEX_GENERATION"),
+            extra_env={
+                "HARNESS_DEPLOY_MUTEX_STATE": str(mutex_state),
+                **_DEPLOY_ADDRESS_EXPORTED_SENTINELS,
+                **extra_env,
+            },
+        )
+    else:
+        monkeypatch.setitem(SCRIPT_FIXTURES, "scripts/deploy/_test_admit_cloud_preflight.sh", patched)
+        github_output = tmp_path / "github-output.txt"
+        github_output.write_text("", encoding="utf-8")
+        run = _run_admit_cloud_preflight_then_acquire(
+            harness,
+            extra_env={
+                "HARNESS_DEPLOY_MUTEX_STATE": str(mutex_state),
+                **_DEPLOY_ADDRESS_EXPORTED_SENTINELS,
+                **extra_env,
+            },
+            github_output=github_output,
+        )
+        assert "TR_DEPLOY_MUTEX_OPERATION=" not in github_output.read_text(encoding="utf-8")
+
+    assert run.returncode != 0, summarise(run)
+    assert expected_stderr in run.stderr, summarise(run)
+    assert not _touched_the_deploy_mutex(run), run.calls
+    assert not _mutex_journal_writes(run), run.calls
+    assert not mutex_state.exists()
+    assert not any(call[3:6] == ["secrets", "versions", "access"] for call in run.calls), run.calls
+    assert not any(call[3:5] == ["run", "deploy"] for call in run.calls), run.calls
+    _assert_no_address_literal_in_calls(run, _address_tokens(_DEPLOY_ADDRESS_EXPORTED_SENTINELS))
+
+
+def test_workflow_preflight_succeeds_before_acquire(
+    harness: DeployScriptHarness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_fixture = SCRIPT_FIXTURES["scripts/deploy/rollout_preflight.sh"]
+    runner_key = "scripts/deploy/_test_admit_cloud_preflight.sh"
+    # Normal 100%-traffic primary succeeds and acquires the mutex.
+    monkeypatch.setitem(SCRIPT_FIXTURES, runner_key, base_fixture)
+    ok_out = tmp_path / "ok-out.txt"
+    ok_out.write_text("", encoding="utf-8")
+    ok_mutex = tmp_path / "ok-mutex.json"
+    ok_run = _run_admit_cloud_preflight_then_acquire(
+        harness,
+        extra_env={"HARNESS_DEPLOY_MUTEX_STATE": str(ok_mutex)},
+        github_output=ok_out,
+    )
+    assert ok_run.returncode == 0, summarise(ok_run)
+    assert "TR_DEPLOY_MUTEX_OPERATION=" in ok_out.read_text(encoding="utf-8")
+    assert any("--if-generation-match=0" in call for call in _mutex_journal_writes(ok_run))
+    assert not any(call[3:6] == ["secrets", "versions", "access"] for call in ok_run.calls)
+
+
+def test_rollout_failed_run_deploy_and_traffic_redact_legacy_addresses(
+    tmp_path: Path,
+) -> None:
+    sa_compute = "44325983244-compute@developer.gserviceaccount.com"
+    harness = DeployScriptHarness(tmp_path / "rollout-redact-addr")
+    generic_dir = harness.bin / "generic"
+    generic_dir.mkdir()
+    (harness.bin / "gcloud").rename(generic_dir / "gcloud")
+    wrapper = harness.bin / "gcloud"
+    wrapper.write_text(
+        f"""#!/usr/bin/env bash
+generic="$(dirname "$0")/generic/gcloud"
+if [ "${{FAIL_MODE:-deploy}}" = "deploy" ] && [[ " $* " == *" run deploy "* ]]; then
+  "$generic" "$@" >/dev/null 2>&1 || true
+  echo "ERROR: (gcloud.run.deploy) decode failed for legacy-deploy@example.com with {sa_compute}" >&2
+  exit 1
+fi
+if [ "${{FAIL_MODE:-deploy}}" = "traffic" ] && [[ " $* " == *" run services update-traffic "* ]]; then
+  "$generic" "$@" >/dev/null 2>&1 || true
+  echo "ERROR: (gcloud.run.services.update-traffic) decode failed for legacy-promote@example.com with {sa_compute}" >&2
+  exit 1
+fi
+exec "$generic" "$@"
+""",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    deploy_run = harness.run("scripts/deploy/rollout.sh", extra_env={"FAIL_MODE": "deploy"})
+    assert deploy_run.returncode != 0, summarise(deploy_run)
+    assert "legacy-deploy@example.com" not in deploy_run.stdout + deploy_run.stderr
+    assert f"decode failed for [address] with {sa_compute}" in deploy_run.stderr, deploy_run.stderr
+    log_match = re.search(r"see (\S+\.log)\)", deploy_run.stderr)
+    assert log_match is not None, deploy_run.stderr
+    assert "legacy-deploy@example.com" not in Path(log_match.group(1)).read_text(encoding="utf-8")
+
+    traffic_run = harness.run(
+        "scripts/deploy/rollout.sh",
+        extra_env={"FAIL_MODE": "traffic", "TR_DEPLOY_NO_TRAFFIC": "0"},
+    )
+    assert traffic_run.returncode != 0, summarise(traffic_run)
+    assert "legacy-promote@example.com" not in traffic_run.stdout + traffic_run.stderr
+    assert f"decode failed for [address] with {sa_compute}" in traffic_run.stderr, traffic_run.stderr
+
+
+def test_deploy_address_terraform_adopts_three_containers_without_iam_or_versions() -> None:
+    declared = (ROOT / "infra/deploy_address_secrets.tf").read_text(encoding="utf-8")
+    imports = (ROOT / "infra/imports.tf").read_text(encoding="utf-8")
+    assert "google_secret_manager_secret_iam" not in declared
+    assert "google_secret_manager_secret_version" not in declared
+    expected = {
+        "operator_identities": "trustedrouter-operator-identities",
+        "retirement_notices_preview_email": "trustedrouter-retirement-notices-preview-email",
+        "partner_inquiry_email": "trustedrouter-partner-inquiry-email",
+    }
+    for resource_name, secret_id in expected.items():
+        match = re.search(
+            rf'resource "google_secret_manager_secret" "{resource_name}" \{{(.*?)\n\}}',
+            declared,
+            re.DOTALL,
+        )
+        assert match is not None, resource_name
+        body = match.group(1)
+        assert "project   = local.gcp_project_id" in body
+        assert f'secret_id = "{secret_id}"' in body
+        assert "auto {}" in body
+        assert "prevent_destroy = true" in body
+        assert (
+            f"to = google_secret_manager_secret.{resource_name}\n"
+            f'  id = "projects/quill-cloud-proxy/secrets/{secret_id}"'
+        ) in imports
+
+
+def test_carry_forward_helpers_and_preflight_are_removed() -> None:
+    assert not (ROOT / "scripts/deploy/address_preflight.sh").exists()
+    removed_symbols = (
+        "sticky_address_env",
+        "deploy_address_preflight",
+        "deploy_address_redact_text",
+        "gc_address_redacted",
+        "DEPLOY_ADDRESS_NAMES",
+    )
+    for rel in (
+        "scripts/deploy/_active_revision.sh",
+        "scripts/deploy/rollout.sh",
+        "scripts/deploy/synthetic.sh",
+        "scripts/deploy/internal_surface.sh",
+    ):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        for symbol in removed_symbols:
+            assert symbol not in text, (rel, symbol)
+    assert "address_preflight.sh" not in (ROOT / ".github/workflows/deploy-production.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "address_preflight.sh" not in (ROOT / "scripts/deploy-gcp.sh").read_text(encoding="utf-8")
+
+
+def test_deploy_address_settings_fail_closed_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (*DEPLOY_ADDRESS_SECRETS, "TR_OPERATOR_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.operator_identities == ""
+    assert settings.operator_identity_set == frozenset()
+    assert settings.retirement_notices_preview_email is None
+    assert settings.partner_inquiry_email is None
+    assert Settings(_env_file=None, operator_identities=", ,").operator_identity_set == frozenset()
+    with pytest.raises(ValidationError, match="TR_OPERATOR_IDENTITIES"):
+        Settings(_env_file=None, operator_token="tok-fixture")  # noqa: S106
+    for blank in ("", "   "):
+        with pytest.raises(ValidationError, match="TR_OPERATOR_IDENTITIES"):
+            Settings(_env_file=None, operator_token="tok-fixture", operator_identities=blank)  # noqa: S106
 
 
 def test_rollout_renders_only_the_kept_spend_lease_settings(
@@ -1190,7 +1772,9 @@ def test_rollout_lists_optional_secrets_once_without_missing_secret_probes(
         r'^\s*add_secret_env_if_exists\s+"([^"]+)"\s+"([^"]+)"', rollout, re.M,
     )
     assert optional_bindings
-    inventory = "\n".join(secret for _, secret in optional_bindings) if optional_secrets_exist else ""
+    required = list(DEPLOY_ADDRESS_SECRETS.values())
+    inventory_names = [*required, *(secret for _, secret in optional_bindings)] if optional_secrets_exist else required
+    inventory = "\n".join(inventory_names)
     fixture = SCRIPT_FIXTURES[script]
     monkeypatch.setitem(
         SCRIPT_FIXTURES, script,
@@ -1218,6 +1802,9 @@ def test_rollout_lists_optional_secrets_once_without_missing_secret_probes(
         removed = deploy[deploy.index("--remove-secrets") + 1].split(",")
         assert "TR_LIGHTNING_FUNDING_TOKEN" in removed
         updated = deploy[deploy.index("--update-secrets") + 1].split(",")
+        for env_name, secret_name in DEPLOY_ADDRESS_SECRETS.items():
+            assert f"{env_name}={secret_name}:latest" in updated
+            assert env_name not in removed
         for env_name, secret_name in optional_bindings:
             assert (f"{env_name}={secret_name}:latest" in updated) == optional_secrets_exist
             assert (env_name in removed) != optional_secrets_exist
@@ -1236,10 +1823,11 @@ def test_rollout_fails_closed_when_optional_secret_inventory_is_unavailable(
     )
     isolated = DeployScriptHarness(tmp_path / "secret-inventory-failure")
 
-    run = isolated.run(script)
+    run = isolated.run(script, omit_env=("TR_DEPLOY_MUTEX_OPERATION",))
 
-    assert run.returncode != 0
+    assert run.returncode == 1
     assert "cannot list optional secret inventory" in run.stderr
+    assert not _touched_the_deploy_mutex(run), run.calls
     assert not any(
         call[0:4] == ["gcloud", "--project", "quill-cloud-proxy", "run"]
         and call[4:6] == ["deploy", "trusted-router"]
@@ -2330,6 +2918,7 @@ def test_azure_observer_executes_single_revision_bounded_http_scaling(
         assert "TR_FEDERATION_" not in mutation_text
         assert "TR_GOOGLE_OAUTH_LOGIN_AVAILABLE=false" in mutation_text
         assert "TR_GITHUB_OAUTH_LOGIN_AVAILABLE=false" in mutation_text
+        assert "TR_WALLET_LOGIN_AVAILABLE=false" in mutation_text
         remove_index = mutation.index("--remove-env-vars")
         retired = set(mutation[remove_index + 1 : mutation.index("--min-replicas")])
         assert {
@@ -2472,8 +3061,10 @@ def test_azure_observer_initial_create_is_bounded_too(
         assert "TR_FEDERATION_" not in create_text
         assert "TR_GOOGLE_OAUTH_LOGIN_AVAILABLE=false" in create_text
         assert "TR_GITHUB_OAUTH_LOGIN_AVAILABLE=false" in create_text
+        assert "TR_WALLET_LOGIN_AVAILABLE=false" in create_text
         settings = _settings_from_containerapp_mutation(create)
         assert settings.service_surface == "public"
+        assert settings.wallet_signin_href == "https://trustedrouter.com/?reason=signin"
         assert settings.google_oauth_login_available is False
         assert settings.github_oauth_login_available is False
     else:
@@ -2869,6 +3460,35 @@ def test_azure_canary_fails_closed_if_an_oauth_capability_flag_drifts_true(
         call[:3] == ["az", "containerapp", "show"] and "ingress.fqdn" in " ".join(call)
         for call in run.calls
     )
+
+
+@pytest.mark.parametrize("drifted", ["true", ""])
+def test_azure_canary_fails_closed_unless_the_wallet_button_points_at_the_canonical_site(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    drifted: str,
+) -> None:
+    script = "scripts/deploy/azure_canary_app.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        script,
+        replace(
+            fixture,
+            responses=(
+                (r"TR_WALLET_LOGIN_AVAILABLE.*value", drifted),
+                *(response for response in fixture.responses if "WALLET" not in response[0]),
+            ),
+        ),
+    )
+    isolated = DeployScriptHarness(tmp_path / f"azure-canary-wallet-drift-{drifted or 'unset'}")
+
+    run = isolated.run(script, verifier_rc=0)
+
+    assert run.returncode != 0
+    assert "public canary wallet capability verification failed" in run.stderr
+    assert f"wallet={drifted or 'unset'}" in run.stderr
+    assert not any(call[:4] == ["az", "containerapp", "revision", "set-mode"] for call in run.calls)
 
 
 def test_azure_observer_rejects_a_live_legacy_private_env_after_update(
@@ -3325,8 +3945,18 @@ def test_combined_synthetic_refresh_preserves_security_boundaries(tmp_path: Path
         assert env_update.startswith("^|^")
         assert "TR_REGIONS=us-central1,us-east4,europe-west4,us-west1" in env_update.split("|")
         assert "TR_STORAGE_BACKEND=spanner-clickhouse" in env_update.split("|")
+        throughput = update[6] == "trusted-router-throughput-us-central1"
+        health = update[6].startswith("trusted-router-synthetic-")
+        assert ("TR_SYNTHETIC_MINUTE_ROTATION=true" in env_update.split("|")) == health
+        assert ("TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT=800" in env_update.split("|")) == throughput
+        assert ("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN=2" in env_update.split("|")) == throughput
+        assert ("TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS=2000" in env_update.split("|")) == throughput
+        assert "TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS" not in env_update
+        assert ("TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN=0" in env_update.split("|")) == throughput
         removed = update[update.index("--remove-env-vars") + 1].split(",")
+        assert ("TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS" in removed) == throughput
         assert {"TR_BIGTABLE_INSTANCE_ID", "TR_BIGTABLE_GENERATION_TABLE", "TR_ANALYTICS_READ_MODE"} <= set(removed)
+        assert "TR_OPERATOR_IDENTITIES" not in removed
         assert "southamerica-east1" not in env_update
         assert "--set-secrets" not in update
         assert "--update-secrets" not in update
@@ -3334,18 +3964,406 @@ def test_combined_synthetic_refresh_preserves_security_boundaries(tmp_path: Path
         assert "--network" not in update
         assert "--subnet" not in update
         assert "--vpc-egress" not in update
+        # Only the media job, whose slow run tries four pictures, needs more time.
+        assert "--memory" not in update
+        assert ("--task-timeout" in update) == ("image-generation" in update[6])
+        if "--task-timeout" in update:
+            assert update[update.index("--task-timeout") + 1] == "900s"
     for update in updates[:2]:
         assert (
             "TR_SYNTHETIC_CONTROL_PLANE_HEALTH_URL=https://trustedrouter.com"
             in " ".join(update)
         )
-    # An image-only refresh owns no schedule for the jobs it refreshes: the
-    # only scheduler it touches is the retired soak cron, and with that cron
-    # absent it only looks for it.
-    scheduler_calls = _gcloud_calls(run, "scheduler")
-    assert scheduler_calls == _soak_calls(run, "scheduler", "jobs", "describe")
-    assert len(scheduler_calls) == 1
+    # It sets the media job's hours, which belong to its code, and no other
+    # schedule; the retired soak cron, absent here, it only looks for.
+    soak = _soak_calls(run, "scheduler", "jobs", "describe")
+    [hours] = [call for call in _gcloud_calls(run, "scheduler") if call not in soak]
+    assert len(soak) == 1
+    assert hours[hours.index("scheduler"):] == [
+        "scheduler", "jobs", "update", "http",
+        "trusted-router-image-generation-us-central1-every-six-hours",
+        "--location", "us-central1", "--schedule", "17 0,4,6,8,12,16,18,20 * * *", "--quiet",
+    ]
     assert not _soak_calls(run, "run", "jobs", "update")
+
+
+def test_synthetic_refresh_fails_when_the_media_hours_are_not_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At the old hours most audio models never have a turn."""
+    script = "scripts/deploy/synthetic_image_refresh.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    failure = "scheduler jobs update http trusted-router-image-generation-\tERROR: UNAVAILABLE: Retry later"
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES, script, replace(fixture, failures=(*fixture.failures, failure))
+    )
+    run = _run_synthetic(DeployScriptHarness(tmp_path / "media-hours"), script)
+
+    assert run.returncode != 0, summarise(run)
+    assert "keeps its old hours" in run.stderr
+
+
+def _write_stateful_refresh_gcloud(harness: DeployScriptHarness) -> Path:
+    stub = harness.write_script(
+        "scripts/deploy/_test_refresh_gcloud.sh",
+        r'''gcloud() {
+  local record=gcloud arg
+  for arg in "$@"; do
+    arg="${arg//$'\n'/\\n}"
+    arg="${arg//$'\t'/\\t}"
+    record+=$'\t'"$arg"
+  done
+  printf '%s\n' "$record" >> "$HARNESS_ARGV_LOG"
+  if [ -n "${REFRESH_ENV_LOG:-}" ]; then
+    printf '%s\t%s\n' "${CLOUDSDK_CORE_LOG_HTTP-UNSET}" "$*" >> "$REFRESH_ENV_LOG"
+  fi
+  python3 - "$@" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[:1] == ["--project"] and len(args) >= 2:
+    args = args[2:]
+
+state_dir = Path(os.environ["REFRESH_STATE_DIR"])
+state_dir.mkdir(parents=True, exist_ok=True)
+mode = os.environ.get("REFRESH_AFTER_MODE", "apply")
+before_text = Path(os.environ["REFRESH_BEFORE_FILE"]).read_text(encoding="utf-8")
+
+def opt(name: str) -> str | None:
+    prefix = name + "="
+    for i, a in enumerate(args):
+        if a.startswith(prefix):
+            return a[len(prefix):]
+        if a == name and i + 1 < len(args):
+            return args[i + 1]
+    return None
+
+if args[:2] == ["projects", "describe"]:
+    print("44325983244")
+elif args[:4] == ["artifacts", "docker", "images", "describe"]:
+    print("ok")
+elif args[:3] == ["scheduler", "jobs", "describe"]:
+    print(f"ERROR: (gcloud.scheduler.jobs.describe) NOT_FOUND: {args[3]}", file=sys.stderr)
+    raise SystemExit(1)
+elif args[:5] == [
+    "scheduler", "jobs", "update", "http", "trusted-router-image-generation-us-central1-every-six-hours",
+]:
+    pass
+elif args[:3] == ["run", "jobs", "describe"]:
+    job = args[3]
+    if "spend-lease-soak" in job:
+        print(f"ERROR: (gcloud.run.jobs.describe) Cannot find job [{job}].", file=sys.stderr)
+        raise SystemExit(1)
+    state_file = state_dir / f"{job}.json"
+    print(state_file.read_text(encoding="utf-8") if state_file.exists() else before_text)
+elif args[:3] == ["run", "jobs", "update"]:
+    job = args[3]
+    state_file = state_dir / f"{job}.json"
+    doc = json.loads(state_file.read_text(encoding="utf-8") if state_file.exists() else before_text)
+    pod_spec = doc["spec"]["template"]["spec"]["template"]["spec"]
+    container = pod_spec["containers"][0]
+    env = list(container.get("env", []))
+    removals = [x for x in (opt("--remove-env-vars") or "").split(",") if x]
+    # Model gcloud applying literal removals before secret updates.
+    env = [e for e in env if not (e.get("name") in removals and "valueFrom" not in e)]
+    updates = [x for x in (opt("--update-secrets") or "").split(",") if x]
+    for item in updates:
+        env_name, ref = item.split("=", 1)
+        secret_name, secret_key = ref.rsplit(":", 1)
+        if any(e.get("name") == env_name and "valueFrom" not in e for e in env):
+            print(f"ERROR: type conflict updating secret {env_name}", file=sys.stderr)
+            raise SystemExit(1)
+        env = [e for e in env if e.get("name") != env_name]
+        env.append({
+            "name": env_name,
+            "valueFrom": {"secretKeyRef": {"name": secret_name, "key": secret_key}},
+        })
+    if mode == "still-plain":
+        env = [e for e in env if e.get("name") != "TR_OPERATOR_IDENTITIES"]
+        env.append({"name": "TR_OPERATOR_IDENTITIES", "value": "ops-pre-migration@example.com"})
+    elif mode == "both-plain-and-secret":
+        env.append({"name": "TR_OPERATOR_IDENTITIES", "value": "ops-pre-migration@example.com"})
+    elif mode == "wrong-secret":
+        env = [e for e in env if e.get("name") != "TR_OPERATOR_IDENTITIES"]
+        env.append({"name": "TR_OPERATOR_IDENTITIES", "valueFrom": {"secretKeyRef": {"name": "other-secret", "key": "latest"}}})
+    elif mode == "wrong-key":
+        env = [e for e in env if e.get("name") != "TR_OPERATOR_IDENTITIES"]
+        env.append({"name": "TR_OPERATOR_IDENTITIES", "valueFrom": {"secretKeyRef": {"name": "trustedrouter-operator-identities", "key": "1"}}})
+    elif mode == "dropped-other-secret":
+        env = [e for e in env if e.get("name") != "TR_OPERATOR_TOKEN"]
+    elif mode == "added-extra-secret":
+        env.append({"name": "EXTRA_SECRET", "valueFrom": {"secretKeyRef": {"name": "extra-secret", "key": "latest"}}})
+    elif mode == "changed-service-account":
+        pod_spec["serviceAccountName"] = "other@example.com"
+    if "REFRESH_AFTER_EXEC_ANNOTATIONS" in os.environ:
+        doc.setdefault("spec", {}).setdefault("template", {}).setdefault("metadata", {})[
+            "annotations"
+        ] = json.loads(os.environ["REFRESH_AFTER_EXEC_ANNOTATIONS"])
+    container["env"] = env
+    state_file.write_text(json.dumps(doc), encoding="utf-8")
+else:
+    print(f"unexpected gcloud call: {args}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+''',
+    )
+    return harness.mirror / stub
+
+
+def test_combined_synthetic_refresh_migrates_plain_operator_identities(
+    harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    stub_path = _write_stateful_refresh_gcloud(harness)
+    before_file = tmp_path / "before.json"
+    before_file.write_text(SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_JSON, encoding="utf-8")
+    state_dir = tmp_path / "state"
+    env_log = tmp_path / "env.log"
+    run = harness.run(
+        "scripts/deploy/synthetic_image_refresh.sh",
+        omit_env=("TR_BILLING_SERVICE", "TR_ALLOW_DEPLOYED_COMBINED_SURFACE"),
+        extra_env={
+            "BASH_ENV": str(stub_path),
+            "REFRESH_BEFORE_FILE": str(before_file),
+            "REFRESH_STATE_DIR": str(state_dir),
+            "REFRESH_AFTER_MODE": "apply",
+            "REFRESH_ENV_LOG": str(env_log),
+            "CLOUDSDK_CORE_LOG_HTTP": "true",
+        },
+    )
+    assert run.returncode == 0, summarise(run)
+    updates = [call for call in run.calls if call[3:6] == ["run", "jobs", "update"]]
+    assert len(updates) == 5, updates
+    for update in updates:
+        removed = update[update.index("--remove-env-vars") + 1].split(",")
+        assert "TR_OPERATOR_IDENTITIES" in removed, update
+        assert "--update-secrets" in update, update
+        assert update.index("--remove-env-vars") < update.index("--update-secrets")
+        assert _cloud_run_secrets(update, "--update-secrets") == {
+            "TR_OPERATOR_IDENTITIES": "trustedrouter-operator-identities:latest",
+        }
+        assert "--set-secrets" not in update
+        assert "TR_OPERATOR_IDENTITIES" not in update[update.index("--update-env-vars") + 1]
+        final_doc = json.loads((state_dir / f"{update[6]}.json").read_text(encoding="utf-8"))
+        final_env = final_doc["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        assert {
+            e["name"]: e["valueFrom"]["secretKeyRef"] for e in final_env if "valueFrom" in e
+        } == {
+            "TR_INTERNAL_GATEWAY_TOKEN": {"name": "trustedrouter-internal-gateway-token", "key": "latest"},
+            "TR_OPERATOR_TOKEN": {"name": "trustedrouter-operator-token", "key": "latest"},
+            "TR_OPERATOR_IDENTITIES": {"name": "trustedrouter-operator-identities", "key": "latest"},
+        }
+    _assert_no_address_literal_in_calls(run, ["ops-pre-migration@example.com"])
+
+
+@pytest.mark.parametrize(
+    ("before_json", "after_mode"),
+    [
+        (SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_JSON, "still-plain"),
+        (SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_JSON, "both-plain-and-secret"),
+        (SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_JSON, "wrong-secret"),
+        (SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_JSON, "wrong-key"),
+        (SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_JSON, "dropped-other-secret"),
+        (SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_JSON, "added-extra-secret"),
+        (SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_JSON, "changed-service-account"),
+        (_SYNTHETIC_COMBINED_JOB_JSON, "wrong-secret"),
+    ],
+    ids=[
+        "pre-still-plain",
+        "pre-both-plain-and-secret",
+        "pre-wrong-secret",
+        "pre-wrong-key",
+        "pre-dropped-other-secret",
+        "pre-added-extra-secret",
+        "pre-changed-service-account",
+        "post-wrong-secret",
+    ],
+)
+def test_combined_synthetic_refresh_rejects_unexpected_after_state(
+    harness: DeployScriptHarness,
+    tmp_path: Path,
+    before_json: str,
+    after_mode: str,
+) -> None:
+    stub_path = _write_stateful_refresh_gcloud(harness)
+    before_file = tmp_path / "before.json"
+    before_file.write_text(before_json, encoding="utf-8")
+    run = harness.run(
+        "scripts/deploy/synthetic_image_refresh.sh",
+        omit_env=("TR_BILLING_SERVICE", "TR_ALLOW_DEPLOYED_COMBINED_SURFACE"),
+        extra_env={
+            "BASH_ENV": str(stub_path),
+            "REFRESH_BEFORE_FILE": str(before_file),
+            "REFRESH_STATE_DIR": str(tmp_path / "state"),
+            "REFRESH_AFTER_MODE": after_mode,
+        },
+    )
+    assert run.returncode != 0, (after_mode, summarise(run))
+    assert "ops-pre-migration@example.com" not in run.stdout + run.stderr
+
+
+def _real_v1_synthetic_job_doc(exec_annotations: dict[str, str]) -> dict[str, Any]:
+    return {
+        "apiVersion": "run.googleapis.com/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": "trusted-router-synthetic-us-central1",
+            "namespace": "44325983244",
+        },
+        "spec": {
+            "template": {
+                "metadata": {"annotations": dict(exec_annotations)},
+                "spec": {
+                    "parallelism": 1,
+                    "taskCount": 1,
+                    "template": {
+                        "spec": {
+                            "maxRetries": 0,
+                            "serviceAccountName": "44325983244-compute@developer.gserviceaccount.com",
+                            "containers": [
+                                {
+                                    "image": "example.invalid/trusted-router:old",
+                                    "env": [
+                                        {"name": "TR_SERVICE_SURFACE", "value": "combined"},
+                                        {
+                                            "name": "TR_OPERATOR_TOKEN",
+                                            "valueFrom": {
+                                                "secretKeyRef": {
+                                                    "name": "trustedrouter-operator-token",
+                                                    "key": "latest",
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "name": "TR_OPERATOR_IDENTITIES",
+                                            "valueFrom": {
+                                                "secretKeyRef": {
+                                                    "name": "trustedrouter-operator-identities",
+                                                    "key": "latest",
+                                                }
+                                            },
+                                        },
+                                    ],
+                                }
+                            ],
+                        }
+                    },
+                },
+            }
+        },
+    }
+
+
+_BASE_EXEC_ANNOTATIONS = {
+    "run.googleapis.com/client-name": "gcloud",
+    "run.googleapis.com/client-version": "590.0.0",
+    "run.googleapis.com/execution-environment": "gen2",
+    "run.googleapis.com/vpc-access-egress": "private-ranges-only",
+    "run.googleapis.com/secrets": (
+        "trustedrouter-operator-token:projects/44325983244/secrets/trustedrouter-operator-token"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("before_annotations", "after_annotations", "should_accept"),
+    [
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {**_BASE_EXEC_ANNOTATIONS, "run.googleapis.com/vpc-access-egress": "all-traffic"},
+            False,
+        ),
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {k: v for k, v in _BASE_EXEC_ANNOTATIONS.items() if k != "run.googleapis.com/vpc-access-egress"},
+            False,
+        ),
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {
+                **_BASE_EXEC_ANNOTATIONS,
+                "run.googleapis.com/secrets": (
+                    "trustedrouter-operator-token:projects/99999/secrets/other"
+                ),
+            },
+            False,
+        ),
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {**_BASE_EXEC_ANNOTATIONS, "run.googleapis.com/client-extra": "unexpected"},
+            False,
+        ),
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {
+                **_BASE_EXEC_ANNOTATIONS,
+                "run.googleapis.com/client-name": "cloud-sdk",
+                "run.googleapis.com/client-version": "591.0.0",
+            },
+            True,
+        ),
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {
+                k: v
+                for k, v in _BASE_EXEC_ANNOTATIONS.items()
+                if k not in {"run.googleapis.com/client-name", "run.googleapis.com/client-version"}
+            },
+            True,
+        ),
+        (
+            {
+                k: v
+                for k, v in _BASE_EXEC_ANNOTATIONS.items()
+                if k not in {"run.googleapis.com/client-name", "run.googleapis.com/client-version"}
+            },
+            _BASE_EXEC_ANNOTATIONS,
+            True,
+        ),
+    ],
+    ids=[
+        "changed-vpc-egress",
+        "removed-vpc-egress",
+        "changed-secret-location",
+        "added-other-annotation",
+        "changed-client-metadata",
+        "removed-client-metadata",
+        "added-client-metadata",
+    ],
+)
+def test_combined_synthetic_refresh_checks_execution_template_annotations(
+    harness: DeployScriptHarness,
+    tmp_path: Path,
+    before_annotations: dict[str, str],
+    after_annotations: dict[str, str],
+    should_accept: bool,
+) -> None:
+    stub_path = _write_stateful_refresh_gcloud(harness)
+    before_file = tmp_path / "before.json"
+    before_file.write_text(
+        json.dumps(_real_v1_synthetic_job_doc(before_annotations)),
+        encoding="utf-8",
+    )
+    run = harness.run(
+        "scripts/deploy/synthetic_image_refresh.sh",
+        omit_env=("TR_BILLING_SERVICE", "TR_ALLOW_DEPLOYED_COMBINED_SURFACE"),
+        extra_env={
+            "BASH_ENV": str(stub_path),
+            "REFRESH_BEFORE_FILE": str(before_file),
+            "REFRESH_STATE_DIR": str(tmp_path / "state"),
+            "REFRESH_AFTER_MODE": "apply",
+            "REFRESH_AFTER_EXEC_ANNOTATIONS": json.dumps(after_annotations),
+        },
+    )
+    if should_accept:
+        assert run.returncode == 0, summarise(run)
+    else:
+        assert run.returncode != 0, summarise(run)
+        assert "identity, network, or secret bindings changed" in run.stderr, summarise(run)
 
 
 def test_combined_synthetic_refresh_is_a_visible_release_gate() -> None:
@@ -3363,6 +4381,56 @@ def test_combined_synthetic_refresh_is_a_visible_release_gate() -> None:
     assert "continue-on-error" not in synthetic_step
     assert "TR_ALLOW_DEPLOYED_COMBINED_SURFACE" not in synthetic_step
     assert "deploy_synthetic_monitor" not in workflow
+
+
+def test_synthetic_combined_bridge_binds_operator_identities_as_secret_with_no_literal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = "scripts/deploy/synthetic.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        script,
+        replace(fixture, env={**fixture.env, "TR_ALLOW_DEPLOYED_COMBINED_SURFACE": "true"}),
+    )
+    isolated = DeployScriptHarness(tmp_path / "synthetic-secret-ref")
+    run = isolated.run(
+        script,
+        verifier_rc=0,
+        omit_env=("TR_BILLING_SERVICE",),
+        extra_env={"TR_OPERATOR_IDENTITIES": "ops@example.com"},
+    )
+    assert run.returncode == 0, summarise(run)
+    deploys = [call for call in run.calls if call[3:6] == ["run", "jobs", "deploy"]]
+    assert len(deploys) == 6
+    for call in deploys:
+        assert call.index("--set-env-vars") < call.index("--update-secrets")
+        assert "TR_OPERATOR_IDENTITIES" not in _cloud_run_job_env(call)
+        assert (
+            _cloud_run_secrets(call, "--update-secrets")["TR_OPERATOR_IDENTITIES"]
+            == "trustedrouter-operator-identities:latest"
+        )
+    assert not any(call[3:6] == ["run", "services", "describe"] for call in run.calls)
+    assert not any(call[3:6] == ["run", "revisions", "describe"] for call in run.calls)
+    _assert_no_address_literal_in_calls(run, ["ops@example.com"])
+
+
+def test_synthetic_observer_mode_omits_operator_identities_and_emits_no_literal(
+    tmp_path: Path,
+) -> None:
+    isolated = DeployScriptHarness(tmp_path / "synthetic-observer-secret-ref")
+    run = isolated.run(
+        "scripts/deploy/synthetic.sh",
+        verifier_rc=0,
+        extra_env={"TR_OPERATOR_IDENTITIES": "ops@example.com"},
+    )
+    assert run.returncode == 0, summarise(run)
+    deploys = [call for call in run.calls if call[3:6] == ["run", "jobs", "deploy"]]
+    assert deploys
+    for call in deploys:
+        assert "TR_OPERATOR_IDENTITIES" not in _cloud_run_job_env(call)
+        assert "TR_OPERATOR_IDENTITIES" not in _cloud_run_secrets(call, "--set-secrets")
+    _assert_no_address_literal_in_calls(run, ["ops@example.com"])
 
 
 def test_synthetic_combined_bridge_restores_legacy_job_deploys(
@@ -3433,6 +4501,11 @@ def test_synthetic_combined_bridge_restores_legacy_job_deploys(
         )
         assert "TR_OBSERVER_INTERNAL_TOKEN" not in deploy_text
         assert deployed_env["TR_SERVICE_SURFACE"] == "combined"
+        health = deploy[6].startswith("trusted-router-synthetic-")
+        assert (deployed_env.get("TR_SYNTHETIC_MINUTE_ROTATION") == "true") == health
+        if health:
+            assert deployed_env["TR_SYNTHETIC_RUNS_PER_INVOCATION"] == "1"
+            assert int(deployed_env["TR_SYNTHETIC_ROTATION_PER_PASS"]) == 2
         assert deployed_env["TR_ALLOW_DEPLOYED_COMBINED_SURFACE"] == "true"
         assert deployed_env["TR_RATE_LIMIT_ENABLED"] == "false"
         assert "TR_BYOK_KMS_KEY_NAME=" in deploy_text
@@ -4086,6 +5159,85 @@ def test_azure_deploy_with_no_secret_files_carries_the_running_apps_values_forwa
     assert {"observer-token", "monitor-key", "internal-token"} <= set(_app_secret_reads(run))
 
 
+def _az_fails(harness: DeployScriptHarness, pattern: str, times: int, after: str = "") -> None:
+    """Make the stub az fail its first `times` calls matching `pattern`,
+    counting from the image build when `after` is set."""
+    stub = harness.bin / "az"
+    # The stub answers by its own file name, so it keeps it.
+    original = harness.bin / "original" / "az"
+    original.parent.mkdir()
+    stub.rename(original)
+    count = harness.bin / "az-failures"
+    built = harness.bin / "az-built"
+    stub.write_text(
+        "#!/bin/bash\n"
+        f'pattern={shlex.quote(pattern)}\n'
+        f'[ "$1 $2" = "acr build" ] && touch {shlex.quote(str(built))}\n'
+        f'if [[ "$*" =~ $pattern ]] && {{ [ -z "{after}" ] || [ -e {shlex.quote(str(built))} ]; }} && [ "$(cat {shlex.quote(str(count))} 2>/dev/null | wc -l)" -lt {times} ]; then\n'
+        f"  echo failed >> {shlex.quote(str(count))}\n"
+        '  echo "ERROR: temporary failure" >&2\n'
+        "  exit 3\n"
+        "fi\n"
+        f'exec {shlex.quote(str(original))} "$@"\n'
+    )
+    stub.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["^acr.build", "secret.show.*pg-password", "^containerapp.show.-g.[^.]*$", "^acr.show", "^postgres.*show",
+     "^acr.repository.show-manifests"],
+)
+def test_azure_deploy_survives_a_temporary_failure_before_it_changes_the_app(
+    tmp_path: Path, pattern: str
+) -> None:
+    harness = DeployScriptHarness(tmp_path / "azure-temporary-failure")
+    _az_fails(harness, pattern, times=2)
+
+    run = harness.run(_AZURE, verifier_rc=0)
+
+    assert run.returncode == 0, summarise(run)
+    assert (harness.bin / "az-failures").read_text().splitlines() == ["failed"] * 2
+    assert "trying again in 20 s" in run.stderr or "containerapp.show" in pattern
+    updates = [c for c in run.calls if c[:3] == ["az", "containerapp", "update"]]
+    assert updates
+    assert not [c for c in run.calls if c[:3] == ["az", "containerapp", "create"]]
+
+
+def test_azure_deploy_still_stops_when_the_image_build_keeps_failing(tmp_path: Path) -> None:
+    harness = DeployScriptHarness(tmp_path / "azure-build-failure")
+    _az_fails(harness, "^acr.build", times=99)
+
+    run = harness.run(_AZURE, verifier_rc=0)
+
+    assert run.returncode == 3, summarise(run)
+    assert len((harness.bin / "az-failures").read_text().splitlines()) == 3
+    assert not [c for c in run.calls if c[:2] == ["az", "containerapp"] and c[2] in ("update", "create")]
+
+
+def test_azure_deploy_never_creates_an_app_it_already_saw(tmp_path: Path) -> None:
+    harness = DeployScriptHarness(tmp_path / "azure-app-unreadable")
+    _az_fails(harness, "^containerapp.show.-g.[^.]*$", times=99, after="acr-build")
+
+    run = harness.run(_AZURE, verifier_rc=0)
+
+    assert run.returncode != 0, summarise(run)
+    assert "refusing to create it" in run.stderr
+    assert len((harness.bin / "az-failures").read_text().splitlines()) == 3
+    assert not [c for c in run.calls if c[:2] == ["az", "containerapp"] and c[2] in ("update", "create")]
+
+
+def test_azure_deploy_refuses_when_it_cannot_list_the_group_of_a_missing_app(tmp_path: Path) -> None:
+    harness = DeployScriptHarness(tmp_path / "azure-group-unreadable")
+    _az_fails(harness, "^containerapp.(show.-g.[^.]*$|list)", times=99)
+
+    run = harness.run(_AZURE, verifier_rc=0)
+
+    assert run.returncode != 0, summarise(run)
+    assert not [c for c in run.calls if c[:3] == ["az", "acr", "build"]]
+    assert not [c for c in run.calls if c[:2] == ["az", "containerapp"] and c[2] in ("update", "create")]
+
+
 def test_azure_deploy_prefers_the_operators_secret_files_over_the_running_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4330,6 +5482,8 @@ def test_rollout_pins_serving_region_per_target_without_inheritance(
         rendered = _cloud_run_job_env(deploy)
         assert rendered["TR_SERVING_REGION"] == deploy[deploy.index("--region") + 1]
         assert rendered["TR_PRIMARY_REGION"] == "us-central1"
+        assert rendered["TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED"] == "true"
+        assert rendered["TR_WORKSPACE_ORIGIN_CONTROLS_ENABLED"] == "true"
         assert deploy[deploy.index("--set-env-vars") + 1].count("TR_SERVING_REGION=") == 1
 
 
@@ -4618,11 +5772,21 @@ def test_rollout_pins_dormant_drain_knobs_without_inheritance(
 
 
 def test_rollout_negotiation_regions_are_literal_and_configured(tmp_path, monkeypatch):
-    hostile = {'TR_ASYNC_SETTLE_NEGOTIATION_REGIONS': 'europe-west4'}
+    hostile = {'TR_ASYNC_SETTLE_NEGOTIATION_REGIONS': 'southamerica-east1'}
     isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **hostile})
     run = isolated.run('scripts/deploy/rollout.sh', extra_env=hostile)
     assert run.returncode == 0, summarise(run)
     deploy = next(call for call in run.calls if call[3:5] == ['run', 'deploy'])
     rendered = _cloud_run_job_env(deploy)
-    assert rendered['TR_ASYNC_SETTLE_NEGOTIATION_REGIONS'] == 'us-central1,us-west1,us-east4'
+    assert rendered['TR_ASYNC_SETTLE_NEGOTIATION_REGIONS'] == 'us-central1,us-west1,us-east4,europe-west4'
     assert set(rendered['TR_ASYNC_SETTLE_NEGOTIATION_REGIONS'].split(',')) <= set(rendered['TR_REGIONS'].split(','))
+
+
+def test_rollout_renders_the_decide_async_pin_whatever_the_caller_exports(tmp_path, monkeypatch):
+    # The pin as the deploy command carries it, not as the script spells it.
+    contrary = {'TR_ASYNC_SETTLE_DECIDE_ROUTE': 'false'}
+    isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **contrary})
+    run = isolated.run('scripts/deploy/rollout.sh', extra_env=contrary)
+    assert run.returncode == 0, summarise(run)
+    deploy = next(call for call in run.calls if call[3:5] == ['run', 'deploy'])
+    assert _cloud_run_job_env(deploy)['TR_ASYNC_SETTLE_DECIDE_ROUTE'] == 'true'

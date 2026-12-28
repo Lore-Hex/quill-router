@@ -6,7 +6,6 @@ import json
 import os
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -18,22 +17,20 @@ from scripts.pricing.base import (
     ModelPrice,
     ProviderPricingResult,
 )
+from scripts.pricing.catalog_pages import catalog_get
+from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from scripts.pricing.model_ids import (
     mapped_or_canonical_model_id,
     remember_upstream_id,
 )
+from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "nebius"
-URL = "https://api.tokenfactory.nebius.com/v1/models?verbose=true"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "nebius.json"
-)
+BASE_URL = "https://api.tokenfactory.nebius.com/v1"
+URL = f"{BASE_URL}/models?verbose=true"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "nebius.json"
 
 EXPECTED_MODELS = [
     "openai/gpt-oss-120b",
@@ -159,7 +156,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(URL, headers=headers)
+        response = catalog_get(client, URL, headers=headers)
         response.raise_for_status()
         payload = response.json()
 
@@ -207,7 +204,44 @@ def fetch() -> ProviderPricingResult:
     missing = sorted(set(_active_expected_models()) - set(prices))
     if missing:
         raise RuntimeError(f"nebius missing expected model(s): {missing}")
-    return ProviderPricingResult(slug=SLUG, prices=prices, source="api", fetched_url=URL)
+    held = _hold_models_nebius_does_not_serve(discovered, api_key)
+    return ProviderPricingResult(
+        slug=SLUG,
+        prices=prices,
+        source="api",
+        fetched_url=URL,
+        price_holds={
+            model_id: f"{model_id}: nebius lists it but did not answer a test request; not on sale"
+            for model_id in sorted(held)
+        },
+        price_index_model_ids=frozenset(prices.keys() - held),
+    )
+
+
+def _hold_models_nebius_does_not_serve(
+    discovered: dict[str, dict[str, Any]], api_key: str | None,
+) -> frozenset[str]:
+    """Send each new model one short request; hold those that do not answer.
+
+    Nebius listed MiniMax M3.1 Flash, with a price, and answered 404 "model not
+    found" for it. The listing alone put it on sale and every customer request
+    routed there failed (Sentry QUILL-ROUTER-PG). A held model is asked again
+    on each refresh. Models already on sale are not asked.
+    """
+    new = models_requiring_canary(MANIFEST_PATH, discovered)
+    healthy = {
+        model_id
+        for model_id in sorted(new)
+        if probe_openai_chat(
+            base_url=BASE_URL,
+            api_key=api_key,
+            model=discovered[model_id]["upstream_id"],
+            max_tokens=16,
+            require_usage=True,
+        )
+    }
+    apply_canary_results(discovered, checked_model_ids=new, healthy_model_ids=healthy)
+    return frozenset(new - healthy)
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
@@ -249,6 +283,12 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
             appended.append(model_id)
         row["input_token_price_per_m"] = price.prompt_micro_per_m
         row["output_token_price_per_m"] = price.completion_micro_per_m
+        if discovered is not None and "routable" in discovered:
+            # Asked on this refresh: a pass also lifts an earlier failure.
+            row["routable"] = discovered["routable"]
+            row.pop("routable_reason", None)
+            if "routable_reason" in discovered:
+                row["routable_reason"] = discovered["routable_reason"]
         updated.append(model_id)
 
     missing = sorted(set(_active_expected_models()) - set(updated))

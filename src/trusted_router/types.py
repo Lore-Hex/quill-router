@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from trusted_router.catalog import Model, ModelEndpoint
+
+# Where a leased settle came from, sent beside its full record: the route's
+# async-v1 wire, its synchronous mode, the older wire, or the outbox's drain.
+SettleOrigin = Literal["async_v1", "sync", "older", "drain"]
 
 
 class UsageType(StrEnum):
@@ -86,6 +90,7 @@ class ErrorType(StrEnum):
     KEY_LIMIT_EXCEEDED = "key_limit_exceeded"
     KEY_WINDOW_LIMIT_EXCEEDED = "key_window_limit_exceeded"
     INSUFFICIENT_CREDITS = "insufficient_credits"
+    STARTER_CREDIT_SESSION_REUSED = "starter_credit_session_reused"
     # A FEDERATED workspace with no spendable balance on THIS plane. Distinct
     # from insufficient_credits because the customer is very likely not out of
     # money — their credits are on the home plane and have not been

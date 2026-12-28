@@ -1,9 +1,12 @@
+from concurrent.futures import FIRST_COMPLETED
 from datetime import UTC, datetime
+from inspect import signature
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from tests.patience import HANG, HOLD
 from trusted_router import trust_owner_budget, trust_tier_cli
 
 NOW = datetime(2026, 9, 11, 21, tzinfo=UTC)
@@ -178,39 +181,49 @@ def test_a_platform_stop_in_a_worker_stops_the_parallel_pass(monkeypatch: pytest
 
 def test_a_stop_is_seen_while_another_worker_is_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
-    import time
 
     no_owner_scan(monkeypatch)
     blocked = threading.Event()
     release = threading.Event()
+    gave_up: list[bool] = []
 
     class BlockingStore(TierStore):
         def replicate_workspace_trust_reconciled_through(self, workspace_id: str, *_args: Any, **_kwargs: Any):
             if workspace_id == "ws-0":
                 blocked.set()
-                release.wait(10)
+                if not release.wait(HOLD):
+                    gave_up.append(True)
             return None
 
         def recompute_workspace_trust_tier(self, workspace_id: str, **kwargs: Any) -> int:
             if workspace_id == "ws-1":
-                assert blocked.wait(5)
+                assert blocked.wait(HANG)
                 raise WorkerStopped()
             return super().recompute_workspace_trust_tier(workspace_id, **kwargs)
 
     # Four workers, two workspaces: both are in flight when submission ends,
-    # so the stop has to be found by the final drain.
+    # so the stop has to be found by the final drain. It waits for the first to
+    # end, not for a while and then looks.
+    drains: list[tuple[int, dict[str, Any]]] = []
+    wait = trust_tier_cli.wait
+
+    def seen(*args: Any, **kwargs: Any) -> Any:
+        asked = signature(wait).bind(*args, **kwargs).arguments
+        drains.append((len(asked.pop("fs")), asked))
+        return wait(*args, **kwargs)
+
+    monkeypatch.setattr(trust_tier_cli, "wait", seen)
     store = BlockingStore(2)
-    started = time.monotonic()
     with pytest.raises(WorkerStopped):
         trust_tier_cli.run(store, concurrent_settings(4), now=NOW)
-    # The stop surfaced while ws-0 was still blocked, not after it finished.
-    assert time.monotonic() - started < 5
-    assert not release.is_set()
-
+    still_blocked = not gave_up
     release.set()
     for thread in threading.enumerate():
         if thread.name.startswith("trust-tier"):
-            thread.join(5)
+            thread.join(HANG)
+    # The stop surfaced while ws-0 was still blocked, not after it finished.
+    assert still_blocked
+    assert drains == [(2, {"return_when": FIRST_COMPLETED})]
     # Released after the stop, ws-0 wrote nothing.
     assert "ws-0" not in store.calls
 

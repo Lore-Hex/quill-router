@@ -11,6 +11,7 @@ succeed.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -35,8 +36,10 @@ OWNER_CUSTOMER = "cus_gates_owner"
 WEBHOOK_URL = "https://owner-collector.example/otlp"
 WEBHOOK_HEADER = "X-Owner-Collector-Token"
 # A fake provider key, assembled so no literal looks like a credential.
-BYOK_KEY = "-".join(["mistral", "owner", "fake", "9876"])
-BYOK_HINT = "mistra...9876"
+# The last four are not hex digits: pages carry random UUIDs, and one of those
+# can contain any four hex digits.
+BYOK_KEY = "-".join(["mistral", "owner", "fake", "zyxw"])
+BYOK_HINT = "mistra...zyxw"
 RECEIPT_URL = "https://pay.stripe.test/receipts/owner-receipt"
 FORBIDDEN = "Requires workspace manager role"
 
@@ -98,6 +101,8 @@ def billing_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         ),
         ("PaymentMethod.detach", {"id": OWNER_CARD}),
         ("PaymentIntent.search", SimpleNamespace(data=[_PAYMENT])),
+        # Turning auto-refill on runs one refill check at once.
+        ("PaymentIntent.create", SimpleNamespace(id="pi_gates")),
     ):
         monkeypatch.setattr(f"{sdk}.{target}", record(target, result))
     for name in ("create_paypal_checkout_session", "create_adyen_checkout_session"):
@@ -168,7 +173,9 @@ def test_member_cannot_use_billing(
     gates: Gates, billing_calls: list[str], method: str, path: str, data: dict[str, str] | None,
 ) -> None:
     before = _billing_state(gates.workspace_id)
-    response = gates.client("member").request(method, path, data=data, follow_redirects=False)
+    response = gates.client("member").request(
+        method, path, data=data, headers={"Origin": "http://testserver"}, follow_redirects=False
+    )
     assert response.status_code == 403, response.text
     assert FORBIDDEN in response.text
     assert billing_calls == []
@@ -181,6 +188,7 @@ def test_owner_and_admin_can_use_billing(gates: Gates, billing_calls: list[str],
 
     saved = client.post(
         "/console/credits/auto-refill",
+        headers={"Origin": "http://testserver"},
         data={"enabled": "1", "threshold": "20", "amount": "60"},
         follow_redirects=False,
     )
@@ -190,17 +198,18 @@ def test_owner_and_admin_can_use_billing(gates: Gates, billing_calls: list[str],
 
     checkout = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "25", "payment_method": "card"},
         follow_redirects=False,
     )
     assert checkout.status_code == 303, checkout.text
     assert checkout.headers["location"] == "https://checkout.stripe.test/session"
 
-    added = client.post("/console/credits/payment-methods/add", follow_redirects=False)
+    added = client.post("/console/credits/payment-methods/add", headers={"Origin": "http://testserver"}, follow_redirects=False)
     assert added.status_code == 303
     assert added.headers["location"] == "https://checkout.stripe.test/session"
 
-    portal = client.post("/console/credits/payment-methods/manage", follow_redirects=False)
+    portal = client.post("/console/credits/payment-methods/manage", headers={"Origin": "http://testserver"}, follow_redirects=False)
     assert portal.status_code == 303
     assert portal.headers["location"] == "https://billing.stripe.test/portal"
 
@@ -209,13 +218,14 @@ def test_owner_and_admin_can_use_billing(gates: Gates, billing_calls: list[str],
     assert "Visa ····4242" in details.text
     assert RECEIPT_URL in details.text
 
-    removed = client.post("/console/credits/payment-methods/remove", follow_redirects=False)
+    removed = client.post("/console/credits/payment-methods/remove", headers={"Origin": "http://testserver"}, follow_redirects=False)
     assert removed.status_code == 303
     assert removed.headers["location"] == "/console/credits?payment_method=removed"
     assert _billing_state(gates.workspace_id)[1] is None
 
     # stripe-details makes its two reads concurrently, so compare as a multiset.
     assert sorted(billing_calls) == sorted([
+        "PaymentIntent.create",  # turning auto-refill on below its threshold charges at once
         "checkout.Session.create",  # checkout
         "checkout.Session.create",  # add a card (setup session)
         "billing_portal.Session.create",
@@ -225,12 +235,19 @@ def test_owner_and_admin_can_use_billing(gates: Gates, billing_calls: list[str],
     ])
 
 
+def _without_search_data(html: str) -> str:
+    # The header search embeds the same docs titles (e.g. "Signed Inference Receipts") on every console page.
+    return re.sub(r'<script id="site-chrome-data".*?</script>', "", html, flags=re.S)
+
+
 def test_member_credits_page_shows_the_balance_only(gates: Gates, billing_calls: list[str]) -> None:
     page = gates.client("member").get("/console/credits")
     assert page.status_code == 200
     assert page.headers["cache-control"] == "private, no-store"
     assert "credits-balance-amount" in page.text
     assert "Only workspace owners and admins can manage billing." in page.text
+    member_text = _without_search_data(page.text)
+    assert "Signed Inference Receipts" in page.text  # the stripped data was there
     for hidden in (
         "/console/credits/checkout",
         "/console/credits/payment-methods",
@@ -244,7 +261,7 @@ def test_member_credits_page_shows_the_balance_only(gates: Gates, billing_calls:
         "Receipt",
         OWNER_CARD[-6:],
     ):
-        assert hidden not in page.text, hidden
+        assert hidden not in member_text, hidden
     assert billing_calls == []
 
     owner_page = gates.client("owner").get("/console/credits")
@@ -262,6 +279,7 @@ def test_member_credits_page_shows_the_balance_only(gates: Gates, billing_calls:
 def _owner_broadcast(client: TestClient) -> None:
     created = client.post(
         "/console/broadcast",
+        headers={"Origin": "http://testserver"},
         data={
             "name": "Owner collector",
             "destination_type": "webhook",
@@ -283,6 +301,7 @@ def test_member_cannot_create_or_delete_broadcast_destinations(gates: Gates) -> 
 
     created = member.post(
         "/console/broadcast",
+        headers={"Origin": "http://testserver"},
         data={
             "name": "Member exfiltration",
             "destination_type": "webhook",
@@ -294,7 +313,7 @@ def test_member_cannot_create_or_delete_broadcast_destinations(gates: Gates) -> 
     )
     assert created.status_code == 403, created.text
     assert FORBIDDEN in created.text
-    deleted = member.post(f"/console/broadcast/{existing.id}/delete", follow_redirects=False)
+    deleted = member.post(f"/console/broadcast/{existing.id}/delete", headers={"Origin": "http://testserver"}, follow_redirects=False)
     assert deleted.status_code == 403, deleted.text
     assert [d.id for d in STORE.list_broadcast_destinations(gates.workspace_id)] == [existing.id]
 
@@ -315,7 +334,7 @@ def test_owner_and_admin_manage_broadcast_destinations(gates: Gates, role: str) 
     page = client.get("/console/broadcast")
     assert WEBHOOK_URL in page.text
     assert 'action="/console/broadcast"' in page.text
-    deleted = client.post(f"/console/broadcast/{destination.id}/delete", follow_redirects=False)
+    deleted = client.post(f"/console/broadcast/{destination.id}/delete", headers={"Origin": "http://testserver"}, follow_redirects=False)
     assert deleted.status_code == 303
     assert STORE.list_broadcast_destinations(gates.workspace_id) == []
 
@@ -323,7 +342,7 @@ def test_owner_and_admin_manage_broadcast_destinations(gates: Gates, role: str) 
 def test_member_cannot_save_byok_and_sees_no_key_hint(gates: Gates) -> None:
     owner = gates.client("owner")
     saved = owner.post(
-        "/console/byok", data={"provider": "mistral", "api_key": BYOK_KEY}, follow_redirects=False,
+        "/console/byok", headers={"Origin": "http://testserver"}, data={"provider": "mistral", "api_key": BYOK_KEY}, follow_redirects=False,
     )
     assert saved.status_code == 303, saved.text
     assert [p.key_hint for p in STORE.list_byok_providers(gates.workspace_id)] == [BYOK_HINT]
@@ -331,6 +350,7 @@ def test_member_cannot_save_byok_and_sees_no_key_hint(gates: Gates) -> None:
     member = gates.client("member")
     refused = member.post(
         "/console/byok",
+        headers={"Origin": "http://testserver"},
         data={"provider": "mistral", "api_key": "member-replacement-key-0000"},
         follow_redirects=False,
     )
@@ -343,7 +363,7 @@ def test_member_cannot_save_byok_and_sees_no_key_hint(gates: Gates) -> None:
     assert page.status_code == 200
     assert "Mistral" in page.text and "Key set" in page.text
     assert "Only workspace owners and admins can manage provider keys." in page.text
-    assert BYOK_HINT not in page.text and "9876" not in page.text
+    assert BYOK_HINT not in page.text and "zyxw" not in page.text
     assert 'action="/console/byok"' not in page.text
     assert BYOK_HINT in owner.get("/console/byok").text
 
@@ -351,7 +371,7 @@ def test_member_cannot_save_byok_and_sees_no_key_hint(gates: Gates) -> None:
 def test_admin_can_save_byok(gates: Gates) -> None:
     admin = gates.client("admin")
     saved = admin.post(
-        "/console/byok", data={"provider": "mistral", "api_key": BYOK_KEY}, follow_redirects=False,
+        "/console/byok", headers={"Origin": "http://testserver"}, data={"provider": "mistral", "api_key": BYOK_KEY}, follow_redirects=False,
     )
     assert saved.status_code == 303, saved.text
     assert BYOK_HINT in admin.get("/console/byok").text
@@ -369,6 +389,7 @@ def test_auto_refill_threshold_at_or_above_amount_is_a_form_error(
     before = _billing_state(gates.workspace_id)
     response = client.post(
         "/console/credits/auto-refill",
+        headers={"Origin": "http://testserver"},
         data={"enabled": "1", "threshold": threshold, "amount": amount},
         follow_redirects=False,
     )
@@ -384,6 +405,7 @@ def test_auto_refill_accepts_a_threshold_below_the_amount_and_any_disable(gates:
     client = gates.client("owner")
     below = client.post(
         "/console/credits/auto-refill",
+        headers={"Origin": "http://testserver"},
         data={"enabled": "1", "threshold": "49", "amount": "50"},
         follow_redirects=False,
     )
@@ -394,6 +416,7 @@ def test_auto_refill_accepts_a_threshold_below_the_amount_and_any_disable(gates:
     # Switching off must always work, even with numbers saved before the rule.
     off = client.post(
         "/console/credits/auto-refill",
+        headers={"Origin": "http://testserver"},
         data={"threshold": "500", "amount": "5"},
         follow_redirects=False,
     )
@@ -467,7 +490,7 @@ def test_member_cannot_start_identity_verification_on_the_shared_workspace(gates
     before = live_credit_summary(gates.workspace_id)
     member = gates.client("member")
 
-    started = member.post("/console/account/verification/identity/start", follow_redirects=False)
+    started = member.post("/console/account/verification/identity/start", headers={"Origin": "http://testserver"}, follow_redirects=False)
     assert started.status_code == 403, started.text
     assert FORBIDDEN in started.text
     assert live_credit_summary(gates.workspace_id) == before
@@ -570,6 +593,7 @@ def test_a_members_credit_transfer_post_lands_on_the_credits_note(gates: Gates) 
     member = gates.client("member")
     response = member.post(
         "/console/credit-transfers",
+        headers={"Origin": "http://testserver"},
         data={"recipient_username": "someone", "amount": "1", "idempotency_key": "gates-transfer"},
         follow_redirects=False,
     )

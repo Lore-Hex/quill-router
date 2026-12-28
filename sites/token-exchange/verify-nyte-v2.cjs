@@ -23,66 +23,143 @@ const now=new Date().toISOString();let evidence={generated_at:now,prices:[{model
 await page.route('**/token-exchange/evidence/**',r=>r.fulfill({json:evidence}));
 let downloads=0;let success=false;
 await page.route('**/token-exchange/brief',r=>{downloads++;const data=r.request().postDataJSON();assert.equal(data.resource,'brochure');assert.equal(data.website,'');return r.fulfill(success?{status:200,contentType:'application/pdf',body:'%PDF-1.4\n%%EOF'}:{status:429,body:''});});
-let modelCount=731, providerRows=[{id:'one',routing_status:'active'},{id:'two',routing_status:'blocked'}];
-let catalogueUnavailable=false;
-await page.route('**/v1/models/count', r=>r.fulfill(catalogueUnavailable?{status:503,body:''}:{json:{data:{count:modelCount}}}));
-await page.route('**/v1/providers', r=>r.fulfill(catalogueUnavailable?{status:503,body:''}:{json:{data:providerRows}}));
 await page.clock.install();
 await page.goto(base+'/');
+// Home ticker: under the header, gap-free on wide screens, one still set when motion is reduced.
+for (const width of [390,1440,2560]) {
+ await page.setViewportSize({width,height:900});
+ const t=await page.evaluate(()=>{const set=document.querySelector('.n-ticker-set'),clip=document.querySelector('.n-ticker-clip');
+  return {top:document.querySelector('.n-ticker').getBoundingClientRect().top,header:document.querySelector('header').getBoundingClientRect().bottom,
+   sets:document.querySelectorAll('.n-ticker-set').length,set:set.getBoundingClientRect().width,clip:clip.getBoundingClientRect().width,
+   animation:getComputedStyle(document.querySelector('.n-ticker-track')).animationName}});
+ assert(Math.abs(t.top-t.header)<=1,`ticker sits under the header at ${width}px`);
+ assert((t.sets-1)*t.set>=t.clip,`ticker copies fill the strip at ${width}px`);
+ assert.equal(t.animation,'n-tk');
+}
+await page.emulateMedia({reducedMotion:'reduce'});
+for (const width of [360,1280]) {
+ await page.setViewportSize({width,height:800});
+ assert.equal(await page.locator('.n-ticker-track').evaluate(e=>getComputedStyle(e).animationName),'none');
+ assert.equal(await page.locator('.n-ticker-set:visible').count(),1);
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`still ticker fits at ${width}px`);
+}
+// The ticker and the daily index file. Each case loads the home page with its own series.json.
+{
+ // Price is the last day; the change compares it with the day seven before.
+ const week=(before,last)=>[1,1,before,1,1,1,1,1,1,last];
+ const file=(as_of,series)=>({as_of,unit:'USD per billion tokens',start:'2025-10-01',series});
+ const madeUp={ALL:week(1000,1500),AAA:week(2000,2000),A:week(100,90),B:week(50,50.02),C:week(20,18.6)};
+ // Reads the ticker on the page, or the one in the given HTML.
+ const snapshot=(tp,html)=>tp.evaluate(html=>{const el=(html?new DOMParser().parseFromString(html,'text/html'):document).querySelector('.n-ticker');
+  return {sets:[...el.querySelectorAll('.n-ticker-set')].map(s=>s.textContent),date:el.querySelector('time').dateTime,day:el.querySelector('time').textContent,moves:[...el.querySelectorAll('[data-change]')].map(e=>e.className)};},html||null);
+ // Loads the home page with this answer for the file, and waits until ticker.js has asked for it.
+ const load=async respond=>{
+  const tp=await browser.newPage({viewport:{width:1440,height:900}});let asked=0;
+  await tp.route('**/assets/token-index/series.json',r=>{asked++;return respond(r);});
+  const request=tp.waitForRequest('**/assets/token-index/series.json');
+  await tp.goto(base+'/');await request;await tp.waitForTimeout(300);
+  assert.equal(asked,1,'ticker.js asks for the index file once');
+  return tp;
+ };
+ const builtHtml=await (await page.request.get(base+'/')).text();
+ const built=await snapshot(page,builtHtml);
+
+ // A newer file: its figures show in every copy of the loop.
+ let tp=await load(r=>r.fulfill({json:file('2027-01-05',madeUp)}));
+ let now=await snapshot(tp);
+ assert.equal(now.date,'2027-01-05');assert.equal(now.day,'Jan 5');assert.equal(now.sets.length,4);
+ for (const text of now.sets) for (const part of ['$1,500 / 1B tokens +50.0% 7D','$2,000 0.0%','$90 -10.0%','$50 0.0%','$19 -7.0%']) assert(text.includes(part),`ticker copy shows ${part}`);
+ assert.deepEqual(now.moves.slice(0,5),['dn up','dn flat','dn down','dn flat','dn down']);
+ assert.equal(await tp.locator('.n-ticker-set').first().locator('[data-change="A"] .n-ticker-sr').textContent(),', down 10.0% over seven days');
+ await tp.close();
+
+ // The ticker keeps the figures it was built with when the file cannot be read, is no newer
+ // than the build, or carries a date that is not a real day.
+ for (const [why,respond] of [['unreadable',r=>r.abort()],['same day as the build',r=>r.fulfill({json:file(built.date,madeUp)})],
+   ['older than the build',r=>r.fulfill({json:file('2020-01-01',madeUp)})],['bad date',r=>r.fulfill({json:file('2099-13-01',madeUp)})],
+   ['one grade missing',r=>r.fulfill({json:file('2099-01-01',{...madeUp,C:[18]})})]]) {
+  tp=await load(respond);assert.deepEqual(await snapshot(tp),built,`ticker keeps its built figures: ${why}`);await tp.close();
+ }
+
+ // ticker.js formats figures the way index_ticker() does: a newer file holding the build's
+ // own prices and changes leaves every copy reading exactly as it was built.
+ const figures=await page.evaluate(html=>{const el=new DOMParser().parseFromString(html,'text/html').querySelector('.n-ticker-set');
+  return Object.fromEntries(['ALL','AAA','A','B','C'].map(code=>[code,[Number(el.querySelector(`[data-price="${code}"]`).textContent.replace(/[$,]/g,'')),parseFloat(el.querySelector(`[data-change="${code}"] [aria-hidden]`).textContent)]]));},builtHtml);
+ tp=await load(r=>r.fulfill({json:file('2099-01-01',Object.fromEntries(Object.entries(figures).map(([code,[price,change]])=>[code,week(price/(1+change/100),price)])))}));
+ now=await snapshot(tp);
+ assert.equal(now.day,'Jan 1');assert.deepEqual(now.sets,built.sets);assert.deepEqual(now.moves,built.moves);
+ await tp.close();
+}
+await page.emulateMedia({reducedMotion:'no-preference'});
 for (const width of [1440,390]) {
  await page.setViewportSize({width,height:844});
  const heroActions=page.locator('.hero .btns, .v3-hero .btns');
- assert.deepEqual(await heroActions.locator('a,button').allTextContents(),['Reserved tokens','Get the buyer deck']);
- assert.equal(await heroActions.getByRole('link',{name:'Reserved tokens',exact:true}).getAttribute('href'),'/buy');
- assert.equal(await heroActions.getByRole('button',{name:'Get the buyer deck',exact:true}).getAttribute('data-open'),'deck');
+ // One hero action, Start free, to TrustedRouter.
+ assert.deepEqual(await heroActions.locator('a,button').allTextContents(),['Start free']);
+ assert.match(await heroActions.getByRole('link',{name:'Start free',exact:true}).getAttribute('href'),/^https:\/\/trustedrouter\.com\/console\/api-keys\?/);
  assert(await page.locator('header').getByRole('link',{name:'Start building',exact:true}).isVisible());
- // v2 home: the two skipped routes stay in flow below the hero. v3 home: the protection-layers section is gone
- // and the walkthrough shows a round play button.
- const v3=await page.locator('.v3-hero').count()>0;
- if(v3){
-  assert.equal(await page.locator('.v3-layers').count(),0);
-  assert(await page.locator('#filmPlay .pb').isVisible());
- }else{
-  const rows=await page.locator('.r-row.skip').evaluateAll(elements=>elements.map(el=>({position:getComputedStyle(el).position,top:el.getBoundingClientRect().top})));
-  assert.equal(rows.length,2);assert(rows.every(row=>row.position!=='absolute' && row.top>0));
- }
+ // The body is the hero, the Band and the press quote beside the case study; nothing else.
+ assert.deepEqual(await page.locator('main > section').evaluateAll(els=>els.map(el=>el.className)),['hero-home v3-hero','v3-social']);
+ assert.equal(await page.locator('#film, [data-catalog-models], .v3-labs, .v3-team-list, .closing').count(),0);
 }
+// The hero sentence links each report their own click name from the hero.
+const heroLinks=[['Get a price for your AI spend',/^https:\/\/trustedrouter\.com\/pricing\?/,'home_pricing'],['use any model with one key',/^https:\/\/trustedrouter\.com\/console\/api-keys\?/,'home_api_key'],['privately',/^\/confidential$/,'home_confidential'],['buy batch inference priced every minute',/^\/pool$/,'home_pool'],['sell your idle compute',/^\/suppliers$/,'home_suppliers'],['Start free',/^https:\/\/trustedrouter\.com\/console\/api-keys\?/,'api_key']];
+for (const [name,href,cta] of heroLinks) {
+ const link=page.locator('.v3-hero').getByRole('link',{name,exact:true});
+ assert.match(await link.getAttribute('href'),href);
+ await link.evaluate(el=>{el.addEventListener('click',e=>e.preventDefault(),{once:true});el.click();});
+}
+// Start free and the hero key link open the sign-up box in place; both choices start
+// TrustedRouter sign-in with the exchange tags and no next, so new accounts reach the welcome page.
+const signupBox=page.locator('#m-signup');
+await page.keyboard.press('Escape');await signupBox.waitFor({state:'hidden'});
+for (const width of [360,1440]) {
+ await page.setViewportSize({width,height:800});
+ const start=page.locator('.v3-hero').getByRole('link',{name:'Start free',exact:true});
+ await start.click();await signupBox.waitFor({state:'visible'});
+ assert.equal(await signupBox.locator('.signup-label').innerText(),'START FREE');assert.equal(await signupBox.locator('h2').innerText(),'Sign in');
+ assert((await signupBox.locator('.mbox').boundingBox()).width<=Math.min(520,width-32)+1,`sign-up box fits at ${width}px`);
+ for (const [name,provider] of [['Continue with Google','google'],['Continue with GitHub','github']]) {
+  const choice=signupBox.getByRole('link',{name,exact:true});
+  assert.match(await choice.getAttribute('href'),new RegExp(`^https://trustedrouter\\.com/auth/${provider}/login\\?.*exchange_market=new-york`));
+  assert(!(await choice.getAttribute('href')).includes('next='));assert.equal(await choice.getAttribute('target'),null);
+ }
+ await signupBox.getByRole('button',{name:'Close',exact:true}).click();await signupBox.waitFor({state:'hidden'});
+ await start.evaluate(el=>new Promise(r=>{const t=()=>el===document.activeElement?r():requestAnimationFrame(t);t();}));
+}
+await page.setViewportSize({width:390,height:844});
+await page.locator('.v3-hero').getByRole('link',{name:'use any model with one key',exact:true}).click();await signupBox.waitFor({state:'visible'});
+await page.mouse.click(4,4);await signupBox.waitFor({state:'hidden'});
+// The header Sign in opens the same box: from the bar on desktop, from the open menu on phones.
+await page.setViewportSize({width:1440,height:900});await page.locator('.hdr-signin').click();await signupBox.waitFor({state:'visible'});
+assert.equal(await signupBox.locator('.signup-label').innerText(),'START FREE');assert.equal(await signupBox.locator('h2').innerText(),'Sign in');await page.keyboard.press('Escape');await signupBox.waitFor({state:'hidden'});
+await page.setViewportSize({width:390,height:844});await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('.hdr-signin').click();await signupBox.waitFor({state:'visible'});
+assert.equal(await page.locator('#menuBtn').getAttribute('aria-expanded'),'false');await page.keyboard.press('Escape');await signupBox.waitFor({state:'hidden'});
+await page.waitForFunction(()=>document.activeElement.id==='menuBtn');
+await page.waitForTimeout(200);
+for (const [,,cta] of heroLinks) assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta===cta&&e.position==='hero'),cta);
 await page.getByRole('button',{name:'Menu',exact:true}).click();
 await page.keyboard.press('Tab');assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('href')),'/confidential');
 await page.keyboard.press('Escape');assert.equal(await page.evaluate(()=>document.activeElement.id),'menuBtn');
 assert.equal(await page.locator('#menuBtn').getAttribute('aria-expanded'),'false');
 
-const played=page.waitForRequest(request=>request.url().endsWith('/token-exchange/events') && request.postDataJSON()?.event==='nyte.video_played');
-await page.getByRole('button',{name:'Play the 90-second walkthrough',exact:true}).click();
-await page.waitForFunction(()=>document.getElementById('film').classList.contains('playing'));
-assert.equal((await played).postDataJSON().event,'nyte.video_played');
-const counts={models:731,providers:1};
-await page.waitForFunction(()=>document.querySelector('[data-catalog-models]').textContent==='731');
-assert.equal(await page.locator('[data-catalog-models]').textContent(),counts.models.toLocaleString());
-assert.equal(await page.locator('[data-catalog-providers]').textContent(),counts.providers.toLocaleString());
-assert.equal(await page.locator('.catalog-source').count(),0);
-modelCount=812;providerRows.push({id:'three',routing_status:'active'});
-await page.clock.fastForward(60000);
-await page.waitForFunction(()=>document.querySelector('[data-catalog-models]').textContent==='812' && document.querySelector('[data-catalog-providers]').textContent==='2');
-catalogueUnavailable=true;await page.clock.fastForward(60000);
-await page.waitForFunction(()=>document.querySelector('[data-catalog-models]').textContent==='—' && document.querySelector('[data-catalog-providers]').textContent==='—');
-catalogueUnavailable=false;modelCount=-1;providerRows=[{id:'unknown'}];await page.clock.fastForward(60000);
-assert.equal(await page.locator('[data-catalog-models]').textContent(),'—');
-assert.equal(await page.locator('[data-catalog-providers]').textContent(),'—');
-modelCount=813;providerRows=[{id:'restored',routing_status:'active'}];await page.clock.fastForward(60000);
-await page.waitForFunction(()=>document.querySelector('[data-catalog-models]').textContent==='813');
 await page.clock.resume();
-await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('#nav').getByRole('link',{name:'Confidential API',exact:true}).click();await page.waitForURL('**/confidential');
-await page.locator('.privacy-price').first().waitFor();assert.match(await page.locator('[data-live-price-unit]').textContent(),/^Updated .* UTC$/);assert.equal(await page.locator('.tbl-foot').count(),0);assert.equal(await page.locator('.health-bar').count(),0);assert.equal(await page.locator('.uptime-figure').count(),1);assert.equal(await page.locator('.uptime-figure').textContent(),'100.00%');assert.equal(await page.locator('.build-digest').count(),1);assert.equal(await page.locator('.att-unproven dd').textContent(),'Not proven by attestation');assert.equal(await page.locator('.privacy-provider').first().textContent(),'Confidential + E2EE');
+await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('#nav').getByRole('link',{name:'TrustedRouter',exact:true}).click();await page.waitForURL('**/confidential');
+await page.locator('.privacy-price').first().waitFor();assert.equal(await page.locator('[data-live-price-unit],[data-live-checked]').count(),0);for(const name of ['Published release','Live status']){const l=page.getByRole('link',{name,includeHidden:true});assert.equal(await l.count(),1);assert(!(await l.isVisible()),`${name} hides once data shows`);}assert.equal(await page.locator('.tbl-foot').count(),0);assert.equal(await page.locator('.health-bar').count(),0);assert.equal(await page.locator('.uptime-figure').count(),1);assert.equal(await page.locator('.uptime-figure').textContent(),'100.00%');assert.equal(await page.locator('.build-digest').count(),1);{const t=page.locator('.digest-toggle');assert.equal(await t.getAttribute('aria-expanded'),'false');assert.match(await t.textContent(),/^sha256:[a-f0-9]{8}…[a-f0-9]{6}$/);await t.click();assert.equal(await t.getAttribute('aria-expanded'),'true');assert.match(await t.textContent(),/^sha256:[a-f0-9]{64}$/);await t.click();assert.equal(await t.getAttribute('aria-expanded'),'false');}assert.equal(await page.locator('.att-unproven dd').textContent(),'Not proven by attestation');assert.equal(await page.locator('.privacy-provider').first().textContent(),'Verified + E2EE');assert.equal(await page.locator('.privacy-host').first().textContent(),'Tinfoil');
 assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-await page.locator('.hero-api a',{hasText:'Start building'}).click();await page.waitForURL('**/confidential#start');
-await page.getByRole('button',{name:'Get the buyer deck',exact:true}).click();assert(await page.locator('dialog').isVisible());
+// One action in the hero: Get your API key, to TrustedRouter's API keys page.
+assert.deepEqual(await page.locator('.hero-api .btn').allTextContents(),['Get your API key']);assert.match(await page.locator('.hero-api .btn').getAttribute('href'),/^https:\/\/trustedrouter\.com\/console\/api-keys\?/);
+await page.locator('.hero-api .btn').click();await signupBox.waitFor({state:'visible'});assert.equal(await signupBox.locator('h2').innerText(),'Get your API key');
+assert.equal(await signupBox.locator('.signup-label').innerText(),'START FREE');assert.equal(page.url().endsWith('/confidential'),true);await page.keyboard.press('Escape');await signupBox.waitFor({state:'hidden'});
+await page.locator('header .btn-sm',{hasText:'Start building'}).click();await page.waitForURL('**/confidential#start');
+// The page body has no deck button; the menu's Buyer deck link opens the form in place.
+await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('#nav a[href="/#deck"]').click();await page.locator('#m-deck').waitFor({state:'visible'});
 await page.getByRole('button',{name:'Download the deck',exact:true}).click();assert.equal(downloads,0);
 await page.locator('input[name=email]').fill('preview@example.com');await page.getByRole('button',{name:'Download the deck',exact:true}).click();await page.waitForFunction(()=>document.getElementById('brochure-status').dataset.state==='error');assert.equal(downloads,1);assert(!(events.some(e=>e.event==='nyte.form_submitted')));
 success=true;const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download the deck',exact:true}).click();assert.equal((await download).suggestedFilename(),'NYTE-Buyer-Deck.pdf');await page.waitForFunction(()=>document.getElementById('brochure-status').dataset.state==='success');
-await page.keyboard.press('Escape');assert(!(await page.locator('dialog').isVisible()));
+await page.keyboard.press('Escape');assert(!(await page.locator('#m-deck').isVisible()));
 await page.waitForTimeout(200);assert(events.some(e=>e.event==='nyte.form_submitted'&&e.form==='buyer_deck'));assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta==='api_quick_start'));assert(events.every(e=>!('email' in e)));
-evidence={...evidence,generated_at:'2000-01-01T00:00:00Z'};await page.reload();await page.waitForTimeout(200);assert.equal(await page.locator('.build-digest').count(),0);assert.equal(await page.locator('.uptime-figure').count(),0);assert(await page.getByRole('link',{name:'Published release'}).isVisible());
+evidence={...evidence,generated_at:'2000-01-01T00:00:00Z'};await page.reload();for(const name of ['Published release','Live status'])await page.getByRole('link',{name}).waitFor({state:'visible'});assert.equal(await page.locator('.build-digest').count(),0);assert.equal(await page.locator('.uptime-figure').count(),0);
 
 await page.setViewportSize({width:1440,height:900});
 await page.goto(base+'/index');
@@ -105,7 +182,7 @@ for (const path of ['/', '/confidential', '/suppliers', '/providers', '/trusted-
   .map(el=>el.textContent.trim()));
  assert.deepEqual(overflowing,[],`${path}: button text must fit at 320px`);
 }
-// The shared mobile header retains its primary CTA, and the API hero follows its content.
+// The shared mobile header retains its primary CTA, and the API hero ends close under its button.
 for (const width of [320, 360, 390, 430, 768, 880]) {
  await page.setViewportSize({width,height:844});await page.goto(base+'/confidential');await page.evaluate(()=>document.fonts.ready);
  const cta=page.locator('header .btn-sm');assert(await cta.isVisible());
@@ -118,7 +195,9 @@ for (const width of [320, 360, 390, 430, 768, 880]) {
  });
  assert(!layout.overflow,`header must fit at ${width}px`);
  if(width<=600)assert(layout.brandGap>=24,`wordmark needs breathing room at ${width}px`);
- assert(layout.gap<=(width<=600?41:81),`API hero must follow its content at ${width}px`);
+ // The hero follows its content; its Band sits at the foot of the page, above the footer.
+ assert(layout.gap<=81,`API hero must follow its content at ${width}px`);
+ assert.equal(await page.locator('.hero-api+.v3-band').count(),0);assert.equal(await page.locator('.cf-faq+.v3-band').count(),1);
 }
 // Published index dates and movements remain readable on phones and desktop.
 for (const width of [320,390,768,1440]) {
@@ -209,20 +288,20 @@ await page.goto(base+'/trusted-cowork');
 assert.equal(await page.locator('#nav a[href="/trusted-cowork"]').getAttribute('aria-current'),'page');
 assert.match(await page.locator('[data-group=buy] .nav-toggle').getAttribute('class'),/on/);
 await page.setViewportSize({width:390,height:844});
-assert(await page.locator('.cw-screenshot img').evaluate(el=>el.complete&&el.naturalWidth===1600));
+assert(await page.locator('.cw-screenshot img').evaluate(el=>el.complete&&el.naturalWidth===1360&&el.naturalHeight===234));
 await page.keyboard.press('Tab');
 await page.locator('.cw-hero a').first().focus();
 assert.equal(await page.locator('.cw-hero a').first().evaluate(el=>getComputedStyle(el).outlineStyle),'solid');
 await page.locator('.cw-hero a').first().evaluate(el=>el.addEventListener('click',e=>e.preventDefault()));
 await page.locator('.cw-hero a').first().click();
-await page.waitForTimeout(100);
-assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta==='download_apple_silicon'&&e.page==='/trusted-cowork'&&e.position==='hero'));
+// Poll for the beacon instead of a fixed wait: CI runners can take longer than 100ms to deliver it.
+const sawEvent=async match=>{for(let i=0;i<100&&!events.some(match);i++) await page.waitForTimeout(50);return events.some(match);};
+assert(await sawEvent(e=>e.event==='nyte.cta_clicked'&&e.cta==='download_apple_silicon'&&e.page==='/trusted-cowork'&&e.position==='hero'));
 for (const [selector,cta] of [['.btn-primary','download_apple_silicon'],['.btn-secondary','download_intel_mac']]) {
  const button=page.locator('.cw-download '+selector);
  await button.evaluate(el=>el.addEventListener('click',e=>e.preventDefault()));
  await button.click();
- await page.waitForTimeout(100);
- assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta===cta&&e.page==='/trusted-cowork'&&e.position==='close'));
+ assert(await sawEvent(e=>e.event==='nyte.cta_clicked'&&e.cta===cta&&e.page==='/trusted-cowork'&&e.position==='close'));
 }
 // Date behavior uses independent sample links and a fixed clock, not the page roster.
 await page.clock.install({time:new Date('2026-10-27T12:00:00')});
@@ -332,13 +411,13 @@ if(process.argv[2]){
    assert.equal(signup.searchParams.get('exchange_market'),slug);assert.equal(signup.searchParams.get('utm_source'),market.domain);
    const place=market.faq_place??market.region;
    assert.equal(await cityPage.locator('#place-faq').count(),place?1:0,`${slug} data-location FAQ`);
-   if(place){assert.equal(await cityPage.locator('#place-faq summary').textContent(),`Does ${place} mean our data stays in ${place}?`);
-    assert.equal(await cityPage.locator('#place-faq [data-us-only]').count(),market.us?1:0);}
+   if(place)assert.equal(await cityPage.locator('#place-faq summary').textContent(),`Do requests run in ${place}?`);
    await cityPage.goto(`https://${market.domain}/buy`);
    assert.equal(await cityPage.locator('.hdr .brand-place').innerText(),market.logo_place||market.region);
    assert.equal(await cityPage.locator('.hdr .brand-by').innerText(),'by NYTE');
    assert.equal(await cityPage.locator('.buy-intro a, a[href*="manage-reservation"]').first().getAttribute('href'),'https://nytokenexchange.com/manage-reservation');
    assert.equal(await cityPage.evaluate(()=>document.documentElement.dataset.billedBy),'New York Token Exchange (NYTE)','city checkout names who bills the card');
+   assert.equal(await cityPage.title(),`Reserved tokens | ${market.name} · by NYTE`);
    assert.equal(await cityPage.locator('[data-exchange-name]').textContent(),`${market.name} · by NYTE`);
    assert.equal(await cityPage.locator('.market-links').count(),0,'shared pages list no other markets');
    assert.equal(await cityPage.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`${slug} /buy fits at ${width}px`);

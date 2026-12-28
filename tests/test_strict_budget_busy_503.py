@@ -155,7 +155,7 @@ def test_the_busy_503_is_marked_once_with_the_requests_trace(caplog: pytest.LogC
         assert f"request_id={REQUEST_ID}" in warning.getMessage()
         assert "error_class=StrictBudgetBusy" in warning.getMessage()
         assert "trace=" not in warning.getMessage()
-    assert "route=/internal/gateway/authorize" in app_warning.getMessage()
+    assert f"route={AUTHORIZE} " in app_warning.getMessage()
     assert "storage.unavailable" not in caplog.text
     # Nothing held: the answer is a refusal to try now.
     assert _reserved(database, key) == 0
@@ -190,8 +190,9 @@ def test_exactly_one_of_the_requests_lines_is_counted_and_paired(caplog: pytest.
     assert left == []
     assert excused == {"strict budget busy": 1}
     # Two 503s under the trace: the one mark excuses one, not both.
-    left, _excused = pairing.pair([request, request], [app_line(line) for line in lines])
-    assert left == [request]
+    retry = request_log(503, AUTHORIZE, trace=TRACE, timestamp="2026-11-13T13:04:16.208934Z")
+    left, _excused = pairing.pair([request, retry], [app_line(line) for line in lines])
+    assert left == [retry]
 
 
 def test_the_mark_is_the_only_difference_in_the_answer(

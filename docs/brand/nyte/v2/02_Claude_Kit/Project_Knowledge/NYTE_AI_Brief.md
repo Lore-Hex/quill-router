@@ -23,7 +23,7 @@ Paste this into any AI tool before asking it to write or design for NY Token Exc
 
 ### Truth
 1. MUST take every figure, feature and claim from nytokenexchange.com or a cited source. Live figures, as of Nov 2026:
-   - 675 models, 100 providers, 5.5% fee.
+   - 1,000+ models, 100 providers, 5.5% fee.
    - Token Index $380 per 1B tokens as of Oct 26, 2026.
    - Grades: AAA $1,794 · A $985 · B $219 · C $27.
 2. MUST put anything unverified in brackets: `[N]`, `[date]`, `[Company]`, `[Name, role]`. Label sample data "Sample values".

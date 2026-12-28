@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import os
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -33,23 +32,18 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import positive_int
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "together"
 URL = "https://api.together.xyz/v1/models"
 SERVERLESS_ENDPOINTS_URL = "https://api.together.xyz/v1/endpoints?type=serverless"
 CHAT_COMPLETIONS_URL = "https://api.together.xyz/v1/chat/completions"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "together.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "together.json"
 
 # Curated models that Together has occasionally omitted from its serverless
 # endpoint feed while they remain callable. Probe only these known feed gaps;
@@ -72,6 +66,9 @@ EXPECTED_MODELS = [
 # Together native model id → OR-canonical id. Add/extend as new models
 # get keyed providers in catalog.py.
 _NATIVE_TO_OR_ID = {
+    "ricursive-ai/Ripple-65B-Preview": "ricursiveai/ripple-65b-preview",
+    "arize-ai/qwen-2-1.5b-instruct": "arize-ai/qwen-2-1.5b-instruct",
+    "elorian-labs/glimpse-1.0": "elorian/glimpse",
     "meta-llama/Llama-3-8b-chat-hf": "meta-llama/llama-3-8b-chat",
     "meta-llama/Llama-3.1-8B-Instruct-Turbo": "meta-llama/llama-3.1-8b-instruct",
     "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo": "meta-llama/llama-3.1-8b-instruct",
@@ -182,10 +179,10 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        models_response = client.get(URL, headers=headers)
+        models_response = catalog_get(client, URL, headers=headers)
         models_response.raise_for_status()
         payload = models_response.json()
-        endpoints_response = client.get(SERVERLESS_ENDPOINTS_URL, headers=headers)
+        endpoints_response = catalog_get(client, SERVERLESS_ENDPOINTS_URL, headers=headers)
         endpoints_response.raise_for_status()
         endpoints_payload = endpoints_response.json()
         endpoint_rows = (
@@ -212,7 +209,14 @@ def fetch() -> ProviderPricingResult:
             and row.get("type") == "chat"
             and isinstance(row.get("id"), str)
         }
-        for model_id in EXPECTED_MODELS:
+        # These priced chat models can be absent from the serverless feed.
+        # Keep them only while their native IDs still pass the availability probe.
+        for model_id in (
+            *EXPECTED_MODELS,
+            "elorian/glimpse",
+            "ricursiveai/ripple-65b-preview",
+            "arize-ai/qwen-2-1.5b-instruct",
+        ):
             native_id = UPSTREAM_ID_MAP.get(model_id)
             if (
                 native_id is None

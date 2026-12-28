@@ -514,6 +514,35 @@ def test_c_later_tests_still_run():
     assert any("fx: RuntimeError: boom" in e for e in fragment["errors"]), fragment["errors"]
 
 
+def test_a_test_that_replaces_dis_does_not_stop_the_recorder(tmp_path: Path) -> None:
+    tests = '''
+import dis
+
+from pkg import state
+
+
+def boom(*args, **kwargs):
+    raise AssertionError("bytecode inspected")
+
+
+def test_a_first_call_while_dis_is_replaced(monkeypatch):
+    monkeypatch.setattr(dis, "get_instructions", boom)
+    assert state.remember(3) == 3
+
+
+def test_b_later_tests_still_run():
+    assert state.remember(3) == 3
+'''
+    root = project(tmp_path, tests=tests)
+    (root / "src/pkg/state.py").write_text(
+        "_SEEN = {}\n\n\ndef remember(key):\n    _SEEN[key] = key\n    return _SEEN[key]\n"
+    )
+    fragment, result = recorded(root, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 passed" in result.stdout
+    assert fragment["valid"], fragment["errors"]
+
+
 CACHES = '''
 import asyncio
 import contextvars

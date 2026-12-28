@@ -16,8 +16,15 @@ picker and footer share one ordered directory and highlight the current market.
 
 ## Architecture
 
-- Public GCS bucket `quill-token-exchange-public`, containing only generated site assets.
-- Cloud CDN backend bucket `token-exchange-static`.
+- GCS bucket `quill-token-exchange-public`, containing only generated site assets, read
+  by the load balancer and the public app. Despite its name it is private (public access
+  prevention enforced, `infra/token_exchange_static.tf`).
+- New York's branded 404 is relayed by the public app at `/token-exchange/new-york-not-found`
+  (backend service `token-exchange-not-found`), which reads the published
+  `new-york/404.html` and keeps it five minutes: Google serves custom error responses
+  only from publicly readable buckets.
+- Cloud CDN backend bucket `token-exchange-static`. Both are Terraform's
+  (`infra/token_exchange_static.tf`); `deploy.py publish` uploads to the bucket and makes neither.
 - Existing global HTTPS load balancer, address `35.241.14.18`.
 - URL map matchers prefixed `exchange-`. Other host rules, services, gateway
   routes and certificates are preserved. Normal four-service deploys preserve
@@ -57,9 +64,10 @@ certificate batches. Preserve them on future publishes. A hostname marked
 
 ### Spot exchange API
 
-New York's `/confidential#start` includes the quickstart from `nyte-v2/api.html`, using
-`api.confidential.nytokenexchange.com/v1` with explicit confidential routing.
-`api.nytokenexchange.com/v1` is the general catalog endpoint. Both use the
+New York's `/confidential#start` includes the quickstart from `nyte-v2/api-v3.html`, using
+`api.confidential.trustedrouter.com/v1` with explicit confidential routing, because the
+site leads with TrustedRouter. `api.confidential.nytokenexchange.com/v1` stays an equivalent host.
+`api.nytokenexchange.com/v1` is the general catalog endpoint. All three use the
 existing TrustedRouter key, balance and request semantics; `nyte/*` aliases
 canonicalize to `trustedrouter/*`. Account management stays on trustedrouter.com.
 The documentation is at https://trustedrouter.com/docs#nyte-api.
@@ -153,6 +161,39 @@ the collector and the separately dispatched marketing-worker/source-filter
 update in `.github/workflows/deploy-growth-sync.yml`. Local preview success
 does not verify an authenticated confidential inference request or its attestation.
 
+### Pool (`/pool`)
+
+`https://nytex.com/pool` is Pool's market page; `https://trustedrouter.com/docs/pool`
+stays the API reference and links to it. The page is `nyte_v2.PAGES["pool"]` (Market
+menu), body `nyte-v2/pool-v3.html`, laid out by the Confidential API sheet `api-v3.css`
+(`V3_SHEETS`). It exists only in brand v3 (`V3_ONLY_PAGES`): listing it in
+`old_brand_pages` leaves it on v3. `test_brand_v3.py` checks the figures it states
+against the API reference and runs its Python example's payload through the
+documented field rules; change the page whenever the reference changes.
+
+A Pool-only release uploads `pool` and `pool.html` (content type `text/html`),
+`assets/nyte-v2/pool-prices.js` and `assets/nyte-v2/pool-prices.css`,
+`assets/nyte-v2/brand-v3.css`, `assets/nyte-v2/api-v3.css` and
+`new-york/sitemap.xml`, after checking that the live copies of the sheets match
+main's. The other pages show Pool in their menus from the next full release.
+
+Publish the price panel only after the control plane's anonymous
+`https://trustedrouter.com/v1/pool/prices?book=advanced` returns a fresh UTC
+window and allows a credential-free cross-origin GET. The tape uses the
+`auction_events_minute_tape` and `auction_events_matched_minute` partial indexes; on
+an existing live book use the reviewed Pool schema job image with the one-time
+args override `-m,trusted_router.token_auction.schema_cli,--minute-tape-index-only`.
+Require a successful execution and `auction_schema.minute_tape_index_ready`.
+This builds both indexes concurrently; it never applies the full schema or seeds grades.
+Without the minute-tape index the endpoint returns 503 instead of scanning the audit log.
+During installation of the matched-minute index, in-window results remain available but
+`prior_trade` is omitted. Before publishing the chart, verify the field is present:
+null means no earlier match in that exact book; otherwise it holds the actual price and UTC
+trade time strictly before the window. It seeds only the dashed line, not dots, counts,
+index observations or savings. An empty tape is not evidence of a
+discount. Only newly observed scheduled rounds can change the displayed rates;
+do not place an order to manufacture a price.
+
 ### Trusted Cowork and shared navigation
 
 `/trusted-cowork` and `/trusted-cowork.html` use the shared NYTE shell and
@@ -161,8 +202,7 @@ accelerator in the navigation on every NYTE page. The shared navigation collapse
 at 800 px and below, including its no-JavaScript fallback.
 
 The Apple silicon and Intel Mac download links emit `nyte.cta_clicked` with
-`download_apple_silicon` or `download_intel_mac`, plus `nyte.outbound_clicked`
-for GitHub. The closing download section uses `position=close`; both landing
+`download_apple_silicon` or `download_intel_mac`. The closing download section uses `position=close`; both landing
 and download events retain `/trusted-cowork` through the collector and growth
 export. These events share the existing privacy controls and bounded metadata.
 
@@ -186,8 +226,9 @@ The separate card panel below uses the authoritative discounted quote and fixed
 
 The call wizard never submits contact fields to TrustedRouter or writes request data to browser storage. Card checkout submits only grade, lots and explicit terms acceptance.
 Only step, unit, grade and the allowlisted facility ID are written to page history. Contact details and the
-request summary go directly to Calendly's iframe/link prefill, without its widget
-script. Without JavaScript, the offer, editable model/provider text fields and
+request summary go directly to Calendly only when the visitor continues to scheduling;
+opening or reloading a step URL does not load the iframe. The embed uses Calendly's
+default cookie banner settings and no widget script. Without JavaScript, the offer, editable model/provider text fields and
 direct booking link remain available; the start month is optional. With JavaScript,
 it defaults to next month in local time and remains editable. At 1000 px and below, CSS
 places the wizard before the brand panel; the DOM retains the introduction and
@@ -319,7 +360,7 @@ The signed webhook intercepts `kind=reserved_tokens_2027` before all credit
 handling, even if a session contains workspace/refill metadata. It verifies the
 paid USD amount against locked metadata, logs `acquisition.reserved_tokens_recorded`
 and emails the existing enterprise inquiry recipient: `TR_PARTNER_INQUIRY_EMAIL`
-(`joseph@jperla.com` in rollout), falling back to `enterprise@trustedrouter.com`
+(bound to the `trustedrouter-partner-inquiry-email` secret by the deploy), falling back to `enterprise@trustedrouter.com`
 just like the enterprise brief. No buyer email/name is included. Stripe remains the payment/contact record. When resale is enabled, every completed purchase also
 creates a durable NYTE position. With resale disabled, checkout retains the
 original notification-only path without accessing the resale ledger. No token
@@ -519,7 +560,7 @@ Keep company facts free of invented funding, launch dates, office locations,
 customer endorsements or performance figures. Privacy properties are scoped to
 routes; roadmap capacity derivatives are not live products. For interviews and
 approved founder photography, the existing press contact is
-`help@trustedrouter.com`.
+[the support form](https://trustedrouter.com/support).
 
 ### Private provider deck request page
 
@@ -598,8 +639,14 @@ signature against Google's published keys, requires a production image with debu
 off, requires the image digest and the full image name to be in
 `trust/gcp-release.json` (a tag alone is not evidence of a source commit), then reads the Maple
 fingerprint from that release's own commit of `verified-release.json` and compares it
-with the enclave's live PCR0. It says either that the gateway accepts the running
-enclave or that it is holding traffic back. It covers the GCP plane only, and one
+with the enclave's live PCR0. A release accepts its own reproduced build and, like
+Maple's own apps, every fingerprint Maple has signed into its production history. So
+the panel says the gateway accepts the running enclave when it is the release's own
+build, or the build in NYTE's record when NYTE's record states that Maple's signature on
+that fingerprint was verified (`evidence.history_verified`). When it matches only a
+record without that statement, such as Maple's published approval file, the panel says
+the release accepts it if Maple's signed history lists it; otherwise, that it accepts
+it only if Maple signed it. The page itself checks no history signature. It covers the GCP plane only, and one
 gateway instance per visit. Every request is a GET that carries nothing about the
 visitor; the page itself loads the site's usual analytics script.
 
@@ -701,6 +748,26 @@ references via the build step; invalidate the CDN only if an urgent correction
 requires it.
 
 ## Rollback and Content Rules
+
+For New York's branded 404, publish the built `assets/nyte-v2/not-found.css`
+first with the normal asset cache policy, then publish the built `404.html`
+as **`new-york/404.html`** with `Content-Type: text/html; charset=utf-8` and
+**`Cache-Control: private,no-store,max-age=0`**. The public app's relay serves
+it as New York's 404 and reads it again within five minutes. The markets share
+a CDN backend, whose negative caching policy leaves 404s out: a cached error
+body served on a missing New York URL could otherwise be served on the same
+path on the global host. Use the generation preconditions above. Do not publish
+either root `404` alias or set an error document on the shared bucket. The
+Terraform rule belongs only to the serving New York matcher. Include
+`[nyte-404-only]` in the squash merge title for a 404 routing release: the
+apply workflow rejects any other resource write or URL map change in its saved
+plan. The bucket is private, so the rule cannot point back at it; a rollback
+keeps the relay and changes the page in the bucket. Verify shallow and nested
+missing paths with GET (status 404, branded HTML, noindex), known paths with
+200, and an unchanged missing response on the global market. For the cache
+check, GET one fresh identical missing path on New York, global, then New York;
+use a second fresh path in reverse order. All six responses must be 404, with
+the branded, non-cacheable HTML only on New York.
 
 Rebuild a prior reviewed revision and sync its assets for content rollback.
 For routing rollback, remove only `exchange-*` matchers/host rules from a fresh

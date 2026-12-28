@@ -1,0 +1,419 @@
+[
+  {
+    "body": {
+      "data": {
+        "acceptance": {
+          "payload_hash": "9965b739ebab44a1ab6ec7a947ce66cbf764da5dc11d5dd2d49f77f1e9d02386",
+          "settlement_status": "settled",
+          "status": "duplicate"
+        },
+        "trusted_router_settlement": {
+          "cost_microdollars": 2,
+          "poll_after_ms": null,
+          "settlement_id": "auth-v1.settle",
+          "settlement_status": "settled",
+          "status_url": "/v1/settlements/auth-v1.settle",
+          "v": 1
+        }
+      }
+    },
+    "mode": "async_v1",
+    "name": "settled_duplicate",
+    "row": "finished_this_body_won",
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "authorization_id": "auth-v1",
+        "cache_read_input_tokens": 0,
+        "cost": 2e-06,
+        "cost_microdollars": 2,
+        "disposition": "finalized",
+        "endpoint_id": "openai/billing-v1@openai/prepaid",
+        "finalization_outcome": "settled",
+        "generation_id": "gen-c7a73498dd8a5d59a705f482070c9e56",
+        "input_tokens": 1,
+        "limit_usage_type": "Credits",
+        "model": "openai/billing-v1",
+        "output_tokens": 1,
+        "provider": "openai",
+        "reasoning_tokens": 0,
+        "region": null,
+        "settled": true,
+        "usage_type": "Credits"
+      }
+    },
+    "mode": "sync",
+    "name": "settled",
+    "row": "finished_this_body_won",
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "authorization_id": "auth-v1",
+        "cache_read_input_tokens": 0,
+        "cost": 2e-06,
+        "cost_microdollars": 2,
+        "disposition": "finalized",
+        "endpoint_id": "openai/billing-v1@openai/prepaid",
+        "finalization_outcome": "settled",
+        "generation_id": "gen-c7a73498dd8a5d59a705f482070c9e56",
+        "input_tokens": 1,
+        "limit_usage_type": "Credits",
+        "model": "openai/billing-v1",
+        "output_tokens": 1,
+        "provider": "openai",
+        "reasoning_tokens": 0,
+        "region": null,
+        "settled": true,
+        "usage_type": "Credits"
+      }
+    },
+    "mode": "older_wire",
+    "name": "settled",
+    "row": "finished_this_body_won",
+    "status": 200
+  },
+  {
+    "body": {
+      "error": {
+        "code": 409,
+        "message": "Settlement intent already exists with a different payload",
+        "source": "router",
+        "type": "conflict"
+      }
+    },
+    "mode": "async_v1",
+    "name": "conflict",
+    "row": "decided_otherwise",
+    "status": 409
+  },
+  {
+    "body": {
+      "data": {
+        "already_settled": true,
+        "authorization_id": "auth-v1",
+        "cost": 0.0,
+        "cost_microdollars": 0,
+        "disposition": "already_finalized",
+        "finalization_outcome": "refunded",
+        "settled": false
+      }
+    },
+    "mode": "sync",
+    "name": "refunded",
+    "row": "decided_otherwise",
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "already_settled": true,
+        "authorization_id": "auth-v1",
+        "cost": 0.0,
+        "cost_microdollars": 0,
+        "disposition": "already_finalized",
+        "finalization_outcome": "refunded",
+        "settled": false
+      }
+    },
+    "mode": "sync",
+    "name": "released",
+    "row": "decided_otherwise",
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "already_settled": true,
+        "authorization_id": "auth-v1",
+        "cache_read_input_tokens": 0,
+        "cost": 1e-06,
+        "cost_microdollars": 1,
+        "disposition": "reaped_snapshot",
+        "finalization_outcome": "reaped_snapshot",
+        "generation_id": "gen-c7a73498dd8a5d59a705f482070c9e56",
+        "input_tokens": 1,
+        "model": "openai/billing-v1",
+        "output_tokens": 0,
+        "provider": "openai",
+        "reasoning_tokens": 0,
+        "settled": true,
+        "usage_type": "Credits"
+      }
+    },
+    "mode": "sync",
+    "name": "reaped_snapshot",
+    "row": "decided_otherwise",
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "already_settled": true,
+        "authorization_id": "auth-v1",
+        "cache_read_input_tokens": 0,
+        "cost": 5e-06,
+        "cost_microdollars": 5,
+        "disposition": "already_finalized",
+        "finalization_outcome": "settled",
+        "generation_id": "gen-c7a73498dd8a5d59a705f482070c9e56",
+        "input_tokens": 3,
+        "model": "openai/billing-v1",
+        "output_tokens": 2,
+        "provider": "openai",
+        "reasoning_tokens": 0,
+        "settled": true,
+        "usage_type": "Credits"
+      }
+    },
+    "mode": "sync",
+    "name": "another_body_won",
+    "row": "decided_otherwise",
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "already_settled": true,
+        "authorization_id": "auth-v1",
+        "cost": 0.0,
+        "cost_microdollars": 0,
+        "disposition": "already_finalized",
+        "finalization_outcome": "refunded",
+        "settled": false
+      }
+    },
+    "mode": "older_wire",
+    "name": "refunded",
+    "row": "decided_otherwise",
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "already_settled": true,
+        "authorization_id": "auth-v1",
+        "cost": 0.0,
+        "cost_microdollars": 0,
+        "disposition": "already_finalized",
+        "finalization_outcome": "refunded",
+        "settled": false
+      }
+    },
+    "mode": "older_wire",
+    "name": "released",
+    "row": "decided_otherwise",
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "already_settled": true,
+        "authorization_id": "auth-v1",
+        "cache_read_input_tokens": 0,
+        "cost": 1e-06,
+        "cost_microdollars": 1,
+        "disposition": "reaped_snapshot",
+        "finalization_outcome": "reaped_snapshot",
+        "generation_id": "gen-c7a73498dd8a5d59a705f482070c9e56",
+        "input_tokens": 1,
+        "model": "openai/billing-v1",
+        "output_tokens": 0,
+        "provider": "openai",
+        "reasoning_tokens": 0,
+        "settled": true,
+        "usage_type": "Credits"
+      }
+    },
+    "mode": "older_wire",
+    "name": "reaped_snapshot",
+    "row": "decided_otherwise",
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "already_settled": true,
+        "authorization_id": "auth-v1",
+        "cache_read_input_tokens": 0,
+        "cost": 5e-06,
+        "cost_microdollars": 5,
+        "disposition": "already_finalized",
+        "finalization_outcome": "settled",
+        "generation_id": "gen-c7a73498dd8a5d59a705f482070c9e56",
+        "input_tokens": 3,
+        "model": "openai/billing-v1",
+        "output_tokens": 2,
+        "provider": "openai",
+        "reasoning_tokens": 0,
+        "settled": true,
+        "usage_type": "Credits"
+      }
+    },
+    "mode": "older_wire",
+    "name": "another_body_won",
+    "row": "decided_otherwise",
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "acceptance": {
+          "payload_hash": null,
+          "settlement_status": null,
+          "status": "sync_required"
+        },
+        "reason": "admission_stale"
+      }
+    },
+    "mode": "async_v1",
+    "name": "sync_required",
+    "row": "no_durable_decision_yet",
+    "status": 200
+  },
+  {
+    "body": {
+      "error": {
+        "code": 503,
+        "message": "Persistent storage is temporarily unavailable; retry.",
+        "source": "router",
+        "type": "service_unavailable"
+      }
+    },
+    "mode": "sync",
+    "name": "unavailable",
+    "row": "no_durable_decision_yet",
+    "status": 503
+  },
+  {
+    "body": {
+      "error": {
+        "code": 503,
+        "message": "Persistent storage is temporarily unavailable; retry.",
+        "source": "router",
+        "type": "service_unavailable"
+      }
+    },
+    "mode": "older_wire",
+    "name": "unavailable",
+    "row": "no_durable_decision_yet",
+    "status": 503
+  },
+  {
+    "body": {
+      "error": {
+        "code": 401,
+        "message": "Invalid settlement ticket",
+        "source": "router",
+        "type": "unauthorized"
+      }
+    },
+    "mode": "async_v1",
+    "name": "unauthorized",
+    "row": "ticket_refused_epoch_or_region",
+    "status": 401
+  },
+  {
+    "body": {
+      "error": {
+        "code": 401,
+        "message": "Invalid settlement ticket",
+        "source": "router",
+        "type": "unauthorized"
+      }
+    },
+    "mode": "async_v1",
+    "name": "unauthorized",
+    "row": "ticket_refused_signature_or_binding",
+    "status": 401
+  },
+  {
+    "body": {
+      "error": {
+        "code": 401,
+        "message": "Invalid settlement ticket",
+        "source": "router",
+        "type": "unauthorized"
+      }
+    },
+    "mode": "sync",
+    "name": "unauthorized",
+    "row": "ticket_refused_signature_or_binding",
+    "status": 401
+  },
+  {
+    "body": {
+      "data": {
+        "acceptance": {
+          "payload_hash": "9965b739ebab44a1ab6ec7a947ce66cbf764da5dc11d5dd2d49f77f1e9d02386",
+          "settlement_status": "pending",
+          "status": "accepted"
+        },
+        "trusted_router_settlement": {
+          "cost_microdollars": 2,
+          "poll_after_ms": 1000,
+          "settlement_id": "auth-v1.settle",
+          "settlement_status": "pending",
+          "status_url": "/v1/settlements/auth-v1.settle",
+          "v": 1
+        }
+      }
+    },
+    "mode": "async_v1",
+    "name": "accepted",
+    "never_given": true,
+    "row": "pending_never_given",
+    "status": 202
+  },
+  {
+    "body": {
+      "data": {
+        "acceptance": {
+          "payload_hash": "9965b739ebab44a1ab6ec7a947ce66cbf764da5dc11d5dd2d49f77f1e9d02386",
+          "settlement_status": "pending",
+          "status": "accepted"
+        },
+        "trusted_router_settlement": {
+          "cost_microdollars": 2,
+          "poll_after_ms": 1000,
+          "settlement_id": "auth-v1.settle",
+          "settlement_status": "pending",
+          "status_url": "/v1/settlements/auth-v1.settle",
+          "v": 1
+        }
+      }
+    },
+    "mode": "sync",
+    "name": "accepted",
+    "never_given": true,
+    "row": "pending_never_given",
+    "status": 202
+  },
+  {
+    "body": {
+      "data": {
+        "acceptance": {
+          "payload_hash": "9965b739ebab44a1ab6ec7a947ce66cbf764da5dc11d5dd2d49f77f1e9d02386",
+          "settlement_status": "pending",
+          "status": "accepted"
+        },
+        "trusted_router_settlement": {
+          "cost_microdollars": 2,
+          "poll_after_ms": 1000,
+          "settlement_id": "auth-v1.settle",
+          "settlement_status": "pending",
+          "status_url": "/v1/settlements/auth-v1.settle",
+          "v": 1
+        }
+      }
+    },
+    "mode": "older_wire",
+    "name": "accepted",
+    "never_given": true,
+    "row": "pending_never_given",
+    "status": 202
+  }
+]

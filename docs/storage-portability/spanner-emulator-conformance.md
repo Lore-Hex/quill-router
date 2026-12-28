@@ -132,7 +132,7 @@ blanket exception. Other historical differences remain unexplained by design.
 For a local operator run, start the pinned emulator and select the operator's ADC:
 
 ```bash
-gcloud auth application-default login --account josephjavierperla@tt.live
+gcloud auth application-default login --account OPERATOR_ACCOUNT
 docker run --rm -d --name tr-schema-audit-emulator -p 127.0.0.1:9010:9010 \
   gcr.io/cloud-spanner-emulator/emulator@sha256:c6f3402f2599684f295a0fdefb6fbbbfb18a0e43e309ff5456ccb452a4570a79
 unset SPANNER_EMULATOR_HOST
@@ -324,6 +324,7 @@ CREATE TABLE tr_generation ( generation_id STRING(128) NOT NULL,
   created_at TIMESTAMP NOT NULL,
   terminal_at TIMESTAMP NOT NULL,
   payload STRING(MAX) NOT NULL,
+  end_shard INT64 AS (MOD(MOD(FARM_FINGERPRINT(generation_id), 16) + 16, 16)),
   ) PRIMARY KEY (generation_id),
   ROW DELETION POLICY (OLDER_THAN(terminal_at,
   INTERVAL 30 DAY))
@@ -697,7 +698,7 @@ ALTER TABLE tr_settle_outbox ADD ROW DELETION POLICY (OLDER_THAN(terminal_at, IN
 
 ```sql
 CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_trace_id ON tr_gateway_authorization (gateway_request_id)
-CREATE INDEX tr_generation_by_terminal_at ON tr_generation(terminal_at DESC) STORING (payload)
+CREATE INDEX tr_generation_by_end ON tr_generation(end_shard, terminal_at DESC)
 CREATE INDEX tr_credit_movement_by_time ON tr_credit_movement (account_id, created_at DESC)
 CREATE NULL_FILTERED INDEX tr_receipt_key_versions ON tr_entities (kid, att_sha256)
 CREATE NULL_FILTERED INDEX spend_lease_scope_arbitration_by_authorization ON spend_lease_scope_arbitration (authorization_id)

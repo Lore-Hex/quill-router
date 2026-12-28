@@ -1,20 +1,22 @@
 """Bounded historical recovery must preserve evidence and fail closed on gaps."""
+import bisect
 import copy
 import datetime as dt
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from scripts.axiom_growth import gateway_attempts as ga
 from scripts.axiom_growth import model as m
+from scripts.axiom_growth import runtime
 from scripts.axiom_growth.runtime import (
     MAX_GATEWAY_PAGES,
     Sources,
     collect_gateway,
-    cycle,
 )
-from tests.test_axiom_growth_worker import NOW, FakeIO, state
+from tests.test_axiom_growth_worker import NOW, FakeIO, cycle, state
 from tests.test_growth_completion import audit
 
 
@@ -175,6 +177,50 @@ def test_resumed_overlap_never_reaches_into_compacted_settled_history():
     assert attempts and all(a['paired'] for a in attempts)
 
 
+def test_a_burst_heals_before_the_alert_at_two_hours(monkeypatch):
+    """1,400 audits a minute for 40 minutes, then none, read by the worker's own page
+    reader. With its overlap no window fits a run, so the cursor waits until the windows
+    are settled. The alert, at 7,200 seconds, is for a collector that does not catch up.
+    No run reads more than its twenty pages, and every attempt of the burst comes out
+    with its start and its end."""
+    minute = dt.timedelta(minutes=1)
+    pair = [projected('start', NOW), projected('end', NOW)]
+    burst = [{**pair[n % 2], 'attempt_id': str(n // 2), 'event_id': str(n),
+              '_time': (NOW+(n+0.5)*40*minute/56_000).isoformat()} for n in range(56_000)]
+    times = [row['_time'] for row in burst]
+    pages = []
+
+    def google(method, url, *, json, timeout):
+        pages.append(json['filter'])
+        first, last = (bisect.bisect_left(times, at.isoformat()) for at in json['filter'])
+        at = int(json.get('pageToken', first))
+        upto = min(last, at + min(json['pageSize'], 1000))
+        more = {'nextPageToken': str(upto)} if upto < last else {}
+        return SimpleNamespace(json=lambda: {'entries': burst[at:upto], **more})
+
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(ga, 'window_filter', lambda start, end: (start, end))
+    monkeypatch.setattr(ga, 'project', lambda row: row)
+    state = {'gateway_watermark': NOW.isoformat(), 'gateway_settled_through': NOW.isoformat()}
+    lags, pages_of, whole = {}, {}, set()
+    for at in range(5, 155, 5):
+        now = NOW+at*minute
+        sources = object.__new__(Sources)
+        sources.project, sources.google = 'test-project', google
+        pages.clear()
+        attempts, _ = collect_gateway(state, sources, now, now-minute,
+                                      [journey(NOW-dt.timedelta(hours=2))], [], None)
+        whole |= {a['attempt_id'] for a in attempts if a['paired']}
+        pages_of[at] = len(pages)
+        state = json.loads(json.dumps(state))
+        lags[at] = (now-m.date(state['gateway_watermark'])).total_seconds()
+    assert max(pages_of.values()) == 20
+    assert whole == {str(n) for n in range(28_000)}
+    assert 600 < max(lags.values()) < 7200
+    # At the present again 65 minutes after the burst's end, and from then on.
+    assert {at: lag for at, lag in lags.items() if at >= 105 and lag != 60} == {}
+
+
 def test_retention_expired_history_is_not_silently_skipped():
     previous = NOW-dt.timedelta(days=90)
     checkpoint = {'gateway_watermark': previous.isoformat()}
@@ -253,6 +299,7 @@ def test_incomplete_next_window_keeps_only_complete_cursor(failure, status, caps
     _, actual = collect_gateway(checkpoint, Partial(), NOW, NOW, [], [], None)
     assert actual == status
     assert m.date(checkpoint['gateway_watermark']) == previous+ga.RECOVERY_STEP
+    assert 'gateway_recovery_seconds' not in checkpoint
     assert 'private response' not in capsys.readouterr().out
 
 
@@ -268,6 +315,65 @@ def test_failed_delivery_replays_the_same_historical_windows(monkeypatch):
     retry = GatewayIO()
     cycle(original, retry, NOW)
     assert retry.gateway_windows == failed.gateway_windows
+
+
+def test_dense_first_window_retries_same_cursor_and_recovers_pairs_across_slices():
+    previous = NOW - dt.timedelta(days=2)
+    boundary = previous + dt.timedelta(seconds=75)
+    records = [projected('start', boundary-dt.timedelta(seconds=1)), projected('end', boundary)]
+    class Dense(GatewayIO):
+        def gateway_audits(self, start, end):
+            if end-start > dt.timedelta(seconds=75):
+                self.gateway_windows.append((start, end))
+                raise ga.AuditBudgetExceeded('bounded')
+            return super().gateway_audits(start, end)
+    checkpoint = {'gateway_watermark': previous.isoformat(), 'gateway_settled_through': previous.isoformat()}
+    end = previous + ga.RECOVERY_STEP
+    for width in (150, 75):
+        io = Dense(records)
+        attempts, status = collect_gateway(checkpoint, io, NOW, end, [], [], None)
+        assert not attempts and status == 'unavailable'
+        assert checkpoint == {'gateway_watermark': previous.isoformat(),
+                              'gateway_settled_through': previous.isoformat(), 'gateway_recovery_seconds': width,
+                              'gateway_milestones': {}}
+        assert io.gateway_windows == [(previous, previous+dt.timedelta(seconds=width*2))]
+    io = Dense(records)
+    attempts, status = collect_gateway(checkpoint, io, NOW, end, [journey(previous)], [], None)
+    assert io.gateway_windows == [(previous+dt.timedelta(seconds=i*75), previous+dt.timedelta(seconds=(i+1)*75))
+                                  for i in range(4)]
+    assert status == 'current' and len(attempts) == 1 and attempts[0]['paired']
+    assert checkpoint['gateway_watermark'] == end.isoformat() and 'gateway_recovery_seconds' not in checkpoint
+
+
+def test_replan_never_trims_late_tail_or_applies_to_unexpected_errors():
+    previous = NOW - dt.timedelta(days=2)
+    class Failing:
+        def __init__(self, exc):
+            self.exc = exc
+        def gateway_audits(self, start, end):
+            raise self.exc
+    for floor, exc in [(None, ga.AuditBudgetExceeded('tail')), (previous.isoformat(), RuntimeError('auth'))]:
+        checkpoint = {'gateway_watermark': previous.isoformat(), 'gateway_settled_through': floor,
+                      'gateway_milestones': {}}
+        old = copy.deepcopy(checkpoint)
+        _, status = collect_gateway(checkpoint, Failing(exc), NOW, NOW, [], [], None)
+        assert status == 'unavailable' and checkpoint == old
+
+
+def test_dense_replay_width_recovers_and_never_shrinks_below_one_second():
+    previous = NOW - dt.timedelta(days=2)
+    checkpoint = {'gateway_watermark': previous.isoformat(), 'gateway_settled_through': previous.isoformat(),
+                  'gateway_recovery_seconds': 10}
+    _, status = collect_gateway(checkpoint, GatewayIO(), NOW, NOW, [], [], None)
+    assert status == 'catching_up' and checkpoint['gateway_recovery_seconds'] == 20
+    class Exhausted:
+        def gateway_audits(self, start, end):
+            assert end-start == dt.timedelta(seconds=1)
+            raise ga.AuditBudgetExceeded('page limit')
+    checkpoint['gateway_recovery_seconds'] = 1
+    before = copy.deepcopy(checkpoint)
+    _, status = collect_gateway(checkpoint, Exhausted(), NOW, NOW, [], [], None)
+    assert status == 'unavailable' and checkpoint == before
 
 
 def test_out_of_window_source_records_cannot_advance_gateway_checkpoint():
@@ -291,7 +397,8 @@ def test_audit_state_cap_still_fails_without_truncation(monkeypatch):
     assert original == {'gateway_watermark': previous.isoformat()}
 
 
-def test_source_page_budget_is_shared_across_recovery_windows():
+def test_source_page_budget_is_shared_across_recovery_windows(monkeypatch):
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(monotonic=lambda: 100.0))
     sources = object.__new__(Sources)
     sources.project = 'test-project'
     calls = []
@@ -300,15 +407,18 @@ def test_source_page_budget_is_shared_across_recovery_windows():
         assert 0 < kwargs['timeout'] <= 10
         return httpx.Response(200, json={})
     sources.google = google
-    for _ in range(MAX_GATEWAY_PAGES):
-        assert sources.gateway_audits(NOW-dt.timedelta(minutes=1), NOW) == []
+    # Each window another one: the pages are counted over the whole run.
+    windows = [(NOW-dt.timedelta(minutes=n+1), NOW-dt.timedelta(minutes=n)) for n in range(21)]
+    for start, end in windows[:20]:
+        assert sources.gateway_audits(start, end) == []
     with pytest.raises(ga.AuditBudgetExceeded, match='pagination'):
-        sources.gateway_audits(NOW-dt.timedelta(minutes=1), NOW)
-    assert len(calls) == MAX_GATEWAY_PAGES
+        sources.gateway_audits(*windows[20])
+    assert len(calls) == 20
     assert all('tr-growth-source/views/_AllLogs' in c['json']['resourceNames'][0] for c in calls)
 
 
-def test_partial_paginated_window_never_returns_partial_rows():
+def test_partial_paginated_window_never_returns_partial_rows(monkeypatch):
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(monotonic=lambda: 100.0))
     sources = object.__new__(Sources)
     sources.project = 'test-project'
     calls = []

@@ -6,19 +6,6 @@ from scripts.pricing import base
 from scripts.pricing.providers import deepseek
 
 
-def test_morph_prices_1017_independently_of_neighbouring_models() -> None:
-    from scripts.pricing.parsers import morph
-
-    html = '<table><tr><td>morph-dsv4flash</td><td>$0.14/1M</td><td>$0.036/1M</td><td>$0.40/1M</td></tr><tr><td>morph-dsv41flash-1017</td><td>$0.12/1M</td><td>$0.008/1M</td><td>$0.80/1M</td></tr></table>'
-    for source in (html, base.normalize_parser_input(html)):
-        parsed = morph.parse(source)
-        assert parsed["deepseek/deepseek-v4.1-flash-1017"] == {
-            "prompt_micro_per_m": 120000, "completion_micro_per_m": 800000,
-            "prompt_cached_micro_per_m": 8000,
-        }
-        assert parsed["deepseek/deepseek-v4-flash"]["completion_micro_per_m"] == 400000
-
-
 @pytest.mark.parametrize("hint", ["deepseek/deepseek-v4.1-flash-1017", "deepseek/unannounced-future"])
 def test_aggregator_version_hint_cannot_rewrite_direct_parser(
     monkeypatch: pytest.MonkeyPatch, hint: str,

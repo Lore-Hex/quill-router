@@ -20,8 +20,10 @@ from trusted_router.catalog import (
     FUSION_MODEL_ID,
     MAPREDUCE_MODEL_ID,
     META_MODEL_IDS,
+    MODEL_ENDPOINTS,
     MODELS,
     PRIVACY_TIER_ALIASES,
+    PRIVACY_TIER_CONFIDENTIAL,
     PRIVACY_TIER_TRUSTED,
     PRIVACY_TIER_ZERO_RETENTION,
     PRIVATE_PROXY_MODEL_TARGETS,
@@ -41,19 +43,24 @@ from trusted_router.catalog import (
     endpoint_meets_privacy_requirement,
     endpoint_stores_content,
     endpoints_for_model,
+    is_publicly_listed,
     meta_candidate_models,
+    request_model,
 )
 from trusted_router.catalog_capabilities import union_supported_parameters
-from trusted_router.catalog_data import DECIDE_MODEL_ALIASES
+from trusted_router.catalog_data import DECIDE_MODEL_ALIASES, PROVIDER_JURISDICTION_CN
 from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slugs
 from trusted_router.config import Settings, get_settings
 from trusted_router.errors import api_error
+from trusted_router.gateway_confidential_routes import listing_provider
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
-from trusted_router.model_aliases import canonical_router_model_id
+from trusted_router.model_aliases import canonical_router_model_id, names_router_model
 from trusted_router.model_ranking import workload_ranks
+from trusted_router.provider_contracts import LOCAL_GATEWAY_MODELS
 from trusted_router.provider_ranking import measured_provider_rank
 from trusted_router.routing_state import Thresholds, parse_thresholds
 from trusted_router.speech import SPEECH_MODELS
+from trusted_router.standard_models import is_standard_model, is_standard_route
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 from trusted_router.types import ErrorType
 from trusted_router.video_billing import video_endpoint_for_resolution
@@ -93,6 +100,11 @@ class RoutePreferences:
     # Gateway estimates, never accepted as provider options from a caller.
     estimated_input_tokens: int | None = None
     estimated_output_tokens: int = 512
+    # Set by pool expansion, never by a caller's provider.min_privacy.
+    measured_privacy_pool: bool = False
+    # The aligned-only API path. Set by the attested gateway, never by a
+    # provider option, and hard: no soft preference relaxes it.
+    aligned_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +120,7 @@ class NormalizedRoutingInputs:
     fallback_policy: bool
 
 _PROVIDER_ALIASES = {
+    "coreweave": "wandb",
     "system1models": "decisionmodelsio",
     "system1models-eu": "decisionmodelsio-eu",
     "google-ai": "google-ai-studio",
@@ -224,15 +237,29 @@ _VARIANT_SUFFIXES: dict[str, tuple[str, str]] = {
 }
 
 
-# Default commercial preferences, behind healthy/unknown prepaid hosts but
-# ahead of degraded hosts (>= 2_000) when their own health permits. These are
-# floors, never promotions of degraded routes. BYOK and explicit order/sort
-# stay unchanged, as do the requested model and privacy requirements.
+# First-party platforms of mainland Chinese provider groups whose international
+# API entity is separate or unclassified. This is a commercial preference, not
+# a jurisdiction override. See docs/provider-routing-evidence.md.
+_CN_GROUP_PLATFORMS = frozenset({
+    "baidu", "byteplus", "kimi", "minimax", "siliconflow", "streamlake", "tencent", "zai",
+})
+_LAST_RESORT_RANK = 4_000
+
+# Default prepaid floors, shared with Go through the signed routing snapshot.
+# These never promote degraded routes or change BYOK, explicit order/sort,
+# model fallback order or privacy eligibility.
 _PREPAID_PROVIDER_MIN_RANK = {
     # Unified billing is not covered by startup credits.
     "cloudflare-workers-ai": 1_500,
     # Operator policy: prefer other eligible hosts; retain Venice as fallback.
     "venice": 1_600,
+    # Last resort, after degraded (2_000+) and incident (3_000) ranks.
+    # Match the serving provider, never the requested model or inference location.
+    **{
+        slug: _LAST_RESORT_RANK
+        for slug, provider in PROVIDERS.items()
+        if provider.provider_headquarters_country == PROVIDER_JURISDICTION_CN or slug in _CN_GROUP_PLATFORMS
+    },
 }
 
 # Narrow, evidence-backed exceptions to the global provider preference. These
@@ -278,8 +305,8 @@ def chat_route_candidates(
     candidates: list[Model] = []
     seen: set[str] = set()
     for model_id in raw_ids:
-        model = MODELS.get(model_id)
-        if model is None or not model.supports_chat:
+        model = request_model(model_id)
+        if model is None or not model.supports_chat or model.supports_rerank:
             raise api_error(
                 400,
                 f"Model does not support chat completions: {model_id}",
@@ -339,8 +366,8 @@ def chat_route_endpoint_candidates(
     candidates: list[tuple[Model, ModelEndpoint]] = []
     seen: set[str] = set()
     for model_id in raw_ids:
-        model = MODELS.get(model_id)
-        if model is None or not model.supports_chat:
+        model = request_model(model_id)
+        if model is None or not model.supports_chat or model.supports_rerank:
             raise _unsupported_model_error(model_id, model, decide=decide)
         for endpoint in endpoints_for_model(model.id):
             if endpoint.id in seen:
@@ -410,7 +437,7 @@ def catalog_endpoint_candidates(
     `supports_chat`; the OpenRouter-compatible endpoint catalog should be able
     to describe any served model while still honoring provider filters.
     """
-    if model.internal_only:
+    if not is_publicly_listed(model):
         return []
     candidates = [(model, endpoint) for endpoint in endpoints_for_model(model.id)]
     candidates = _filter_candidates_soft_data_collection(
@@ -424,7 +451,7 @@ def catalog_endpoint_candidates(
 
 def routing_pool_routes(
     model_id: str,
-    settings: Settings,
+    settings: Settings | None = None,
 ) -> list[tuple[Model, ModelEndpoint]]:
     """Every (model, route) a chat request naming `model_id` can reach when the
     caller sets no preferences of its own.
@@ -436,7 +463,7 @@ def routing_pool_routes(
     An empty pool has no routes.
     """
     try:
-        return list(chat_route_endpoint_candidates({"model": model_id}, settings))
+        return list(chat_route_endpoint_candidates({"model": model_id}, settings or _app_settings()))
     except HTTPException:
         return []
 
@@ -481,7 +508,7 @@ def routing_pool_discovery(
     routes_by_model: dict[str, list[ModelEndpoint]] = {}
     named: set[str] = set()
     modalities: dict[str, None] = {}
-    pool_routes = routing_pool_routes(model_id, settings or _app_settings())
+    pool_routes = routing_pool_routes(model_id, settings)
     # As _requested_model_ids sets it: the models routing chose, not the one named.
     pool_models = frozenset(model.id for model, _endpoint in pool_routes) - {model_id}
     declared_by_model: dict[str, frozenset[str]] = {}
@@ -579,9 +606,7 @@ def routing_pool_context_length(model_id: str, settings: Settings | None = None)
     (candidates_fitting_context), so a request up to this size has a model in
     the pool and a larger one has none."""
     return max(
-        (endpoint.effective_context_length(model) for model, endpoint in routing_pool_routes(
-            model_id, settings or _app_settings(),
-        )),
+        (endpoint.effective_context_length(model) for model, endpoint in routing_pool_routes(model_id, settings)),
         default=0,
     )
 
@@ -717,13 +742,60 @@ def embeddings_route_endpoint_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = MODELS.get(model_id)
-        if model is None or not model.supports_embeddings:
+        if model is None or not model.supports_embeddings or model.supports_rerank:
             raise api_error(
                 400,
                 f"Model does not support embeddings: {model_id}",
                 ErrorType.MODEL_NOT_SUPPORTED,
             )
         for endpoint in endpoints_for_model(model.id):
+            if endpoint.id in seen:
+                continue
+            candidates.append((model, endpoint))
+            seen.add(endpoint.id)
+
+    candidates = _filter_candidates_soft_data_collection(
+        candidates, prefs, _apply_endpoint_provider_filters
+    )
+    if not candidates:
+        raise api_error(
+            400,
+            "No route candidates match the requested provider filters",
+            ErrorType.MODEL_NOT_SUPPORTED,
+        )
+    candidates = _sort_endpoint_candidates(candidates, prefs)
+    if not prefs.allow_fallbacks and not defer_no_fallback_selection:
+        return candidates[:1]
+    return candidates
+
+
+def rerank_route_endpoint_candidates(
+    inputs: NormalizedRoutingInputs | dict[str, Any],
+    settings: Settings | None = None,
+    *,
+    defer_no_fallback_selection: bool = False,
+) -> list[tuple[Model, ModelEndpoint]]:
+    """Prepaid input-token routes for enabled rerank providers."""
+    inputs = _coerce_routing_inputs(inputs, settings)
+    raw_ids, prefs = list(inputs.model_ids), inputs.preferences
+    candidates: list[tuple[Model, ModelEndpoint]] = []
+    seen: set[str] = set()
+    for model_id in raw_ids:
+        model = MODELS.get(model_id)
+        if model is None or not model.supports_rerank:
+            raise api_error(
+                400,
+                f"Model does not support rerank: {model_id}",
+                ErrorType.MODEL_NOT_SUPPORTED,
+            )
+        provider = PROVIDERS.get(model.provider)
+        if provider is None or not provider.supports_rerank:
+            raise api_error(
+                400, f"Model does not support rerank: {model_id}", ErrorType.MODEL_NOT_SUPPORTED,
+            )
+        for endpoint in endpoints_for_model(model.id):
+            if endpoint.provider != model.provider or endpoint.usage_type != "Credits":
+                continue
             if endpoint.id in seen:
                 continue
             candidates.append((model, endpoint))
@@ -813,6 +885,9 @@ def provider_route_preferences(body: dict[str, Any]) -> RoutePreferences:
     order = tuple(_provider_filter_list("order", raw.get("order")))
     only = frozenset(_provider_filter_list("only", raw.get("only")))
     ignore = frozenset(_provider_filter_list("ignore", raw.get("ignore")))
+    # A provider exclusion survives a preview rename. Never expand an allowlist.
+    if "onton" in ignore:
+        ignore = ignore | {"stealth"}
     top_level_allow_fallbacks = body.get("allow_fallbacks")
     nested_allow_fallbacks = raw.get("allow_fallbacks")
     if top_level_allow_fallbacks is not None and not isinstance(
@@ -870,7 +945,7 @@ def provider_route_preferences(body: dict[str, Any]) -> RoutePreferences:
         if key not in PRIVACY_TIER_ALIASES:
             raise api_error(
                 400,
-                "provider.min_privacy must be one of: any, no_store, zdr, confidential, trusted (aliases: e2e, e2ee)",
+                "provider.min_privacy must be one of: open, no_store, zdr, verified, trusted (open aliases: standard, any; verified aliases: confidential, e2e, e2ee)",
                 ErrorType.BAD_REQUEST,
             )
         min_privacy_rank = PRIVACY_TIER_ALIASES[key]
@@ -916,6 +991,7 @@ def provider_route_preferences(body: dict[str, Any]) -> RoutePreferences:
         input_modalities=_requested_input_modalities(body),
         max_prompt_price_microdollars_per_million_tokens=max_prompt_price,
         max_completion_price_microdollars_per_million_tokens=max_completion_price,
+        aligned_only=body.get("aligned_only") is True,
         preferred_max_latency=parse_thresholds(raw.get("preferred_max_latency"), "preferred_max_latency"),
         preferred_min_throughput=parse_thresholds(raw.get("preferred_min_throughput"), "preferred_min_throughput"),
     )
@@ -1028,6 +1104,10 @@ def _routing_for_body(
         settings,
         include_fallback_models=prefs.allow_fallbacks,
     )
+    # This is a request constraint, not a rewrite rule. The edge delegates
+    # local model IDs to this check even when an alias resolves to one.
+    if LOCAL_GATEWAY_MODELS.keys() & set(ids) and (body.get("model") != ids[0] or body.get("models") or len(ids) != 1):
+        raise api_error(400, "Local inference requires a single exact model", ErrorType.BAD_REQUEST)
     if "pool_model_ids" in overrides:
         prefs = dataclasses.replace(prefs, pool_model_ids=overrides["pool_model_ids"])
     if "sort" in overrides:
@@ -1066,6 +1146,7 @@ def _routing_for_body(
             prefs,
             min_privacy_rank=max(requirements),
             privacy_requirements=requirements,
+            measured_privacy_pool=bool(override_requirements & {PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED}),
         )
     if overrides.get("usage") == "Credits":
         if prefs.usage_type == "BYOK":
@@ -1167,6 +1248,13 @@ def resolve_model_alias(model_id: str) -> str:
         return ROUTING_MODEL_ALIAS_TARGETS[model_id]
     if model_id in MODELS:
         return model_id
+    resolved = _resolve_bare_or_dated(model_id)
+    if resolved != model_id or "/" in model_id:
+        return resolved
+    return native_model_id_targets().get(model_id, model_id)
+
+
+def _resolve_bare_or_dated(model_id: str) -> str:
     base = _DATED_SNAPSHOT_RE.sub("", model_id)
     for candidate in (model_id, base):
         if candidate in MODELS:
@@ -1175,6 +1263,71 @@ def resolve_model_alias(model_id: str) -> str:
         if prefixed in MODELS:
             return prefixed
     return model_id
+
+
+def native_model_id_target(model_id: str) -> str | None:
+    """The catalog model a request's id names through the native id map, or
+    None when it resolves any other way (or not at all)."""
+    stripped, _overrides = _strip_variant_suffix(model_id)
+    resolved = resolve_model_alias(stripped)
+    if resolved == stripped or native_model_id_targets().get(stripped) != resolved:
+        return None
+    return resolved
+
+
+# The provider whose own model ids are accepted as written, and the undashed
+# date its ids may end with ("claude-haiku-4-5-20251001").
+NATIVE_ID_PROVIDER = "anthropic"
+_NATIVE_DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
+
+
+def native_model_id_targets() -> dict[str, str]:
+    """Anthropic's own model ids, each mapped to the catalog model it names.
+
+    Claude Code and the Anthropic SDKs send Anthropic's ids (`claude-opus-5-5`);
+    catalog ids are vendor-prefixed and dotted (`anthropic/claude-opus-5.5`).
+    The map is read from the catalog, not derived by spelling: a key is the
+    upstream id of a model's direct Anthropic route, so the id the client
+    typed is the id that route sends upstream. A dated upstream id is also
+    reachable by its undated form.
+
+    A closed set by design. The routing snapshot lists these keys beside the
+    alias targets, so the Go evaluator hands such a request to this resolver
+    instead of answering for an id it does not know. A spelling an older rule
+    already resolves is left to that rule, and one that two models claim is
+    left out, as is an internal-only model.
+    """
+    exact: dict[str, set[str]] = {}
+    undated: dict[str, set[str]] = {}
+    for endpoint in MODEL_ENDPOINTS.values():
+        if endpoint.provider != NATIVE_ID_PROVIDER:
+            continue
+        model = MODELS.get(endpoint.model_id)
+        native = endpoint.upstream_id
+        if model is None or not model.supports_messages or not native or "/" in native:
+            continue
+        # A model with its own admission rule is asked for by its catalog id,
+        # which is the spelling that rule reads.
+        if model.internal_only or names_router_model(model.id):
+            continue
+        exact.setdefault(native, set()).add(endpoint.model_id)
+        base = _NATIVE_DATE_SUFFIX_RE.sub("", native)
+        if base != native:
+            undated.setdefault(base, set()).add(endpoint.model_id)
+    out: dict[str, str] = {}
+    for spellings in (undated, exact):  # an exact id outranks an undated form
+        for spelling, model_ids in spellings.items():
+            if len(model_ids) != 1:
+                out.pop(spelling, None)
+                continue
+            out[spelling] = next(iter(model_ids))
+    return {
+        spelling: model_id
+        for spelling, model_id in sorted(out.items())
+        if canonical_router_model_id(spelling) == spelling
+        and spelling not in ROUTING_MODEL_ALIAS_TARGETS
+        and _resolve_bare_or_dated(spelling) == spelling
+    }
 
 
 def _requested_model_ids(
@@ -1189,6 +1342,11 @@ def _requested_model_ids(
     named_ids: set[str] = set()
 
     def take(raw: str) -> None:
+        if raw.startswith("featherless/"):
+            if raw != body.get("model") or body.get("models"):
+                raise api_error(400, "Featherless requires a single exact model", ErrorType.BAD_REQUEST)
+            ids.append(raw)
+            return
         stripped, ovr = _strip_variant_suffix(raw)
         stripped = resolve_model_alias(stripped)
         if stripped in META_MODEL_IDS:
@@ -1326,6 +1484,8 @@ def _apply_provider_filters(candidates: list[Model], prefs: RoutePreferences) ->
     privacy_requirements = _required_privacy_postures(prefs)
     declared_by_model: dict[str, frozenset[str]] = {}
     for model in candidates:
+        if prefs.aligned_only and not is_standard_model(model):
+            continue
         provider = PROVIDERS[model.provider]
         if prefs.only and model.provider not in prefs.only:
             continue
@@ -1389,6 +1549,21 @@ def _sort_candidates(candidates: list[Model], prefs: RoutePreferences) -> list[M
     return [model for _, model in sorted(with_index, key=key)]
 
 
+def endpoint_matches_provider(
+    endpoint: ModelEndpoint, prefs: RoutePreferences, privacy_requirements: frozenset[int],
+) -> bool:
+    """Hard provider constraints that can be checked before fetching a price."""
+    # Match the public pin without changing the identity passed to the gateway.
+    listed = listing_provider(endpoint)
+    return (
+        (not prefs.only or listed in prefs.only)
+        and endpoint.provider not in prefs.ignore and listed not in prefs.ignore
+        and (prefs.usage_type is None or endpoint.usage_type == prefs.usage_type)
+        and _provider_matches_jurisdiction(PROVIDERS[endpoint.provider], prefs.provider_jurisdiction)
+        and all(endpoint_meets_privacy_requirement(endpoint, req) for req in privacy_requirements)
+    )
+
+
 def _apply_endpoint_provider_filters(
     candidates: list[tuple[Model, ModelEndpoint]],
     prefs: RoutePreferences,
@@ -1397,21 +1572,11 @@ def _apply_endpoint_provider_filters(
     privacy_requirements = _required_privacy_postures(prefs)
     declared_by_model: dict[str, frozenset[str]] = {}
     for model, endpoint in candidates:
-        provider = PROVIDERS[endpoint.provider]
-        if prefs.only and endpoint.provider not in prefs.only:
+        if prefs.aligned_only and not is_standard_route(model, endpoint):
             continue
-        if endpoint.provider in prefs.ignore:
-            continue
-        if not _provider_matches_jurisdiction(provider, prefs.provider_jurisdiction):
+        if not endpoint_matches_provider(endpoint, prefs, privacy_requirements):
             continue
         if prefs.data_collection == "deny" and endpoint_stores_content(endpoint):
-            continue
-        if privacy_requirements and not all(
-            endpoint_meets_privacy_requirement(endpoint, requirement)
-            for requirement in privacy_requirements
-        ):
-            continue
-        if prefs.usage_type is not None and endpoint.usage_type != prefs.usage_type:
             continue
         if not _endpoint_matches_parameter_and_price_filters(endpoint, prefs):
             continue
@@ -1550,8 +1715,14 @@ def _sort_endpoint_candidates(
     single_model_id = next(iter(candidate_model_ids)) if len(candidate_model_ids) == 1 else None
 
     model_order: dict[str, int] = {}
-    for model, _endpoint in candidates:
+    # A BYOK twin must not jump ahead of its last-resort prepaid host. Only
+    # pair candidates for the same model that survived the caller's filters.
+    last_resort_pairs: set[tuple[str, str]] = set()
+    for model, endpoint in candidates:
         model_order.setdefault(model.id, len(model_order))
+        if (endpoint.usage_type == "Credits"
+                and _PREPAID_PROVIDER_MIN_RANK.get(endpoint.provider) == _LAST_RESORT_RANK):
+            last_resort_pairs.add((model.id, endpoint.provider))
 
     # Only compare a lab's own route with independent hosts of the same model.
     # Open-weight models served solely by third parties keep their existing order.
@@ -1596,7 +1767,7 @@ def _sort_endpoint_candidates(
                 _MODEL_PROVIDER_PREFERENCE.get(model.id, {}) if model.id == single_model_id else {}
             )
             default_rank = measured_provider_rank(endpoint.provider, None)
-            if endpoint.usage_type == "Credits":
+            if endpoint.usage_type == "Credits" or (model.id, endpoint.provider) in last_resort_pairs:
                 default_rank = max(
                     default_rank, _PREPAID_PROVIDER_MIN_RANK.get(endpoint.provider, default_rank)
                 )

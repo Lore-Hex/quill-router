@@ -32,7 +32,12 @@ def test_ai_studio_veo_preview_retirement_spares_vertex_ga(model: str, native: s
 def test_video_models_honor_retirements_like_every_other_model() -> None:
     # Video routes were once exempt from the lifecycle filter, so a scheduled
     # retirement published a date but kept routing to the dead upstream.
+    # Every scheduled video retirement is listed here explicitly.
     later = datetime(2030, 1, 1, tzinfo=UTC)
+    scheduled = {("google-ai-studio", model) for model in _ROUTES}
+    # Alibaba Model Studio decommissions its wan2.7-* video family on
+    # 2027-02-28 16:00 UTC (test_alibaba_march_2027_lifecycle.py).
+    scheduled.add(("alibaba", "alibaba/wan-2.7"))
     for endpoint in catalog.MODEL_ENDPOINTS.values():
         model = catalog.MODELS.get(endpoint.model_id)
         if model is None or not model.supports_video:
@@ -40,7 +45,7 @@ def test_video_models_honor_retirements_like_every_other_model() -> None:
         retired = provider_lifecycle.provider_model_retired(
             endpoint.provider, endpoint.model_id, endpoint.upstream_id, at=later,
         )
-        if endpoint.provider == "google-ai-studio" and endpoint.model_id in _ROUTES:
+        if (endpoint.provider, endpoint.model_id) in scheduled:
             assert retired, endpoint.id
         else:
             assert not retired, endpoint.id

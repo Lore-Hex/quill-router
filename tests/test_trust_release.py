@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import re
-import time
 
 import pytest
 from fastapi.testclient import TestClient
 from pytest_httpx import HTTPXMock
 
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.services.trust_release import (
@@ -534,8 +534,9 @@ def test_a_stale_plane_record_is_labelled_and_keeps_the_page_out_of_caches(
     # no-store.
     from trusted_router.services import trust_release
 
-    # One second is the shortest window _fetch's cache bucket accepts.
-    monkeypatch.setattr(trust_release, "_FRESH_SECONDS", 1.0)
+    now = [1000.0]
+    monkeypatch.setitem(
+        trust_release.TrustReleaseResolver.__init__.__kwdefaults__, "monotonic", lambda: now[0])
     measurement = {"aws": "ab" * 48, "azure": "44" * 32}
     upstream = {
         "aws": _aws_upstream(measurement["aws"], [measurement["aws"]]),
@@ -559,7 +560,7 @@ def test_a_stale_plane_record_is_labelled_and_keeps_the_page_out_of_caches(
     text = {"aws": "/trust/pcr0-aws.txt", "azure": "/trust/hostdata-azure.txt"}
     with TestClient(create_app(settings, init_observability=False)) as client:
         first = client.get(f"/trust/{stale}-release.json")
-        time.sleep(1.1)
+        now[0] += trust_release._FRESH_SECONDS + 1
         page = client.get("/trust")
         stale_routes = [client.get(f"/trust/{stale}-release.json"), client.get(text[stale])]
         live_routes = [client.get(f"/trust/{live}-release.json"), client.get(text[live])]
@@ -1023,7 +1024,7 @@ def test_trust_page_fetches_the_plane_records_concurrently(httpx_mock: HTTPXMock
             if len(arrived) == 2:
                 both.set()
             try:
-                await asyncio.wait_for(both.wait(), timeout=3)
+                await asyncio.wait_for(both.wait(), timeout=HANG)
             except TimeoutError:
                 return httpx.Response(503, request=request)
             return httpx.Response(200, request=request, json=body)

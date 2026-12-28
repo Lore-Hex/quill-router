@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -59,11 +60,18 @@ func TestStatementsAreTheFastPathsTablesAndIndexes(t *testing.T) {
 		names = append(names, name)
 	}
 	want := "tr_credit_balance tr_key_limit tr_reservation tr_reservation_by_expiry tr_reservation_by_idemp " +
-		"tr_reservation_by_authorization tr_gateway_authorization " +
-		"tr_entities tr_lease tr_lease_by_state tr_lease_by_owner tr_lease_by_id tr_lease_donor tr_lease_hold " +
+		"tr_reservation_by_authorization tr_gateway_authorization tr_gateway_authorization_by_lease " +
+		"tr_gateway_authorization_by_zero_reap tr_gateway_authorization_by_mark tr_generation " +
+		"tr_generation_by_end tr_settle_outbox tr_operational_analytics_outbox tr_analytics_outbox " +
+		"tr_entities tr_lease tr_lease_by_state tr_lease_by_owner tr_lease_by_id tr_lease_by_retirement " +
+		"tr_lease.admit_floor tr_lease.granted_at tr_lease.granted_at.default " +
+		"tr_lease_donor tr_lease_hold " +
 		"tr_lease_hold.ceiling tr_lease_handoff tr_lease_winners " +
-		"tr_lease_winners_by_work tr_lease_drain tr_lease_drain_by_commit tr_lease_record tr_lease_staged " +
-		"tr_lease_staged_by_lease tr_fastpath_workspace tr_fastpath_member tr_fastpath_edge_decide " +
+		"tr_lease_winners_by_work tr_lease_drain tr_lease_drain.origin tr_lease_drain.publish_began " +
+		"tr_lease_drain.publish_acked tr_lease_drain_by_commit tr_lease_record " +
+		"tr_lease_record.written_at tr_lease_record.policy tr_lease_staged " +
+		"tr_lease_staged.origins tr_lease_staged_by_lease tr_lease_quarantine " +
+		"tr_settle_followup tr_settle_followup_by_due tr_fastpath_workspace tr_fastpath_member tr_fastpath_edge_decide " +
 		"tr_fastpath_workspace_hold tr_fastpath_kill"
 	if got := strings.Join(names, " "); got != want {
 		t.Fatalf("fastpath.sql creates %s", got)
@@ -234,6 +242,31 @@ func TestReservationIndexesAreProductions(t *testing.T) {
 	}
 }
 
+// TestGatewayAuthorizationIndexesAreProductions holds fastpath.sql's index of
+// the leased rows by lease and settled, its index of the zero reaps and its
+// index of the marked rows to the indexes production makes
+// (scripts/deploy/migrate_spend_lease.sh), up to whitespace: the auditor's
+// retirement check seeks the first, and a seek of an index the emulator has
+// and production lacks would pass every test. The script waits until each
+// can be read, made in this run or an earlier one.
+func TestGatewayAuthorizationIndexesAreProductions(t *testing.T) {
+	script := deployScript(t, "migrate_spend_lease.sh")
+	for _, index := range []string{"tr_gateway_authorization_by_lease", "tr_gateway_authorization_by_zero_reap",
+		"tr_gateway_authorization_by_mark"} {
+		made := regexp.MustCompile(`(?s)"(CREATE [A-Z_ ]*INDEX `+index+`\s.*?)"`).FindAllSubmatch(script, -1)
+		if len(made) != 1 {
+			t.Fatalf("the script makes %s %d times", index, len(made))
+		}
+		want := words(string(made[0][1]))
+		if got := ourStatement(t, "CREATE NULL_FILTERED INDEX "+index+" "); got != want {
+			t.Errorf("fastpath.sql's %s:\n%s\nproduction's:\n%s", index, got, want)
+		}
+		if wait := []byte("\nfi\nwait_index_read_write " + index + "\n"); bytes.Count(script, wait) != 1 {
+			t.Errorf("the script does not wait once for %s, after making it or finding it", index)
+		}
+	}
+}
+
 // TestGatewayAuthorizationIsProductions holds fastpath.sql's
 // tr_gateway_authorization to the table production has: the table
 // scripts/deploy/migrate_request_retention.sh makes, up to whitespace, with
@@ -276,6 +309,41 @@ func TestGatewayAuthorizationIsProductions(t *testing.T) {
 		}
 		if len(found) > 0 {
 			t.Errorf("%s adds a column to tr_gateway_authorization the test does not read: %q", path, found)
+		}
+	}
+}
+
+// TestOutboxesAreProductions holds fastpath.sql's three outboxes to the tables
+// their scripts make (without the two analytics ones' row deletion policies),
+// up to whitespace, and checks that no deploy script adds a column to the
+// analytics ones, which the settle writer inserts into.
+func TestOutboxesAreProductions(t *testing.T) {
+	scripts, err := filepath.Glob(filepath.Join("..", "..", "scripts", "deploy", "*.sh"))
+	if err != nil || len(scripts) == 0 {
+		t.Fatalf("the scripts: %v %v", scripts, err)
+	}
+	for table, script := range map[string]string{
+		"tr_settle_outbox":                "migrate_typed_counters.sh",
+		"tr_operational_analytics_outbox": "migrate_operational_analytics_outbox.sh",
+		"tr_analytics_outbox":             "migrate_analytics_outbox.sh",
+	} {
+		made := regexp.MustCompile(`(?s)"(CREATE TABLE `+table+` \(.*?\) PRIMARY KEY \([^)]*\))("|,\s*ROW DELETION POLICY)`).
+			FindAllSubmatch(deployScript(t, script), -1)
+		if len(made) != 1 {
+			t.Fatalf("%s makes %s %d times", script, table, len(made))
+		}
+		if got, want := ourStatement(t, "CREATE TABLE "+table+" "), words(string(made[0][1])); got != want {
+			t.Errorf("fastpath.sql's %s:\n%s\nproduction's:\n%s", table, got, want)
+		}
+		if table == "tr_settle_outbox" {
+			continue
+		}
+		adds := regexp.MustCompile(`(?im)^.*(ensure_column|add\s+column).*\b` + table + `\b.*$|` +
+			`^.*\b` + table + `\b.*(ensure_column|add\s+column).*$`)
+		for _, path := range scripts {
+			if found := adds.FindAll(deployScript(t, filepath.Base(path)), -1); len(found) > 0 {
+				t.Errorf("%s adds a column to %s the test does not read: %q", path, table, found)
+			}
 		}
 	}
 }

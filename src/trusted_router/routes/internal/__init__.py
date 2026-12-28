@@ -9,12 +9,15 @@ from fastapi import APIRouter
 
 from . import admin as admin
 from . import adyen as adyen
+from . import auction as auction
 from . import broadcast_queue as broadcast_queue
 from . import chat_browser_key as chat_browser_key
+from . import designs as designs
 from . import fastpath_snapshot as fastpath_snapshot
 from . import federation as federation
 from . import fetch_image as fetch_image
 from . import gateway as gateway
+from . import growth_attempts as growth_attempts
 from . import paypal as paypal
 from . import reconcile as reconcile
 from . import routable as routable
@@ -43,8 +46,11 @@ def register_control_internal_routes(router: APIRouter) -> None:
 def register_gateway_internal_routes(router: APIRouter) -> None:
     """Register token-authenticated billing and federation authority routes."""
     gateway.register(router)
+    growth_attempts.register(router)
     speculation.register(router)
     video_jobs.register(router)
+    designs.register(router)
+    auction.register(router)
     fetch_image.register(router)
     reconcile.register(router)
     federation.register(router)

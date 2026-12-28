@@ -80,9 +80,11 @@ preflight_routed_services() {
   local target service_json active_json rate_mode
   local SERVICE="$PUBLIC_SERVICE"
   for target in "${REGIONS[@]}"; do
-    if ! service_json="$(gc run services describe "$PUBLIC_SERVICE" \
-        --region "$target" --format=json)"; then
-      echo "ERROR: cannot inspect ${PUBLIC_SERVICE} in ${target}" >&2
+    local describe_status=0
+    service_json="$(gc run services describe "$PUBLIC_SERVICE" \
+        --region "$target" --format=json 2>/dev/null)" || describe_status=$?
+    if [ "$describe_status" -ne 0 ]; then
+      echo "ERROR: cannot inspect ${PUBLIC_SERVICE} in ${target} (exit ${describe_status})" >&2
       return 1
     fi
     if ! python3 -c '

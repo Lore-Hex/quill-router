@@ -1,0 +1,39 @@
+name: Welcome worker
+
+on:
+  pull_request:
+    paths:
+      - 'ops/welcome/**'
+      - '.github/workflows/welcome.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'ops/welcome/**'
+      - '.github/workflows/welcome.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: ops/welcome
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+        with:
+          python-version: '3.12'
+      - run: uv sync --frozen
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen mypy --ignore-missing-imports *.py
+      - run: uv run --frozen python -m pytest -q
+      - uses: Lore-Hex/quill-router/.github/actions/setup-terraform@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - run: terraform -chdir=infra fmt -check
+      - run: terraform -chdir=infra init -backend=false -lockfile=readonly
+      - run: terraform -chdir=infra validate
+      - run: docker build .

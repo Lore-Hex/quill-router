@@ -5,6 +5,92 @@
 # partial deploys (`scripts/deploy/rollout.sh` to redeploy without
 # re-pushing secrets, etc.).
 
+# Replace email-shaped addresses with [address], keeping *.gserviceaccount.com
+# service accounts readable. Buffers output before printing and prints only a
+# fixed line if the filter fails. With no arguments, filters stdin to stdout.
+# With -- <cmd...> filters both stdout and stderr; with --stderr <cmd...>
+# leaves stdout unchanged and filters stderr.
+redact_addresses() {
+  if [ "${1-}" = "--" ] || [ "${1-}" = "--stderr" ]; then
+    local mode="$1"
+    shift
+    # Expand the repo's gc/gc_router_revision shell functions before applying
+    # redirections so bash forks and redirects only the external gcloud child,
+    # keeping the parent shell's stderr intact if a signal trap fires mid-call.
+    if [ "${1-}" = "gc" ]; then
+      shift
+      set -- gcloud --project "$PROJECT_ID" "$@"
+    elif [ "${1-}" = "gc_router_revision" ]; then
+      shift
+      if [[ "$(declare -f gc_router_revision 2>/dev/null)" == *"--execution-environment gen2"* ]]; then
+        set -- gcloud --project "$PROJECT_ID" "$@" --execution-environment gen2
+      else
+        set -- gcloud --project "$PROJECT_ID" "$@"
+      fi
+    fi
+    local err_file="" out_file="" status=0 filter_status=0
+    if ! err_file="$(mktemp "${TMPDIR:-/tmp}/tr-redact-err.XXXXXX" 2>/dev/null)"; then
+      printf '%s\n' "[output suppressed: address filter failed]" >&2
+      return 1
+    fi
+    if [ "$mode" = "--" ]; then
+      if ! out_file="$(mktemp "${TMPDIR:-/tmp}/tr-redact-out.XXXXXX" 2>/dev/null)"; then
+        rm -f "$err_file"
+        printf '%s\n' "[output suppressed: address filter failed]" >&2
+        return 1
+      fi
+      "$@" >"$out_file" 2>"$err_file" || status=$?
+      if [ -s "$out_file" ]; then
+        redact_addresses <"$out_file" || filter_status=1
+      fi
+      rm -f "$out_file"
+    else
+      "$@" 2>"$err_file" || status=$?
+    fi
+    if [ -s "$err_file" ]; then
+      redact_addresses <"$err_file" >&2 || filter_status=1
+    fi
+    rm -f "$err_file"
+    if [ "$status" -ne 0 ]; then
+      return "$status"
+    fi
+    return "$filter_status"
+  fi
+  local filtered=""
+  if ! filtered="$(
+    python3 -c '
+import re, string, sys
+# Each run of characters an address can hold is read once, so a long token
+# costs linear time, and a run holding any address is masked whole: the part
+# before @ may contain = / | and quotes, so it cannot be told from a prefix.
+run = re.compile(r"[^\s()<>\[\]\\,;:\x22]+")
+address = re.compile(r"[^@]@[\w-]+\.[\w-]")
+service = re.compile(r"[^@]+@[\w.-]+\.gserviceaccount\.com(?:/[^@]*)?", re.I)
+def mask(match):
+    text = match.group(0)
+    if not address.search(text):
+        return text
+    body = text.lstrip("\x27\x60")
+    core = body.rstrip(string.punctuation)
+    if service.fullmatch(core):
+        return text
+    return text[: len(text) - len(body)] + "[address]" + body[len(core) :]
+data = sys.stdin.buffer.read().decode("utf-8", "replace")
+for line in data.splitlines(True):
+    sys.stdout.write((run.sub(mask, line) if "@" in line else line).replace("\0", "\ufffd"))
+sys.stdout.write("\n__TR_REDACT_EOF__")
+' 2>/dev/null
+  )" || [[ "$filtered" != *$'\n__TR_REDACT_EOF__' ]]; then
+    printf '%s\n' "[output suppressed: address filter failed]"
+    return 1
+  fi
+  printf '%s' "${filtered%$'\n__TR_REDACT_EOF__'}"
+}
+
+if [ "${TR_LIB_HELPERS_ONLY:-0}" = "1" ]; then
+  return 0
+fi
+
 set -euo pipefail
 
 PROJECT_ID="${PROJECT_ID:-quill-cloud-proxy}"
@@ -38,15 +124,17 @@ TR_WARM_REGIONS="${TR_WARM_REGIONS:-us-central1,europe-west4,us-east4}"
 # Service-level minimums stay allocated across staged revision traffic shifts.
 # All three primary regions need burst headroom before autoscaling catches up.
 # Europe exhausted its two warm instances during the 2026-09-27 billing burst;
-# match the US service floor (64 request slots at concurrency 8).
+# match the US service floor (128 request slots at concurrency 16).
 # Keep concurrency and billing admission bounded, but prewarm capacity.
 # São Paulo is the gateway billing failover: keep two instances even without
-# a local attested enclave. gateway_edge.sh requires two warm failover instances (16 slots at concurrency 8).
+# a local attested enclave. gateway_edge.sh requires two warm failover instances (32 slots at concurrency 16).
 TR_CLOUD_RUN_MIN_INSTANCES_BY_REGION="${TR_CLOUD_RUN_MIN_INSTANCES_BY_REGION:-us-central1=8,us-east4=8,europe-west4=8,southamerica-east1=2}"
 # Billing handlers are small, synchronous Spanner operations dispatched to a
-# worker thread. Eight concurrent requests fit comfortably in 2 GiB and avoid
-# cold-starting dozens of instances for a short burst.
-TR_CLOUD_RUN_CONCURRENCY="${TR_CLOUD_RUN_CONCURRENCY:-8}"
+# worker thread. Measured 2026-11-20 at concurrency 8 over 7 days: worst-hour
+# p99 memory 25% of 2 GiB and CPU 43% of one vCPU (us-central1), so 16 fits
+# and autoscaling still adds instances under CPU pressure. Requests share the
+# SDK's multiplexed session, so this does not need TR_SPANNER_POOL_SIZE to match.
+TR_CLOUD_RUN_CONCURRENCY="${TR_CLOUD_RUN_CONCURRENCY:-16}"
 # Autoscaling ceiling per revision for the main service. Cloud Run's default (100)
 # was never a sizing decision; the async-settle §5 fleet budget projects Spanner
 # load from the declared maximum router count (two revisions can overlap during a
@@ -54,7 +142,7 @@ TR_CLOUD_RUN_CONCURRENCY="${TR_CLOUD_RUN_CONCURRENCY:-8}"
 # instances per primary region, 16 only while a rollout overlaps, and the measured
 # admission-read CPU (SPANNER_SYS, 1.6 ms/exec) fits under the 45% Spanner alarm
 # only up to a declared cap of 24 per region. 12 keeps 1.5x the warm floor
-# (96 request slots at concurrency 8) for bursts.
+# (192 request slots at concurrency 16) for bursts.
 TR_CLOUD_RUN_MAX_INSTANCES="${TR_CLOUD_RUN_MAX_INSTANCES:-12}"
 TR_SPANNER_POOL_SIZE="${TR_SPANNER_POOL_SIZE:-8}"
 # Cloud Run memory limit. 2Gi as of 2026-05-10.
@@ -129,6 +217,28 @@ TRUST_FILE_URL="${TRUST_FILE_URL:-https://trust.trustedrouter.com/trust/gcp-rele
 log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
 gc() { gcloud --project "$PROJECT_ID" "$@"; }
 
+# When the job behind synthetic/media_rotation.py starts (UTC): an image model has
+# its turn in hours divisible by six, a speech or transcription model in hours
+# divisible by four.
+# shellcheck disable=SC2034 # used by the scripts that source this file
+MEDIA_CHECK_SCHEDULE="17 0,4,6,8,12,16,18,20 * * *"
+
+# Cloud Monitoring can take an update of an alert policy, answer success, and
+# leave the policy switched off with its old condition and a validity error (on
+# 2026-12-24 for a documentation text over its limit of 4,000 characters). So
+# read the policy back: exactly one of that name, enabled and with no error.
+# The first argument is the caller's gcloud function.
+require_alert_policy_on() {
+  local gcloud_function="$1" display_name="$2" state
+  state="$("$gcloud_function" monitoring policies list \
+    --filter="displayName=\"${display_name}\"" \
+    --format='csv[no-heading](enabled,validity.code,validity.message)')" || return 1
+  if [ "$state" != "True,," ]; then
+    log "ERROR: \"${display_name}\" is not on after it was applied, or is there more than once (enabled, error code, error of each): ${state:-no such policy}. Apply the last text that worked, or leave one policy of that name."
+    return 1
+  fi
+}
+
 # Google case 77055262: first-generation sandboxes pause under host contention;
 # gen2 runs a microVM. Pin every router revision to gen2 as recommended by Support.
 # Gen2 requires >=512 MiB; router revisions use 2 GiB.
@@ -137,6 +247,11 @@ gc_router_revision() {
 }
 
 PROJECT_NUMBER="$(gc projects describe "$PROJECT_ID" --format='value(projectNumber)')"
+# Keep gcloud HTTP tracing off so Cloud Run service, revision, and job
+# documents (including legacy plain-env values) are never printed to stderr.
+# Placed after PROJECT_NUMBER because that lookup does not read Cloud Run and
+# the Pool-armed rollout test checks the caller's setting on it.
+export CLOUDSDK_CORE_LOG_HTTP=false
 RUN_SERVICE_ACCOUNT="${RUN_SERVICE_ACCOUNT:-${PROJECT_NUMBER}-compute@developer.gserviceaccount.com}"
 # The regional control-plane services run under a dedicated identity. Keep it
 # separate from RUN_SERVICE_ACCOUNT, which still owns legacy jobs and

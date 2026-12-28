@@ -172,6 +172,7 @@ def test_stripe_checkout_webhook_routes_topup_through_typed_direct(
                 "object": {
                     "mode": "payment",
                     "amount_total": 123,
+                    "currency": "usd",
                     "payment_status": "paid",
                     "payment_intent": "pi_checkout_typed_direct",
                     "customer": "cus_test",
@@ -229,6 +230,7 @@ def test_stripe_auto_refill_webhook_routes_topup_through_typed_direct(
             "data": {
                 "object": {
                     "id": "pi_auto_refill_typed_direct",
+                    "currency": "usd",
                     "customer": "cus_test",
                     "payment_method": "pm_test",
                     "metadata": {

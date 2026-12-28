@@ -24,6 +24,30 @@ _MAX_BUCKETS = 10_000
 _OVERFLOW_WINDOW_SECONDS = 60
 
 
+def marker_entity_id(namespace: str, subject: str) -> str:
+    """The rate_limit row id of an ephemeral marker.
+
+    Counter rows end in their numeric window bucket; ``#marker`` never does,
+    so a marker can share a namespace's prefix without aliasing a counter.
+    """
+    return f"{namespace}#{subject}#marker"
+
+
+def marker_row(value: str, ttl_seconds: int, now: dt.datetime) -> dict[str, object]:
+    # expires_at is a bare unix-seconds number, as on counter rows: on Spanner
+    # that is what the rate_limit row deletion policy keys on.
+    return {"value": value, "expires_at": int(now.timestamp()) + max(int(ttl_seconds), 1)}
+
+
+def marker_value(row: object, now: dt.datetime) -> str | None:
+    if not isinstance(row, dict):
+        return None
+    value, expires_at = row.get("value"), row.get("expires_at")
+    if not isinstance(value, str) or not isinstance(expires_at, int | float):
+        return None
+    return value if expires_at > now.timestamp() else None
+
+
 class InMemoryRateLimits:
     def __init__(self, *, lock: threading.RLock, max_buckets: int = _MAX_BUCKETS) -> None:
         self._lock = lock
@@ -37,6 +61,9 @@ class InMemoryRateLimits:
         # conservative one-minute counter regardless of namespace.
         self._overflow_minute: int | None = None
         self._overflow_count = 0
+        # Ephemeral markers: (namespace, subject) -> (value, expiry epoch),
+        # bounded by the same ceiling as the counters.
+        self.markers: dict[tuple[str, str], tuple[str, int]] = {}
 
     def reset(self) -> None:
         with self._lock:
@@ -44,6 +71,40 @@ class InMemoryRateLimits:
             self._last_cleanup_minute = None
             self._overflow_minute = None
             self._overflow_count = 0
+            self.markers.clear()
+
+    def put_marker(
+        self,
+        *,
+        namespace: str,
+        subject: str,
+        value: str,
+        ttl_seconds: int,
+        now: dt.datetime | None = None,
+    ) -> None:
+        now = now or utcnow()
+        expires_at = int(now.timestamp()) + max(int(ttl_seconds), 1)
+        epoch = int(now.timestamp())
+        key = (namespace, subject)
+        with self._lock:
+            if key not in self.markers and len(self.markers) >= self._max_buckets:
+                for stale in [item for item, (_v, expiry) in self.markers.items() if expiry <= epoch]:
+                    del self.markers[stale]
+                if self.markers and len(self.markers) >= self._max_buckets:
+                    # Still full of live markers: the one that ends soonest goes.
+                    del self.markers[min(self.markers, key=lambda item: self.markers[item][1])]
+            if self._max_buckets:
+                self.markers[key] = (value, expires_at)
+
+    def get_marker(
+        self, *, namespace: str, subject: str, now: dt.datetime | None = None,
+    ) -> str | None:
+        now = now or utcnow()
+        with self._lock:
+            entry = self.markers.get((namespace, subject))
+        if entry is None:
+            return None
+        return marker_value({"value": entry[0], "expires_at": entry[1]}, now)
 
     def hit(
         self,

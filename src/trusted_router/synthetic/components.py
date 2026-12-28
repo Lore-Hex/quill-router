@@ -35,6 +35,10 @@ MONITOR_CONFIGURATION_ERROR_TYPES = frozenset(
         "monitor_workspace_paused",
     }
 )
+# One paid request to one provider's image, speech or transcription route, taken
+# in turn (media_rotation.py). They have their own per-route alerts: samples in
+# a row come from different routes, so a streak of failures means nothing.
+MEDIA_ROUTE_PROBE_TYPES = frozenset({"image_route", "speech_route", "transcription_route", "music_route"})
 # Liveness/ops and internal-soak probe types. They ride the synthetic-sample
 # pipeline for storage and streak alerts but are NOT evidence for a published
 # service component, so they must stay out of every component, every SLO, and
@@ -46,20 +50,25 @@ OPS_PROBE_TYPES = frozenset(
         "peer_monitor",
         "remediation",
     }
-)
+) | MEDIA_ROUTE_PROBE_TYPES
 # Deep end-to-end model calls: a real OpenAI-SDK chat completion and a real
 # Responses round-trip, output-verified. These probes previously fed NO
 # component: they could fail 100% (as they did on AWS and Azure on
 # 2026-08-10, every pong failing with 402) while the page rendered green. A
 # probe that is recorded but surfaced nowhere is a signal that reports
 # success without measuring — this set is what makes the model path render.
-MODEL_INFERENCE_PROBES = {"openai_sdk_pong", "responses_pong"}
+_REGIONAL_INFERENCE_PROBES = {"openai_sdk_pong", "responses_pong"}
+PRIVACY_ALIAS_PROBES = {
+    "trustedrouter/confidential": "confidential_alias_pong",
+    "trustedrouter/trusted": "trusted_alias_pong",
+}
+MODEL_INFERENCE_PROBES = _REGIONAL_INFERENCE_PROBES | set(PRIVACY_ALIAS_PROBES.values())
 # Deploy automation needs the end-to-end PONGs for every regional API target,
 # even though provider-effective failures remain outside router-core SLO math.
 # Keep this union named here so the status payload exports one complete
 # regional canary surface for deployment consumers.
 REGIONAL_DEPLOY_GATE_PROBES = frozenset(
-    REGIONAL_GATEWAY_PROBES | MODEL_INFERENCE_PROBES
+    REGIONAL_GATEWAY_PROBES | _REGIONAL_INFERENCE_PROBES
 )
 
 # Every catalogue component needs an entry here, not just the ones with a
@@ -224,7 +233,7 @@ COMPONENT_DEFINITIONS: tuple[dict[str, str], ...] = (
     {
         "id": "image_generation",
         "name": "Image Generation",
-        "description": "Public attested Gemini image generation and binary image validation.",
+        "description": "Image generation through the attested gateway, one model at a time, with the picture checked.",
     },
     {
         "id": "model_inference",

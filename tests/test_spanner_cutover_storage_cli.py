@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.patience import HANG
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -63,7 +65,7 @@ esac
         ["/bin/bash", str(script), *(["--apply"] if apply else [])],
         env={**os.environ, "PATH": f"{fake_bin}:/usr/bin:/bin", "CALL_LOG": str(log),
              "MISSING_BUCKETS": str(int(missing_buckets)), "MANIFEST_RESULT": manifest_result},
-        text=True, capture_output=True, check=False, timeout=10,
+        text=True, capture_output=True, check=False, timeout=HANG,
     )
     return result, log.read_text(encoding="utf-8").splitlines()
 

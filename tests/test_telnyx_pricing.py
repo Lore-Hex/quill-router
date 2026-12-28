@@ -386,6 +386,7 @@ def test_telnyx_regions_follow_default_tier_and_clear_removed_declarations(
     assert all(row["provider_regions"] == [] for row in json.loads(manifest_path.read_text())["models"])
 
 
+@pytest.mark.live_catalog
 def test_telnyx_manifest_is_loaded_as_prepaid_and_byok_catalog_routes() -> None:
     manifest = json.loads(telnyx.MANIFEST_PATH.read_text(encoding="utf-8"))
     manifest_model_ids = {str(row["id"]) for row in manifest["models"]}
@@ -411,5 +412,5 @@ def test_telnyx_manifest_is_loaded_as_prepaid_and_byok_catalog_routes() -> None:
         for usage_type in ("Credits", "BYOK")
     }
     if "moonshotai/kimi-k3" in routable_ids:
-        kimi = built["moonshotai/kimi-k3@telnyx/prepaid"]
+        [kimi] = [e for e in endpoints if (e.model_id, e.usage_type) == ("moonshotai/kimi-k3", "Credits")]
         assert kimi.upstream_id == "moonshotai/Kimi-K3"

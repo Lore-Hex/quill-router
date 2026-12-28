@@ -11,11 +11,19 @@ from __future__ import annotations
 
 import json
 import re
+import warnings
 from collections import Counter
 
 import pytest
+from fastapi.testclient import TestClient
 
-from tests.provider_holds import vendor_prefixes_on_reviewed_hold
+from tests.fixture_routes import drop_routes, serve_on_fixture_route
+from tests.provider_holds import (
+    manifest_rows,
+    vendor_prefixes_on_reviewed_hold,
+    why_dark,
+)
+from trusted_router import routing
 from trusted_router.catalog import MODELS, PROVIDERS, model_to_openrouter_shape
 from trusted_router.catalog_data import (
     EU_FOCUSED_PROVIDER_ORDER,
@@ -27,13 +35,19 @@ from trusted_router.catalog_data import (
     US_PROVIDER_ONLY_MODEL_IDS,
     model_origin_for_model_id,
 )
-from trusted_router.catalog_ingest import _PROVIDER_MODELS_DIR
+from trusted_router.catalog_ingest import _PROVIDER_MODELS_DIR, _is_provider_deprecated_model
+from trusted_router.provider_contracts import EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL
 
 _ISO_ALPHA2 = re.compile(r"^[A-Z]{2}$")
 
 
-def _vendor_prefix_counts() -> Counter[str]:
-    return Counter(model_id.split("/")[0] for model_id in MODELS if "/" in model_id)
+def _vendor_prefix_counts(*, include_registered: bool = False) -> Counter[str]:
+    ids = set(MODELS)
+    if include_registered:
+        # The first refresh can publish multiple registered models at once.
+        # Count distinct IDs, not provider routes or just today's priced subset.
+        ids.update(model for _, model in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL)
+    return Counter(model_id.split("/")[0] for model_id in ids if "/" in model_id)
 
 
 def _manifest_vendor_prefixes() -> set[str]:
@@ -118,13 +132,15 @@ def test_named_provider_jurisdictions_match_their_researched_values() -> None:
         "ltx": "IL",
         "cohere": "CA",
         # Recorded from TrustedRouter's own account relationship with each
-        # provider rather than a published page: novita publishes no entity
-        # (its terms only select Delaware law), kling's policy pages answer
+        # provider rather than a published page: kling's policy pages answer
         # HTTP 446, and Alibaba's membership agreement picks the contracting
         # entity by billing address. The comments in catalog_data say so, so
         # the basis is never mistaken for a citation.
-        "novita": PROVIDER_JURISDICTION_US,
         "kling": PROVIDER_JURISDICTION_CN,
+        # Novita was recorded the same way as US until its 2026-11-21 incident
+        # notice showed requests leaving Novita-hosted infrastructure; with no
+        # trustworthy country it is unverified, so US-only routing excludes it.
+        "novita": None,
     }
 
     actual = {slug: PROVIDERS[slug].provider_headquarters_country for slug in sorted(expected)}
@@ -140,7 +156,7 @@ def test_providers_with_unverified_jurisdiction_cannot_satisfy_a_us_only_request
 
 
 def test_model_origins_cover_every_vendor_prefix_with_enough_models() -> None:
-    counts = _vendor_prefix_counts()
+    counts = _vendor_prefix_counts(include_registered=True)
     missing = sorted(
         prefix
         for prefix, count in counts.items()
@@ -185,12 +201,39 @@ def test_model_origins_describe_vendors_the_catalog_serves_today() -> None:
     # A vendor dark only because a reviewed hold keeps its routes dark is held,
     # not gone: keep its origin row for when the hold is cleared.
     served = set(_vendor_prefix_counts()) | vendor_prefixes_on_reviewed_hold()
-    unused = sorted(prefix for prefix in MODEL_ORIGINS if prefix not in served)
+    # The origin also describes the tombstones of a family that no provider
+    # serves any more: the refresh took each row down and says why, or our own
+    # list says that its provider retired it. A missing manifest still fails,
+    # and so does one listed row with no route and no such reason.
+    rows = [(path.stem, row) for path in _PROVIDER_MODELS_DIR.glob("*.json") for row in manifest_rows(path.stem)]
+    for prefix in sorted(MODEL_ORIGINS.keys() - served):
+        family = [(provider, row) for provider, row in rows if row["id"].startswith(prefix + "/")]
+        assert family, f"{prefix} has an origin, and no model anywhere"
+        unexplained = [
+            f"{row['id']}@{provider}" for provider, row in family
+            if not (why_dark(row) or _is_provider_deprecated_model(provider, row["id"], row.get("upstream_id")))
+        ]
+        assert unexplained == [], f"{prefix} has no route, and nothing on record says why"
+        warnings.warn(f"{prefix} has no route left: every model was delisted, held or retired", stacklevel=1)
 
-    assert unused == [], f"MODEL_ORIGINS rows for vendors with no model served today: {unused}"
+
+@pytest.mark.parametrize(("model_id", "country", "source"), [
+    ("allenai/llama-3.1-tulu-3-8b-sft", "US", "https://allenai.org/about"),
+    ("arcee-ai/llama-3.1-supernova-lite", "US", "https://www.arcee.ai/about"),
+    ("tokyotech-llm/llama-3.1-swallow-8b-instruct-v0.1", "JP", "https://swallow-llm.github.io/index.en.html"),
+])
+def test_featherless_families_use_the_developer_origin(
+    model_id: str, country: str, source: str,
+) -> None:
+    origin = model_origin_for_model_id(model_id)
+    assert origin is not None
+    assert (origin.country, origin.source_url) == (country, source)
 
 
 def test_model_origin_lookup_reads_the_vendor_prefix() -> None:
+    assert model_origin_for_model_id("fireworks/qwen3-reranker-8b") is MODEL_ORIGINS["qwen"]
+    assert model_origin_for_model_id("fireworks/rune") is MODEL_ORIGINS["fireworks"]
+    assert model_origin_for_model_id("cloudflare/clef-omni") is MODEL_ORIGINS["cloudflare"]
     assert model_origin_for_model_id("z-ai/glm-5.2") is MODEL_ORIGINS["z-ai"]
     assert model_origin_for_model_id("Qwen/Qwen3-32B") is MODEL_ORIGINS["Qwen"]
     # Model ids without a vendor prefix, and prefixes with no row, stay None
@@ -246,6 +289,14 @@ def test_zro_namespace_does_not_infer_weights_origin_from_serving_region(native)
     assert model_origin_for_model_id(f"zro-unknown/{native}") is None
 
 
+def test_hermes_prefixes_share_the_same_creator() -> None:
+    origin = model_origin_for_model_id("nousresearch/hermes-3-llama-3.1-8b")
+    assert origin is not None
+    assert origin is model_origin_for_model_id("NousResearch/Hermes-4-405B")
+    assert origin.lab_name == "Nous Research"
+    assert origin.country == PROVIDER_JURISDICTION_US
+
+
 def test_chinese_origin_weights_can_be_served_by_a_non_chinese_operator() -> None:
     # The two tables answer different questions, and this is the case that
     # proves it: GLM weights are Chinese, the routed Z.ai API operator is not.
@@ -288,3 +339,35 @@ def test_liberty_4_is_pinned_to_us_providers(model_id: str) -> None:
 def cast_dict(value: object) -> dict[str, object]:
     assert isinstance(value, dict)
     return value
+
+
+def test_novita_is_excluded_from_us_only_routing(
+    monkeypatch: pytest.MonkeyPatch, client: TestClient
+) -> None:
+    # 2026-11-21: Novita disclosed that its MiniMax routes had forwarded requests
+    # to MiniMax's own API (2026-05-28 to 2026-11-11). Its processing location is
+    # therefore not trusted as US, so no US-only route may select it.
+    novita = PROVIDERS["novita"]
+    assert novita.provider_headquarters_country != PROVIDER_JURISDICTION_US
+    assert "2026-11-21" in PROVIDER_JURISDICTION_UNVERIFIED["novita"]
+    assert not routing._provider_matches_jurisdiction(novita, PROVIDER_JURISDICTION_US)
+
+    # US-only combos and Liberty never count a Novita route as US.
+    for model_id in US_PROVIDER_ONLY_MODEL_IDS:
+        shape = model_to_openrouter_shape(MODELS[model_id])
+        assert cast_dict(shape["trustedrouter"])["required_provider_jurisdiction"] == (
+            PROVIDER_JURISDICTION_US
+        )
+
+    # The public jurisdiction filter drops Novita and keeps a US host.
+    drop_routes(monkeypatch, "z-ai/glm-5.2")
+    for host in ("deepinfra", "novita"):
+        serve_on_fixture_route(monkeypatch, "z-ai/glm-5.2", host, author="zai")
+    everything = client.get("/v1/models/z-ai/glm-5.2/endpoints")
+    assert {row["provider"] for row in everything.json()["data"]} == {"deepinfra", "novita"}
+    novita_row = next(r for r in everything.json()["data"] if r["provider"] == "novita")
+    assert novita_row["trustedrouter"]["provider_us_based"] is False
+    us_only = client.get(
+        "/v1/models/z-ai/glm-5.2/endpoints", params={"provider[jurisdiction]": "us"}
+    )
+    assert {row["provider"] for row in us_only.json()["data"]} == {"deepinfra"}

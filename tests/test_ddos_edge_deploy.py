@@ -678,6 +678,8 @@ def test_azure_canary_is_public_with_only_a_dedicated_attribution_signer() -> No
     assert "TR_FEDERATION_" not in deploy
     assert '"TR_GOOGLE_OAUTH_LOGIN_AVAILABLE=false"' in deploy
     assert '"TR_GITHUB_OAUTH_LOGIN_AVAILABLE=false"' in deploy
+    assert '"TR_WALLET_LOGIN_AVAILABLE=false"' in deploy
+    assert "public canary wallet capability verification failed" in deploy
     retired_oauth_env = deploy.split(
         "RETIRED_PUBLIC_OAUTH_ENV_VARS=(", 1
     )[1].split("\n)", 1)[0]

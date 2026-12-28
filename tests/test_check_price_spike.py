@@ -9,9 +9,11 @@ import pytest
 
 from scripts import check_price_spike
 from scripts.check_price_spike import _load_provider_manifests, _summary_line, check
+from trusted_router import refreshed_data
+from trusted_router.provider_lifecycle import provider_model_retired
 
 ROOT = Path(__file__).parents[1]
-AZURE_MANIFEST = ROOT / "src" / "trusted_router" / "data" / "provider_models" / "azure.json"
+AZURE_MANIFEST = refreshed_data.PROVIDER_MODELS / "azure.json"
 AZURE_OPENROUTER_ABSENT_IDS = frozenset(
     {
         "cohere/command-a",
@@ -22,6 +24,56 @@ AZURE_OPENROUTER_ABSENT_IDS = frozenset(
     }
 )
 AZURE_SPIKE_TARGET = "x-ai/grok-4.20-reasoning"
+
+
+@pytest.mark.parametrize(("route", "dimension", "old", "new"), [
+    ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5]", "prompt", "1e-8", "3e-8"),
+    ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5]", "completion", "4e-8", "1.2e-7"),
+    ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5] cached-input", "prompt", "1e-9", "3e-9"),
+    ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]", "prompt", "3e-8", "6e-8"),
+    ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]", "completion", "1.2e-7", "2.4e-7"),
+    ("deepseek/deepseek-v4.1-flash-1017 [engy:engy:deepseek-v4.1-flash-1017]", "prompt", "3e-8", "6e-8"),
+    ("deepseek/deepseek-v4.1-flash-1017 [engy:engy:deepseek-v4.1-flash-1017]", "completion", "1.2e-7", "2.4e-7"),
+    ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL]",
+     "prompt", "1.4e-7", "3e-7"),
+    ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
+     "prompt", "3e-9", "5e-8"),
+    ("coder3101/gemma-4-31b-it-heretic [chutes:chutes:coder3101/gemma-4-31B-it-heretic-TEE]",
+     "completion", "3.7e-7", "1.2e-6"),
+    ("orcarouter/qwen3.8-27b-uncensored [chutes:chutes:orcarouter/Qwen3.8-27B-Uncensored-TEE] cached-input",
+     "prompt", "3.9e-9", "3e-8"),
+    ("sakana-ai/sakana-namazu-v1.0 [sakana:sakana:sakana-namazu-v1.0]", "prompt", "9.5e-7", "1.9e-6"),
+    ("sakana-ai/sakana-namazu-v1.0 [sakana:sakana:sakana-namazu-v1.0] cached-input",
+     "prompt", "1.5e-7", "3e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+     "prompt", "6e-8", "1.2e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra/fp4:inclusionAI/LingSante-3.1-air-VL]",
+     "completion", "1.8e-7", "3.6e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+     "prompt", "6e-8", "1.2e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL]",
+     "completion", "1.8e-7", "3.6e-7"),
+    ("inclusionai/lingsante-3.1-air-vl [deepinfra:deepinfra:inclusionAI/LingSante-3.1-air-VL] cached-input",
+     "prompt", "1.2e-8", "2.4e-8"),
+    ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]", "prompt", "3.5e-8", "7e-8"),
+    ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]", "prompt", "2.64e-7", "9e-7"),
+    ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]", "completion", "4.1e-7", "1.6e-6"),
+    ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]", "prompt", "1.5e-7", "5e-7"),
+    ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]", "completion", "4.2e-7", "1e-6"),
+    ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]", "prompt", "1.078e-7", "2.5e-7"),
+    ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]", "completion", "2.8e-7", "8e-7"),
+    ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]", "completion", "1.405e-7", "2.81e-7"),
+    ("tencent/hy4-flash [novita:novita:tencent/hy4-flash] cached-input", "prompt", "1.5e-9", "3e-9"),
+    ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
+     "prompt", "4e-9", "8e-9"),
+])
+def test_december_verified_provider_rates_are_exact(route, dimension, old, new):
+    prev = {"prompt": "1", "completion": "1", dimension: old}
+    cur = {**prev, dimension: new}
+    assert not check({route: prev}, {route: cur})[0]
+    assert check({route: {**prev, dimension: str(Decimal(old) / 2)}}, {route: cur})[0]
+    assert check({route: prev}, {route: {**cur, dimension: str(Decimal(new) * 2)}})[0]
+    assert check({route + "-other": prev}, {route + "-other": cur})[0]
 
 
 @pytest.mark.parametrize(("suffix", "dimension", "old", "new"), [
@@ -58,6 +110,22 @@ def test_november_1_inception_tariff_approval_is_exact(suffix, dimension, old, n
         "inception/mercury-2.5",
     ):
         assert check({other_route: before[route]}, {other_route: after[route]})[0]
+
+
+def test_makora_qwen4_cache_approval_is_exact():
+    route = "qwen/qwen4-35b-a3b [makora:makora:Qwen/Qwen4-35B-A3B] cached-input"
+
+    def spikes(key=route, dimension="prompt", old="3e-9", new="6e-9"):
+        before = {"prompt": "1", "completion": "1", dimension: old}
+        return check({key: before}, {key: {**before, dimension: new}})[0]
+
+    assert not spikes()
+    assert spikes(key=route.removesuffix(" cached-input"))
+    assert spikes(key=route.replace("35b-a3b", "other"))
+    assert spikes(key=route.replace("makora:makora:", "other:other:"))
+    assert spikes(dimension="completion")
+    assert spikes(old="2e-9")
+    assert spikes(new="7e-9")
 
 
 def test_november_1_inception_snapshot_and_manifest_spikes_pass(tmp_path, monkeypatch):
@@ -98,6 +166,34 @@ def test_november_1_inception_snapshot_and_manifest_spikes_pass(tmp_path, monkey
             f"{model_id} [inception:inception:{native}] cached-input",
         ],
     }
+
+    # Each held route names the exact before and after values, and those are
+    # precisely what an APPROVED_ENDPOINT_PRICE_TRANSITIONS entry must match.
+    held = check_price_spike.spiking_providers(*args)["inception"]
+    assert [route.reasons for route in held] == [
+        ("prompt: 4E-8 → 2E-7 (×5.00 ≥ ×2.0)", "completion: 1.5E-7 → 7.5E-7 (×5.00 ≥ ×2.0)"),
+        ("prompt: 4E-8 → 2E-7 (×5.00 ≥ ×2.0)", "completion: 1.5E-7 → 7.5E-7 (×5.00 ≥ ×2.0)"),
+        ("prompt: 4E-9 → 2E-8 (×5.00 ≥ ×2.0)",),
+    ]
+    approvals = set()
+    for route in held:
+        for reason in route.reasons:
+            dimension, values = reason.split(": ", 1)
+            before_value, after_value = values.split(" (", 1)[0].split(" → ")
+            approvals.add((str(route), dimension, Decimal(before_value), Decimal(after_value)))
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset(approvals))
+    assert check_price_spike.spiking_providers(*args) == {}
+
+
+def test_a_zeroed_route_reason_drops_the_route_prefix():
+    route = "acme/model [acme:acme:model]"
+    reasons = check_price_spike.failing_route_reasons(
+        {route: {"prompt": "0.000001", "completion": "0.000002"}},
+        {route: {"prompt": "0", "completion": "0"}},
+    )
+    assert reasons == {route: [f"{route}: both prompt and completion went to 0 (was prompt=0.000001, completion=0.000002)"]}
+    spiking = check_price_spike.SpikingRoute(route, ("both prompt and completion went to 0",))
+    assert spiking == route and hash(spiking) == hash(route) and sorted([spiking, "a"]) == ["a", route]
 
 
 @pytest.mark.parametrize("native,suffix,dimension,old,new", [
@@ -183,6 +279,17 @@ def test_akashml_kimi_cache_price_review_is_exact():
         assert check({other: before[route]}, {other: after[route]})[0]
 
 
+def test_siliconflow_kimi_k25_cache_price_review_is_exact():
+    # Exact values from the held hourly refreshes of 2026-11-24.
+    route = "moonshotai/kimi-k2.5 [siliconflow:siliconflow:moonshotai/Kimi-K2.5] cached-input"
+    before = {route: {"prompt": "7E-8", "completion": "0"}}
+    after = {route: {"prompt": "1.5E-7", "completion": "0"}}
+    assert check(before, after)[0] == []
+    assert check(before, {route: {"prompt": "1.6E-7", "completion": "0"}})[0]
+    for other in (route.replace("siliconflow:siliconflow:", "other:other:"), route.removesuffix(" cached-input")):
+        assert check({other: before[route]}, {other: after[route]})[0]
+
+
 def test_tencent_step5_verified_output_correction_is_exact():
     route = "stepfun/step-5-preview [tencent:tencent:step-5-preview]"
     before = {route: {"prompt": "0.000001", "completion": "0.00000027"}}
@@ -194,6 +301,21 @@ def test_tencent_step5_verified_output_correction_is_exact():
         assert check({other: before[route]}, {other: after[route]})[0]
     assert check({route: {"prompt": "0.00000027", "completion": "1"}},
                  {route: {"prompt": "0.0000027", "completion": "1"}})[0]
+
+
+def test_tencent_step5_preview_cache_price_review_is_exact():
+    route = "stepfun/step-5-preview [tencent:tencent:step-5-preview] cached-input"
+
+    def failures(label, dimension="prompt", old="5E-8", new="1E-7"):
+        unchanged = {"prompt": "0", "completion": "0"}
+        return check({label: {**unchanged, dimension: old}}, {label: {**unchanged, dimension: new}})[0]
+
+    assert not failures(route)
+    assert failures(route, old="4E-8") and failures(route, new="1.1E-7")
+    assert failures(route, dimension="completion")
+    for other in (route.replace("tencent:tencent:", "other:other:"), route.removesuffix(" cached-input"),
+                  route.replace("step-5-preview", "step-5")):
+        assert failures(other)
 
 
 @pytest.mark.parametrize(("route", "dimension", "old", "new"), [
@@ -487,25 +609,41 @@ def test_provider_manifest_loader_covers_azure_chat_and_decision() -> None:
     manifest = json.loads(AZURE_MANIFEST.read_text(encoding="utf-8"))
     manifest_ids = {row["id"] for row in manifest["models"]}
 
-    assert len(manifest_ids) == 10
-    assert AZURE_OPENROUTER_ABSENT_IDS <= manifest_ids
+    # Only a retired model may leave the manifest, or stay in it without prices.
+    assert all(
+        provider_model_retired("azure", model_id)
+        for model_id in AZURE_OPENROUTER_ABSENT_IDS - manifest_ids
+    )
+    priced = [row for row in manifest["models"] if "input_token_price_per_m" in row]
+    for row in manifest["models"]:
+        assert row in priced or provider_model_retired("azure", row["id"]), row["id"]
 
     loaded = _load_provider_manifests(AZURE_MANIFEST.parent)
     expected_base_routes = {
         f"{row['id']} [azure:azure:{row['upstream_id']}]"
-        for row in manifest["models"]
+        for row in priced
     }
-    assert len(expected_base_routes) == len(manifest_ids) == 10
+    assert len(expected_base_routes) == len(priced)
     assert expected_base_routes <= loaded.keys()
-    decision = loaded["microsoft/microsoft-decision-1 [azure:azure:tr-decision-1]"]
-    assert Decimal(decision["prompt"]) == Decimal("0.000000042")
-    assert Decimal(decision["completion"]) == 0
+    if not provider_model_retired("azure", "microsoft/microsoft-decision-1"):
+        decision = loaded["microsoft/microsoft-decision-1 [azure:azure:tr-decision-1]"]
+        assert Decimal(decision["prompt"]) == Decimal("0.000000042")
+        assert Decimal(decision["completion"]) == 0
     expected_cached_routes = {
         f"{row['id']} [azure:azure:{row['upstream_id']}] cached-input"
         for row in manifest["models"]
         if "cached_input_token_price_per_m" in row
     }
-    assert len(expected_cached_routes) == 4
+    assert expected_cached_routes == {
+        f"{model} [azure:azure:{native}] cached-input" for model, native in {
+            "moonshotai/kimi-k2.5": "kimi-k2-5",
+            "moonshotai/kimi-k2.6": "kimi-k2-6",
+            "moonshotai/kimi-k2.7-code": "kimi-k2-7-code",
+            "openai/gpt-5-mini": "gpt-5-mini",
+            "anthropic/claude-opus-5.6": "claude-opus-5-6",
+            "anthropic/claude-sonnet-5.6": "claude-sonnet-5-6",
+        }.items()
+    }
     assert expected_cached_routes <= loaded.keys()
 
 
@@ -724,7 +862,8 @@ def test_individual_depriced_provider_row_remains_nonblocking(
 
 def test_provider_manifest_loader_rejects_partial_price_pair(tmp_path: Path) -> None:
     manifest = json.loads(AZURE_MANIFEST.read_text(encoding="utf-8"))
-    manifest["models"][0].pop("output_token_price_per_m")
+    target = next(row for row in manifest["models"] if row["id"] == AZURE_SPIKE_TARGET)
+    target.pop("output_token_price_per_m")
     manifest_dir = _write_provider_manifest_dir(tmp_path, "partial", manifest)
 
     with pytest.raises(ValueError, match="both input and output prices"):
@@ -733,7 +872,8 @@ def test_provider_manifest_loader_rejects_partial_price_pair(tmp_path: Path) -> 
 
 def test_provider_manifest_loader_rejects_duplicate_stable_rate(tmp_path: Path) -> None:
     manifest = json.loads(AZURE_MANIFEST.read_text(encoding="utf-8"))
-    manifest["models"].append(dict(manifest["models"][0]))
+    target = next(row for row in manifest["models"] if row["id"] == AZURE_SPIKE_TARGET)
+    manifest["models"].append(dict(target))
     manifest_dir = _write_provider_manifest_dir(tmp_path, "duplicate", manifest)
 
     with pytest.raises(ValueError, match="duplicate provider-manifest rate"):
@@ -813,6 +953,246 @@ def test_removed_model_does_not_fail_but_is_listed() -> None:
     assert "c/d" in removed
 
 
+@pytest.mark.parametrize(("provider", "cached", "fails"), [
+    # Cached input now costs the input price, 1.35 a million.
+    ("chutes", "0.000000135", True),
+    ("chutes", "0.00000135", False),
+    # A provider with a standing discount: a tenth of the input price.
+    ("mistral", "0.000000135", False),
+    ("mistral", "0.0000000135", True),
+])
+@pytest.mark.parametrize("tier", ["", " tier[max=200000]"])
+def test_a_route_that_loses_its_cached_price_is_judged_by_what_cached_input_costs_then(
+    provider: str, cached: str, fails: bool, tier: str,
+) -> None:
+    route = f"a/b [{provider}:{provider}:a/b]{tier}"
+    kept = {route: {"prompt": "0.00000135", "completion": "0.000004"}}
+    failures, _, removed = check(
+        {**kept, f"{route} cached-input": {"prompt": cached, "completion": "0"}}, kept)
+    assert (len(failures), removed) == (int(fails), [])
+    if fails:
+        assert check_price_spike.route_provider(f"{route} cached-input") == provider
+    # The route itself gone: nothing is sold, at any price.
+    before = {**kept, f"{route} cached-input": {"prompt": cached, "completion": "0"}}
+    assert check(before, {}) == ([], [], list(before))
+
+
+@pytest.mark.parametrize(("cached", "fails"), [
+    (None, True), ("0.000000019", True), ("0.000000018", False), ("0", False)])
+def test_cached_input_that_was_free_is_judged_from_the_least_a_customer_pays(
+    cached: str | None, fails: bool,
+) -> None:
+    # A customer pays $0.01 a million for what the provider gives away.
+    route = "a/b [reka:reka:a/b]"
+    kept = {route: {"prompt": "0.0000001", "completion": "0.0000002"}}
+    before = {**kept, f"{route} cached-input": {"prompt": "0", "completion": "0"}}
+    after = kept if cached is None else {
+        **kept, f"{route} cached-input": {"prompt": cached, "completion": "0"}}
+    assert bool(check(before, after)[0]) is fails
+    # The refresh holds the provider by the same rule.
+    assert check_price_spike.failing_routes(before, after) == ({f"{route} cached-input"} if fails else set())
+
+
+def _by_length(*tiers: tuple[str, str, str, str | None]) -> dict[str, dict[str, str]]:
+    """A route whose price depends on the prompt's length: (up to, prompt,
+    completion, cached), in dollars per million; "" is a price for any length."""
+    out = {}
+    for upto, prompt, completion, cached in [("", *tiers[0][1:]), *(tier for tier in tiers if tier[0])]:
+        name = LONG + (f" tier[{upto}]" if upto else "")
+        out[name] = {"prompt": str(Decimal(prompt) / 10**6), "completion": str(Decimal(completion) / 10**6)}
+        if cached is not None:
+            out[f"{name} cached-input"] = {"prompt": str(Decimal(cached) / 10**6), "completion": "0"}
+    return out
+
+
+LONG = "a/b [parasail:parasail:a/b]"
+SHORT = ("0.3", "1.2", "0.06")
+DOUBLE = ("0.6", "2.4", "0.12")
+
+
+@pytest.mark.parametrize(("before", "after", "held"), [
+    # The boundary moves down: prompts between the two now cost double.
+    ([("max=512000", *SHORT), ("uncapped", *DOUBLE)], [("max=256000", *SHORT), ("uncapped", *DOUBLE)],
+     ["tier[max=512000]", "tier[max=512000] cached-input"]),
+    # The same boundary, said another way.
+    ([("max=272000", *SHORT), ("uncapped", *DOUBLE)], [("max=271999", *SHORT), ("uncapped", *DOUBLE)], []),
+    ([("max=524288", *SHORT), ("uncapped", *DOUBLE)], [("max=512000", *SHORT), ("uncapped", *DOUBLE)], []),
+    ([("max=1048576", *SHORT), ("uncapped", *DOUBLE)], [("max=1000000", *SHORT), ("uncapped", *DOUBLE)], []),
+    # It moves up: some prompts cost half.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("max=512000", *SHORT), ("uncapped", *DOUBLE)], []),
+    # One price for every length, and then a higher one for long prompts.
+    ([("", *SHORT)], [("max=256000", *SHORT), ("uncapped", *DOUBLE)], ["", "cached-input"]),
+    ([("", *SHORT)], [("max=256000", *SHORT), ("uncapped", "0.5", "2", "0.1")], []),
+    # The tiers go: long prompts cost less, or short ones more.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("", *SHORT)], []),
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("", *DOUBLE)],
+     ["tier[max=256000]", "tier[max=256000] cached-input"]),
+    # A tier in between: only the prompts that it covers are dearer.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=32000", "0.1", "0.4", "0.02"), ("max=128000", *SHORT), ("max=256000", *DOUBLE), ("uncapped", *DOUBLE)],
+     ["tier[max=256000]", "tier[max=256000] cached-input"]),
+    # Close to the end of a tier that is still there: its last prompts are dearer.
+    ([("max=511999", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=500000", *SHORT), ("max=511999", *DOUBLE), ("uncapped", *DOUBLE)],
+     ["tier[max=511999]", "tier[max=511999] cached-input"]),
+    # Every length twice as dear: one line for each tier, none for the headline.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("max=256000", *DOUBLE), ("uncapped", "1.2", "4.8", "0.24")],
+     ["tier[max=256000]", "tier[max=256000] cached-input", "tier[uncapped]", "tier[uncapped] cached-input"]),
+    # Only the long prompts lose their discount on cached input.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=256000", *SHORT), ("uncapped", "0.6", "2.4", None)], ["tier[uncapped] cached-input"]),
+    # A tier narrower than the tolerance is still judged.
+    ([("max=100000", *SHORT), ("max=104000", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=102000", *SHORT), ("uncapped", *DOUBLE)],
+     ["tier[max=104000]", "tier[max=104000] cached-input"]),
+])
+def test_a_price_by_prompt_length_is_judged_by_what_the_same_prompts_cost_now(
+    before: list[tuple[str, ...]], after: list[tuple[str, ...]], held: list[str],
+) -> None:
+    old, new = _by_length(*before), _by_length(*after)  # type: ignore[arg-type]
+    routes = {f"{LONG} {tier}".strip() for tier in held}
+    failures = check(old, new)[0]
+    assert {line.split(" prompt: ")[0].split(" completion: ")[0] for line in failures} == routes
+    assert check_price_spike.failing_routes(old, new) == routes
+    assert check(old, old)[0] == check(new, new)[0] == []
+
+
+def test_a_route_whose_tiers_go_is_not_removed_and_one_that_goes_is() -> None:
+    tiers = _by_length(("max=256000", *SHORT), ("uncapped", *DOUBLE))
+    assert check(tiers, _by_length(("", *SHORT)))[2] == []
+    assert set(check(tiers, {})[2]) == set(tiers)
+
+
+def test_one_approval_covers_a_headline_and_its_first_tier(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = _by_length(("max=256000", *SHORT), ("uncapped", *DOUBLE))
+    new = _by_length(("max=256000", "0.6", "1.2", "0.06"), ("uncapped", *DOUBLE))
+    assert len(check(old, new)[0]) == 1
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset({
+        (f"{LONG} tier[max=256000]", "prompt", Decimal("0.0000003"), Decimal("0.0000006"))}))
+    assert check(old, new)[0] == []
+    # A headline that says something else than its first tier speaks for itself.
+    new[LONG] = {"prompt": "0.0000009", "completion": "0.0000012"}
+    assert len(check(old, new)[0]) == 1
+
+
+def _sold(tmp_path: Path, name: str, *, snapshot: str | None, manifest: str | None,
+          slug: str = "parasail") -> tuple[Path, Path]:
+    """A snapshot and a manifest directory whose one route states these cached
+    prices, in dollars per million."""
+    root = tmp_path / name
+    (root / "manifests").mkdir(parents=True)
+    pricing = {"prompt": "0.0000013", "completion": "0.000004"}
+    if snapshot is not None:
+        pricing["input_cache_read"] = str(Decimal(snapshot) / 10**6)
+    (root / "snapshot.json").write_text(json.dumps({"models": [{"id": "a/b", "endpoints": [
+        {"tr_provider_slug": slug, "model_id": "a/b", "tag": slug, "pricing": pricing}]}]}))
+    row = {"id": "a/b", "upstream_id": "A/B", "input_token_price_per_m": 1300000, "output_token_price_per_m": 4000000}
+    if manifest is not None:
+        row["cached_input_token_price_per_m"] = int(Decimal(manifest) * 10**6)
+    other = {"id": "c/d", "input_token_price_per_m": 1, "output_token_price_per_m": 1}
+    (root / "manifests" / f"{slug}.json").write_text(json.dumps(
+        {"provider": slug, "models": [other if manifest == "0" else row]}))
+    return root / "snapshot.json", root / "manifests"
+
+
+@pytest.mark.parametrize(("before", "after", "held"), [
+    # (snapshot, manifest) cached prices; "0": the manifest does not sell it.
+    (("0.5", "0"), ("1.2", "0"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    (("0.5", "0"), (None, "0"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    # The same change in both files is one change, and takes one approval.
+    (("0.5", "0.5"), ("1.2", "1.2"), ["a/b [parasail:parasail:A/B] cached-input"]),
+    (("0.5", "0.5"), (None, None), ["a/b [parasail:parasail:A/B] cached-input"]),
+    # Not the same change: the snapshot's side is dearer.
+    (("0.5", "0.5"), ("1.3", "1.2"), [
+        "a/b [parasail:parasail:a/b] cached-input", "a/b [parasail:parasail:A/B] cached-input"]),
+    (("0.5", "0.5"), ("1.3", "0.5"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    # The manifest stops selling it; what the snapshot still sells has lost its discount.
+    (("0.5", "0.5"), (None, "0"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    (("0.5", "1.2"), ("1.2", "1.2"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    (("0.5", "0.5"), ("0.6", "0.6"), None),
+])
+def test_the_same_change_of_a_cached_price_in_both_files_is_judged_once(
+    tmp_path: Path, before: tuple[str | None, str | None], after: tuple[str | None, str | None],
+    held: list[str] | None,
+) -> None:
+    old = _sold(tmp_path, "before", snapshot=before[0], manifest=before[1])
+    new = _sold(tmp_path, "after", snapshot=after[0], manifest=after[1])
+    grouped = check_price_spike.spiking_providers(old[0], new[0], old[1], new[1])
+    assert grouped == ({"parasail": held} if held else {})
+    assert check_price_spike.main([
+        str(old[0]), str(new[0]), "--before-provider-manifests", str(old[1]),
+        "--after-provider-manifests", str(new[1])]) == (1 if held else 0)
+
+
+@pytest.mark.parametrize(("stated", "held"), [
+    # Mistral's input costs $1.30, and cached input a tenth of that while no
+    # price for it is stated: $0.13.
+    ("0.13", False), ("0.05", False), ("0.25", False), ("0.26", True), ("0.52", True),
+])
+def test_a_cached_price_stated_for_the_first_time_is_judged_by_what_it_cost_until_then(
+    tmp_path: Path, stated: str, held: bool,
+) -> None:
+    old = _sold(tmp_path, "before", snapshot=None, manifest=None, slug="mistral")
+    new = _sold(tmp_path, "after", snapshot=stated, manifest=stated, slug="mistral")
+    grouped = check_price_spike.spiking_providers(old[0], new[0], old[1], new[1])
+    assert grouped == ({"mistral": ["a/b [mistral:mistral:A/B] cached-input"]} if held else {})
+    # The same with the snapshot alone, and where only the snapshot states it.
+    assert bool(check_price_spike.spiking_providers(old[0], new[0])) is held
+    alone = _sold(tmp_path, "alone", snapshot=stated, manifest=None, slug="mistral")
+    grouped = check_price_spike.spiking_providers(old[0], alone[0], old[1], alone[1])
+    assert grouped == ({"mistral": ["a/b [mistral:mistral:a/b] cached-input"]} if held else {})
+
+
+@pytest.mark.parametrize(("stated", "held"), [("0.06", False), ("0.13", True)])
+def test_the_first_cached_price_of_one_tier_is_judged_by_that_tier(stated: str, held: bool) -> None:
+    route = "a/b [mistral:mistral:a/b]"
+    def sold(cached: str | None) -> dict[str, dict[str, str]]:
+        rates = {route: "0.3", f"{route} tier[max=256000]": "0.3", f"{route} tier[uncapped]": "0.6"}
+        if cached is not None:
+            rates[f"{route} tier[uncapped] cached-input"] = cached
+        return {name: {"prompt": str(Decimal(rate) / 10**6), "completion": "0"} for name, rate in rates.items()}
+    old, new = sold(None), sold(stated)
+    completed = check_price_spike._with_cached(old, new)
+    assert old.items() <= completed.items()
+    assert check_price_spike.failing_routes(completed, new) == (
+        {f"{route} tier[uncapped] cached-input"} if held else set())
+
+
+def test_mass_model_removal_fails_the_gate(tmp_path: Path, capsys) -> None:
+    """2026-11-19: an OpenRouter /endpoints outage dropped 95 of 174 models."""
+    from scripts.check_price_spike import main
+
+    prices = {f"a/m{i}": ("0.000001", "0.000002") for i in range(174)}
+    kept = dict(list(prices.items())[:79])
+    before = _write(tmp_path, "b.json", _make_snapshot(prices))
+    after = _write(tmp_path, "a.json", _make_snapshot(kept))
+    assert main([str(before), str(after), "--summary"]) == 1
+    out = capsys.readouterr().out
+    assert "95/174 catalog models removed" in out
+    assert main([str(before), str(after)]) == 1
+
+
+def test_ordinary_retirements_stay_nonblocking(tmp_path: Path) -> None:
+    from scripts.check_price_spike import main
+
+    prices = {f"a/m{i}": ("0.000001", "0.000002") for i in range(174)}
+    kept = dict(list(prices.items())[:140])  # 34 removed, under 20%
+    before = _write(tmp_path, "b.json", _make_snapshot(prices))
+    after = _write(tmp_path, "a.json", _make_snapshot(kept))
+    assert main([str(before), str(after), "--summary"]) == 0
+
+
+def test_mass_removal_threshold_is_exact() -> None:
+    from scripts.check_price_spike import mass_removal_failure
+
+    before = {f"a/m{i}": {"prompt": "1", "completion": "1"} for i in range(100)}
+    assert mass_removal_failure(before, [f"a/m{i}" for i in range(20)]) is None
+    assert mass_removal_failure(before, [f"a/m{i}" for i in range(21)])
+    small = {f"a/m{i}": {"prompt": "1", "completion": "1"} for i in range(10)}
+    # Below the absolute floor a large fraction alone is not an outage.
+    assert mass_removal_failure(small, [f"a/m{i}" for i in range(9)]) is None
+
+
 def test_summary_line_zero_changes() -> None:
     assert _summary_line([], []) == "no price changes"
 
@@ -823,13 +1203,19 @@ def test_summary_line_with_changes_and_removals() -> None:
     assert "1 models removed" in line
 
 
-def test_decrease_does_not_fail() -> None:
-    """Even a 100x decrease (i.e., a free tier kicking in) should not
-    fail the spike check — only increases ≥2× fail."""
+def test_decrease_does_not_fail_below_the_drop_ratio() -> None:
+    """Ordinary decreases, even 99x, do not fail. Since 2026-11-19 a 100x or
+    larger cut does: no real cut on a continuing route reached ÷16 in the 213
+    refreshes from 2026-08-21 to 2026-11-19, while a misread unit is ÷1000 or
+    more. (A free tier, both prices to 0, has always failed separately.)"""
     before = _to_prices(_make_snapshot({"a/b": ("0.0001", "0.0001")}))
+    almost = _to_prices(_make_snapshot({"a/b": ("0.00000102", "0.00000102")}))
+    assert check(before, almost)[0] == []
     after = _to_prices(_make_snapshot({"a/b": ("0.000001", "0.000001")}))
-    failures, _, _ = check(before, after)
-    assert failures == []
+    assert check(before, after)[0] == [
+        "a/b prompt: 0.0001 → 0.000001 (÷100.00 ≥ ÷100.0)",
+        "a/b completion: 0.0001 → 0.000001 (÷100.00 ≥ ÷100.0)",
+    ]
 
 
 def test_summary_surfaces_per_model_deltas(tmp_path: Path, capsys) -> None:
@@ -1715,12 +2101,65 @@ SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS = [
     ),
 ]
 
+# Exact held-run 44627483513 values (2026-11-19) for the routes verified
+# against each provider's own price source. Routes printed twice with the
+# same text (snapshot and manifest) appear once.
+_ATLAS_SOL_CODEX = "openai/gpt-6-sol-codex [atlas-cloud:atlas-cloud:openai/gpt-6-sol-codex]"
+_GMI_ARGON = "google/gemini-4-argon [gmi:gmi:google/gemini-4-argon]"
+NOVEMBER_20_INCEPTRON_TRANSITIONS = [
+    (
+        "deepseek/deepseek-v4-flash-0731 [inceptron:inceptron:deepseek-ai/DeepSeek-V4-Flash-0731]",
+        "prompt", "6.2E-8", "1.3E-7",
+    ),
+    ("z-ai/glm-5.3 [inceptron:inceptron:zai-org/GLM-5.3]", "prompt", "2.445E-7", "1.05E-6"),
+]
+NOVEMBER_28_MAKORA_TRANSITIONS = [
+    ("moonshotai/kimi-k3 [makora:makora:moonshotai/kimi-k3]", "prompt", "3.6E-7", "0.000001"),
+    ("moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3]", "prompt", "3.6E-7", "0.000001"),
+    ("moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3] cached-input", "prompt", "1.6E-7", "5E-7"),
+    ("z-ai/glm-5.3 [makora:makora:z-ai/glm-5.3]", "prompt", "1.8E-7", "0.0000015"),
+    ("z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3]", "prompt", "1.8E-7", "0.0000015"),
+    ("z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3] cached-input", "prompt", "1.25E-7", "2.6E-7"),
+    ("google/gemma-4-26b-a4b-it [makora:makora:google/gemma-4-26B-A4B]", "completion", "1E-7", "2.8E-7"),
+]
+NOVEMBER_19_REFRESH_TRANSITIONS = [
+    (_ATLAS_SOL_CODEX, "prompt", "1E-7", "0.000002"),
+    (_ATLAS_SOL_CODEX, "completion", "5E-7", "0.00001"),
+    (_ATLAS_SOL_CODEX + " cached-input", "prompt", "1E-8", "2E-7"),
+    (_GMI_ARGON, "prompt", "0.000002", "0.000004"),
+    (_GMI_ARGON, "completion", "0.00001", "0.00002"),
+    (_GMI_ARGON + " cached-input", "prompt", "1E-7", "2E-7"),
+    *(
+        (route, dimension, old, new)
+        for route in (
+            "google/gemma-3-12b-it [nextbit:nextbit:gemma3:12b-it]",
+            "google/gemma-3-12b-it [nextbit-eu:nextbit-eu:google/gemma-3-12b-it]",
+            "google/gemma-3-12b-it [nextbit-eu:nextbit-eu:gemma3:12b-it]",
+        )
+        for dimension, old, new in (
+            ("prompt", "7.5E-8", "3.5E-7"),
+            ("completion", "1.5E-7", "4.5E-7"),
+        )
+    ),
+    (
+        "deepseek/deepseek-v4.1-flash [wafer:wafer:DeepSeek-V4.1-Flash] cached-input",
+        "prompt", "6E-9", "1.2E-8",
+    ),
+    (
+        "deepseek/deepseek-v4.1-flash-1017 [wafer:wafer:DeepSeek-V4.1-Flash-1017] cached-input",
+        "prompt", "3E-9", "8E-9",
+    ),
+]
+
 
 @pytest.mark.parametrize(
     ("route", "dimension", "old", "new"),
     CONFIRMED_REFRESH_TRANSITIONS
     + SEPTEMBER_22_REFRESH_TRANSITIONS
-    + SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS,
+    + SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS
+    + NOVEMBER_19_REFRESH_TRANSITIONS
+    + NOVEMBER_20_INCEPTRON_TRANSITIONS
+    + NOVEMBER_28_MAKORA_TRANSITIONS,
 )
 def test_confirmed_refresh_transition_is_allowed(
     route: str, dimension: str, old: str, new: str,
@@ -1749,11 +2188,30 @@ def test_all_fourteen_confirmed_refresh_transitions_are_allowed() -> None:
     assert removed == []
 
 
+def test_november_19_verified_transitions_pass_only_with_their_approvals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before, after = _confirmed_refresh_prices(NOVEMBER_19_REFRESH_TRANSITIONS)
+
+    failures, changes, removed = check(before, after)
+
+    assert failures == []
+    assert len(changes) == len(before) == 9
+    assert removed == []
+    # Positive control: without the approvals the gate holds every route the
+    # 2026-11-19 refresh held for these providers.
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset())
+    assert check_price_spike.failing_routes(before, after) == set(before)
+
+
 @pytest.mark.parametrize(
     ("route", "dimension", "old", "new"),
     CONFIRMED_REFRESH_TRANSITIONS
     + SEPTEMBER_22_REFRESH_TRANSITIONS
-    + SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS,
+    + SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS
+    + NOVEMBER_19_REFRESH_TRANSITIONS
+    + NOVEMBER_20_INCEPTRON_TRANSITIONS
+    + NOVEMBER_28_MAKORA_TRANSITIONS,
 )
 @pytest.mark.parametrize("mutation", ["remove-approval", "after-price", "endpoint-tag"])
 def test_confirmed_refresh_mutations_still_block(
@@ -2075,3 +2533,147 @@ def test_io_net_v41_flash_live_rates_pass_snapshot_and_manifest_only_when_approv
             f"{model_id} [io-net:io-net:{native}] cached-input",
         ],
     }
+
+
+# Large price drops: the signature of a misread unit (a per-1K or per-token
+# price read as per-1M), which would otherwise publish and under-bill silently.
+DROP_ROUTE = "acme/model [acme:acme:model]"
+
+
+def _drop(prompt, completion, *, before=("0.000001", "0.000002"), route=DROP_ROUTE, **kwargs):
+    return check(
+        {route: {"prompt": before[0], "completion": before[1]}},
+        {route: {"prompt": prompt, "completion": completion}},
+        **kwargs,
+    )[0]
+
+
+@pytest.mark.parametrize(("prompt", "completion", "failure"), [
+    # Per 1K read as per 1M: 1,000x too low.
+    ("0.000000001", "0.000002", f"{DROP_ROUTE} prompt: 0.000001 → 1E-9 (÷1000.00 ≥ ÷100.0)"),
+    ("0.000001", "0.000000002", f"{DROP_ROUTE} completion: 0.000002 → 2E-9 (÷1000.00 ≥ ÷100.0)"),
+    # Per token read as per 1M: 1,000,000x too low.
+    ("1E-12", "0.000002", f"{DROP_ROUTE} prompt: 0.000001 → 1E-12 (÷1000000.00 ≥ ÷100.0)"),
+    # One dimension falling to zero.
+    ("0", "0.000002", f"{DROP_ROUTE} prompt: 0.000001 → 0 (to 0 ≥ ÷100.0)"),
+])
+def test_a_large_drop_fails_with_its_exact_values(prompt, completion, failure):
+    assert _drop(prompt, completion) == [failure]
+
+
+def test_the_drop_boundary_is_inclusive_at_100x():
+    assert _drop("0.00000001", "0.000002") == [
+        f"{DROP_ROUTE} prompt: 0.000001 → 1E-8 (÷100.00 ≥ ÷100.0)"
+    ]
+    assert _drop("0.0000000100001", "0.000002") == []
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    (("0.000001", "0.000002"), ("0.0000005", "0.000001")),  # a 50% cut
+    (("0.00000003", "0.000002"), ("0.000000002", "0.000002")),  # ÷15, the largest real cut 2026-08-21..11-19
+    (("0.000001", "0.000002"), ("0.000000011", "0.000002")),  # ÷90.9
+])
+def test_ordinary_and_historical_cuts_pass(before, after):
+    assert _drop(*after, before=before) == []
+
+
+def test_both_prices_zeroed_reports_once_with_the_dedicated_message():
+    assert _drop("0", "0") == [
+        f"{DROP_ROUTE}: both prompt and completion went to 0 (was prompt=0.000001, completion=0.000002)"
+    ]
+
+
+def test_a_route_that_was_already_free_is_not_a_drop():
+    assert _drop("0", "0.000002", before=("0", "0.000002")) == []
+
+
+def test_an_exact_approval_clears_a_drop_and_nothing_nearby(monkeypatch):
+    approval = (DROP_ROUTE, "prompt", Decimal("0.000001"), Decimal("1E-9"))
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset({approval}))
+    assert _drop("0.000000001", "0.000002") == []
+    # A different new value, old value, dimension or route still fails.
+    assert _drop("0.000000002", "0.000002")
+    assert _drop("0.000000001", "0.000002", before=("0.0000011", "0.000002"))
+    assert _drop("0.000001", "0.000000002", before=("0.000001", "0.000002"))
+    assert _drop("0.000000001", "0.000002", route="acme/model [acme:acme:other]")
+
+
+def test_a_custom_drop_ratio_is_honored():
+    assert _drop("0.0000001", "0.000002", drop_ratio=10.0) == [
+        f"{DROP_ROUTE} prompt: 0.000001 → 1E-7 (÷10.00 ≥ ÷10.0)"
+    ]
+    assert _drop("0.0000001", "0.000002") == []
+
+
+def test_drops_hold_the_provider_through_spiking_providers(tmp_path):
+    before = _write(tmp_path, "before.json", _make_endpoint_snapshot(
+        ("1", "1"), [("acme", "acme/model", "0.000001", "0.000002"),
+                     ("other", "acme/model", "0.000001", "0.000002")],
+    ))
+    after = _write(tmp_path, "after.json", _make_endpoint_snapshot(
+        ("1", "1"), [("acme", "acme/model", "0.000000001", "0.000002"),
+                     ("other", "acme/model", "0.0000009", "0.000002")],
+    ))
+    held = check_price_spike.spiking_providers(before, after)
+    assert list(held) == ["acme"]
+    assert [route.reasons for route in held["acme"]] == [("prompt: 0.000001 → 1E-9 (÷1000.00 ≥ ÷100.0)",)]
+
+
+def test_the_cli_fails_a_large_drop_and_rejects_a_bad_drop_ratio(tmp_path, capsys):
+    before = _write(tmp_path, "before.json", _make_endpoint_snapshot(
+        ("1", "1"), [("acme", "acme/model", "0.000001", "0.000002")],
+    ))
+    after = _write(tmp_path, "after.json", _make_endpoint_snapshot(
+        ("1", "1"), [("acme", "acme/model", "0.000000001", "0.000002")],
+    ))
+    assert check_price_spike.main([str(before), str(after)]) == 1
+    assert "÷1000.00 ≥ ÷100.0" in capsys.readouterr().err
+    assert check_price_spike.main([str(before), str(after), "--drop-ratio", "1"]) == 2
+    for ratio in ("inf", "1e309", "nan"):
+        assert check_price_spike.main([str(before), str(after), "--drop-ratio", ratio]) == 2
+
+
+@pytest.mark.parametrize(("field", "before", "after", "said"), [
+    # A misread 1080p rate; the headline is the 720p one and stays.
+    ("output_token_price_per_m_by_resolution", {"720p": 10_700_000, "1080p": 11_700_000},
+     {"720p": 10_700_000, "1080p": 117_000_000},
+     "output_token_price_per_m_by_resolution.1080p prompt: 0.0000117 → 0.000117 (×10.00 ≥ ×2.0)"),
+    ("fixed_output_price_microdollars", {"1k": 24_000}, {"1k": 240},
+     "fixed_output_price_microdollars.1k prompt: 0.024 → 0.00024 (÷100.00 ≥ ÷100.0)"),
+    ("audio_minute_price_microdollars", 3_000, 6_000,
+     "audio_minute_price_microdollars prompt: 0.003 → 0.006 (×2.00 ≥ ×2.0)"),
+    ("settlement_prices", {"input_token_price_per_m": 38_000}, {"input_token_price_per_m": 80_000},
+     "settlement_prices.input_token_price_per_m prompt: 3.8E-8 → 8E-8 (×2.11 ≥ ×2.0)"),
+    # No list names it: a kind of price nobody has thought of yet.
+    ("sound_price_by_channel", [{"microdollars": 5}], [{"microdollars": 50}],
+     "sound_price_by_channel[0].microdollars prompt: 0.000005 → 0.00005 (×10.00 ≥ ×2.0)"),
+])
+def test_every_price_a_row_states_is_compared(tmp_path, monkeypatch, field, before, after, said) -> None:
+    route = "acme/clip [acme:acme:clip-1]"
+
+    def rates(name: str, value: object) -> dict[str, dict[str, str]]:
+        directory = tmp_path / name
+        directory.mkdir(exist_ok=True)
+        (directory / "acme.json").write_text(json.dumps({"provider": "acme", "models": [
+            {"id": "acme/clip", "upstream_id": "clip-1", "input_token_price_per_m": 0,
+             "output_token_price_per_m": 10_700_000, "context_length": 5, field: value}]}))
+        return check_price_spike._load_provider_manifests(directory)
+
+    old, new = rates("before", before), rates("after", after)
+    failures, _changes, removed = check_price_spike.check(old, new)
+    assert failures == [f"{route} {said}"] and removed == []
+    assert check_price_spike.check(old, old) == ([], [], [])
+    assert check_price_spike.failing_routes(old, new) == {f"{route} {said.split(' ')[0]}"}
+    assert check_price_spike.route_provider(f"{route} {said.split(' ')[0]}") == "acme"
+    # An exact approval clears it, as for any other price.
+    name, price_before, _, price_after, *_ = said.replace(" prompt:", "").split(" ")
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset(
+        {(f"{route} {name}", "prompt", Decimal(price_before), Decimal(price_after))}))
+    assert check_price_spike.check(old, new)[0] == []
+
+
+def test_a_number_without_price_in_its_name_is_no_price(tmp_path) -> None:
+    (tmp_path / "acme.json").write_text(json.dumps({"provider": "acme", "models": [
+        {"id": "acme/clip", "input_token_price_per_m": 1, "output_token_price_per_m": 2, "context_length": 9,
+         "pricing_source": "https://acme.test", "fixed_output_price_microdollars": {"1k": None, "2k": True}}]}))
+    assert list(check_price_spike._load_provider_manifests(tmp_path)) == ["acme/clip [acme:acme:acme/clip]"]

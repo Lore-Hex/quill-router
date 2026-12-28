@@ -26,7 +26,7 @@ def facility_cards(*, selectable: bool = False) -> str:
     cards = []
     for facility in FACILITIES:
         heading = f'<h3>{facility.name}</h3>'
-        action = f'<a href="/buy?facility={facility.id}">Discuss a reservation →</a>'
+        action = f'<a data-cta="facility_reserve" href="/buy?facility={facility.id}">Discuss a reservation →</a>'
         if selectable:
             heading = (
                 f'<label class="facility-select"><input type="radio" name="facility"'
@@ -43,7 +43,7 @@ def facility_cards(*, selectable: bool = False) -> str:
   <p>{facility.power} · Planned on NVIDIA B200/B300-class GPUs.</p>
   <p>Targeted launch: {facility.launch}.</p>
   <p>First offering: {facility.lots:,} lots.</p>
-  <p><a href="/index">Grade B · Professional (DeepSeek-class models)</a></p>
+  <p><a data-cta="facility_grade" href="/index">Grade B · Professional (DeepSeek-class models)</a></p>
   <p>Each lot is 1 billion tokens delivered over the facility’s first twelve months of operation, not per month.</p>
   {action}
 </article>''')
@@ -64,10 +64,10 @@ def facility_cards_v3() -> str:
         rows.append(f'''<tr>
   <th scope="row"><b>{facility.name}</b><small>A planned {facility.description} data center.</small></th>
   <td><span class="sv3-ml">Targeted launch</span>{facility.launch}</td>
-  <td><span class="sv3-ml">Grade</span><span class="sv3-grade"><span class="v3-chip">B</span>{ladder}<a href="/index">Professional (DeepSeek-class models)</a></span></td>
+  <td><span class="sv3-ml">Grade</span><span class="sv3-grade"><span class="v3-chip">B</span>{ladder}<a data-cta="facility_grade" href="/index">Professional (DeepSeek-class models)</a></span></td>
   <td class="num"><span class="sv3-ml">Power</span>{facility.power}</td>
   <td class="num"><span class="sv3-ml">First offering</span>{facility.lots:,} lots</td>
-  <td class="act"><a href="/buy?facility={facility.id}">Discuss a reservation →</a></td>
+  <td class="act"><a data-cta="facility_reserve" href="/buy?facility={facility.id}">Discuss a reservation →</a></td>
 </tr>''')
     return '<table class="sv3-table sv3-fac-table">' + head + '<tbody>\n' + '\n'.join(rows) + '\n</tbody></table>'
 

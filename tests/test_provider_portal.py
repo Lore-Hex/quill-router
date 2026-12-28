@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from trusted_router.storage import STORE
 
 
-def _login(client: TestClient, email: str = "rob@neurometric.ai") -> str:
+def _login(client: TestClient, email: str = "ops@provider.example") -> str:
     user = STORE.ensure_user(email, email=email, trial_credit_microdollars=0)
     raw, _ = STORE.create_auth_session(
         user_id=user.id,
@@ -63,6 +63,19 @@ class _FakeAnalytics:
                 yield f"provider\n{provider}\n".encode()
 
         return Export()
+
+
+def test_hixtube_shows_peanut_without_traffic_or_operator_access(client: TestClient, monkeypatch) -> None:
+    user_id = _login(client)
+    STORE.grant_provider_access(user_id, "hixtube")
+    monkeypatch.setattr("trusted_router.routes.provider_portal._client", lambda _: _FakeAnalytics())
+    response = client.get("/provider/hixtube")
+    assert response.status_code == 200
+    assert "<h2>Hixtube</h2>" in response.text
+    assert 'href="/models/hixtube/peanut"' in response.text
+    assert 'href="/models/hixtube/walnut"' in response.text
+    assert client.get("/provider/trustedrouter").status_code == 403
+    assert client.get("/provider/requests.csv?provider=trustedrouter").status_code == 403
 
 
 def test_provider_portal_requires_explicit_grant(client: TestClient) -> None:

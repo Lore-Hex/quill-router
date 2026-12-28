@@ -223,8 +223,9 @@ lease-claims due `pending` rows and for each:
   deterministic broken reference. `park_typed_unavailable` covers missing typed
   capability and transient typed-store outages at all three store touchpoints:
   pre-read, finalize, and disambiguation read; release the lease and do not
-  increment attempts. `invalid_row` is deterministic dead; `error` uses transient
-  backoff.
+  increment attempts. An intent whose lease has not decided it is parked too, at
+  any age, and spends no attempt, unless it has no creation time. `invalid_row`
+  is deterministic dead; any other `error` uses transient backoff.
 - `mark` updates status/lease/next_attempt_at/attempts in a **single lease-fenced
   conditional-DML transaction** on the native row (SF8) — do NOT copy broadcast's
   non-atomic delete-then-write index rewrite.

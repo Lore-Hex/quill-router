@@ -20,8 +20,8 @@ import httpx
 import pytest
 
 from tests.fixture_routes import bypass_catalog_caches, serve_on_fixture_route
-from tests.lifecycle_clock import catalog_predates
 from tests.pinned_manifests import TYPESAFE_JEV
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import (
     MODELS,
     NATIVE_DECISION_MODEL_IDS,
@@ -46,7 +46,9 @@ from trusted_router.catalog_data import (
 from trusted_router.catalog_privacy import endpoint_stores_content, endpoint_zero_data_retention
 from trusted_router.config import Settings
 from trusted_router.main import create_app
+from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
 from trusted_router.provider_lifecycle import (
+    BASETEN_DECEMBER_2026_RETIREMENT_AT,
     FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT,
     provider_model_retired,
 )
@@ -92,13 +94,17 @@ def _serve_jev_as_built(monkeypatch: pytest.MonkeyPatch, model: Model | None = N
 
 
 def _expected_active_chain(model_id: str) -> tuple[str, ...]:
-    chain = NAMED_DECISION_MODEL_PROVIDERS[model_id]
-    if model_id == ZEV_1_0_MODEL_ID and not catalog_predates(FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT):
-        # A reviewed retirement removes one host, not the named checkpoint.
-        # All unannounced missing hosts must still fail the contracts below.
-        assert chain == ("fireworks", "baseten")
-        return ("baseten",)
-    return chain
+    """The name's chain without the hosts whose reviewed retirement of its
+    backing model has taken effect. A reviewed retirement removes one host,
+    not the named checkpoint (Together's Llama 3.3 70B on 2026-10-22;
+    SambaNova's, delisted, on 2026-11-26), and neither does a reviewed hold on
+    the whole provider (W&B's rejected key, 2026-12-19). A host missing without
+    either must still fail the provider_health contracts that read this."""
+    backing = PRIVATE_PROXY_MODEL_TARGETS[model_id]
+    return tuple(
+        host for host in NAMED_DECISION_MODEL_PROVIDERS[model_id]
+        if not provider_model_retired(host, backing) and host not in PREPAID_PROVIDER_HOLD_REASONS
+    )
 
 
 def _serving_chain(model_id: str) -> tuple[str, ...]:
@@ -199,6 +205,7 @@ def test_every_decision_spec_route_is_still_served() -> None:
             assert (route["provider"], route["upstream_id"]) in served, route
 
 
+@pytest.mark.live_catalog
 def test_public_shape_marks_hosted_and_native_decision_models() -> None:
     shape: dict[str, Any] = model_to_openrouter_shape(MODELS[JEV])
     assert shape["architecture"]["modality"] == "text->decision"
@@ -233,7 +240,9 @@ def test_a_name_is_in_the_catalog_exactly_when_its_backing_model_is() -> None:
 def test_every_native_decision_model_has_a_prepaid_route_on_its_unretired_chain() -> None:
     """Named models and their bare backing IDs share the gateway's tuned
     host chains. An announced retirement may advance to the existing next
-    host, but an unannounced loss still fails this availability contract.
+    host, but an unannounced loss still fails this availability contract. A
+    host on the refresh's timed hold, which ends by itself, is a warning as
+    long as another host of the chain serves the model.
 
     Live provider state: provider-catalog-health.yml reports it hourly, and the
     price refresh does not wait on it (a host delisting a model must not stop
@@ -257,9 +266,10 @@ def test_every_native_decision_model_has_a_prepaid_route_on_its_unretired_chain(
             host for host in expected if not provider_model_retired(host, backing)
         )
         assert expected, f"{model_id} has no unretired host left on its chain"
-        assert set(expected) <= providers, (
-            f"{model_id} lost credits routes: {set(expected) - providers}"
-        )
+        for host in expected:
+            if host not in providers:
+                assert_still_served(f"{backing}@{host}/prepaid", timed_hold_only=True)
+        assert set(expected) & providers, f"{model_id} has no host serving on its chain {expected}"
 
 
 def test_the_named_models_are_the_eight_people_were_promised() -> None:
@@ -269,12 +279,15 @@ def test_the_named_models_are_the_eight_people_were_promised() -> None:
     # 2026-09-28 DeepInfra, gemmev-1.0's only host, dropped Gemma 4 E4B; Joseph
     # moved the name to Gemma 4 26B A4B rather than ship gemmev-1.1. On
     # 2026-10-27, with Inception (its only host) retiring Mercury 2 on
-    # 2026-11-15, Joseph moved mev-1.0 to Mercury 3 the same way. Otherwise do
+    # 2026-11-15, Joseph moved mev-1.0 to Mercury 3 the same way. On
+    # 2026-11-25, with Baseten (its last host) retiring GLM 5.2 Fast on
+    # 2026-12-24, Joseph moved zev-1.0 to GLM 5.3 Fast, the successor Baseten
+    # names, on the same Fireworks-then-Baseten chain. Otherwise do
     # not do that to a name with traffic: ship a new name or a new version.
     assert [(named.id, named.backing_model_id) for named in NAMED_DECISION_MODELS] == [
         ("trustedrouter/trev-1.0", "openai/gpt-oss-120b"),
         ("trustedrouter/mev-1.0", "inception/mercury-3"),
-        ("trustedrouter/zev-1.0", "z-ai/glm-5.2-fast"),
+        ("trustedrouter/zev-1.0", "z-ai/glm-5.3-fast"),
         ("trustedrouter/lev-1.0", "meta-llama/llama-3.3-70b-instruct"),
         ("trustedrouter/gev-1.0", "google/gemini-3.1-flash-lite"),
         ("trustedrouter/dev-1.0", "deepseek/deepseek-v4.1-flash"),
@@ -284,7 +297,7 @@ def test_the_named_models_are_the_eight_people_were_promised() -> None:
     assert {named.id: named.chain for named in NAMED_DECISION_MODELS if len(named.chain) > 1} == {
         "trustedrouter/trev-1.0": ("cerebras", "sambanova", "fireworks", "together"),
         "trustedrouter/zev-1.0": ("fireworks", "baseten"),
-        "trustedrouter/lev-1.0": ("sambanova", "parasail", "together"),
+        "trustedrouter/lev-1.0": ("wandb", "parasail", "io-net"),
         "trustedrouter/dev-1.0": ("wafer", "deepinfra", "wandb"),
         "trustedrouter/gemmev-1.0": ("nextbit", "wandb", "io-net"),
     }
@@ -517,6 +530,9 @@ async def _named_candidates(model_id: str, provider: dict[str, Any] | None) -> l
         "route_type": "decide",
         "estimated_input_tokens": 480,
         "max_output_tokens": 700,
+        # The attested gateway always names its region. A GCP one carries
+        # every chain host, including the GCP-only credentials (W&B's).
+        "region": "us-central1",
     }
     if provider is not None:
         body["provider"] = provider
@@ -704,26 +720,62 @@ async def test_a_named_model_authorizes_on_its_chain_in_order(
     )
 
 
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_id", [ZEV_1_0_MODEL_ID, "z-ai/glm-5.2-fast"])
-async def test_zev_and_bare_model_advance_to_existing_host_at_fireworks_cutoff(
+@pytest.mark.parametrize("region", [None, "eu-west-1", "uaenorth"])
+async def test_a_gateway_outside_gcp_skips_wandb_and_keeps_the_chain_order(
+    region: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W&B's key is on the GCP gateways only (CREDENTIAL_GATEWAY_REGIONS)."""
+    chained = [model_id for model_id in NAMED_IDS if "wandb" in NAMED_DECISION_MODEL_PROVIDERS[model_id]]
+    assert chained, "no named chain carries W&B; this test no longer proves anything"
+    for model_id in chained:
+        _serve_on_fixture_routes(monkeypatch, model_id)
+        expected = [host for host in _serving_chain(model_id) if host != "wandb"]
+        assert "wandb" in _serving_chain(model_id)
+        body: dict[str, Any] = {
+            "model": model_id,
+            "route_type": "decide",
+            "estimated_input_tokens": 480,
+            "max_output_tokens": 700,
+        }
+        if region is not None:
+            body["region"] = region
+        response = await _authorize(body)
+        if not expected:
+            assert response.status_code != 200
+            continue
+        assert response.status_code == 200, response.text
+        payload = response.json().get("data", response.json())
+        assert payload["provider"] == expected[0]
+        candidates = [c["provider"] for c in payload.get("route_candidates", [])]
+        assert candidates == expected
+        assert "wandb" not in candidates
+
+# GLM 5.3 Fast's real upstream ids, so a provider_lifecycle retirement would
+# match them if one ever named Zev's backing model.
+_ZEV_UPSTREAM_IDS = {
+    "fireworks": "accounts/fireworks/routers/glm-5p3-fast",
+    "baseten": "zai-org/GLM-5.3-Fast",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_id", [ZEV_1_0_MODEL_ID, "z-ai/glm-5.3-fast"])
+async def test_zev_survives_the_baseten_december_cutoff_on_its_whole_chain(
     model_id: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Baseten retires GLM 5.2 Fast at 2026-12-24 01:00 UTC. Zev backs onto
+    GLM 5.3 Fast, which no retirement names, so it keeps Fireworks then
+    Baseten before, at and after the cutoff."""
     from datetime import timedelta
 
     from trusted_router import provider_lifecycle
 
-    # The retirement names Fireworks' upstream id, so the fixture route uses it.
-    backing = _serve_on_fixture_routes(
-        monkeypatch,
-        ZEV_1_0_MODEL_ID,
-        upstream_ids={"fireworks": "accounts/fireworks/routers/glm-5p2-fast"},
-    )
-    cutoff = FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT
-    for at, expected in [
-        (cutoff - timedelta(microseconds=1), ["fireworks", "baseten"]),
-        (cutoff, ["baseten"]),
-    ]:
+    backing = _serve_on_fixture_routes(monkeypatch, ZEV_1_0_MODEL_ID, upstream_ids=_ZEV_UPSTREAM_IDS)
+    assert backing == "z-ai/glm-5.3-fast"
+    cutoff = BASETEN_DECEMBER_2026_RETIREMENT_AT
+    for at in (cutoff - timedelta(microseconds=1), cutoff, cutoff + timedelta(days=30)):
         monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda at=at: at)
         response = await _authorize({
             "model": model_id, "route_type": "decide",
@@ -731,11 +783,27 @@ async def test_zev_and_bare_model_advance_to_existing_host_at_fireworks_cutoff(
             "provider": {"only": ["fireworks", "baseten"], "order": ["fireworks", "baseten"],
                          "allow_fallbacks": True},
         })
-        assert response.status_code == 200, response.text
+        assert response.status_code == 200, (at, response.text)
         payload = response.json().get("data", response.json())
         assert payload["model"] == backing
-        assert payload["provider"] == expected[0]
-        assert list(dict.fromkeys(c["provider"] for c in payload["route_candidates"])) == expected
+        assert payload["provider"] == "fireworks"
+        assert list(dict.fromkeys(c["provider"] for c in payload["route_candidates"])) == [
+            "fireworks", "baseten",
+        ]
+
+
+def test_zev_no_longer_depends_on_a_retiring_glm_5_2_fast_route() -> None:
+    later = BASETEN_DECEMBER_2026_RETIREMENT_AT
+    assert PRIVATE_PROXY_MODEL_TARGETS[ZEV_1_0_MODEL_ID] == "z-ai/glm-5.3-fast"
+    assert "z-ai/glm-5.2-fast" not in NATIVE_DECISION_MODEL_PROVIDERS
+    for host, upstream_id in _ZEV_UPSTREAM_IDS.items():
+        assert not provider_model_retired(host, "z-ai/glm-5.3-fast", upstream_id, at=later)
+    # The old backing model's routes do retire; they no longer back any name.
+    assert provider_model_retired("baseten", "z-ai/glm-5.2-fast", "zai-org/GLM-5.2-Fast", at=later)
+    assert provider_model_retired(
+        "fireworks", "z-ai/glm-5.2-fast", "accounts/fireworks/routers/glm-5p2-fast",
+        at=FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT,
+    )
 
 
 @pytest.mark.asyncio
@@ -1271,7 +1339,11 @@ def test_the_preferred_unretired_host_still_serves_the_backing_model(model_id: s
     # name, or not offering it without its backing model), which is why this is
     # a provider_health check and not a RuntimeError at import or a release gate.
     backing = PRIVATE_PROXY_MODEL_TARGETS[model_id]
-    preferred = _expected_active_chain(model_id)[0]
+    # A host whose reviewed retirement of the backing model has taken effect
+    # has left the chain on the record; the first host after it is preferred.
+    active = _expected_active_chain(model_id)
+    assert active, f"{model_id} has no unretired host left on its chain"
+    preferred = active[0]
     assert preferred in {
         endpoint.provider for endpoint in endpoints_for_model(backing) if not endpoint.is_byok
     }, f"{preferred} no longer serves {backing}, the model behind {model_id}"
@@ -1296,6 +1368,7 @@ def test_a_decision_model_is_not_a_base_for_a_custom_chat_model() -> None:
         assert is_allowed_custom_model_base(MODELS[model_id]), model_id
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("model_id", OFFERED_NAMED_IDS)
 def test_a_named_model_is_advertised_as_available_exactly_when_authorize_can_serve_it(
     model_id: str,
@@ -1406,6 +1479,7 @@ def test_a_named_model_is_offered_only_where_it_can_be_used(
     assert picker["openai/gpt-oss-20b"]["trustedrouter"]["supports_chat"] is True
 
 
+@pytest.mark.live_catalog
 def test_a_named_model_is_never_drawn_as_a_chat_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
     """The meta-routers (auto, cheap, monitor...) draw from pools of regular chat
     models. A name is a chat model INTERNALLY, and the cheapest one (mev) took its

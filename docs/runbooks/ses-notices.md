@@ -47,3 +47,45 @@ operator-only canary or the next day's preview can establish actual delivery.
 
 Preserve account and application suppression, TLS requirements, feedback
 destinations, custom MAIL FROM failure behavior, and all alert thresholds.
+
+## Auth and account senders
+
+`infra/ses_auth.tf` configures two more sending subdomains the same way:
+`auth.trustedrouter.com` (verification codes and address-in-use notices,
+profile `auth`) and `account.trustedrouter.com` (the rest of the default
+profile's mail). The send-only user needs one more policy for each, of the
+same shape as the notices policy:
+
+```bash
+aws iam put-user-policy --user-name trustedrouter-ses-sender \
+  --policy-name TrustedRouterSesAuthSendOnly \
+  --policy-document file://scripts/ops/policies/ses-auth-sender.json
+aws iam put-user-policy --user-name trustedrouter-ses-sender \
+  --policy-name TrustedRouterSesAccountSendOnly \
+  --policy-document file://scripts/ops/policies/ses-account-sender.json
+```
+
+Apply both, and confirm that `aws sesv2 get-email-identity` reports DKIM
+`SUCCESS` and MAIL FROM `SUCCESS` for both identities, before the application
+release that sends from them. Without them SES refuses every send from these
+addresses (`AccessDenied`, or `MessageRejected` while an identity is
+unverified), verification codes included.
+
+SES stopped checking `auth.trustedrouter.com` after its first 72 hours, when
+its records did not exist yet. Terraform restarts the MAIL FROM check by
+writing the setting again after the records exist. DKIM has no such call:
+after the records exist, choose Retry for DKIM on the identity in the SES
+console (us-east-1), then compare the identity's DKIM tokens with the
+`_domainkey` records Terraform published.
+
+Verify each policy the way the notices policy is verified: simulate
+`ses:SendEmail` for the identity and configuration set ARNs with
+`ses:FromAddress` set to the policy's address (allowed), and to another
+address at the same subdomain (denied).
+
+Keep the bare-domain statement (`SendTransactionalEmail`) in
+`TrustedRouterSesSendOnly` until the release has served for a week and no
+rollback to the bare-domain sender is planned; then remove that one statement
+and keep `SendOperationalAlerts`. A user's inline policies share a limit of
+2,048 characters, not counting whitespace; the four documents together use
+about 1,700.

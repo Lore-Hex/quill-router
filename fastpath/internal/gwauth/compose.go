@@ -40,9 +40,11 @@ type ComposeInput struct {
 	IdempotencyFingerprint string // §7
 	IdempotencyScope       string // workspace#key_hash#sha256(idempotency key)
 
-	WorkspaceID string
-	KeyHash     string
-	KeyTags     []ComposeTag // the key's stored tags, stored order
+	WorkspaceID  string
+	KeyHash      string
+	KeyOwnerID   string
+	OpenAISafety bool
+	KeyTags      []ComposeTag // the key's stored tags, stored order
 
 	// From Request.
 	RequestedModel       string       // body.model, stripped
@@ -58,6 +60,16 @@ type ComposeInput struct {
 	Estimate     int64       // Result.ModelEstimate, microdollars: the spend ceiling, not the lease's hold
 	StageDReason string      // StageDReasonOf
 	BootKid      string
+	// MarksSettles is whether the workspace's settles are to be marked
+	// (EdgePolicy.MarksSettles).
+	MarksSettles bool
+	// MarksHeartbeats is whether the workspace's leased streams are also to
+	// carry the second mark (EdgePolicy.MarksHeartbeats).
+	MarksHeartbeats bool
+	// FreezesNotStreaming is whether a leased chat or responses request that
+	// does not stream freezes its candidates' prices on its row and is marked
+	// at step 17 (EdgePolicy.FreezesNotStreaming).
+	FreezesNotStreaming bool
 
 	// Async is the async-v1 additions' input (async.go), nil for a request
 	// whose 200 adds nothing: Stage then writes the 200 it wrote before G15.
@@ -117,6 +129,9 @@ const (
 	usageCredits = "Credits"
 	// reservationTTL is GATEWAY_RESERVATION_TTL_SECONDS (user_model_rules.py).
 	reservationTTL = 7200 * time.Second
+	// heartbeatMarkExpiryMargin is added to endOfLife for a second-marked
+	// stream's reservation expiry (fastpath_marks.HEARTBEAT_MARK_EXPIRY_MARGIN_SECONDS).
+	heartbeatMarkExpiryMargin = 5 * time.Minute
 )
 
 // ErrCompose is the error every Stage and Finish refusal wraps.

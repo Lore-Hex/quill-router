@@ -48,6 +48,7 @@ uuid4 is seeded, and the route's timing clock reads a constant.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import dataclasses
 import datetime as real_dt
@@ -68,6 +69,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from google.api_core.exceptions import DeadlineExceeded
 
+from tests.drain_pass_clock import claim_time_at
 from tests.fakes.spanner import _Row, _SpannerModule, make_fake_store
 from tests.test_fastpath_frontdoor import _Door, _transport
 from trusted_router import gateway_timing, spend_windows, storage_gcp
@@ -77,7 +79,11 @@ from trusted_router.main import create_app
 from trusted_router.receipt_keys import b64url_encode, normalize_receipt_jwk
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
-from trusted_router.services import settle_outbox_drain
+from trusted_router.services import (
+    fastpath_marks,
+    settle_outbox_apply,
+    settle_outbox_drain,
+)
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_codec import workspace_key_id
 from trusted_router.storage_gcp_counters import (
@@ -102,16 +108,29 @@ TTL = real_dt.timedelta(seconds=7_200)
 # relying on a column default. pricing_snapshot and heartbeat_seq hold a
 # value only on a stream's row (docs/design/fast-admission-streams.md
 # section 8.4), NULL on any other; gateway_request_id only when the body
-# sends the enclave's request-log id.
+# sends the enclave's request-log id. With the lease's id goes lease_mark, NULL
+# unless the policy marks the workspace's settles
+# (docs/design/fast-admission-terminals.md section 4.1).
 GO_AUTHORIZATION_COLUMNS = (
     "authorization_id", "workspace_id", "key_hash", "reservation_id", "model_id", "provider", "usage_type",
     "estimated_microdollars", "settled", "created_at", "terminal_at", "payload",
     "idempotency_fingerprint", "stage_d_boot_kid", "invocation_nonce", "pricing_snapshot", "heartbeat_seq",
     "gateway_request_id",
 )
+GO_AUTHORIZATION_COLUMNS_WITH_LEASE = (*GO_AUTHORIZATION_COLUMNS, "lease_id", "lease_mark")
 AUTHORIZATION_COLUMNS = (
     "authorization_id", "workspace_id", "key_hash", "reservation_id", "model_id", "provider", "usage_type",
     "estimated_microdollars", "settled", "created_at", "terminal_at", "payload", *AUTHORIZATION_TYPED_COLUMNS,
+)
+AUTHORIZATION_COLUMNS_WITH_LEASE = (*AUTHORIZATION_COLUMNS, "lease_id", "lease_mark")
+POPULATED_LEASE_ID = "AbCdEfGhIjKlMnOpQrSt0_"
+LEASE_ID_PARITY_CASES = (
+    "answer:tags:overlap",
+    "answer:gateway_request_id:read_back",
+    "answer:stream:ceiling:deepseek/deepseek-v4-flash:1000+131072",
+    "answer:app_categories_empty",
+    "answer:idempotency:header",
+    "answer:invocation_nonce",
 )
 GO_RESERVATION_COLUMNS = (
     "reservation_id", "workspace_id", "key_hash", "ws_shard", "credit_shard", "key_shard",
@@ -139,6 +158,15 @@ def _vectors() -> dict[str, Any]:
 
 def _answers() -> list[dict[str, Any]]:
     return [case for case in _vectors()["cases"] if case["expect"]["outcome"] == "answer"]
+
+
+# A row is marked or not by what admitted it, and only a lease marks one, so
+# these are run with one.
+MARK_CASES = tuple(case["name"] for case in _answers() if case["name"].startswith("answer:mark:"))
+
+
+def _unleased() -> list[dict[str, Any]]:
+    return [case for case in _answers() if case["name"] not in MARK_CASES]
 
 
 def _case(name: str) -> dict[str, Any]:
@@ -231,7 +259,7 @@ def _pinned(at: real_dt.datetime, seed: str) -> Iterator[None]:
     sys.modules["datetime"], gateway.dt = clock, clock
     uuid.uuid4 = lambda: _seeded_uuid(f"{seed}#{next(counter)}")
     try:
-        with _patched(spend_windows, "dt", clock), _routing_cases_vectors().fixture_catalog(at):
+        with _patched(spend_windows, "dt", clock), _outbox_at(at), _routing_cases_vectors().fixture_catalog(at):
             yield
     finally:
         sys.modules["datetime"], gateway.dt, uuid.uuid4 = saved
@@ -245,7 +273,8 @@ def _given_ids(ids: dict[str, str]) -> Iterator[None]:
     reservation = uuid.UUID(ids["reservation_id"])
     with _patched(gateway, "_new_gateway_authorization_id", lambda: ids["authorization_id"]), \
             _patched(gateway, "uuid", types.SimpleNamespace(uuid4=lambda: minted)), \
-            _patched(storage_gcp, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)):
+            _patched(storage_gcp, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)), \
+            _patched(fastpath_marks, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)):
         yield
 
 
@@ -319,6 +348,28 @@ def _settings(case: dict[str, Any]) -> Settings:
         # publisher writes exactly when the setting is on
         # (docs/design/fast-admission-streams.md section 12.4, PR 4).
         fastpath_stream_ceiling=policy.get("fastpath_stream_ceiling") is True,
+        # A marked case's policy names its workspace or a percent, which the
+        # settings take only with the full record and heartbeat rules on.
+        fastpath_settle_mark_workspaces=",".join(policy.get("fastpath_settle_mark_workspaces", ())),
+        fastpath_settle_mark_percent=policy.get("fastpath_settle_mark_percent", 0),
+        fastpath_heartbeat_mark_workspaces=",".join(policy.get("fastpath_heartbeat_mark_workspaces", ())),
+        fastpath_heartbeat_mark_percent=policy.get("fastpath_heartbeat_mark_percent", 0),
+        fastpath_not_streaming_percent=policy.get("fastpath_not_streaming_percent", 0),
+        fastpath_heartbeat_fields=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
+        fastpath_heartbeat_rules=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
+        fastpath_marked_heartbeats=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
+        fastpath_full_record=any(
+            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_"))
+            for name in policy
+        ),
+        fastpath_marked_settles=any(
+            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_"))
+            for name in policy
+        ),
+        fastpath_settle_followups=any(
+            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_"))
+            for name in policy
+        ),
     )
 
 
@@ -336,19 +387,25 @@ def _client(settings: Settings) -> TestClient:
 
 
 class _Answers(dict):
-    """The front door's answers. A won settle answers the charge it was sent,
-    so the records carry the charge Python priced (the owner books what it is
-    told), and the two worlds' charges are compared, not a constant."""
+    """The front door's answers. A won settle answers the charge it was sent
+    and the digest of its record, so the records carry the charge Python priced
+    (the owner books what it is told), and the two worlds' charges are compared,
+    not a constant. Asked what the lease decided, it tells of the settle that
+    won, if one has."""
 
-    def __init__(self, door: _Door, answers: dict[str, Any]) -> None:
+    def __init__(self, door: _Door, answers: dict[str, Any], decided: dict[str, Any] | None = None) -> None:
         super().__init__(answers)
-        self.door = door
+        self.door, self.decided = door, decided or {"Status": "pending"}
 
     def __getitem__(self, path: str) -> Any:
         answer = dict(super().__getitem__(path))
+        sent = self.door.seen[-1][1]
         if path == "/v1/settle" and answer.get("Status") == "won":
-            answer["Charge"] = self.door.seen[-1][1]["Charge"]
-        return answer
+            answer["Charge"] = sent["Charge"]
+            answer["Digest"] = base64.b64encode(hashlib.sha256(base64.b64decode(sent["Full"])).digest()).decode()
+            self.decided = {"Status": "settled", "Outcome": "settled", "Cost": sent["Charge"], "CostKnown": True,
+                            "Digest": answer["Digest"]}
+        return dict(self.decided) if path == "/v1/disposition" and sent.get("Decided") else answer
 
 
 @dataclasses.dataclass
@@ -369,7 +426,7 @@ class World:
         return self.case["ids"]["reservation_id"]
 
     def answer(self, path: str, answer: dict[str, Any]) -> None:
-        self.door.answers = _Answers(self.door, {**dict(self.door.answers), path: answer})
+        self.door.answers = _Answers(self.door, {**dict(self.door.answers), path: answer}, self.door.answers.decided)
 
 
 def _seed(case: dict[str, Any]) -> tuple[Any, Any]:
@@ -422,9 +479,11 @@ def _seed(case: dict[str, Any]) -> tuple[Any, Any]:
     return store, database
 
 
-def go_rows(case: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def go_rows(case: dict[str, Any], *, lease_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """The two rows exactly as §5 has Go write them, from the golden: Go's
-    columns, every other column NULL (the reservation's settled false)."""
+    columns, every other column NULL (the reservation's settled false).
+    When lease_id is supplied, models the updated column set that includes
+    lease_id."""
     def stored(golden: dict[str, Any]) -> dict[str, Any]:
         # The golden's instants are Unix microseconds in fields ending _us.
         return {name.removesuffix("_us"): _from_us(value) if name.endswith("_us") else value
@@ -434,10 +493,15 @@ def go_rows(case: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     golden_reservation = stored(case["expect"]["reservation_row"])
     assert golden_reservation["created_at"] == GOLDEN_COMMIT_TIMESTAMP, case["name"]
     golden_reservation["created_at"] = _SpannerModule.COMMIT_TIMESTAMP
+    mark = golden_authorization.pop("lease_mark", None)
+    assert mark is None or lease_id is not None, f"{case['name']}: only a leased row has a mark"
     assert set(golden_authorization) == set(AUTHORIZATION_COLUMNS), case["name"]
     assert set(golden_reservation) == set(GO_RESERVATION_COLUMNS), case["name"]
-    authorization = {column: None for column in AUTHORIZATION_COLUMNS}
+    columns = AUTHORIZATION_COLUMNS_WITH_LEASE if lease_id is not None else AUTHORIZATION_COLUMNS
+    authorization = {column: None for column in columns}
     authorization.update({column: golden_authorization[column] for column in GO_AUTHORIZATION_COLUMNS})
+    if lease_id is not None:
+        authorization["lease_id"], authorization["lease_mark"] = lease_id, mark
     reservation = {column: golden_reservation[column] for column in GO_RESERVATION_COLUMNS}
     reservation.update(RESERVATION_DEFAULTS)
     return authorization, reservation
@@ -462,21 +526,37 @@ def _load_go_rows(database: Any, authorization: dict[str, Any], reservation: dic
 Corrupt = Callable[[dict[str, Any], dict[str, Any]], None]
 
 
-def build_world(case: dict[str, Any], rows: str, *, corrupt: Corrupt | None = None) -> World:
+def build_world(
+    case: dict[str, Any], rows: str, *, corrupt: Corrupt | None = None, lease_id: str | None = None,
+) -> World:
     """A world whose two rows Go wrote (``go``) or Python's authorize wrote
     (``python``). Built under the caller's ``_pinned`` clock."""
     at = _from_us(case["at_us"])
     assert at is not None
     store, database = _seed(case)
     database.now = at
+    if lease_id is not None:
+        database.fastpath_leases[lease_id] = {
+            "workspace_id": case["facts"]["workspace"]["workspace_id"],
+            "state": "open",
+            "retire_at": None,
+            "admit_floor": None,
+        }
     door = _Door()
     world = World(case=case, store=store, database=database, door=door, client=_client(_settings(case)), at=at)
-    admitted = {"Status": "admitted", "Envelope": case["admitted"]["envelope"],
-                "EndOfLife": case["admitted"]["end_of_life"]}
+    admitted: dict[str, Any] = {
+        "Status": "admitted",
+        "Envelope": case["admitted"]["envelope"],
+        "EndOfLife": case["admitted"]["end_of_life"],
+    }
+    if lease_id is not None:
+        admitted["Lease"] = lease_id
     door.answers = _Answers(door, {"/v1/authorize": admitted, "/v1/settle": {"Status": "won", "Kind": "settle"},
-                                   "/v1/refund": dict(REFUND_WON)})
+                                   "/v1/refund": dict(REFUND_WON),
+                                   "/v1/disposition": {"Status": "settled", "Outcome": "released", "Cost": 0,
+                                                       "CostKnown": True}})
     if rows == "go":
-        authorization, reservation = go_rows(case)
+        authorization, reservation = go_rows(case, lease_id=lease_id)
         if corrupt is not None:
             corrupt(authorization, reservation)
         _load_go_rows(database, authorization, reservation)
@@ -494,8 +574,8 @@ def build_world(case: dict[str, Any], rows: str, *, corrupt: Corrupt | None = No
 
 @contextlib.contextmanager
 def _front_door(door: _Door) -> Iterator[None]:
-    client = fd.FrontDoorClient(lambda _budget: (FRONT_DOOR,), timeout_seconds=1.5, clock=lambda: 0.0,
-                                transport=_transport({FRONT_DOOR: door}))
+    client = fd.FrontDoorClient(lambda _budget: (FRONT_DOOR,), timeout_seconds=60.0, clock=lambda: 0.0,
+                                transport=_transport({FRONT_DOOR: door}), names_every_row=True)
     with _patched(gateway, "_fastpath_client", client):
         yield
 
@@ -570,9 +650,16 @@ def _disposition(world: World) -> Any:
     return world.client.get(path, headers=[_token(), ("x-tr-boot-auth", auth)])
 
 
+@contextlib.contextmanager
+def _outbox_at(at: real_dt.datetime) -> Iterator[None]:
+    """The settle outbox's clocks, and the one that an intent's age is read by."""
+    with claim_time_at(at), _patched(settle_outbox_apply, "dt", _clock_module(at)):
+        yield
+
+
 def _drain(world: World, *, at: real_dt.datetime) -> Any:
     """The settle-outbox drain route, which runs the reaper, its ``now`` at ``at``."""
-    with _patched(settle_outbox_drain, "dt", _clock_module(at)):
+    with _patched(settle_outbox_drain, "dt", _clock_module(at)), _outbox_at(at):
         return world.client.post("/internal/gateway/settle-outbox/drain?limit=10", headers=[_token()])
 
 
@@ -636,11 +723,17 @@ class Observer:
     here (test_go_rows_are_the_rows_python_writes holds them equal): only
     what Python changes in them."""
 
-    def __init__(self, world: World) -> None:
+    def __init__(self, world: World, *, expected_lease_id: str | None = None) -> None:
         self.world = world
+        self._expected_lease_id = expected_lease_id
         self.steps: list[tuple[str, dict[str, Any]]] = []
         self._doors = 0
         authorization = world.database.gateway_authorizations[world.authorization_id]
+        if expected_lease_id is not None:
+            assert authorization.get("lease_id") == expected_lease_id, (
+                f"{world.case['name']}: expected initial lease_id={expected_lease_id!r}, "
+                f"got {authorization.get('lease_id')!r}"
+            )
         self._initial_authorization = dict(authorization)
         self._initial_payload = json.loads(authorization["payload"])
         self._initial_reservation = dict(world.database.reservations[world.reservation_id])
@@ -650,12 +743,27 @@ class Observer:
         doors = world.door.seen[self._doors:]
         self._doors = len(world.door.seen)
         authorization = database.gateway_authorizations.get(world.authorization_id)
+        if self._expected_lease_id is not None:
+            assert (
+                authorization is not None
+                and authorization.get("lease_id") == self._expected_lease_id
+            ), (
+                f"{world.case['name']} after {name}: expected "
+                f"lease_id={self._expected_lease_id!r}, "
+                f"got {None if authorization is None else authorization.get('lease_id')!r}"
+            )
         reservation = database.reservations.get(world.reservation_id)
         workspace_id, key_hash = world.case["facts"]["key"]["workspace_id"], world.case["facts"]["key"]["hash"]
+        # The lease's id is a column alone, and a mark is in the payload too, whoever writes the row.
+        payload = {} if authorization is None else json.loads(authorization["payload"])
+        assert "lease_id" not in payload, name
+        assert authorization is None or payload.get("lease_mark", "none") == (authorization.get("lease_mark") or "none"), name
         self.steps.append((name, {
             **_response(response),
             "door": json.loads(json.dumps(doors)),
             "authorization": None if authorization is None else {
+                "lease_id": authorization.get("lease_id"),
+                "lease_mark": authorization.get("lease_mark"),
                 "changed": _wall({column: value for column, value in authorization.items()
                                   if column != "payload" and value != self._initial_authorization.get(column)},
                                  _terminal_at),
@@ -705,7 +813,12 @@ def _due(then: Callable[[World], Any]) -> Callable[[World], Any]:
 
 
 def _drain_at(offset_seconds: int) -> Callable[[World], Any]:
-    return lambda world: _drain(world, at=world.at + TTL + real_dt.timedelta(seconds=offset_seconds))
+    def act(world: World) -> Any:
+        expires_at = _from_us(world.case["expect"]["reservation_row"]["expires_at_us"])
+        assert expires_at is not None
+        return _drain(world, at=expires_at + real_dt.timedelta(seconds=offset_seconds))
+
+    return act
 
 
 # Each scenario's steps, run the same in both worlds.
@@ -744,27 +857,27 @@ SCENARIOS: dict[str, tuple[Step, ...]] = {
 
 
 def run_scenario(case: dict[str, Any], scenario: str, rows: str, *,
-                 corrupt: Corrupt | None = None) -> list[tuple[str, dict[str, Any]]]:
+                 corrupt: Corrupt | None = None, lease_id: str | None = None) -> list[tuple[str, dict[str, Any]]]:
     """Drive one world through one scenario; everything observed."""
     at = _from_us(case["at_us"])
     assert at is not None
     with _pinned(at, f"{case['name']}#{scenario}"):
-        world = build_world(case, rows, corrupt=corrupt)
+        world = build_world(case, rows, corrupt=corrupt, lease_id=lease_id)
         # uuid4 restarts here, so both worlds draw the same sequence.
         with _pinned(at, f"{case['name']}#{scenario}#after"), _front_door(world.door):
-            observer = Observer(world)
+            observer = Observer(world, expected_lease_id=lease_id)
             for name, act in SCENARIOS[scenario]:
                 observer.step(name, act(world))
     return observer.steps
 
 
 def compare(case: dict[str, Any], scenario: str, *, corrupt: Corrupt | None = None,
-            ignore: tuple[str, ...] = ()) -> dict[str, dict[str, Any]]:
+            ignore: tuple[str, ...] = (), lease_id: str | None = None) -> dict[str, dict[str, Any]]:
     """Python decides the same for the rows Go wrote as for its own; the
     observations, by step. ``ignore`` (positive controls only) leaves fields
     out, to show a later one catches a difference by itself."""
-    python = run_scenario(case, scenario, "python")
-    go = run_scenario(case, scenario, "go", corrupt=corrupt)
+    python = run_scenario(case, scenario, "python", lease_id=lease_id)
+    go = run_scenario(case, scenario, "go", corrupt=corrupt, lease_id=lease_id)
     for (name, go_step), (_name, python_step) in zip(go, python, strict=True):
         for field in python_step:
             if field not in ignore and go_step[field] != python_step[field]:
@@ -822,6 +935,7 @@ def _mismatch(observed: dict[str, Any]) -> None:
 def _terminal(case: dict[str, Any], observed: dict[str, Any], *, path: str, outcome: str) -> None:
     ((asked, sent),) = observed["door"]
     assert asked == path and sent["Envelope"] == case["admitted"]["envelope"], observed
+    _names_its_row(case, sent)
     changed = observed["authorization"]["changed"]
     assert changed["settled"] is True and changed["finalization_outcome"] == outcome, observed
     if outcome == "settled":
@@ -851,16 +965,48 @@ def _expect_refund(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> No
     _mismatch(steps["replay_other_body_after_refund"])
 
 
+def _names_its_row(case: dict[str, Any], sent: dict[str, Any]) -> None:
+    """A row says beside its envelope what it has of the hold: what the lease was
+    asked with, where that was asked with an admission."""
+    row = sent["Row"]
+    assert len(row["Admission"]) == 64 and row["Admission"] == case["expect"].get("admission", row["Admission"]), sent
+    assert row == {"Admission": row["Admission"], **(
+        {"Unmarked": True} if case["expect"]["authorization_row"].get("lease_mark") is None else
+        {"Lease": POPULATED_LEASE_ID, "EndOfLife": case["admitted"]["end_of_life"]})}, sent
+
+
+def _asked_of_its_hold(case: dict[str, Any], asked: list[Any]) -> None:
+    """The reaper's question to the front door."""
+    ((path, sent),) = asked
+    assert path == "/v1/disposition" and sent.keys() == {"Envelope", "Row"}, asked
+    assert sent["Envelope"] == case["admitted"]["envelope"], asked
+    _names_its_row(case, sent)
+
+
 def _expect_reap(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None:
     before, after = steps["drain_before_expiry"], steps["drain_after_expiry"]
     assert before["status"] == 200 and before["body"]["reaped"] == 0, before
     assert before["authorization"]["changed"] == {} and before["reservation"] == {}, before
-    assert after["status"] == 200 and after["body"]["reaped"] == 1 and after["door"] == [], after
+    assert after["status"] == 200 and after["body"]["reaped"] == 0, after
+    # The background leased pass asks the lease, which released the hold, and records that.
+    _asked_of_its_hold(case, after["door"])
     assert after["authorization"]["changed"]["finalization_outcome"] == "refunded", after
     assert after["reservation"]["settled"] is True, after
     _disposed(steps["disposition_reaped"], "already_finalized")
     assert _data(steps["settle_after_reap"])["already_settled"] is True
     assert steps["settle_after_reap"]["door"] == []
+    _replayed(case, steps["replay_after_reap"])
+
+
+def _expect_reap_without_lease_id(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None:
+    """A pre-backfill leased row without lease_id is left untouched by both passes."""
+    for name in ("drain_before_expiry", "drain_after_expiry"):
+        step = steps[name]
+        assert step["status"] == 200 and step["body"]["reaped"] == 0, step
+        assert step["door"] == [], step
+        assert step["authorization"]["changed"] == {} and step["reservation"] == {}, step
+    _disposed(steps["disposition_reaped"], "intent_durable")
+    _terminal(case, steps["settle_after_reap"], path="/v1/settle", outcome="settled")
     _replayed(case, steps["replay_after_reap"])
 
 
@@ -884,13 +1030,52 @@ EXPECT: dict[str, Callable[[dict[str, Any], dict[str, dict[str, Any]]], None]] =
 }
 
 
+def _writes_nothing(observed: dict[str, Any]) -> None:
+    """A marked row's settle is the lease's, and its records are the auditor's."""
+    assert observed["authorization"]["changed"] == {} and observed["reservation"] == {}, observed
+    assert [observed[kept] for kept in ("settle_outbox", "activity", "analytics", "generations")] == [[]] * 4, observed
+
+
+def _expect_marked_settle(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None:
+    for name in ("settle", "settle_again"):
+        observed = steps[name]
+        data = _data(observed)
+        ((asked, sent),) = observed["door"]
+        assert asked == "/v1/settle" and sent["Envelope"] == case["admitted"]["envelope"], observed
+        _names_its_row(case, sent)
+        assert (data["disposition"], data["cost_microdollars"]) == ("finalized", sent["Charge"]), observed
+        _writes_nothing(observed)
+    assert steps["settle_again"]["body"] == steps["settle"]["body"]
+    assert steps["settle_again"]["door"] == steps["settle"]["door"]
+    _replayed(case, steps["replay_after_settle"])
+    _disposed(steps["disposition_open"], "intent_durable")
+    _disposed(steps["disposition_settled"], "already_finalized")
+
+
+def _expect_marked_drain(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None:
+    undecided = steps["settle_undecided"]
+    assert undecided["status"] == 503 and undecided["door"], undecided
+    _writes_nothing(undecided)
+    # The gateway keeps its copy, so no drain has one to ask with, and no intent
+    # keeps the reaper off the row: past its end it asks the lease, as of any
+    # leased row, which here released the hold.
+    after = steps["drain_still_undecided"]
+    _asked_of_its_hold(case, after["door"])
+    assert after["authorization"]["changed"]["finalization_outcome"] == "refunded", after
+    assert steps["drain_decided"]["status"] == 200 and steps["drain_decided"]["door"] == [], steps["drain_decided"]
+
+
+# A marked row's refund and reap are as any leased row's.
+EXPECT_MARKED = {**EXPECT, "settle": _expect_marked_settle, "drain": _expect_marked_drain}
+
+
 # ------------------------------------------------------------------ tests --
 
 def _ids(case: dict[str, Any]) -> str:
     return case["name"].removeprefix("answer:")
 
 
-@pytest.mark.parametrize("case", _answers(), ids=_ids)
+@pytest.mark.parametrize("case", _unleased(), ids=_ids)
 def test_go_rows_are_the_rows_python_writes(case: dict[str, Any]) -> None:
     """§5: the rows Go writes are, column for column, the rows Python's
     leased path writes in this process (and the golden's), and Python reads
@@ -922,9 +1107,84 @@ def test_go_rows_are_the_rows_python_writes(case: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize("scenario", tuple(SCENARIOS))
-@pytest.mark.parametrize("case", _answers(), ids=_ids)
+@pytest.mark.parametrize("case", _unleased(), ids=_ids)
 def test_python_settles_go_rows_as_its_own(case: dict[str, Any], scenario: str) -> None:
-    EXPECT[scenario](case, compare(case, scenario))
+    steps = compare(case, scenario)
+    if scenario == "reap":
+        _expect_reap_without_lease_id(case, steps)
+    else:
+        EXPECT[scenario](case, steps)
+
+
+@pytest.mark.parametrize("case_name", (*LEASE_ID_PARITY_CASES, *MARK_CASES))
+def test_go_rows_with_lease_id_are_the_rows_python_writes(case_name: str) -> None:
+    """With a front door sending Lease, Python writes lease_id onto the
+    authorization row matching Go's updated column set, and both worlds read
+    back identically."""
+    case = _case(case_name)
+    at = _from_us(case["at_us"])
+    assert at is not None
+    authorization, reservation = go_rows(case, lease_id=POPULATED_LEASE_ID)
+    assert set(authorization) == set(AUTHORIZATION_COLUMNS_WITH_LEASE), case_name
+    assert authorization["lease_id"] == POPULATED_LEASE_ID
+    assert "lease_id" in GO_AUTHORIZATION_COLUMNS_WITH_LEASE
+    with _pinned(at, f"{case['name']}#rows_lease_id"):
+        world = build_world(case, "python", lease_id=POPULATED_LEASE_ID)
+        python_authorization = dict(world.database.gateway_authorizations[world.authorization_id])
+        python_reservation = dict(world.database.reservations[world.reservation_id])
+        python_view = dataclasses.asdict(world.store.get_gateway_authorization(world.authorization_id))
+        go_world = build_world(case, "go", lease_id=POPULATED_LEASE_ID)
+        go_view = dataclasses.asdict(go_world.store.get_gateway_authorization(go_world.authorization_id))
+    assert set(python_authorization) == set(AUTHORIZATION_COLUMNS_WITH_LEASE), case_name
+    assert python_authorization["lease_id"] == POPULATED_LEASE_ID
+    # The mark a case is named for is there to compare, along with its expiry.
+    if case_name not in MARK_CASES:
+        expected_mark: str | None = None
+    elif case_name.startswith("answer:mark:ns:"):
+        if any(part in case_name for part in ("held_back_step17", "percent:11:", "route_messages")):
+            expected_mark = None
+        else:
+            expected_mark = "settle"
+    elif case_name.startswith("answer:mark:hb:"):
+        if any(part in case_name for part in ("held_back_step8", "not_streamed")):
+            expected_mark = None
+        elif any(part in case_name for part in ("held_back_step12", "percent:5:")):
+            expected_mark = "settle"
+        else:
+            expected_mark = "settle,hb"
+    elif any(part in case_name for part in ("held_back", "not_streamed", "percent:34")):
+        expected_mark = None
+    else:
+        expected_mark = "settle"
+    assert python_authorization["lease_mark"] == expected_mark, case_name
+    eol = _from_us(case["admitted"]["end_of_life_us"])
+    assert eol is not None
+    expected_expiry = (
+        eol + real_dt.timedelta(seconds=fastpath_marks.HEARTBEAT_MARK_EXPIRY_MARGIN_SECONDS)
+        if expected_mark == fastpath_marks.SETTLES_AND_HEARTBEATS
+        else at + TTL
+    )
+    assert python_reservation["expires_at"] == expected_expiry, case_name
+    assert python_authorization == authorization, case_name
+    assert python_reservation == reservation, case_name
+    assert go_view == python_view, case_name
+
+
+@pytest.mark.parametrize("scenario", tuple(SCENARIOS))
+@pytest.mark.parametrize("case_name", (*LEASE_ID_PARITY_CASES, *MARK_CASES))
+def test_python_settles_go_rows_with_lease_id_as_its_own(case_name: str, scenario: str) -> None:
+    """Cross-language settlement, refund, reap, replay, and drain parity with
+    populated lease ids on both Go-shaped and Python-written rows."""
+    case = _case(case_name)
+    steps = compare(case, scenario, lease_id=POPULATED_LEASE_ID)
+    assert steps
+    admitted, _ = go_rows(case, lease_id=POPULATED_LEASE_ID)
+    for step_name, observed in steps.items():
+        # No terminal writes either.
+        assert {name: observed["authorization"][name] for name in ("lease_id", "lease_mark")} == {
+            "lease_id": POPULATED_LEASE_ID, "lease_mark": admitted["lease_mark"],
+        }, (case_name, scenario, step_name)
+    (EXPECT if admitted["lease_mark"] is None else EXPECT_MARKED)[scenario](case, steps)
 
 
 def test_the_cases_cover_what_the_edge_writes() -> None:
@@ -966,7 +1226,9 @@ def _payload_with(**changes: Any) -> Corrupt:
 @pytest.mark.parametrize(
     ("corrupt", "scenario", "ignore", "diverges_at"),
     [
-        (_drop_credit_reservation_id, "settle", (), "replay_same_key_and_body.body"),
+        # No read takes an authorization whose payload names another reservation
+        # than its column does, or none.
+        (_drop_credit_reservation_id, "settle", (), "disposition_open.status"),
         (_drop_credit_reservation_id, "refund", (), "refund."),
         (_drop_credit_reservation_id, "reap", (), "drain_after_expiry."),
         (_other_fingerprint, "settle", (), "replay_same_key_and_body.status"),
@@ -979,7 +1241,7 @@ def _payload_with(**changes: Any) -> Corrupt:
         (_payload_with(receipt_fee_basis_points=25), "drain", (), "settle_undecided.status"),
         (_payload_with(receipt_fee_basis_points=25), "settle", (), "replay_same_key_and_body.body"),
     ],
-    ids=["drop_credit_reservation_id:replay", "drop_credit_reservation_id:refund",
+    ids=["drop_credit_reservation_id:read", "drop_credit_reservation_id:refund",
          "drop_credit_reservation_id:reap", "change_fingerprint:replay",
          "tags:activity", "tags:generation", "app_id:activity", "app_id:generation",
          "receipt_fee:settle", "receipt_fee:replay"],
@@ -989,7 +1251,101 @@ def test_a_row_go_wrote_wrong_fails_the_comparison(
 ) -> None:
     """Positive control: one field Go writes, wrong, and Python decides
     differently, which the comparison reports at that behaviour."""
-    compare(_case(CONTROL_CASE), scenario, ignore=ignore)
+    lease_id = POPULATED_LEASE_ID if scenario == "reap" else None
+    compare(_case(CONTROL_CASE), scenario, ignore=ignore, lease_id=lease_id)
     with pytest.raises(AssertionError, match=r"Go-shaped rows diverge at " + diverges_at.replace(".", r"\.")):
-        compare(_case(CONTROL_CASE), scenario, corrupt=corrupt, ignore=ignore)
+        compare(_case(CONTROL_CASE), scenario, corrupt=corrupt, ignore=ignore, lease_id=lease_id)
 
+
+
+@contextlib.contextmanager
+def _hosted_catalog() -> Iterator[None]:
+    from trusted_router.catalog_registry import MODEL_ENDPOINTS, MODELS
+    fixture = _routing_cases_vectors()._snapshot_vectors()
+    model_id = "fixture.invalid/hosted-decision"
+    model = fixture.Model(id=model_id, name=model_id, provider="openai", context_length=8,
+                          supports_chat=False, supports_decide=True)
+    endpoint = fixture._endpoint(model_id, "openai", "Credits", 1_234_567, 0)
+    original = _routing_cases_vectors().fixture_catalog
+
+    @contextlib.contextmanager
+    def catalog(at):
+        with original(at):
+            MODELS[model.id] = model
+            MODEL_ENDPOINTS[endpoint.id] = endpoint
+            yield
+
+    with _patched(_routing_cases_vectors(), "fixture_catalog", catalog):
+        yield
+
+
+def _hosted_case(name: str) -> dict[str, Any]:
+    vectors = json.loads((ROOT / "fastpath/testdata/authorize_hosted_decide_v1.json").read_text())
+    return next(case for case in vectors["cases"] if case["name"] == name)
+
+
+@pytest.mark.parametrize("scenario", ["settle", "refund", "drain"])
+def test_python_settles_hosted_decide_rows_as_its_own(scenario):
+    with _hosted_catalog():
+        compare(_hosted_case("answer:hosted:none"), scenario)
+
+
+def test_async_route_settles_hosted_decide_edge_rows(monkeypatch):
+    import time
+
+    from tests.test_async_settle_handler import WIRE, _drain_async
+    from tests.test_async_settle_ticket import runtime
+    from trusted_router import billing_snapshot as billing
+    from trusted_router.async_settle_ticket import verify_lookup_ticket
+    from trusted_router.routes.internal.fastpath_async_ticket import EdgeTicketRequest
+    from trusted_router.services.async_settle import edge_ticket
+
+    case = _hosted_case("answer:hosted:C:eligible")
+    data = json.loads(case["expect"]["response"])["data"]
+    at = _from_us(case["at_us"])
+    assert at is not None
+    now = int(at.timestamp())
+    monkeypatch.setattr(time, "time", lambda: now)
+    with _hosted_catalog(), _pinned(at, "hosted-async"):
+        world = build_world(case, "go")
+        cfg = _settings(case)
+        cfg.async_settle_enabled = cfg.async_settle_protection = cfg.async_settle_decide_route = True
+        cfg.async_settle_fastpath_overlap_workspaces = world.store.get_gateway_authorization(world.authorization_id).workspace_id
+        cfg.parse_fastpath_overlap_workspaces()
+        cfg.fastpath_edge_async_ticket_workspaces = "*"
+        cfg.parse_fastpath_edge_async_ticket_workspaces()
+        rt = runtime()
+        auth = world.store.get_gateway_authorization(world.authorization_id)
+        world.store.trust_settings = cfg
+        world.store.settle_outbox._async_fence = True
+        client = _client(cfg)
+        client.app.state.async_settle = rt
+        snapshot = billing.parse_snapshot(json.dumps(data["billing_snapshot"]))
+        requested = billing.Eligibility(route_type="decide", streamed=False)
+        raw = billing.RawUsage(input_tokens=900, output_tokens=0)
+        priced = billing.evaluate(snapshot, auth.endpoint_id, raw, requested)
+        reply = edge_ticket(body=EdgeTicketRequest(
+            v=1, authorization_id=auth.id, workspace_id=auth.workspace_id, key_hash=auth.key_hash,
+            reservation_id=auth.credit_reservation_id, invocation_nonce=auth.invocation_nonce,
+            route_type="decide", streamed=False, region=auth.region, candidate_endpoint_ids=[auth.endpoint_id],
+            priced_at=now, billing_snapshot_hash=data["billing_snapshot_hash"],
+        ), settings=cfg, runtime=rt, typed=True, now=now)
+        assert reply["async_eligible"] is True
+        claims = verify_lookup_ticket(reply["settlement_ticket"], [rt.signer.trusted], now)
+        terminal = {**WIRE["terminal"], "authorization_id": auth.id, "generation_id": data["generation_id"],
+                    "workspace_id": auth.workspace_id, "key_id": auth.key_hash,
+                    "invocation_nonce": auth.invocation_nonce, "snapshot_hash": claims.snapshot_hash,
+                    "selected_endpoint": auth.endpoint_id, "route_type": "decide", "streamed": False,
+                    "usage": priced.usage.model_dump(), "charge_micro": priced.charge_micro}
+        body = {**WIRE, "terminal": terminal, "billing_snapshot": snapshot.model_dump(mode="json"),
+                "settlement_ticket": reply["settlement_ticket"], "raw_usage": raw.model_dump(),
+                "observed": requested.model_dump()}
+        response = client.post("/internal/gateway/settle", json=body,
+                               headers=[_token(), ("X-TR-Settlement-Mode", "async-v1")])
+        assert response.status_code == 202
+        _make_intents_due(world)  # its accept reads another clock
+        with _front_door(world.door):
+            assert _drain_async()["outcomes"] == {"settled_now": 1}
+        settled = world.store.get_gateway_authorization(auth.id)
+        assert settled.settled and settled.finalized_cost_microdollars == priced.charge_micro
+        assert world.database.settle_outbox[(auth.id, "settle")]["actual_cost_micro"] == priced.charge_micro

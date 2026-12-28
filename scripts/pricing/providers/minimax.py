@@ -5,29 +5,24 @@ from __future__ import annotations
 import json
 import os
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import (
     ProviderPricingResult,
-    fetch_json,
     fetch_provider,
     guard_manifest_prune,
     reconcile_manifest_tombstones,
 )
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
+)
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "minimax"
 URL = "https://platform.minimax.io/docs/guides/pricing-paygo.md"
 MODELS_URL = "https://api.minimax.io/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "minimax.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "minimax.json"
 
 EXPECTED_MODELS = [
     "minimax/minimax-m3",
@@ -106,6 +101,13 @@ def _live_model_rows() -> dict[str, dict[str, Any]]:
                 "context_length": 1_000_000,
                 "input_modalities": ["text", "image"],
                 "supported_parameters": ["tools", "tool_choice", "reasoning_effort"],
+            })
+        elif model_id == "minimax/minimax-m4":
+            row.update({
+                "context_length": 1_000_000,
+                "max_output_tokens": 262_144,
+                "input_modalities": ["text", "image"],
+                "supported_parameters": ["tools", "reasoning_effort"],
             })
         for field, value in (
             ("created", source.get("created")),

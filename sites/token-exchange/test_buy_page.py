@@ -8,7 +8,7 @@ import unittest
 from html import unescape
 from pathlib import Path
 from typing import ClassVar
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from build import build, load_markets
 from test_provider_page import PageLinks
@@ -35,7 +35,7 @@ def assert_facility_cards(test: unittest.TestCase, markup: str) -> None:
         test.assertIn(f'{power} · Planned on NVIDIA B200/B300-class GPUs.', card)
         test.assertIn(f'Targeted launch: {launch}.', card)
         test.assertIn(f'First offering: {lots} lots.', card)
-        test.assertIn('<a href="/index">Grade B · Professional (DeepSeek-class models)</a>', card)
+        test.assertIn('<a data-cta="facility_grade" href="/index">Grade B · Professional (DeepSeek-class models)</a>', card)
         test.assertIn('Each lot is 1 billion tokens delivered over the facility’s first twelve months of operation, not per month.', card)
         test.assertNotIn('$', card)
 
@@ -58,7 +58,7 @@ class BuyPageTests(unittest.TestCase):
 
     def test_routes_shell_metadata_and_sitemap(self) -> None:
         self.assertEqual(self.page, (self.root / "buy.html").read_text())
-        self.assertIn('<title>Reserved tokens | New York Token Exchange</title>', self.page)
+        self.assertIn('<title>Reserved tokens | NY Token Exchange</title>', self.page)
         self.assertIn('Reserve your next<br><em>billion tokens.</em>', self.page)
         self.assertIn('Card checkout purchases a reservation for 2027 delivery.', self.page)
         self.assertNotIn('capacity request', self.page)
@@ -74,7 +74,8 @@ class BuyPageTests(unittest.TestCase):
 
     def test_entry_points_and_existing_homepage_contract(self) -> None:
         home = (self.root / 'new-york/index.html').read_text()
-        self.assertIn('<a class="btn btn-primary" href="/buy">Reserved tokens</a>', home)
+        # The menu and the footer link to /buy.
+        self.assertIn('href="/buy"', home)
         for market in load_markets():
             page = (self.root / market['slug'] / 'index.html').read_text()
             parser = PageLinks()
@@ -93,7 +94,7 @@ class BuyPageTests(unittest.TestCase):
         for label in ['1 billion tokens (a block to draw on over a term)',
                       '300 tokens per second (a reserved rate)', 'Not sure yet']:
             self.assertIn(label, first)
-        self.assertIn('Selling capacity? <span><a href="/suppliers">Suppliers</a> · <a href="/providers">Providers</a> · <a href="/neocloud-accelerator">Accelerator</a></span>', first)
+        self.assertIn('Selling capacity? <span><a data-cta="buy_suppliers" href="/suppliers">Suppliers</a> · <a data-cta="buy_providers" href="/providers">Providers</a> · <a data-cta="buy_accelerator" href="/neocloud-accelerator">Accelerator</a></span>', first)
         self.assertRegex(self.page, r'id="buy-blocks"[^>]*value="1"')
         self.assertRegex(self.page, r'id="buy-rate"[^>]*value="300"')
         self.assertIn('300 tok/s', self.page)
@@ -160,14 +161,12 @@ for (unit of ['blocks', 'throughput']) {
         links = [urlparse(link) for link in self.parser.links if 'calendly.com' in link]
         self.assertEqual(len(links), 1)
         self.assertEqual(links[0].path, '/joseph-perla/15min')
-        self.assertEqual(parse_qs(links[0].query), {
-            'embed_domain': ['nytokenexchange.com'], 'embed_type': ['Inline'], 'hide_gdpr_banner': ['1'],
-        })
+        self.assertEqual(links[0].query, '')
         self.assertIn('<noscript>', self.page)
         fallback = self.page.split('<div class="buy-fallback">', 1)[1].split('</div>', 1)[0]
-        self.assertIn('Prefer to book directly? <a id="buy-calendly-link"', fallback)
+        self.assertIn('Prefer to book directly? <a data-cta="buy_calendly" id="buy-calendly-link"', fallback)
         self.assertIn('aria-label="Open Calendly (opens in a new tab)">Open Calendly</a>', fallback)
-        self.assertIn('Already reserved? <a href="/manage-reservation">Manage it</a>', fallback)
+        self.assertIn('Already reserved? <a data-cta="buy_manage" href="/manage-reservation">Manage it</a>', fallback)
         self.assertNotIn('→', fallback)
         script = (HERE / 'nyte-v2/buy.js').read_text()
         self.assertNotIn('Storage', script)
@@ -322,7 +321,7 @@ assert.equal(url.searchParams.get('name'), fields.name.value);
 assert.equal(url.searchParams.get('email'), fields.email.value);
 assert.equal(url.searchParams.get('embed_domain'), 'londontoken.exchange');
 assert.equal(url.searchParams.get('embed_type'), 'Inline');
-assert.equal(url.searchParams.get('hide_gdpr_banner'), '1');
+assert(!url.searchParams.has('hide_gdpr_banner'));
 assert(url.searchParams.get('a1').includes('company: Research & Co + 東京'));
 assert(url.searchParams.get('a1').includes('quantity: 3 x 1B tokens'));
 assert(url.searchParams.get('a1').includes('provider A/B'));

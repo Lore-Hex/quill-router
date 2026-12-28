@@ -141,6 +141,8 @@
         "reasoning"
       ],
       "upstream_id": "claude-opus-4-5-20251101",
+      "retirement_at": "2027-01-22T20:00:00Z",
+      "replacement_model_id": "anthropic/claude-opus-5.6",
       "created_at": "2025-11-24T00:00:00Z",
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
@@ -399,7 +401,21 @@
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 500000,
       "cached_input_token_price_per_m": 10000,
-      "limits_source": "placeholder"
+      "limits_source": "placeholder",
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 100000,
+          "input_token_price_per_m": 100000,
+          "output_token_price_per_m": 500000,
+          "cached_input_token_price_per_m": 10000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 500000,
+          "output_token_price_per_m": 2500000,
+          "cached_input_token_price_per_m": 50000
+        }
+      ]
     },
     {
       "display_name": "Claude Fable 5.2",
@@ -427,11 +443,65 @@
       "output_token_price_per_m": 40000000,
       "cached_input_token_price_per_m": 200000,
       "limits_source": "placeholder"
+    },
+    {
+      "display_name": "Claude Opus 5.6",
+      "title": "claude-opus-5-6",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-opus-5.6",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "limits_source": "placeholder",
+      "features": [
+        "function-calling"
+      ],
+      "upstream_id": "claude-opus-5-6",
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "Claude Sonnet 5.6",
+      "title": "claude-sonnet-5-6",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-sonnet-5.6",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "limits_source": "placeholder",
+      "features": [
+        "function-calling"
+      ],
+      "upstream_id": "claude-sonnet-5-6",
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 100000
     }
   ],
   "provider": "anthropic",
   "source": "https://www.anthropic.com/pricing",
-  "generated_at": "2026-11-18T15:01:39Z",
+  "generated_at": "2026-12-28T21:46:49Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 15
+  "model_count": 17
 }

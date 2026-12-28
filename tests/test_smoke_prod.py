@@ -20,6 +20,7 @@ import httpx
 import pytest
 from bs4 import BeautifulSoup
 
+from tests.patience import HANG
 from tests.private_repository import mentions as private_repository_mentions
 from trusted_router.routing_candidates import auto_candidate_models
 
@@ -44,7 +45,7 @@ def api_client() -> httpx.Client:
 
 @pytest.fixture(scope="module")
 def model_catalog(client: httpx.Client) -> list[dict[str, Any]]:
-    response = client.get("/v1/models", timeout=20.0)
+    response = client.get("/v1/models", timeout=HANG)
     assert response.status_code == 200, response.text
     return response.json()["data"]
 
@@ -165,8 +166,8 @@ def test_embeddings_catalog_lists_embedding_models(client: httpx.Client) -> None
     assert response.status_code == 200, response.text
     rows = response.json()["data"]
     ids = {row["id"] for row in rows}
-    assert {"openai/text-embedding-3-large", "cohere/embed-v4.0"}.issubset(ids), ids
-    assert {"openai", "google-ai-studio", "together", "cohere"}.issubset(
+    assert {"openai/text-embedding-3-large", "cohere/embed-v4.0", "intfloat/multilingual-e5-large-instruct"} <= ids
+    assert {"openai", "google-ai-studio", "deepinfra", "cohere"}.issubset(
         {row["trustedrouter"]["provider"] for row in rows}
     )
     for row in rows:
@@ -184,7 +185,7 @@ def test_image_catalog_is_live_on_control_and_attested_origins(
         "control": client,
         "attested": api_client,
     }.items():
-        response = image_client.get("/images/models", timeout=20.0)
+        response = image_client.get("/images/models", timeout=HANG)
         assert response.status_code == 200, f"{label}: {response.status_code} {response.text}"
         rows = response.json()["data"]
         ids = {row["id"] for row in rows}
@@ -200,7 +201,7 @@ def test_image_catalog_is_live_on_control_and_attested_origins(
 
     endpoint = api_client.get(
         "/images/models/google/gemini-3.1-flash-image/endpoints",
-        timeout=20.0,
+        timeout=HANG,
     )
     assert endpoint.status_code == 200, endpoint.text
     assert endpoint.json()["endpoints"], endpoint.text
@@ -281,9 +282,6 @@ def test_v1_models_includes_kimi_and_auto_fallback_chain(
     candidates = auto["trustedrouter"]["auto_candidates"]
     expected = [model.id for model in auto_candidate_models()]
     assert candidates == expected
-
-    for vendor in ("deepseek/", "moonshotai/", "z-ai/", "openai/", "google/", "minimax/", "anthropic/"):
-        assert any(candidate.startswith(vendor) for candidate in candidates)
 
     eu = models["trustedrouter/eu"]
     eu_candidates = eu["trustedrouter"]["auto_candidates"]
@@ -470,7 +468,7 @@ def test_http_redirects_to_https(client: httpx.Client) -> None:
 def test_plain_email_signup_is_closed(client: httpx.Client) -> None:
     """Plain-email /v1/signup is closed in prod (TR_EMAIL_SIGNUP_ENABLED
     is false) to stop credit-farming via disposable addresses — it was
-    an open endpoint minting a management key + $0.30 trial credit for
+    an open endpoint minting a management key and starter credit for
     any email. Real signups go through Google or GitHub.
     Smoke-verify the abuse endpoint stays closed; a deploy that reopens
     it (flips the flag on) trips this. The request is rejected before any

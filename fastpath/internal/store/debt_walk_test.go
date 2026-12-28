@@ -90,7 +90,7 @@ func TestTheStoreKeepsCreditDebtsClaims(t *testing.T) {
 	t.Logf("operations: %v", seen)
 	for _, k := range []string{"grant", "refused grant", "shortfall-write", "booking", "fault", "faults in one commit",
 		"return", "drain",
-		"door raise", "close", "refused close: undecided", "refused commit", "debt", "debt repaid", "a lease of two donors or more",
+		"door raise", "door raise: retry", "door raise: other body", "close", "refused close: undecided", "refused commit", "debt", "debt repaid", "a lease of two donors or more",
 		"a booking past the first donor", "a return before the last donor", "a batch its order changes",
 		"a return its place changes", "a pack of several winners", "refused grant: " + string(RefusedInDebt),
 		"drain rows whose IDs sort before an earlier row's", "drain rows whose IDs sort after an earlier row's",
@@ -99,7 +99,8 @@ func TestTheStoreKeepsCreditDebtsClaims(t *testing.T) {
 		"refused grant: the listed holds alone", "refused close: holds open", "shortfall write: the stored total again",
 		"shortfall write: below the stored total", "shortfall write below a total a booking raised",
 		"a release's excess kept on its shard", "a commit of two leases", "a commit of two leases' returns",
-		"a commit of two leases' holds", "a commit of a lease beside a refused one"} {
+		"a commit of two leases' holds", "a commit of a lease beside a refused one",
+		"refused commit: " + string(RefusedTooOld)} {
 		if seen[k] == 0 {
 			t.Errorf("no walk made a %s", k)
 		}
@@ -133,10 +134,11 @@ type debtLease struct {
 	order      []string // the drain rows' record IDs, in the order appended
 	// req is the lease's grant and expiry its answer's; boundary is the S
 	// its commit stored, or 0; closedAt is when the close's statement ran.
-	req      GrantRequest
-	expiry   time.Time
-	boundary int64
-	closedAt within
+	req       GrantRequest
+	expiry    time.Time
+	grantedAt within
+	boundary  int64
+	closedAt  within
 	// holds is the lease's open holds, which S's commit listed, by
 	// authorization: each its row as the commit put it, until a release
 	// winner ends it.
@@ -668,7 +670,6 @@ func (d *debtWalk) commitBeside(ctx context.Context, l *debtLease, money []Money
 	d.shards.settle(changes, releases)
 	l.advance(d, "the commit beside a refused one", got[0].NewVersion)
 	l.seq = seq
-	l.packs = append(l.packs, Pack{CommitVersion: l.version})
 	_, faults := l.bookedEach(money)
 	if !slices.Equal(got[0].Faults, faults) {
 		d.fatalf("the commit beside a refused one faulted %v, and the walk's ledger %v", got[0].Faults, faults)
@@ -845,7 +846,7 @@ func (d *debtWalk) leaseWant(l *debtLease) leaseWant {
 		"audit_fault_seq": spanner.NullInt64{}, "gap_seq": spanner.NullInt64{}, "fence_time": spanner.NullTime{},
 		"boundary_seq": listed, "boundary_publish_time": spanner.NullTime{Time: walkTick, Valid: l.stored},
 		"drained_by": spanner.NullString{}, "closed_at": spanner.NullTime{}, "close_kind": spanner.NullString{},
-		"retire_at": spanner.NullTime{},
+		"retire_at": spanner.NullTime{}, "admit_floor": spanner.NullTime{}, "granted_at": l.grantedAt,
 	}
 	if !l.stored {
 		want["boundary_publish_time"] = spanner.NullTime{}
@@ -855,8 +856,8 @@ func (d *debtWalk) leaseWant(l *debtLease) leaseWant {
 		want["fence_time"] = spanner.NullTime{Time: l.expiry.Add(d.s.cfg.Skew + d.s.cfg.PublishDeadline), Valid: true}
 	}
 	if l.state == "closed" {
-		// Every commit stores a pack whose work the walk never marks done,
-		// so a closed lease's row is kept: no retire_at.
+		// The walk never marks a pack done, so a closed lease retires at its
+		// close only when none of its commits had winners.
 		want["closed_at"], want["close_kind"] = l.closedAt, spanner.NullString{StringVal: "auditor", Valid: true}
 		if len(l.packs) == 0 {
 			want["retire_at"] = l.closedAt
@@ -984,7 +985,8 @@ func (d *debtWalk) grantAmount(ctx context.Context, amount int64) bool {
 	// A grant reserves L on donor shards in ascending order, each up to its
 	// headroom.
 	l := &debtLease{ref: ref, state: "open", granted: req.Amount, req: req, expiry: got.Expiry,
-		rows: map[string]DrainTerminal{}, raises: map[string]int64{}, stamped: map[string]time.Time{},
+		grantedAt: within{start, got.CommitTS},
+		rows:      map[string]DrainTerminal{}, raises: map[string]int64{}, stamped: map[string]time.Time{},
 		committed: map[string]bool{}}
 	left := req.Amount
 	for shard, h := range headrooms(rows) {
@@ -1103,7 +1105,9 @@ func (d *debtWalk) commit(ctx context.Context, l *debtLease, money []MoneyOp, bo
 	}
 	l.advance(d, "the commit", got[0].NewVersion)
 	l.seq = seq
-	l.packs = append(l.packs, Pack{CommitVersion: l.version, Winners: req.Winners})
+	if len(req.Winners) > 0 {
+		l.packs = append(l.packs, Pack{CommitVersion: l.version, Winners: req.Winners})
+	}
 	d.checkPacks(l)
 	if boundary {
 		l.boundary = seq
@@ -1218,7 +1222,8 @@ func (d *debtWalk) book(ctx context.Context, l *debtLease) {
 		}
 	}
 	d.note("book %s %v", l.ref.LeaseID, money)
-	if d.probes.Intn(4) == 0 {
+	switch d.probes.Intn(4) {
+	case 0:
 		// A member that read a later version than the lease's, its
 		// progress past the stored one: the store refuses its commit and
 		// changes nothing, every row read at once after it, and the check
@@ -1230,6 +1235,21 @@ func (d *debtWalk) book(ctx context.Context, l *debtLease) {
 			}
 		})
 		d.seen["refused commit"]++
+	case 1:
+		if !l.stored {
+			// A lease with no stored boundary that has reached MaxLeaseAge is
+			// refused with RefusedTooOld and changes no row.
+			d.unchanged(l.ref, "commit", func() {
+				prev := d.s.ageNow
+				d.s.ageNow = func() time.Time { return l.grantedAt.hi.Add(MaxLeaseAge) }
+				defer func() { d.s.ageNow = prev }()
+				if _, _, err := walkCommit(d.s, CommitRequest{Ref: l.ref, ReadVersion: l.version, AppliedSeq: l.seq + 1,
+					Money: money}, RefusedTooOld); err != nil {
+					d.fatalf("a commit of a too old lease: %v", err)
+				}
+			})
+			d.seen["refused commit: "+string(RefusedTooOld)]++
+		}
 	}
 	back := slices.Clone(money)
 	slices.Reverse(back)
@@ -1319,10 +1339,12 @@ func (d *debtWalk) drain(ctx context.Context, l *debtLease) {
 }
 
 // doorRaise appends a front door's settle at or past its estimate, which
-// raises the lease by the difference, none when there is none.
+// raises the lease by the difference only on an authorization's first row.
+// When the lease already has rows, it also retries a terminal with its own
+// record ID (no row written) and appends another body for the same
+// authorization under a new record ID (no raise).
 func (d *debtWalk) doorRaise(ctx context.Context, l *debtLease) {
 	d.t.Helper()
-	l.appends++
 	raise := int64(d.rng.Intn(7))
 	// A record ID is random, so the IDs' order is not the rows' (a drain
 	// log read in ID order shows).
@@ -1330,20 +1352,52 @@ func (d *debtWalk) doorRaise(ctx context.Context, l *debtLease) {
 	for _, ok := l.rows[record]; ok; _, ok = l.rows[record] {
 		record = fmt.Sprintf("d%06x", d.ids.Intn(1<<24))
 	}
-	d.note("door %s +%d", l.ref.LeaseID, raise)
-	t := DrainTerminal{Ref: l.ref, AuthorizationID: "a" + record, RecordID: record, Kind: "settle", Charge: 2 + raise,
+	mode := 2
+	if len(l.order) > 0 {
+		mode = d.ids.Intn(3)
+	}
+	if mode == 0 {
+		prev := l.rows[l.order[d.ids.Intn(len(l.order))]]
+		d.note("door %s retry %s", l.ref.LeaseID, prev.RecordID)
+		got, err := d.s.Append(ctx, detached(prev))
+		if err != nil || got.Refused != "" || !got.HadRow || got.Raise != l.raises[prev.RecordID] ||
+			!got.CommitTS.Equal(l.stamped[prev.RecordID]) {
+			d.fatalf("the retried append: %+v %v, want raise %d at %v", got, err, l.raises[prev.RecordID],
+				l.stamped[prev.RecordID])
+		}
+		d.seen["door raise: retry"]++
+		return
+	}
+	auth := "a" + record
+	hadPrior := false
+	wantRaise := raise
+	if mode == 1 {
+		prev := l.rows[l.order[d.ids.Intn(len(l.order))]]
+		auth = prev.AuthorizationID
+		hadPrior = true
+		wantRaise = 0
+	}
+	l.appends++
+	d.note("door %s +%d", l.ref.LeaseID, wantRaise)
+	t := DrainTerminal{Ref: l.ref, AuthorizationID: auth, RecordID: record, Kind: "settle", Charge: 2 + raise,
 		Estimate: 2, Digest: []byte(l.ref.LeaseID + record), Money: []byte(`{"walk":"debt"}`), Cause: "debt walk"}
 	got, err := d.s.Append(ctx, detached(t))
-	if err != nil || got.Refused != "" || got.Raise != raise {
-		d.fatalf("the append: %+v %v", got, err)
+	if err != nil || got.Refused != "" || got.Raise != wantRaise || got.HadRow != hadPrior {
+		d.fatalf("the append (hadPrior=%v, wantRaise=%d): %+v %v", hadPrior, wantRaise, got, err)
 	}
 	d.landed("append", got.CommitTS)
-	d.shards.raiseFirst(l.donors[0].shard, raise)
-	l.doorRaised += raise
-	l.raised(raise)
-	l.rows[record], l.raises[record], l.stamped[record] = t, raise, got.CommitTS
+	if wantRaise > 0 {
+		d.shards.raiseFirst(l.donors[0].shard, wantRaise)
+		l.doorRaised += wantRaise
+		l.raised(wantRaise)
+	}
+	l.rows[record], l.raises[record], l.stamped[record] = t, wantRaise, got.CommitTS
 	l.order = append(l.order, record)
-	d.seen["door raise"]++
+	if hadPrior {
+		d.seen["door raise: other body"]++
+	} else {
+		d.seen["door raise"]++
+	}
 }
 
 // close stores S if it is not, reads the drain log to the end, commits the
@@ -1402,8 +1456,13 @@ func (d *debtWalk) close(ctx context.Context, l *debtLease) {
 	// terminal, held to what the walk appended.
 	var winners []Winner
 	var money []MoneyOp
+	won := map[string]bool{}
 	for _, r := range rows {
 		d.checkRow(l, r)
+		if won[r.AuthorizationID] {
+			continue
+		}
+		won[r.AuthorizationID] = true
 		if !l.committed[r.RecordID] {
 			winners = append(winners, Winner{AuthorizationID: r.AuthorizationID, Kind: r.Kind, Charge: r.Charge,
 				FromDrain: true, RecordID: r.RecordID})
@@ -1877,7 +1936,8 @@ func (d *debtWalk) check(before, after []int64) {
 			var lease string
 			var row DrainRow
 			if err := r.Columns(&lease, &row.AuthorizationID, &row.RecordID, &row.Kind, &row.Charge, &row.Estimate,
-				&row.DoorRaise, &row.Digest, &row.Money, &row.SnapshotOwnerSeq, &row.Cause, &row.CommitTS); err != nil {
+				&row.DoorRaise, &row.Digest, &row.Money, &row.SnapshotOwnerSeq, &row.Cause, &row.CommitTS,
+				&row.Origin, &row.PublishBegan, &row.PublishAcked); err != nil {
 				return err
 			}
 			record, raised := row.RecordID, row.DoorRaise

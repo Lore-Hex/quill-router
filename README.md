@@ -7,14 +7,14 @@
 [![Status](https://img.shields.io/website?url=https%3A%2F%2Fstatus.trustedrouter.com&label=status)](https://status.trustedrouter.com)
 [![Verifiable trust](https://img.shields.io/website?url=https%3A%2F%2Ftrust.trustedrouter.com&label=trust)](https://trust.trustedrouter.com)
 [![JavaScript SDK](https://img.shields.io/npm/v/@lore-hex/trusted-router?label=JS%20SDK&logo=npm)](https://www.npmjs.com/package/@lore-hex/trusted-router)
-[![Python SDK](https://img.shields.io/pypi/v/trusted-router-py?label=Python%20SDK&logo=pypi)](https://pypi.org/project/trusted-router-py/)
-[![License: BUSL-1.1](https://img.shields.io/badge/License-BUSL--1.1-blue.svg)](LICENSE)
+[![Python SDK](https://img.shields.io/pypi/v/trustedrouter?label=Python%20SDK&logo=pypi)](https://pypi.org/project/trustedrouter/)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 # End-to-end encrypted LLMs. One API. Privacy with proof.
 
 Stop worrying about who can see your prompts. Tell your coding agent to move
 your project over, pick how private you want to be, pick a model, drop in a
-key — done. Same API, 30+ models, one key. The gateway runs in hardware
+key — done. Same API, 1,000+ models, one key. The gateway runs in hardware
 enclaves and you can cryptographically verify it never logs you.
 
 ### Move your project over in one prompt
@@ -45,7 +45,7 @@ Then:
    `trustedrouter/e2e` (`trustedrouter/confidential`) aliases select those
    pools. Use `trustedrouter/eu` with
    `https://api-europe-west4.quillrouter.com/v1` for EU-focused routing.
-2. **Pick a model** — any of hundreds, or `trustedrouter/auto` for automatic
+2. **Pick a model** — any of 1,000+ models, or `trustedrouter/auto` for automatic
    fallback when provider breadth matters more than the strictest privacy
    filter.
 3. **Sign up, add a card, get your key** at https://trustedrouter.com.
@@ -154,7 +154,7 @@ gateway and cert), so existing integrations keep working with no migration.
 
 ```bash
 uv sync
-uv run pytest
+uv run python -m pytest
 uv run uvicorn trusted_router.main:app --reload
 ```
 
@@ -199,14 +199,9 @@ account Vertex permissions instead.
 
 ## License
 
-Business Source License 1.1. The source is public so anyone can read, build,
-and verify the exact code behind TrustedRouter's privacy and attestation
-claims (https://trust.trustedrouter.com) — that is what it is here for.
-Non-production use (security review, audit, local evaluation) is free.
-Production use requires a commercial license from Lore Hex Corp:
-licensing@trustedrouter.com. Each version converts to the Apache License 2.0
-four years after publication. Code published before July 3, 2026 remains
-Apache-2.0.
+Lore Hex Corp licenses its code under the [Apache License, Version 2.0](LICENSE).
+You can use, modify, and distribute it, including in production, under those
+terms. See [NOTICE](NOTICE) for attribution.
 
 ## Security Defaults
 
@@ -257,7 +252,7 @@ and the rest are fallbacks. They run one model per attempt, with no synthesis,
 orchestration, or implicit privacy floor. Set `provider.min_privacy` explicitly
 when needed. The live `/v1/models` catalog publishes each pool in `auto_candidates`.
 
-- `trustedrouter/frontier`: fixed frontier model pool.
+- `trustedrouter/frontier`: fixed SOTA model pool.
 - `trustedrouter/advanced`: fixed advanced model pool.
 - `trustedrouter/professional`: fixed professional model pool.
 - `trustedrouter/efficient`: fixed efficient model pool.
@@ -368,8 +363,8 @@ The goal is to support OpenRouter-class scale:
 - 1 trillion tokens/day, or about 11.6 million tokens/second averaged over a
   day.
 - 1-4 million developer accounts.
-- 300+ actively routable models.
-- 60+ providers.
+- 1,000+ models.
+- 100+ providers.
 - Global routing overhead competitive with edge-deployed routers.
 
 The current production deployment does **not** meet that target yet. It runs

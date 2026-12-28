@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 )
 
 // TestEventsAreNumberedInTheirProcess: each event of a process takes the
@@ -112,23 +114,26 @@ func TestTheClocksAreTheProcesss(t *testing.T) {
 // TestTheElapsedClockIsTheRecorders: a recorder as New makes it counts the
 // time since it began, as the monotonic clock does.
 func TestTheElapsedClockIsTheRecorders(t *testing.T) {
-	var buf bytes.Buffer
-	began := time.Now()
-	r, err := New(&buf, "n", 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Record("first", nil, Facts{})
-	time.Sleep(20 * time.Millisecond)
-	r.Record("second", nil, Facts{})
-	most := time.Since(began)
-	events, err := Read(bytes.NewReader(buf.Bytes()))
-	if err != nil || len(events) != 2 {
-		t.Fatalf("%d events, %v", len(events), err)
-	}
-	if apart := time.Duration(events[1].Mono - events[0].Mono); apart < 20*time.Millisecond || events[1].Mono > most.Nanoseconds() {
-		t.Fatalf("the clocks %d and %d, %v apart, after %v", events[0].Mono, events[1].Mono, apart, most)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		time.Sleep(5 * time.Millisecond)
+		r, err := New(&buf, "n", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const first, second = 7_250_123 * time.Nanosecond, 20_500_789 * time.Nanosecond
+		time.Sleep(first)
+		r.Record("first", nil, Facts{})
+		time.Sleep(second - first)
+		r.Record("second", nil, Facts{})
+		events, err := Read(bytes.NewReader(buf.Bytes()))
+		if err != nil || len(events) != 2 {
+			t.Fatalf("%d events, %v", len(events), err)
+		}
+		if events[0].Mono != first.Nanoseconds() || events[1].Mono != second.Nanoseconds() {
+			t.Fatalf("the clocks %d and %d, want %d and %d", events[0].Mono, events[1].Mono, first.Nanoseconds(), second.Nanoseconds())
+		}
+	})
 }
 
 // TestAnIdentityCrossesProcesses: an identity reads back as a message

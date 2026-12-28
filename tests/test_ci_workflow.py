@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,11 +27,11 @@ def test_postgres_service_uses_digest_pinned_official_public_mirror() -> None:
     assert "continue-on-error" not in jobs["test"]
 
 
-# test-post-cutover's shards and their count: eight for the whole suite, one
-# when the scope job selected the test files a change reaches.
-POST_CUTOVER_SHARDS = ("${{ fromJSON(needs.scope.outputs.post_cutover_tests == '' "
-                       "&& '[1, 2, 3, 4, 5, 6, 7, 8]' || '[1]') }}")
-POST_CUTOVER_SHARD_COUNT = "${{ needs.scope.outputs.post_cutover_tests == '' && '8' || '1' }}"
+# test-post-cutover's shards, which the scope job counts: all of them for the
+# whole suite, as many as its weight needs for the test files a change reaches.
+POST_CUTOVER_MATRIX = "${{ fromJSON(needs.scope.outputs.post_cutover_shards) }}"
+# A job's own number of shards, whatever its matrix came from.
+JOB_TOTAL = "${{ strategy.job-total }}"
 
 
 def job_env(job: dict) -> str:
@@ -34,19 +39,25 @@ def job_env(job: dict) -> str:
 
 
 def test_ci_shard_matrices_cover_every_partition_with_bounded_jobs() -> None:
-    import re
-
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     job = jobs["test"]
     count = int(job["env"]["TEST_SHARDS"])
     assert job["strategy"]["matrix"]["shard"] == list(range(1, count + 1))
     post = jobs["test-post-cutover"]
-    assert post["strategy"]["matrix"]["shard"] == POST_CUTOVER_SHARDS
-    assert post["env"]["TEST_SHARDS"] == POST_CUTOVER_SHARD_COUNT
-    # Each branch of the two expressions agrees: every partition, either way.
-    for shards, count_text in zip(re.findall(r"'(\[[^']*\])'", POST_CUTOVER_SHARDS),
-                                  re.findall(r"'(\d+)'", POST_CUTOVER_SHARD_COUNT), strict=True):
-        assert json.loads(shards) == list(range(1, int(count_text) + 1))
+    # The count each shard divides by is the matrix's own, so the two agree.
+    assert post["strategy"]["matrix"] == {"shard": POST_CUTOVER_MATRIX}
+    assert post["env"]["TEST_SHARDS"] == JOB_TOTAL
+    assert jobs["scope"]["outputs"]["post_cutover_shards"] == "${{ steps.scope.outputs.post_cutover_shards }}"
+    # Matrices of whole numbers from 1, each divided by its own length.
+    for name in ("browser", "browser-post-cutover"):
+        shards = jobs[name]["strategy"]["matrix"]["shard"]
+        assert shards == list(range(1, len(shards) + 1)), name
+        command = "\n".join(step.get("run", "") for step in jobs[name]["steps"])
+        assert command.count(f"${{{{ matrix.shard }}}}/{JOB_TOTAL}") == 1, name
+        assert jobs[name]["strategy"]["fail-fast"] is False
+        # What no shard divides runs in one of them.
+        scripts = [step for step in jobs[name]["steps"] if "node --test" in step.get("run", "")]
+        assert [step["if"] for step in scripts] == ["${{ matrix.shard == 1 }}"], name
     from scripts.ci.commit_scope import HEAVY_SHARDS
 
     heavy = jobs["test-heavy"]
@@ -61,6 +72,58 @@ def test_ci_shard_matrices_cover_every_partition_with_bounded_jobs() -> None:
     assert jobs["coverage"]["env"] == {"TEST_SHARDS": job_env(jobs["test"]), "HEAVY_SHARDS": str(HEAVY_SHARDS)}
 
 
+# A checkout that crawls gives up, and the step after it takes what is missing,
+# however long that needs.
+CRAWLS = {"GIT_HTTP_LOW_SPEED_LIMIT": "500000", "GIT_HTTP_LOW_SPEED_TIME": "30"}
+CHECKOUT = {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "id": "checkout",
+            "continue-on-error": True, "env": CRAWLS}
+CHECKOUT_AGAIN = {"uses": CHECKOUT["uses"], "if": "steps.checkout.outcome == 'failure'"}
+
+
+def after_checkout(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """A job's steps but for the checkout it begins with, two steps, and that
+    of the enclave's source, two more."""
+    assert job["steps"][:2] == [CHECKOUT, CHECKOUT_AGAIN]
+    rest = job["steps"][2:]
+    others = [at for at, step in enumerate(rest) if step.get("uses", "").startswith("actions/checkout@")]
+    if others:
+        first, again = others
+        assert again == first + 1
+        source = {key: rest[first][key] for key in ("uses", "with")}
+        assert source["with"]["path"] == ".security/quill-cloud-proxy"
+        assert rest[first] == {**source, "name": rest[first]["name"], "id": "enclave-source",
+                               "continue-on-error": True, "env": CRAWLS}
+        assert rest[again] == {**source, "name": rest[again]["name"],
+                               "if": "steps.enclave-source.outcome == 'failure'"}
+        del rest[first:again + 1]
+    return rest
+
+
+@pytest.mark.parametrize("workflow, jobs_with_source", [
+    ("ci.yml", {"test", "test-post-cutover"}), ("post-cutover-daily.yml", {"test-post-cutover"})])
+def test_no_job_fails_or_waits_for_minutes_because_a_checkout_crawls(
+    workflow: str, jobs_with_source: set[str],
+) -> None:
+    jobs = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"]
+    checked_out = {name: job for name, job in jobs.items() if "actions/checkout@" in json.dumps(job)}
+    # One job only asks GitHub for another run's result.
+    assert set(jobs) - set(checked_out) == ({"base-ci"} & set(jobs))
+    assert {name for name, job in checked_out.items()
+            if len(after_checkout(job)) < len(job["steps"]) - 2} == jobs_with_source
+
+
+@pytest.mark.parametrize("workflow", ["ci.yml", "post-cutover-daily.yml"])
+def test_the_suites_jobs_take_this_repositorys_actions_from_their_checkout(workflow: str) -> None:
+    # For `Lore-Hex/quill-router/.github/actions/...@<commit>` a runner downloads
+    # the whole repository, 137 MB, before the job's first step. With 200 jobs a
+    # run, one of them met a slow transfer: two timeouts of 100 seconds.
+    # tests/test_workflow_action_policy.py says what must come before.
+    jobs = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"]
+    used = [step.get("uses", "") for job in jobs.values() for step in job.get("steps", [])]
+    assert not [action for action in used if action.startswith("Lore-Hex/quill-router/")]
+    assert "./.github/actions/setup-uv" in used
+
+
 def test_the_post_cutover_suite_runs_the_selected_tests_from_the_environment() -> None:
     # The list reaches the command through the environment, never through an
     # expression in the script, and commit_scope.py lists only safe paths.
@@ -68,7 +131,9 @@ def test_the_post_cutover_suite_runs_the_selected_tests_from_the_environment() -
     post = jobs["test-post-cutover"]
     assert post["env"]["POST_CUTOVER_TESTS"] == "${{ needs.scope.outputs.post_cutover_tests }}"
     step = next(step for step in post["steps"] if "uv run pytest" in step.get("run", ""))
-    assert step["run"].endswith("--clean-durations ${POST_CUTOVER_TESTS}")
+    assert step["run"].endswith("--clean-durations ${SHARD_FILES}")
+    choose = next(step for step in post["steps"] if "SHARD_FILES=" in step.get("run", ""))
+    assert "--weights .test_durations-post-cutover ${POST_CUTOVER_TESTS})" in choose["run"]
     assert "outputs.post_cutover_tests" not in json.dumps(post["steps"])
     assert jobs["scope"]["outputs"]["post_cutover_tests"] == "${{ steps.scope.outputs.post_cutover_tests }}"
 
@@ -76,11 +141,9 @@ def test_the_post_cutover_suite_runs_the_selected_tests_from_the_environment() -
 def test_ci_runs_python_suite_once_with_coverage() -> None:
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
-    # Still one full coverage pass, sharded, and split between the eight
+    # Still one full coverage pass, sharded, and split between the `test`
     # shards and the heavy lane, which run disjoint files (each test once:
-    # test_the_heavy_lane_and_the_shards_partition_the_suite). The focused P5
-    # pass checks live-object budgets that cannot safely collect in a
-    # mixed-suite worker.
+    # test_the_heavy_lane_and_the_shards_partition_the_suite).
     assert "-n 4 --dist loadgroup" in workflow
     assert "--cov=trusted_router" in workflow
     jobs = yaml.safe_load(workflow)["jobs"]
@@ -88,7 +151,7 @@ def test_ci_runs_python_suite_once_with_coverage() -> None:
                      for name, job in jobs.items() if name != "spanner-emulator"}
     assert {name for name, text in full_commands.items() if "--cov=trusted_router" in text} == {"test", "test-heavy"}
     assert all(text.count("--cov=trusted_router") <= 1 for text in full_commands.values())
-    assert workflow.count("--cov=trusted_router") == 3
+    assert workflow.count("--cov=trusted_router") == 2
 
     # The shards collect coverage with NO threshold: each sees only its own
     # slice, so a per-shard floor would fail on a suite that covers far more.
@@ -108,7 +171,8 @@ def test_ci_runs_python_suite_once_with_coverage() -> None:
     # xdist_group-marked because the Spanner PG emulator rejects concurrent
     # DDL. Sharding is safe only because each matrix job gets its own service
     # containers.
-    assert "--splits" in workflow and "--group" in workflow
+    for name in ("test", "test-heavy", "test-post-cutover"):
+        assert "scripts/ci/shard_files.py --shard" in full_commands[name], name
 
 
 def test_coverage_measures_lines_through_sys_monitoring() -> None:
@@ -163,9 +227,9 @@ def test_coverage_from_the_repository_root_resolves_to_sys_monitoring(monkeypatc
 def test_ci_shards_record_durations_using_existing_split_weights() -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     path = "durations-${{ matrix.shard }}.json"
-    # The heavy lane splits by the same weights as the shards and uploads
+    # The heavy lane divides by the same weights as the shards and uploads
     # under durations-default-*, the default profile merge_shard_durations.py
-    # reads (its shards and the eight run disjoint tests).
+    # reads (its shards and theirs run disjoint tests).
     for job_name, clock, artifact in (("test", "default", "default"), ("test-post-cutover", "post-cutover", "post-cutover"),
                                       ("test-heavy", "default", "default-heavy")):
         steps = jobs[job_name]["steps"]
@@ -175,8 +239,14 @@ def test_ci_shards_record_durations_using_existing_split_weights() -> None:
         assert steps[test_index - 1]["run"] == f"cp {profile} {path}"
         command = steps[test_index]["run"]
         assert f"--store-durations --durations-path={path} --clean-durations" in command
-        assert "--splitting-algorithm least_duration" in command
-        assert "--splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}" in command
+        # pytest-split would divide a shard's files a second time.
+        assert "--splits" not in command and "--group" not in command
+        choose = steps[test_index - 2]["run"]
+        assert choose.startswith("set -euo pipefail\n")
+        assert ("files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/${{ env.TEST_SHARDS }}"
+                f" --weights {profile} ") in choose
+        assert choose.endswith('echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"\n')
+        assert command.split()[-1] == "${SHARD_FILES}"
         upload = next(step for step in steps
                       if step.get("with", {}).get("name")
                       == f"durations-{artifact}-${{{{ matrix.shard }}}}")
@@ -185,16 +255,53 @@ def test_ci_shards_record_durations_using_existing_split_weights() -> None:
         assert upload["uses"] == "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
         assert upload["with"]["path"] == path
         assert upload["with"]["retention-days"] == 7
+        if job_name in ("test", "test-heavy"):
+            # The weights are advisory. An artifact-service timeout on this
+            # upload must not fail the shard or skip the coverage stash that
+            # follows it (a skipped stash fails the coverage job and so the
+            # release, though every test passed). Bounded, like the failure
+            # record's upload.
+            assert upload["continue-on-error"] is True
+            assert upload["timeout-minutes"] == 5
+            stash = next(i for i, step in enumerate(steps) if step.get("name") == "Stash this shard's coverage")
+            assert stash > steps.index(upload)
+        else:
+            # test-post-cutover is mirrored by the on-demand workflow, whose
+            # jobs carry no continue-on-error at all (see the mirror test).
+            assert "continue-on-error" not in upload
+
+
+def test_default_oracle_uses_its_own_weights() -> None:
+    from scripts.ci.commit_scope import ORACLE_INPUTS
+
+    job = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["proof-oracle"]
+    steps = job["steps"]
+    index = next(i for i, step in enumerate(steps) if "uv run pytest" in step.get("run", ""))
+    path = "durations-${{ matrix.shard }}.json"
+    assert steps[index - 1]["run"] == f"cp .test_durations-oracle {path}"
+    # The planner reads the committed weights, and every shard of its plan is a job.
+    count = len(job["strategy"]["matrix"]["shard"])
+    choose = steps[index - 2]["run"].splitlines()
+    assert choose[0] == "set -euo pipefail" and choose[2] == 'echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"'
+    assert choose[1].startswith("files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/"
+                                f"{count} --weights .test_durations-oracle tests/")
+    assert ".test_durations-oracle" in ORACLE_INPUTS
+    assert f"--durations-path={path}" in steps[index]["run"]
 
 
 def test_the_heavy_lane_and_the_shards_partition_the_suite() -> None:
     # Every test of the default suite runs once at the default clock: the
-    # eight shards ignore exactly the files the heavy lane runs, both lists
-    # read from commit_scope.HEAVY_TESTS when the job runs, with the same
-    # markers, workers, grouping, split weights and coverage.
-    import shlex
+    # shards leave out exactly the files the heavy lane runs, both lists read
+    # from commit_scope.HEAVY_TESTS when the job runs, with the same markers,
+    # workers, grouping, weights and coverage. tests/test_shard_files.py holds
+    # that each job's shards divide its files and tests.
 
-    from scripts.ci.commit_scope import HEAVY_SHARDS, PATH_SCOPED_JOBS, path_condition
+    from scripts.ci.commit_scope import (
+        DATA_ONLY_CONDITION,
+        HEAVY_SHARDS,
+        PATH_SCOPED_JOBS,
+        path_condition,
+    )
 
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     test, heavy = jobs["test"], jobs["test-heavy"]
@@ -202,29 +309,28 @@ def test_the_heavy_lane_and_the_shards_partition_the_suite() -> None:
     def suite(job: dict) -> list[str]:
         return shlex.split(next(step["run"] for step in job["steps"] if "uv run pytest" in step.get("run", "")))
 
-    def env_step(job: dict, variable: str) -> str:
-        return next(step["run"] for step in job["steps"] if f"{variable}=" in step.get("run", ""))
+    def chosen(job: dict) -> list[str]:
+        return next(step["run"] for step in job["steps"] if "SHARD_FILES=" in step.get("run", "")).splitlines()
 
-    assert "--ignore" in env_step(test, "HEAVY_IGNORE")
-    assert 'echo "HEAVY_IGNORE=${ignored}" >> "$GITHUB_ENV"' in env_step(test, "HEAVY_IGNORE")
-    assert "ignored=$(python3 scripts/ci/commit_scope.py heavy-tests --ignore)" in env_step(test, "HEAVY_IGNORE")
-    assert "files=$(python3 scripts/ci/commit_scope.py heavy-tests --files)" in env_step(heavy, "HEAVY_FILES")
-    assert 'echo "HEAVY_FILES=${files}" >> "$GITHUB_ENV"' in env_step(heavy, "HEAVY_FILES")
-    for job in (test, heavy):
-        # set -e: a failed listing fails the step instead of passing nothing.
-        assert next(step["run"] for step in job["steps"] if "heavy-tests" in step.get("run", "")).startswith(
-            "set -euo pipefail\n")
+    # set -e: a failed listing fails the step instead of passing nothing.
+    planner = ("files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/${{ env.TEST_SHARDS }}"
+               " --weights .test_durations")
+    export = 'echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"'
+    assert chosen(test) == ["set -euo pipefail", f"{planner} --without-heavy)", export]
+    assert chosen(heavy) == ["set -euo pipefail", "lane=$(python3 scripts/ci/commit_scope.py heavy-tests --files)",
+                             f"{planner} ${{lane}})", export]
     shards, lane = suite(test), suite(heavy)
-    assert "${HEAVY_IGNORE}" in shards and shards.count("${HEAVY_IGNORE}") == 1
-    assert lane[-1] == "${HEAVY_FILES}" and not any(arg.startswith("tests/") for arg in lane)
+    for args in (shards, lane):
+        assert args[-1] == "${SHARD_FILES}" and args.count("${SHARD_FILES}") == 1
+        assert not any("tests/" in arg or "--ignore" in arg or "--deselect" in arg for arg in args)
     common = ["uv", "run", "pytest", "-q", "-n", "4", "--dist", "loadgroup",
               "-m", "not provider_health and not proof_oracle"]
     assert shards[:len(common)] == common and lane[:len(common)] == common
     for args in (shards, lane):
-        assert "--splitting-algorithm" in args and args[args.index("--splitting-algorithm") + 1] == "least_duration"
         assert "--cov=trusted_router" in args and "--cov-report=" in args
         assert not any(arg.startswith("--cov-fail-under") for arg in args)
-    assert heavy["needs"] == "scope" and heavy["if"] == path_condition(PATH_SCOPED_JOBS["test-heavy"])
+    assert heavy["needs"] == "scope"
+    assert heavy["if"] == f"{DATA_ONLY_CONDITION} && {path_condition(PATH_SCOPED_JOBS['test-heavy'])}"
     assert heavy["env"] == {"TEST_SHARDS": str(HEAVY_SHARDS)}
     # No databases or enclave source: none of the lane's files reads them.
     assert "services" not in heavy
@@ -260,8 +366,6 @@ def test_the_heavy_tests_command_lists_the_lane(monkeypatch, capsys, tmp_path) -
     assert list(HEAVY_TESTS) == sorted(set(HEAVY_TESTS))
     assert all(is_test_file(path) and (ROOT / path).is_file() for path in HEAVY_TESTS)
     monkeypatch.chdir(ROOT)
-    assert main(["heavy-tests", "--ignore"]) == 0
-    assert capsys.readouterr().out == " ".join(f"--ignore={path}" for path in HEAVY_TESTS) + "\n"
     assert main(["heavy-tests", "--files"]) == 0
     assert capsys.readouterr().out == " ".join(HEAVY_TESTS) + "\n"
     # Nothing to run is an error: no file arguments would run the whole suite.
@@ -282,16 +386,16 @@ def test_ci_runs_the_suite_again_past_every_scheduled_cutover() -> None:
     """
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     jobs = yaml.safe_load(workflow)["jobs"]
-    # The native emulator and proof-oracle jobs run focused tests. Keep the
-    # duplicate-full-pass guard for other jobs, including future additions,
-    # and verify both focused exceptions separately below.
+    # The native emulator, fault, proof-oracle and live-catalog jobs run focused tests. Keep
+    # the duplicate-full-pass guard for other jobs, including future additions,
+    # and verify the focused exceptions separately below.
     commands = "\n".join(
         step.get("run", "")
-        for name, job in jobs.items() if name not in {"spanner-emulator", "proof-oracle"}
+        for name, job in jobs.items() if name not in {"spanner-emulator", "proof-oracle", "fastpath-faults", "live-catalog"}
         for step in job.get("steps", [])
     )
 
-    # The default clock in two jobs that partition the suite (the eight
+    # The default clock in two jobs that partition the suite (the `test`
     # shards and the heavy lane), the post-cutover clock in one.
     assert commands.count("uv run pytest") == 3
     for name in ("test", "test-heavy", "test-post-cutover"):
@@ -312,33 +416,224 @@ def test_native_spanner_job_runs_both_focused_server_gates() -> None:
     assert job["services"]["spanner"]["image"] == "gcr.io/cloud-spanner-emulator/emulator@sha256:c6f3402f2599684f295a0fdefb6fbbbfb18a0e43e309ff5456ccb452a4570a79"
     assert "bigtable" not in job["services"]
     steps = [step for step in job["steps"] if "uv run pytest" in step.get("run", "")]
-    assert len(steps) == 3
-    assert "tests/conformance -k spanner-emulator" in steps[0]["run"]
+    assert len(steps) == 2
+    parts = job["strategy"]["matrix"]["part"]
+    shards = [part for part in parts if part.startswith("conformance-")]
+    # Each part runs exactly one of the two, and no part runs none.
+    assert job["strategy"] == {"fail-fast": False, "matrix": {"part": [*shards, "acceptance"]}}
+    assert shards == [f"conformance-{n}" for n in range(1, int(job["env"]["CONFORMANCE_SHARDS"]) + 1)]
+    assert [step["if"] for step in steps] == [
+        "startsWith(matrix.part, 'conformance-')", "matrix.part == 'acceptance'"]
+    assert "-k spanner-emulator" in steps[0]["run"] and steps[0]["run"].split()[-1] == "${SHARD_FILES}"
+    choose = next(step for step in job["steps"] if "SHARD_FILES=" in step.get("run", ""))
+    assert choose["if"] == steps[0]["if"] and choose["run"].startswith("set -euo pipefail\n")
+    # Every conformance file but the two fastpath-faults runs.
+    assert ("files=$(python3 scripts/ci/shard_files.py --shard \"${PART#conformance-}/${CONFORMANCE_SHARDS}\""
+            " --weights .test_durations-emulator --under tests/conformance"
+            " --except tests/conformance/test_fastpath_faults_native.py"
+            " --except tests/conformance/test_fastpath_corpus_native.py)") in choose["run"]
+    assert job["env"]["PART"] == "${{ matrix.part }}"
     assert "tests/conformance/test_spanner_schema.py" in steps[1]["run"]
     assert "tests/conformance/test_spanner_sql_acceptance.py" in steps[1]["run"]
     assert "tests/conformance/test_spanner_schema_audit.py" in steps[1]["run"]
-    assert steps[1]["if"] == "${{ !cancelled() }}"
     assert "continue-on-error" not in job
-    assert all("continue-on-error" not in step for step in job["steps"])
+    # Only the weights' upload may fail without failing its shard.
+    assert [step["name"] for step in after_checkout(job) if "continue-on-error" in step] == ["Upload this shard's durations"]
 
 
-def test_p5_object_budgets_run_in_a_fresh_package_only_session() -> None:
-    import shlex
+def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """tests/conformance/test_fastpath_faults_native.py builds two fast path
+    nodes, so it runs where Go is set up, with the emulator the conformance
+    job has, and that job leaves it out. A test of it that skipped or dropped
+    a matrix variant would have run nowhere, so the job checks the exact case
+    names."""
+    import contextlib
+    import io
+    import xml.etree.ElementTree as ET
 
-    from tests.shadow_v2_gate_cache import PACKAGE_MODULES
+    from scripts.ci import commit_scope
+    from tests.conformance import fastpath_nodes, test_fastpath_corpus_native
 
+    faults = "tests/conformance/test_fastpath_faults_native.py"
+    corpus = "tests/conformance/test_fastpath_corpus_native.py"
+    assert (ROOT / faults).is_file()
+    assert (ROOT / corpus).is_file()
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
-    step = next(step for step in jobs["spanner-emulator"]["steps"]
-                if step.get("name") == "P5 package object budgets")
-    assert shlex.split(step["run"]) == [
-        "uv", "run", "pytest", "-q", "tests/test_async_settle_shadow_v2_gate*.py",
-        "-m", "not proof_oracle", "-n", "2",
-        "--cov=trusted_router", "--cov-report=", "--cov-fail-under=0",
+    job, native, go = jobs["fastpath-faults"], jobs["spanner-emulator"], jobs["fastpath-spanner"]
+    assert job["needs"] == "scope" and job["if"] == "needs.scope.outputs.data_only != 'true'"
+    assert "fastpath-faults" not in commit_scope.PATH_SCOPED_JOBS
+    assert "fastpath-faults" not in commit_scope.SKIPPED_ON_PUSH
+    observed_only = [
+        ":100644 100644 0000000 1111111 M\ttests/terminal_corpus/observed_kinds.txt",
     ]
-    assert {path.name for path in ROOT.glob("tests/test_async_settle_shadow_v2_gate*.py")} == PACKAGE_MODULES
-    assert step["if"] == "${{ !cancelled() }}"
-    assert step["timeout-minutes"] == 22
-    assert "continue-on-error" not in step
+    assert not commit_scope.classify(observed_only)
+    assert commit_scope.summarize(
+        {"scope": {"result": "success"}, "fastpath-faults": {"result": "skipped"}},
+        "false",
+        "pull_request",
+    ) == ["fastpath-faults: skipped"]
+    assert job["services"] == native["services"]
+    assert job["env"] == {
+        "GOTOOLCHAIN": "local", "SPANNER_EMULATOR_HOST": native["env"]["SPANNER_EMULATOR_HOST"],
+        "TR_CONFORMANCE_EMULATOR_SCHEMA": "1", "PART": "${{ matrix.part }}"}
+    assert "continue-on-error" not in job and all("continue-on-error" not in step for step in after_checkout(job))
+    assert all("if" not in step for step in after_checkout(job))
+    # The Go that the module's own jobs use, and its modules fetched before the
+    # build, which reaches no network (tests/conformance/fastpath_nodes.py).
+    set_up = [step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/setup-go@")]
+    assert set_up == [step for step in go["steps"] if str(step.get("uses", "")).startswith("actions/setup-go@")]
+    runs = [step.get("run", "") for step in job["steps"]]
+    [fetch] = [i for i, step in enumerate(job["steps"]) if "go mod download" in step.get("run", "")]
+    assert shlex.split(job["steps"][fetch]["run"]) == ["../scripts/ci/fetch.sh", "go", "mod", "download"]
+    assert job["steps"][fetch]["working-directory"] == "fastpath"
+    nodes = (ROOT / "tests/conformance/fastpath_nodes.py").read_text()
+    assert 'env["GOPROXY"] = "off"' in nodes
+    assert 'env["GOSUMDB"] = "off"' in nodes
+    assert 'env["GOTOOLCHAIN"] = "local"' in nodes
+
+    # Offline build and Go test settings must override inherited environment variables.
+    captured_env: dict[str, str] = {}
+
+    def fake_run(_cmd: Any, *, env: dict[str, str], **_kwargs: Any) -> Any:
+        captured_env.update(env)
+
+    with monkeypatch.context() as mp:
+        mp.setenv("GOPROXY", "https://proxy.example.invalid")
+        mp.setenv("GOSUMDB", "sum.example.invalid")
+        mp.setenv("GOTOOLCHAIN", "auto")
+        mp.setattr(fastpath_nodes.shutil, "which", lambda _name: "/usr/bin/go")
+        mp.setattr(fastpath_nodes.subprocess, "run", fake_run)
+        fastpath_nodes.build_serve_binary(tmp_path)
+    assert captured_env["GOPROXY"] == "off"
+    assert captured_env["GOSUMDB"] == "off"
+    assert captured_env["GOTOOLCHAIN"] == "local"
+
+    captured_corpus_env: dict[str, str] = {}
+
+    def fake_corpus_run(_cmd: Any, *, env: dict[str, str], **_kwargs: Any) -> Any:
+        captured_corpus_env.update(env)
+
+    with monkeypatch.context() as mp:
+        mp.setenv("GOPROXY", "https://proxy.example.invalid")
+        mp.setenv("GOSUMDB", "sum.example.invalid")
+        mp.setenv("GOTOOLCHAIN", "auto")
+        mp.setattr(test_fastpath_corpus_native.shutil, "which", lambda _name: "/usr/bin/go")
+        mp.setattr(test_fastpath_corpus_native.subprocess, "run", fake_corpus_run)
+        test_fastpath_corpus_native._run_go_test("./internal/edge", "^TestSettleVectors$", vectors_path=None)
+    assert captured_corpus_env["GOPROXY"] == "off"
+    assert captured_corpus_env["GOSUMDB"] == "off"
+    assert captured_corpus_env["GOTOOLCHAIN"] == "local"
+
+    # Each part runs its cases by name, and then checks that they ran.
+    assert job["strategy"] == {"fail-fast": False, "matrix": {"part": list(fastpath_nodes.PARTS)}}
+    tests = [i for i, run in enumerate(runs) if "uv run pytest" in run]
+    assert len(tests) == 1 and fetch < tests[0] == len(runs) - 2
+    assert runs[tests[0]].splitlines() == [
+        "set -euo pipefail",
+        'cases="$(python3 -m tests.conformance.fastpath_nodes cases "${PART}")"',
+        'mapfile -t cases <<<"${cases}"',
+        'uv run pytest -q -rsx --durations=0 --durations-min=1 "${cases[@]}" --junitxml=fastpath-part.xml']
+    assert runs[-1] == 'python3 -m tests.conformance.fastpath_nodes verify "${PART}" fastpath-part.xml'
+    # The parts are every fault case and every corpus case, once.
+    own = [case for part in fastpath_nodes.PARTS for case in fastpath_nodes.part_cases(part)]
+    assert sorted(own) == sorted([f"{faults}::{case}" for case in fastpath_nodes.REQUIRED_FAULT_CASES]
+                                 + [f"{corpus}::{case}" for case in fastpath_nodes.REQUIRED_CORPUS_CASES])
+    for part in fastpath_nodes.PARTS:
+        listed = subprocess.run([sys.executable, "-m", "tests.conformance.fastpath_nodes", "cases", part],  # noqa: S603
+                                cwd=ROOT, capture_output=True, text=True, check=True)
+        assert listed.stdout.splitlines() == fastpath_nodes.part_cases(part)
+
+    def collect_names(args: list[str]) -> list[str]:
+        collected: list[str] = []
+
+        class _Collector:
+            def pytest_collection_finish(self, session: pytest.Session) -> None:
+                collected.extend(item.name for item in session.items)
+
+        buf = io.StringIO()
+        with monkeypatch.context() as mp:
+            mp.chdir(ROOT)
+            mp.delenv("PYTEST_ADDOPTS", raising=False)
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = pytest.main(
+                    [
+                        "--collect-only", "-q", "--assert=plain", f"--rootdir={ROOT}",
+                        "-c", str(ROOT / "pyproject.toml"),
+                        "-p", "no:cacheprovider", "-p", "no:cov", "-p", "no:xdist",
+                        "-p", "no:split", "-p", "no:asyncio",
+                        *args,
+                    ],
+                    plugins=[_Collector()],
+                )
+        assert rc == pytest.ExitCode.OK, buf.getvalue()
+        return collected
+
+    # The shared manifests match the exact cases pytest collects for the job.
+    required = fastpath_nodes.REQUIRED_FAULT_CASES
+    assert len(required) == 15 and len(set(required)) == 15
+    assert collect_names([faults, "-k", "spanner-emulator"]) == list(required)
+
+    required_corpus = fastpath_nodes.REQUIRED_CORPUS_CASES
+    assert len(required_corpus) == 8 and len(set(required_corpus)) == 8
+    assert collect_names([corpus]) == list(required_corpus)
+
+    def write_junit(
+        path: Path,
+        names: list[str],
+        *,
+        classname: str,
+        skip_index: int | None = None,
+    ) -> Path:
+        root_el = ET.Element("testsuites")
+        suite = ET.SubElement(
+            root_el,
+            "testsuite",
+            tests=str(len(names)),
+            skipped="1" if skip_index is not None else "0",
+            failures="0",
+            errors="0",
+        )
+        for idx, case_name in enumerate(names):
+            tc = ET.SubElement(suite, "testcase", classname=classname, name=case_name)
+            if idx == skip_index:
+                ET.SubElement(tc, "skipped")
+        ET.ElementTree(root_el).write(path, encoding="utf-8", xml_declaration=True)
+        return path
+
+    def verify(part: str, names: list[str], *, classname: str | None = None, skip_index: int | None = None) -> list[str]:
+        report = write_junit(tmp_path / "part.xml", names, classname=classname or fastpath_nodes.PARTS[part][0],
+                             skip_index=skip_index)
+        return fastpath_nodes.verify_part(part, report)
+
+    for part, (_, cases) in fastpath_nodes.PARTS.items():
+        assert verify(part, list(cases)) == list(cases)
+        with pytest.raises(AssertionError, match="skipped"):
+            verify(part, list(cases), skip_index=0)
+        for wrong in (cases[:-1], [*cases, "test_extra[spanner-emulator]"], [f"{cases[0]}0", *cases[1:]],
+                      [cases[1], *cases[1:]]):
+            with pytest.raises(AssertionError, match="matrix mismatch"):
+                verify(part, list(wrong))
+        with pytest.raises(AssertionError, match="classnames"):
+            verify(part, list(cases), classname="tests.conformance.another")
+    with pytest.raises(AssertionError, match="matrix mismatch"):
+        verify("faults-1", list(fastpath_nodes.PARTS["faults-2"][1]))
+
+    # Every other job that could collect either file leaves it out or cannot
+    # reach the native environment that its tests require.
+    conformance = [run for run in (step.get("run", "") for step in native["steps"]) if "--under tests/conformance" in run]
+    assert len(conformance) == 1
+    assert f"--except {faults} --except {corpus})" in conformance[0]
+    for name, other in jobs.items():
+        if name in ("fastpath-faults", "spanner-emulator"):
+            continue
+        other_runs = "\n".join(step.get("run", "") for step in other.get("steps", []))
+        if "uv run pytest" not in other_runs:
+            continue
+        other_env = other.get("env", {})
+        assert "SPANNER_EMULATOR_HOST" not in other_env, name
+        assert "TR_CONFORMANCE_EMULATOR_SCHEMA" not in other_env, name
 
 
 def test_provider_health_is_monitored_separately_from_release_correctness() -> None:
@@ -357,8 +652,15 @@ def test_provider_health_is_monitored_separately_from_release_correctness() -> N
     assert "schedule:" in monitor
     assert "workflow_dispatch:" in monitor
     assert "-m provider_health" in monitor
-    # Every provider_health check, wherever it lives.
-    assert "uv run pytest -q -m provider_health\n" in monitor
+    # Every provider_health check, wherever it lives. One failure must not
+    # cancel the other half or hide an unrelated provider failure.
+    job = yaml.safe_load(monitor)["jobs"]["catalog-health"]
+    assert job["timeout-minutes"] == 10
+    assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": [1, 2]}}
+    commands = [s["run"] for s in job["steps"] if s.get("name") == "Check time-sensitive provider state"]
+    assert commands == [
+        "uv run pytest -q -m provider_health --splits 2 --group ${{ matrix.shard }} --durations=10"
+    ]
     assert "continue-on-error" not in monitor
     assert "provider-catalog-health.yml" not in deploy
     assert "--workflow ci.yml" in deploy
@@ -377,7 +679,7 @@ def test_heavy_jobs_have_no_schedule_and_the_post_cutover_clock_runs_on_demand()
     # proof oracle's post-cutover clock and the model checks available by hand.
     import copy
 
-    from scripts.ci.commit_scope import PUSH_SKIP_CONDITION, SKIPPED_ON_PUSH
+    from scripts.ci.commit_scope import POST_CUTOVER_SHARDS, PUSH_SKIP_CONDITION, SKIPPED_ON_PUSH
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     ci = workflow["jobs"]
@@ -386,9 +688,11 @@ def test_heavy_jobs_have_no_schedule_and_the_post_cutover_clock_runs_on_demand()
     assert {name for name, job in ci.items() if "github.event_name" in str(job.get("if", ""))} == SKIPPED_ON_PUSH
     assert all(str(ci[name]["if"]).startswith(f"{PUSH_SKIP_CONDITION} && ") for name in SKIPPED_ON_PUSH)
     assert ci["proof-oracle"]["strategy"]["matrix"]["clock"] == ORACLE_CLOCKS
-    # The daily jobs inherit nothing from ci.yml's top level.
-    assert "env" not in workflow and "defaults" not in workflow
     daily = yaml.safe_load((ROOT / ".github/workflows/post-cutover-daily.yml").read_text())
+    # All that a job inherits from the top level is the limit on a slow git
+    # transfer, the same in both.
+    assert "env" not in workflow and "env" not in daily
+    assert "defaults" not in workflow and "defaults" not in daily
     # PyYAML reads the key `on` as True.
     triggers = daily.get("on", daily.get(True))
     # Dispatch only: no schedule, and no push or pull_request trigger. Not
@@ -408,7 +712,7 @@ def test_heavy_jobs_have_no_schedule_and_the_post_cutover_clock_runs_on_demand()
         job.pop("if", None)
         job.pop("needs", None)
         job.get("strategy", {}).get("matrix", {}).pop("clock", None)
-        whole = {POST_CUTOVER_SHARDS: [1, 2, 3, 4, 5, 6, 7, 8], POST_CUTOVER_SHARD_COUNT: "8",
+        whole = {POST_CUTOVER_MATRIX: list(range(1, POST_CUTOVER_SHARDS + 1)),
                  "${{ needs.scope.outputs.post_cutover_tests }}": ""}
         matrix = job.get("strategy", {}).get("matrix", {})
         if isinstance(matrix.get("shard"), str):
@@ -428,11 +732,11 @@ def test_heavy_jobs_have_no_schedule_and_the_post_cutover_clock_runs_on_demand()
         # No needs context exists in the on-demand run, so nothing may read one.
         assert "needs." not in json.dumps(jobs[name]), name
         assert "continue-on-error" not in jobs[name], name
-        assert all("continue-on-error" not in step for step in jobs[name]["steps"]), name
+        assert all("continue-on-error" not in step for step in after_checkout(jobs[name])), name
         assert "strategy" not in jobs[name] or jobs[name]["strategy"]["fail-fast"] is False, name
     assert jobs["proof-oracle"]["strategy"]["matrix"]["clock"] == ["post-cutover"]
-    assert jobs["test-post-cutover"]["env"] == {"TEST_SHARDS": "8", "POST_CUTOVER_TESTS": ""}
-    assert jobs["test-post-cutover"]["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert jobs["test-post-cutover"]["env"] == {"TEST_SHARDS": JOB_TOTAL, "POST_CUTOVER_TESTS": ""}
+    assert jobs["test-post-cutover"]["strategy"]["matrix"]["shard"] == list(range(1, POST_CUTOVER_SHARDS + 1))
 
 
 def test_the_model_checks_run_check_sh_as_it_is() -> None:
@@ -440,11 +744,13 @@ def test_the_model_checks_run_check_sh_as_it_is() -> None:
     # run line that could not fail (`./proofs/check.sh || true`) or a
     # continue-on-error would pass every run whatever the specs say.
     job = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["proofs"]
-    steps = job["steps"]
+    steps = after_checkout(job)
     # Action names without their versions, which Dependabot moves.
     assert [str(step.get("uses", "")).split("@")[0] for step in steps] == [
-        "actions/checkout", "actions/setup-java", ""]
-    assert steps[-1]["run"] == "./proofs/check.sh"
+        "actions/setup-java", ""]
+    # The parts run every configuration, mutant and self-test
+    # (tests/test_proof_shards.py).
+    assert steps[-1]["run"] == "./proofs/check.sh ${{ matrix.part }}"
     # Green runs took up to 26 minutes (ci.yml's comment). The required CI
     # summary needs this job, so reaching the limit holds a merge.
     assert job["timeout-minutes"] == 55
@@ -457,35 +763,41 @@ def test_the_model_checks_run_check_sh_as_it_is() -> None:
 
 
 def test_proof_oracle_ci_split(request, tmp_path):
-    import shlex
 
     import pytest
 
-    from tests.proof_oracle_ci import check_proof_oracle_paths, proof_oracle_command
+    from tests.proof_oracle_ci import (
+        check_proof_oracle_paths,
+        proof_oracle_command,
+        proof_oracle_files,
+    )
 
     jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
     job = jobs['proof-oracle']
     command = proof_oracle_command(job)
-    assert command == ['uv', 'run', 'pytest', '-q', '-n', '4', '--dist', 'loadgroup',
-                       '-m', 'proof_oracle', 'tests/test_async_settle_proof_oracle.py',
-                       'tests/test_async_settle_shadow_v2_gate_window.py',
-                       '--splits', '6', '--group', '${{', 'matrix.shard', '}}',
-                       '--splitting-algorithm', 'least_duration', '--store-durations',
-                       '--durations-path=durations-${{', 'matrix.shard', '}}.json', '--clean-durations']
+    # Keep the entire proof command mandatory. A stuck pytest process must
+    # fail before GitHub cancels the job and suppresses the refresh's retry.
+    assert job['timeout-minutes'] == 45
+    assert command == ['timeout', '-k', '30', '2400',
+                       'uv', 'run', 'pytest', '-q', '-n', '4', '--dist', 'loadgroup',
+                       '-m', 'proof_oracle', '--store-durations',
+                       '--durations-path=durations-${{', 'matrix.shard', '}}.json', '--clean-durations',
+                       '${SHARD_FILES}']
     assert job['runs-on'] == 'ubuntu-24.04'
     assert job['timeout-minutes'] == 45
-    assert job['strategy']['matrix'] == {'clock': ORACLE_CLOCKS, 'shard': [1, 2, 3, 4, 5, 6]}
+    shards = job['strategy']['matrix']['shard']
+    assert job['strategy']['matrix'] == {'clock': ORACLE_CLOCKS, 'shard': list(range(1, len(shards) + 1))}
     # The test files on its command are the roots commit_scope.py reads the
     # oracle's imports from.
     from scripts.ci.commit_scope import ORACLE_TESTS
-    assert [arg for arg in command if arg.startswith('tests/')] == list(ORACLE_TESTS)
+    assert proof_oracle_files(job) == list(ORACLE_TESTS)
     assert job['strategy']['fail-fast'] is False
     assert job['permissions'] == {'contents': 'read'}
     assert 'continue-on-error' not in job
     assert any(step.get('run') == 'uv sync --frozen' for step in job['steps'])
     assert all('google-github-actions/auth' not in step.get('uses', '') for step in job['steps'])
     assert all('/.github/actions/gcp-auth@' not in step.get('uses', '') for step in job['steps'])
-    assert all('continue-on-error' not in step for step in job['steps'])
+    assert all('continue-on-error' not in step for step in after_checkout(job))
     pin = next(step for step in job['steps'] if 'TR_LIFECYCLE_CLOCK_OVERRIDE=' in step.get('run', ''))
     existing_pin = next(step for step in jobs['test-post-cutover']['steps']
                         if 'TR_LIFECYCLE_CLOCK_OVERRIDE=' in step.get('run', ''))
@@ -562,7 +874,7 @@ def test_coverage_releases_cancelled_runs_without_accepting_partial_tests():
     assert "coverage-heavy-*) lane=$((lane + 1)) ;;" in command
 
 
-ALWAYS_RUN_JOBS = {"scope", "lint", "production-import", "test", "browser", "ci"}
+ALWAYS_RUN_JOBS = {"scope", "lint", "production-import", "live-catalog", "ci"}
 
 
 def test_data_only_commits_skip_only_the_jobs_that_read_no_catalog_data():
@@ -582,37 +894,82 @@ def test_data_only_commits_skip_only_the_jobs_that_read_no_catalog_data():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     skipped = {name for name, job in jobs.items() if DATA_ONLY_CONDITION in str(job.get("if", ""))}
     assert skipped == SKIPPED_FOR_DATA_ONLY
-    # The post-cutover suite reads the data: it is path-scoped, never skipped
-    # for a data-only commit, and every data path sets its flag
-    # (tests/test_commit_scope.py).
-    assert set(jobs) - skipped == ALWAYS_RUN_JOBS | {"test-post-cutover", "test-heavy"}
+    assert set(jobs) - skipped == ALWAYS_RUN_JOBS | {"base-ci"}
+    # base-ci runs only when the data-only skips rest on a base whose own
+    # push run had not concluded (test_base_ci_*).
+    assert jobs["base-ci"]["needs"] == "scope"
+    assert jobs["base-ci"]["if"] == "needs.scope.outputs.base_pending == 'true'"
     for name in skipped:
         needs = jobs[name]["needs"]
         assert "scope" in ([needs] if isinstance(needs, str) else needs), name
         # `!cancelled()` would let a job run after a failed scope; coverage
         # keeps it (it reports beside a red shard) and guards with the
         # condition, every other job must skip when scope fails.
-        if name in PATH_SCOPED_JOBS:
+        if name == "test-post-cutover":
+            assert jobs[name]["if"] == (
+                f"{PUSH_SKIP_CONDITION} && {DATA_ONLY_CONDITION} && {path_condition('run_post_cutover')}")
+        elif name in PATH_SCOPED_JOBS:
             assert jobs[name]["if"] == f"{DATA_ONLY_CONDITION} && {path_condition(PATH_SCOPED_JOBS[name])}", name
         elif name != "coverage":
             assert jobs[name]["if"] == DATA_ONLY_CONDITION, name
     for name in ALWAYS_RUN_JOBS:
         assert "if" not in jobs[name] or name == "ci", name
-    assert jobs["test-post-cutover"]["needs"] == "scope"
-    assert jobs["test-post-cutover"]["if"] == f"{PUSH_SKIP_CONDITION} && {path_condition('run_post_cutover')}"
-    # The heavy lane reads the data too (all of src/): path-scoped only.
-    assert jobs["test-heavy"]["needs"] == "scope"
-    assert jobs["test-heavy"]["if"] == path_condition("run_heavy")
-    # The jobs that read the published catalog: the suite under both clocks,
-    # lint's catalog history check, the production import and the browser
-    # smoke (which starts the app on the committed snapshot).
+    # The jobs that read the published catalog: the tests that must hold for
+    # it, lint's catalog history check and the production import. The suites
+    # that skip read the frozen one, and CI churns the live files before the
+    # Python ones run.
     commands = {name: "\n".join(step.get("run", "") for step in job.get("steps", []))
                 for name, job in jobs.items()}
     assert {name for name, text in commands.items()
             if "not provider_health and not proof_oracle" in text} == {"test", "test-post-cutover", "test-heavy"}
     assert "update_model_changes.py --check" in commands["lint"]
     assert "import trusted_router.main" in commands["production-import"]
-    assert "npm run test:browser" in commands["browser"]
+    live = jobs["live-catalog"]
+    assert live["env"] == {"TR_TEST_CATALOG": "live"} and "-m live_catalog" in commands["live-catalog"]
+    for name in ("test", "test-heavy", "test-post-cutover", "proof-oracle"):
+        steps = [step.get("run", "") for step in jobs[name]["steps"]]
+        churn = steps.index("uv run python -m tests.frozen_catalog --churn-live")
+        assert churn < min(at for at, text in enumerate(steps) if "uv run pytest" in text), name
+        assert "TR_TEST_CATALOG" not in jobs[name].get("env", {}), name
+    for name in ("browser", "browser-post-cutover"):
+        assert "npm run test:browser" in commands[name]
+        assert jobs[name]["env"] == {"TR_TEST_CATALOG": "frozen"}, name
+
+
+def test_a_data_only_commit_still_reports_every_required_check():
+    # main's branch protection requires these by name. With `test` skipped,
+    # live-catalog's shards carry them, or a data-only pull request could
+    # never merge. (The price refresh posts them itself, for a run that passed.)
+    live = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["live-catalog"]
+    refresh = (ROOT / ".github/workflows/refresh-prices.yml").read_text()
+    assert 'for context in "lint" "test (1)" "test (2)" "test (3)" "CI"; do' in refresh
+    assert live["strategy"]["matrix"]["shard"] == [1, 2, 3]
+    assert live["name"] == (
+        "${{ needs.scope.outputs.data_only == 'true' && 'test' || 'live-catalog' }} (${{ matrix.shard }})")
+
+
+def test_the_browser_smoke_also_runs_past_every_scheduled_cutover():
+    # A spec that expects the near side of a scheduled suspension fails on the
+    # day it arrives (#2852): browser-post-cutover is `browser` with
+    # test-post-cutover's own clock pin before the specs, and nothing else.
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    browser, post = jobs["browser"], jobs["browser-post-cutover"]
+    pin = next(step for step in jobs["test-post-cutover"]["steps"]
+               if "TR_LIFECYCLE_CLOCK_OVERRIDE=" in step.get("run", ""))
+    assert {key: value for key, value in post.items() if key != "steps"} == \
+        {key: value for key, value in browser.items() if key != "steps"}
+    assert post["steps"].index(pin) < next(
+        index for index, step in enumerate(post["steps"]) if "npm run test:browser" in step.get("run", "")
+    )
+    without_pin = [step for step in post["steps"] if step != pin]
+    assert [step.get("run") or step.get("uses") for step in without_pin] == \
+        [step.get("run") or step.get("uses") for step in browser["steps"]]
+    assert [{k: v for k, v in step.items() if k != "name"} for step in without_pin] == \
+        [{k: v for k, v in step.items() if k != "name"} for step in browser["steps"]]
+    assert "browser-post-cutover" in jobs["ci"]["needs"]
+    # The specs read the same pin (tests/browser/lifecycle_clock.js).
+    clock = (ROOT / "tests/browser/lifecycle_clock.js").read_text()
+    assert "process.env.TR_LIFECYCLE_CLOCK_OVERRIDE" in clock
 
 
 def test_path_scoped_jobs_skip_only_on_their_own_flag():
@@ -635,7 +992,11 @@ def test_path_scoped_jobs_skip_only_on_their_own_flag():
     assert workflow.count("needs.scope.outputs.run_") == len(PATH_SCOPED_JOBS)
     assert jobs["scope"]["outputs"] == {
         "data_only": "${{ steps.scope.outputs.data_only }}",
+        "base": "${{ steps.scope.outputs.base }}",
+        "base_pending": "${{ steps.scope.outputs.base_pending }}",
         "post_cutover_tests": "${{ steps.scope.outputs.post_cutover_tests }}",
+        "post_cutover_shards": "${{ steps.scope.outputs.post_cutover_shards }}",
+        "draft": "${{ steps.scope.outputs.draft }}",
         **{flag: f"${{{{ steps.scope.outputs.{flag} }}}}" for flag in PATH_FLAGS}}
     # Run unless the flag is exactly false: a missing output runs the job.
     for name, flag in PATH_SCOPED_JOBS.items():
@@ -654,8 +1015,10 @@ def test_the_complete_matrix_is_one_dispatch_or_one_label_away():
     assert triggers["workflow_dispatch"] == {"inputs": {"scope": {
         "description": "full runs every job; paths skips a path-scoped job none of whose inputs changed",
         "type": "choice", "options": ["full", "paths"], "default": "full"}}}
-    # GitHub's default activity types: opened, synchronize, reopened.
-    assert triggers["pull_request"] == {"branches": ["main"]}
+    # GitHub's default activity types, and ready_for_review: a draft skips
+    # the path-scoped jobs, so marking it ready must run them.
+    assert triggers["pull_request"] == {
+        "branches": ["main"], "types": ["opened", "synchronize", "reopened", "ready_for_review"]}
     assert "labeled" not in json.dumps(triggers)
     scope = workflow["jobs"]["scope"]
     assert scope["env"]["DISPATCH_SCOPE"] == "${{ inputs.scope }}"
@@ -672,11 +1035,15 @@ def test_the_complete_matrix_is_one_dispatch_or_one_label_away():
             "\\ --jq '.[].name'); then full=\"the pull request's labels could not be read\"") in flat
     assert "elif grep -qxF 'ci:full' <<< \"${labels}\"; then" in script
     refresh = (ROOT / ".github/workflows/refresh-prices.yml").read_text()
-    assert refresh.count("gh workflow run ci.yml") == 1
-    dispatch = refresh[refresh.index("gh workflow run ci.yml"):]
-    assert dispatch[:dispatch.index("echo")].split() == [
-        "gh", "workflow", "run", "ci.yml", "\\", "--ref", '"${BRANCH}"', "\\",
-        "--repo", '"${GITHUB_REPOSITORY}"', "\\", "-f", "scope=paths"]
+    # The snapshot's round dispatch and an accepted snapshot's own run: both
+    # on the refresh branch, both scope=paths.
+    starts = [i for i in range(len(refresh)) if refresh.startswith("gh workflow run ci.yml", i)]
+    assert len(starts) == 2
+    expected = ["gh", "workflow", "run", "ci.yml", "--ref", '"${BRANCH}"',
+                "--repo", '"${GITHUB_REPOSITORY}"', "-f", "scope=paths"]
+    for start in starts:
+        words = [w for w in refresh[start:].split() if w != "\\"]
+        assert [w.rstrip(";") for w in words[:len(expected)]] == expected
 
 
 def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
@@ -684,7 +1051,8 @@ def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
 
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     scope = jobs["scope"]
-    assert set(scope["outputs"]) == {"data_only", "post_cutover_tests", *PATH_FLAGS}
+    assert set(scope["outputs"]) == {"data_only", "base", "base_pending", "post_cutover_tests", "post_cutover_shards",
+                                     "draft", *PATH_FLAGS}
     assert scope["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
     assert "needs" not in scope
     step = next(step for step in scope["steps"] if step.get("id") == "scope")
@@ -709,10 +1077,17 @@ def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
     assert '"repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${base}&per_page=100"' in script
     validated = ('select(.status == "completed" and .conclusion == "success" and '
                  '(.event == "push" or .event == "workflow_dispatch"))')
-    assert script.count(validated) == 2
+    # The base, the parent of a commit already on main, and the ten latest.
+    assert script.count(validated) == 3
     assert 'if [ "${validated:-0}" -gt 0 ]; then' in script
-    assert script.count("data_only=true") == 1
+    # Twice: a validated base, or a dispatch whose base's own push run is
+    # still running (base_pending, which base-ci then requires to succeed).
+    assert script.count("data_only=true") == 2
     assert script.index("classify < changed-paths.txt") < script.index("data_only=true")
+    assert script.count("base_pending=true") == 1
+    assert ('[.workflow_runs[] | select(.status != "completed" and .event == "push")] | length'
+            in script)
+    assert 'if [ "${base_validated}" != true ] && [ "${EVENT_NAME}" = workflow_dispatch ]; then' in script
     assert script.count("data_only=false") == 1
     assert 'echo "data_only=${data_only}" >> "$GITHUB_OUTPUT"' in script
     # Every path that cannot be classified runs the complete matrix.
@@ -723,7 +1098,8 @@ def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
     # base when its own run passed, otherwise the newest of the latest
     # validated commits that is an ancestor of the base; none found, or REF
     # unfetchable, runs them all.
-    assert 'if [ "${EVENT_NAME}" = pull_request ] || [ "${base_validated}" = true ]; then' in script
+    assert ('if [ "${EVENT_NAME}" = pull_request ] || [ "${base_validated}" = true ] '
+            '|| [ "${base_pending}" = true ]; then') in script
     assert '"repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?status=success&per_page=50"' in script
     assert '| .head_sha] | .[:10] | .[]' in script
     assert 'relation=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${candidate}...${base}" --jq \'.status\' || true)' in script
@@ -769,10 +1145,8 @@ def test_data_only_paths_are_exactly_what_the_refresh_stages_minus_code_and_go_i
     staged = script[script.index("git add \\"):script.index("if git diff --cached --quiet")]
     paths = staged.replace("\\", " ").split()[2:]
     assert len(paths) == 12
-    # Parser code, Go alias vectors, and model/workload routing evidence
-    # all require the complete matrix, even in a generated refresh commit.
-    excluded = {"scripts/pricing/parsers/", "fastpath/testdata/model_alias_vectors_v1.json",
-                "src/trusted_router/data/model_routing_evidence.json"}
+    # Parser code requires the full CI.
+    excluded = {"scripts/pricing/parsers/"}
     assert excluded <= set(paths)
     # The two staged directories admit only what the refresh writes in them:
     # one manifest per provider, and what scripts/generate_provider_og.py
@@ -930,7 +1304,9 @@ def test_the_shadow_selection_is_report_only_and_off_the_scope_job() -> None:
     assert coverage["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
     # What runs is unchanged: every shard, whatever the selection says.
     assert test["strategy"]["matrix"]["shard"] == list(range(1, int(test["env"]["TEST_SHARDS"]) + 1))
-    assert "needs" not in test and "if" not in test
+    from scripts.ci.commit_scope import DATA_ONLY_CONDITION
+
+    assert test["needs"] == "scope" and test["if"] == DATA_ONLY_CONDITION
 
 
 def _testmap() -> dict:
@@ -986,7 +1362,9 @@ def test_the_map_records_ci_yml_s_test_selection_in_eight_shards_and_merges_only
     assert 'tee -a "$GITHUB_OUTPUT"' in decide["run"]
     assert record["needs"] == "changes" and record["if"] == "needs.changes.outputs.record == 'true'"
     assert record["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(1, testmap.SHARDS + 1))}}
-    assert record["env"] == ci["env"] and int(record["env"]["TEST_SHARDS"]) == testmap.SHARDS
+    # Its own shards (pytest-split's), off every pull request's path.
+    assert {**record["env"], "TEST_SHARDS": ci["env"]["TEST_SHARDS"]} == ci["env"]
+    assert int(record["env"]["TEST_SHARDS"]) == testmap.SHARDS
     assert {name: {k: v for k, v in service.items()} for name, service in record["services"].items()} == {
         name: {k: v for k, v in service.items()} for name, service in ci["services"].items()}
     step = next(s for s in record["steps"] if "uv run pytest" in s.get("run", ""))
@@ -1053,3 +1431,488 @@ def test_the_heavy_check_of_each_map_is_a_job_of_its_own_after_the_upload() -> N
     assert closes["if"] == "success()"
     # Nothing else may fail a run and keep its map.
     assert set(jobs) == {"changes", "record", "merge", "heavy-scope"}
+
+
+def _extract_ci_pytest_args(run_cmd: str) -> list[str] | None:
+    """Extract pytest arguments from a single-command step regardless of launcher spelling."""
+    import re
+
+    tokens = shlex.split(re.sub(r"\$\{\{[^}]+\}\}", "1", run_cmd))
+    if not tokens or any(tok in {"&&", "||", ";", "|"} for tok in tokens):
+        return None
+    i = 2 if tokens[:2] == ["uv", "run"] else 0
+    if i < len(tokens) and Path(tokens[i]).name == "pytest":
+        return tokens[i + 1 :]
+    if i + 2 < len(tokens) and Path(tokens[i]).name.startswith("python") and tokens[i + 1 : i + 3] == ["-m", "pytest"]:
+        return tokens[i + 3 :]
+    return None
+
+
+def _strip_ci_pytest_execution_args(expanded: list[str]) -> list[str]:
+    """Strip execution-only pytest flags while preserving all test selection flags."""
+    exec_val = {"-n", "--dist", "--splits", "--group", "--splitting-algorithm", "--durations-path", "--cov", "--cov-report"}
+    exec_solo = {"-q", "--store-durations", "--clean-durations"}
+    selection_args: list[str] = []
+    it = iter(expanded)
+    for tok in it:
+        if tok in exec_val:
+            next(it, None)
+        elif tok not in exec_solo and not any(tok.startswith(f"{f}=") for f in exec_val):
+            selection_args.append(tok)
+    return selection_args
+
+
+def _extract_ci_pytest_selection_args(workflow: dict) -> list[str]:
+    """Validate mandatory CI test-job gating and return pytest selection arguments."""
+    from scripts.ci import commit_scope
+
+    triggers = workflow.get("on") or workflow.get(True)
+    assert isinstance(triggers, dict)
+    for event in ("push", "pull_request"):
+        assert "paths" not in triggers[event] and "paths-ignore" not in triggers[event], event
+    jobs = workflow["jobs"]
+    test_job = jobs["test"]
+    # It skips for a data-only commit alone: the suite reads a frozen catalog.
+    assert test_job["if"] == commit_scope.DATA_ONLY_CONDITION
+    assert "continue-on-error" not in test_job and "test" in jobs["ci"]["needs"]
+    assert all("test" not in s for s in (commit_scope.SKIPPED_ON_PUSH, commit_scope.PATH_SCOPED_JOBS))
+
+    pytest_steps = [(s, a) for s in test_job["steps"] if (a := _extract_ci_pytest_args(str(s.get("run", "")))) is not None]
+    assert len(pytest_steps) == 1
+    pytest_step, raw_args = pytest_steps[0]
+    assert "if" not in pytest_step and "continue-on-error" not in pytest_step
+
+    expanded = [
+        arg for tok in raw_args
+        # The shards together run every test file but the heavy lane's
+        # (tests/test_shard_files.py), which is what these arguments select.
+        for arg in ([f"--ignore={p}" for p in commit_scope.HEAVY_TESTS] if tok == "${SHARD_FILES}" else [tok])
+    ]
+    assert "${SHARD_FILES}" in raw_args
+    return _strip_ci_pytest_execution_args(expanded)
+
+
+def _extract_post_cutover_pytest_selection_args(
+    workflow: dict,
+    selected_tests: tuple[str, ...] = (),
+) -> list[str]:
+    """Validate test-post-cutover gating and return pytest selection arguments."""
+    from scripts.ci import commit_scope
+
+    jobs = workflow["jobs"]
+    job = jobs["test-post-cutover"]
+    assert "continue-on-error" not in job and "test-post-cutover" in jobs["ci"]["needs"]
+    job_if = str(job.get("if", ""))
+    assert commit_scope.PUSH_SKIP_CONDITION in job_if
+    assert commit_scope.path_condition("run_post_cutover") in job_if
+
+    pytest_steps = [(s, a) for s in job["steps"] if (a := _extract_ci_pytest_args(str(s.get("run", "")))) is not None]
+    assert len(pytest_steps) == 1
+    pytest_step, raw_args = pytest_steps[0]
+    assert "if" not in pytest_step and "continue-on-error" not in pytest_step
+    assert "${SHARD_FILES}" in raw_args
+
+    expanded = [
+        arg for tok in raw_args
+        for arg in (list(selected_tests) if tok == "${SHARD_FILES}" else [tok])
+    ]
+    return _strip_ci_pytest_execution_args(expanded)
+
+
+def _is_unconditional_disable_marker(mark: pytest.Mark) -> bool:
+    """Return True for collection-time unconditional skip/skipif/xfail disable markers.
+
+    Mirrors pytest's condition selection (keyword `condition` takes precedence over
+    positional args; empty conditions are unconditional) while keeping the
+    collection-only boundary by checking literal `is True` rather than evaluating
+    arbitrary expressions.
+    """
+    if mark.name == "skip":
+        return True
+    if mark.name not in ("skipif", "xfail"):
+        return False
+    conditions = (mark.kwargs["condition"],) if "condition" in mark.kwargs else mark.args
+    return not conditions or any(cond is True for cond in conditions)
+
+
+def _assert_ci_job_collects_terminal_corpus(
+    workflow: dict,
+    *,
+    job_name: str = "test",
+    selected_tests: tuple[str, ...] = (),
+) -> list[str]:
+    """Collect every tests/test_terminal_corpus_*.py via isolated pytest.main using a CI job's selection args."""
+    import contextlib
+    import io
+    import os
+
+    if job_name == "test":
+        selection_args = _extract_ci_pytest_selection_args(workflow)
+    elif job_name == "test-post-cutover":
+        selection_args = _extract_post_cutover_pytest_selection_args(workflow, selected_tests)
+    else:
+        raise ValueError(f"unsupported CI job for terminal corpus check: {job_name!r}")
+
+    all_corpus_files = sorted(ROOT.glob("tests/test_terminal_corpus_*.py"))
+    all_corpus_rels = {p.relative_to(ROOT).as_posix() for p in all_corpus_files}
+    assert {
+        "tests/test_terminal_corpus_observed.py",
+        "tests/test_terminal_corpus_older.py",
+        "tests/test_terminal_corpus_async_v1_answers.py",
+    } <= all_corpus_rels
+    if selected_tests:
+        selected_set = set(selected_tests)
+        expected_corpus_files = [
+            p for p in all_corpus_files if p.relative_to(ROOT).as_posix() in selected_set
+        ]
+        assert expected_corpus_files, f"no terminal corpus files in selected_tests={selected_tests!r}"
+    else:
+        expected_corpus_files = all_corpus_files
+
+    expected_rels = {p.relative_to(ROOT).as_posix() for p in expected_corpus_files}
+    allowed = {p for p in expected_corpus_files} | {p.resolve() for p in expected_corpus_files}
+    keep_dirs = {ROOT, ROOT.resolve(), ROOT / "tests", (ROOT / "tests").resolve()}
+
+    pinned_nodes = tuple(
+        nodeid
+        for nodeid in (
+            "tests/test_terminal_corpus_async_v1_answers.py::test_recorded_answers_match_real_handler",
+            "tests/test_terminal_corpus_older.py::test_replay_matches_golden_digest_and_canonical_contract",
+            "tests/test_terminal_corpus_observed.py::test_corpus_covers_every_observed_kind_and_gaps_catches_removal",
+        )
+        if nodeid.split("::", 1)[0] in expected_rels
+    )
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.before_hooks: list[str] = []
+            self.after_hooks: list[str] = []
+            self.deselected: list[str] = []
+            self.pinned_markers: dict[str, list[pytest.Mark]] = {}
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_ignore_collect(self, collection_path: Path) -> bool | None:
+            # Skip non-corpus paths before pytest evaluates every --ignore flag;
+            # return None for keep_dirs and expected corpus files so --ignore/--ignore-glob still run on them.
+            p = Path(collection_path)
+            return None if (p in keep_dirs or p in allowed) else True
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
+            self.before_hooks = [item.nodeid for item in items if item.nodeid.split("::", 1)[0] in expected_rels]
+
+        def pytest_deselected(self, items: list[pytest.Item]) -> None:
+            # A selection may name other files too, and pytest collects a file
+            # given by name whatever pytest_ignore_collect says: the proof
+            # oracle's own cases, say, which have a job of their own.
+            self.deselected.extend(item.nodeid for item in items if item.nodeid.split("::", 1)[0] in expected_rels)
+
+        def pytest_collection_finish(self, session: pytest.Session) -> None:
+            self.after_hooks = [item.nodeid for item in session.items]
+            for item in session.items:
+                if item.nodeid in pinned_nodes:
+                    self.pinned_markers[item.nodeid] = list(item.iter_markers())
+
+    recorder, buf = _Recorder(), io.StringIO()
+    prev_cwd, prev_addopts = os.getcwd(), os.environ.pop("PYTEST_ADDOPTS", None)
+    try:
+        os.chdir(ROOT)
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = pytest.main(
+                [
+                    "--collect-only", "-q", "--assert=plain", f"--rootdir={ROOT}", "-c", str(ROOT / "pyproject.toml"),
+                    "-p", "no:cacheprovider", "-p", "no:cov", "-p", "no:xdist", "-p", "no:split", "-p", "no:asyncio",
+                    *selection_args,
+                ],
+                plugins=[recorder],
+            )
+    finally:
+        os.chdir(prev_cwd)
+        if prev_addopts is not None:
+            os.environ["PYTEST_ADDOPTS"] = prev_addopts
+    assert rc in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED), buf.getvalue()
+    assert not recorder.deselected, f"corpus items deselected by CI {job_name} selection: {recorder.deselected}"
+    removed_by_hooks = sorted(set(recorder.before_hooks) - set(recorder.after_hooks))
+    assert not removed_by_hooks, f"corpus items removed by pytest collection hooks in {job_name}: {removed_by_hooks}"
+    selected_files = {nodeid.split("::", 1)[0] for nodeid in recorder.after_hooks}
+    for path in expected_corpus_files:
+        rel = path.relative_to(ROOT).as_posix()
+        assert rel in selected_files, f"{rel} not collected by CI {job_name} pytest selection"
+    for nodeid in pinned_nodes:
+        assert nodeid in recorder.after_hooks, f"{nodeid} missing after pytest collection hooks in {job_name}"
+        disallowed = [
+            mark.name
+            for mark in recorder.pinned_markers.get(nodeid, ())
+            if _is_unconditional_disable_marker(mark)
+        ]
+        assert not disallowed, f"{nodeid} carries unconditional skip/skipif/xfail markers: {disallowed}"
+    return recorder.after_hooks
+
+
+def _assert_mandatory_ci_collects_async_v1_corpus(workflow: dict) -> list[str]:
+    """Collect the entire terminal corpus (including async-v1) under CI's mandatory test job."""
+    return _assert_ci_job_collects_terminal_corpus(workflow, job_name="test")
+
+
+def test_ci_pytest_selection_arg_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify CI pytest launcher parsing and selection-argument extraction without nested sessions."""
+    import copy
+
+    from scripts.ci import commit_scope
+
+    for cmd, expected in (
+        ("uv run pytest -q -m foo", ["-q", "-m", "foo"]),
+        ("uv run python -m pytest -q -m foo", ["-q", "-m", "foo"]),
+        (".venv/bin/python -m pytest -k bar", ["-k", "bar"]),
+        ("uv run pytest -q && echo ok", None),
+    ):
+        assert _extract_ci_pytest_args(cmd) == expected
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    base_args = _extract_ci_pytest_selection_args(workflow)
+    assert "-m" in base_args and "not provider_health and not proof_oracle" in base_args
+    assert not any("test_terminal_corpus_async_v1_" in arg for arg in base_args)
+
+    def _with_run(transform: Any) -> dict:
+        mutated = copy.deepcopy(workflow)
+        step = next(s for s in mutated["jobs"]["test"]["steps"] if _extract_ci_pytest_args(str(s.get("run", ""))) is not None)
+        step["run"] = transform(str(step["run"]))
+        return mutated
+
+    assert _extract_ci_pytest_selection_args(_with_run(lambda r: r.replace("uv run pytest", "uv run python -m pytest", 1))) == base_args
+    narrowed = tuple("src/trusted_router/**" if p == "src/**" else p for p in commit_scope.POST_CUTOVER_INPUTS)
+    with monkeypatch.context() as mp:
+        mp.setattr(commit_scope, "POST_CUTOVER_INPUTS", narrowed)
+        assert _extract_ci_pytest_selection_args(workflow) == base_args
+    for extra, expected_tok in (
+        (" --ignore=tests/test_terminal_corpus_async_v1_answers.py", "--ignore=tests/test_terminal_corpus_async_v1_answers.py"),
+        (" --ignore-glob='**/test_terminal_corpus_async_v1_*'", "--ignore-glob=**/test_terminal_corpus_async_v1_*"),
+        (' -k "not answers"', "not answers"),
+        (" --deselect=tests/test_terminal_corpus_async_v1_answers.py::test_recorded_answers_match_real_handler",
+         "--deselect=tests/test_terminal_corpus_async_v1_answers.py::test_recorded_answers_match_real_handler"),
+    ):
+        assert expected_tok in _extract_ci_pytest_selection_args(_with_run(lambda r, e=extra: r + e))
+    with monkeypatch.context() as mp:
+        mp.setattr(commit_scope, "HEAVY_TESTS", (*commit_scope.HEAVY_TESTS, "tests/test_terminal_corpus_async_v1_answers.py"))
+        assert "--ignore=tests/test_terminal_corpus_async_v1_answers.py" in _extract_ci_pytest_selection_args(workflow)
+
+
+def test_mandatory_ci_pytest_selection_collects_async_v1_corpus(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Confirm focused CI pytest collection keeps every collected async-v1 corpus item across hooks.
+
+    Proves: the mandatory CI test job's selection arguments (with shard, worker,
+    and coverage flags stripped, isolated from outer PYTEST_ADDOPTS and pinned
+    to pyproject.toml at ROOT) collect every async-v1 corpus test file, retain
+    every item seen at a tryfirst pytest_collection_modifyitems hook through
+    pytest_collection_finish, and reject unconditional skip/xfail markers on
+    the recorded-answer test node. Does not execute the tests or simulate
+    pytest-split sharding (checked separately in this module).
+    """
+    import tests.conftest as conftest_mod
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+
+    # Positive collection under hostile outer PYTEST_ADDOPTS and non-root cwd to verify isolation.
+    with monkeypatch.context() as mp:
+        mp.chdir(ROOT / "tests")
+        mp.setenv("PYTEST_ADDOPTS", "-k mandatory_ci_pytest_selection --rootdir=tests --strict-config")
+        assert _assert_mandatory_ci_collects_async_v1_corpus(workflow)
+
+    # Negative control: removing any corpus item seen at the tryfirst modifyitems hook (after yield) must fail.
+    @pytest.hookimpl(hookwrapper=True)
+    def _drop_boundaries_hook(items: list[pytest.Item]) -> Any:
+        yield
+        items[:] = [it for it in items if it.name != "test_literal_decision_boundary_witnesses_in_generated_corpus"]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(conftest_mod, "pytest_collection_modifyitems", _drop_boundaries_hook)
+        with pytest.raises(
+            AssertionError,
+            match="corpus items removed by pytest collection hooks.*test_literal_decision_boundary_witnesses_in_generated_corpus",
+        ):
+            _assert_mandatory_ci_collects_async_v1_corpus(workflow)
+
+    # Representative end-to-end collection controls across skip, skipif, and xfail.
+    for marker in (
+        pytest.mark.skip(reason="disabled"),
+        pytest.mark.skipif(True, reason="off"),
+        pytest.mark.xfail(reason="expected failure"),
+    ):
+        @pytest.hookimpl(hookwrapper=True)
+        def _mark_answers_hook(items: list[pytest.Item], *, _m: pytest.MarkDecorator = marker) -> Any:
+            yield
+            for it in items:
+                if it.name == "test_recorded_answers_match_real_handler":
+                    it.add_marker(_m)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(conftest_mod, "pytest_collection_modifyitems", _mark_answers_hook)
+            with pytest.raises(AssertionError, match="unconditional skip/skipif/xfail markers"):
+                _assert_mandatory_ci_collects_async_v1_corpus(workflow)
+
+    @pytest.hookimpl(hookwrapper=True)
+    def _mark_allowed_hook(items: list[pytest.Item]) -> Any:
+        yield
+        for it in items:
+            if it.name == "test_recorded_answers_match_real_handler":
+                it.add_marker(pytest.mark.skipif(False, reason="never"))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(conftest_mod, "pytest_collection_modifyitems", _mark_allowed_hook)
+        assert _assert_mandatory_ci_collects_async_v1_corpus(workflow)
+
+    # Exercise all marker condition combinations directly without extra nested pytest sessions.
+    for decorator in (
+        pytest.mark.skip(reason="disabled"),
+        pytest.mark.skipif(True, reason="off"),
+        pytest.mark.skipif(False, True, reason="off"),
+        pytest.mark.skipif(reason="off"),
+        pytest.mark.skipif(condition=True, reason="off"),
+        pytest.mark.skipif(False, condition=True, reason="off"),
+        pytest.mark.xfail(reason="expected failure"),
+        pytest.mark.xfail(True, reason="expected failure"),
+        pytest.mark.xfail(False, True, reason="expected failure"),
+        pytest.mark.xfail(condition=True, reason="expected failure"),
+    ):
+        assert _is_unconditional_disable_marker(decorator.mark) is True, decorator
+    for decorator in (
+        pytest.mark.skipif(False, reason="never"),
+        pytest.mark.skipif(True, condition=False, reason="keyword overrides positional"),
+        pytest.mark.skipif("sys.platform == 'linux'", reason="string expr outside literal boundary"),
+        pytest.mark.xfail(False, reason="never"),
+        pytest.mark.xfail(True, condition=False, reason="keyword overrides positional"),
+        pytest.mark.usefixtures(),
+    ):
+        assert _is_unconditional_disable_marker(decorator.mark) is False, decorator
+
+
+def _mutate_ci_workflow_job_pytest_text(
+    raw_yaml: str,
+    *,
+    job_name: str,
+    old_fragment: str,
+    new_fragment: str,
+) -> dict:
+    """Replace one fragment in a copy of ci.yml's text inside `job_name` and re-parse it."""
+    anchor = (
+        "      - name: Tests and coverage\n"
+        if job_name == "test"
+        else "      - name: Tests with every scheduled cutover already past\n"
+    )
+    start = raw_yaml.index(anchor)
+    next_step = raw_yaml.index("      - name: Upload this shard's durations\n", start)
+    segment = raw_yaml[start:next_step]
+    assert segment.count(old_fragment) == 1, (job_name, old_fragment)
+    mutated_yaml = raw_yaml[:start] + segment.replace(old_fragment, new_fragment, 1) + raw_yaml[next_step:]
+    assert mutated_yaml != raw_yaml
+    return yaml.safe_load(mutated_yaml)
+
+
+def test_observed_corpus_files_start_the_corpus_ci_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every terminal corpus test file is collected in test and test-post-cutover and rejects selection exclusions."""
+    from datetime import UTC, datetime
+
+    from scripts.ci import commit_scope
+
+    raw_yaml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = yaml.safe_load(raw_yaml)
+
+    corpus_files = sorted(
+        p.relative_to(ROOT).as_posix() for p in ROOT.glob("tests/test_terminal_corpus_*.py")
+    )
+    assert "tests/test_terminal_corpus_observed.py" in corpus_files
+    assert "tests/test_terminal_corpus_older.py" in corpus_files
+    for rel in corpus_files:
+        assert rel not in commit_scope.HEAVY_TESTS, rel
+
+    # Both the ordinary `test` job and full `test-post-cutover` job collect every corpus file on disk.
+    test_collected = _assert_ci_job_collects_terminal_corpus(workflow, job_name="test")
+    post_collected = _assert_ci_job_collects_terminal_corpus(workflow, job_name="test-post-cutover")
+    assert {n.split("::", 1)[0] for n in test_collected} == set(corpus_files)
+    assert {n.split("::", 1)[0] for n in post_collected} == set(corpus_files)
+
+    # Moving any corpus file into HEAVY_TESTS takes it from the shards and fails the guard.
+    with monkeypatch.context() as mp:
+        mp.setattr(commit_scope, "HEAVY_TESTS", (*commit_scope.HEAVY_TESTS, "tests/test_terminal_corpus_observed.py"))
+        with pytest.raises(AssertionError, match="tests/test_terminal_corpus_observed.py not collected"):
+            _assert_ci_job_collects_terminal_corpus(workflow, job_name="test")
+
+    # Plant each of -k, --deselect, -m, and --ignore in a copy of ci.yml's text for BOTH jobs.
+    base_marker = '-m "not provider_health and not proof_oracle"'
+    planted_exclusions: tuple[tuple[str, str], ...] = (
+        ("-k", f'{base_marker} -k "not test_terminal_corpus_observed"'),
+        (
+            "--deselect",
+            f"{base_marker} --deselect=tests/test_terminal_corpus_observed.py::test_corpus_covers_every_observed_kind_and_gaps_catches_removal",
+        ),
+        ("-m", '-m "proof_oracle"'),
+        ("--ignore", f"{base_marker} --ignore=tests/test_terminal_corpus_observed.py"),
+    )
+    for job_name in ("test", "test-post-cutover"):
+        for flag_name, replacement in planted_exclusions:
+            mutated = _mutate_ci_workflow_job_pytest_text(
+                raw_yaml,
+                job_name=job_name,
+                old_fragment=base_marker,
+                new_fragment=replacement,
+            )
+            with pytest.raises(AssertionError, match="deselected|not collected") as exc_info:
+                _assert_ci_job_collects_terminal_corpus(mutated, job_name=job_name)
+            assert exc_info.value is not None, (job_name, flag_name)
+
+    # Post-cutover selection for observed corpus files runs every corpus test file (whole suite or narrowed).
+    for path in (
+        "tests/terminal_corpus/observed_kinds.txt",
+        "tests/terminal_corpus/observed.py",
+    ):
+        raw_record = f":100644 100644 {'a' * 7} {'b' * 7} M\t{path}"
+        assert not commit_scope.classify([raw_record]), path
+        reason, selected = commit_scope.post_cutover_plan(
+            [commit_scope.Change("M", path)],
+            ROOT,
+            "pull_request",
+            f"diff --git a/{path} b/{path}\n@@ -1 +1 @@\n+ordinary line\n",
+            datetime.now(UTC),
+        )
+        assert reason is not None, path
+        assert selected == () or set(corpus_files) <= set(selected), (path, selected)
+        _assert_ci_job_collects_terminal_corpus(
+            workflow,
+            job_name="test-post-cutover",
+            selected_tests=selected,
+        )
+
+    # Narrowed post-cutover selection when editing test_terminal_corpus_observed.py collects it
+    # and still rejects -k, --deselect, and -m (--ignore is overridden by explicit positional paths
+    # in pytest, and is already rejected in full test-post-cutover above).
+    obs_test = "tests/test_terminal_corpus_observed.py"
+    reason_obs, selected_obs = commit_scope.post_cutover_plan(
+        [commit_scope.Change("M", obs_test)],
+        ROOT,
+        "pull_request",
+        f"diff --git a/{obs_test} b/{obs_test}\n@@ -1 +1 @@\n+ordinary line\n",
+        datetime.now(UTC),
+    )
+    assert reason_obs is not None
+    assert selected_obs == () or obs_test in selected_obs
+    _assert_ci_job_collects_terminal_corpus(
+        workflow,
+        job_name="test-post-cutover",
+        selected_tests=selected_obs,
+    )
+    for flag_name, replacement in planted_exclusions:
+        if flag_name == "--ignore" and selected_obs:
+            continue
+        mutated = _mutate_ci_workflow_job_pytest_text(
+            raw_yaml,
+            job_name="test-post-cutover",
+            old_fragment=base_marker,
+            new_fragment=replacement,
+        )
+        with pytest.raises(AssertionError, match="deselected|not collected") as exc_info:
+            _assert_ci_job_collects_terminal_corpus(
+                mutated,
+                job_name="test-post-cutover",
+                selected_tests=selected_obs,
+            )
+        assert exc_info.value is not None, flag_name

@@ -41,9 +41,9 @@ def test_valid_request_captured_without_tracking(client, test_settings, monkeypa
     notification.return_value.send.assert_called_once()
 
 
-def test_queue_failure_or_rejected_input_never_delivers(client, test_settings, monkeypatch, caplog):
+def test_rejected_input_is_neither_captured_nor_delivered(client, test_settings, monkeypatch):
     test_settings.enterprise_request_capture_enabled = True
-    publish = Mock(side_effect=ValueError("private@example.org"))
+    publish = Mock()
     notification = Mock()
     monkeypatch.setattr(public, "publish_request", publish)
     monkeypatch.setattr(public, "get_email_service", notification)
@@ -51,9 +51,32 @@ def test_queue_failure_or_rejected_input_never_delivers(client, test_settings, m
                          ({"email": "private@example.org", "resource": "market_data"}, 422)]:
         assert client.post("/token-exchange/brief", json=body).status_code == status
     publish.assert_not_called()
-    assert client.post("/token-exchange/brief", json={"email": "private@example.org"}).status_code == 503
-    assert "private@example.org" not in caplog.text
     notification.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", [{"side_effect": ValueError("private@example.org")}, {"return_value": False}])
+def test_a_failed_capture_costs_the_copy_not_the_lead(client, test_settings, monkeypatch, caplog, outcome):
+    test_settings.enterprise_request_capture_enabled = True
+    notification = Mock()
+    monkeypatch.setattr(public, "publish_request", Mock(**outcome))
+    monkeypatch.setattr(public, "get_email_service", notification)
+
+    result = client.post("/token-exchange/brief", json={"email": "private@example.org"})
+
+    assert result.status_code == 200
+    sent, = notification.return_value.send.call_args.args
+    assert sent.reply_to == "private@example.org"
+    assert "enterprise_brief.capture_unavailable" in caplog.text
+    assert "private@example.org" not in caplog.text
+
+
+def test_capture_is_off_unless_switched_on(client, test_settings, monkeypatch):
+    assert test_settings.enterprise_request_capture_enabled is False
+    publish = Mock()
+    monkeypatch.setattr(public, "publish_request", publish)
+    monkeypatch.setattr(public, "get_email_service", Mock())
+    assert client.post("/token-exchange/brief", json={"email": "user@example.org"}).status_code == 200
+    publish.assert_not_called()
 
 
 def record():

@@ -73,7 +73,11 @@ def test_the_organization_node_answers_a_contact_query(client: TestClient) -> No
     contact_types = {point["contactType"] for point in node["contactPoint"]}
     assert {"customer support", "security", "sales"} <= contact_types
     assert any(point.get("telephone") for point in node["contactPoint"])
-    assert all(point.get("email") for point in node["contactPoint"])
+    contacts = {point["contactType"]: point for point in node["contactPoint"]}
+    assert contacts["security"]["email"] == "security@trustedrouter.com"
+    for topic, path in (("customer support", "/support"), ("sales", "/contact")):
+        assert contacts[topic]["url"] == f"https://trustedrouter.com{path}"
+        assert "email" not in contacts[topic]
 
 
 def test_the_organization_node_carries_verifiable_identifiers(
@@ -333,4 +337,4 @@ def test_sameAs_lists_the_profiles_we_actually_own(client: TestClient) -> None:
     node = next(n for n in graph.get("@graph", [graph]) if n.get("@type") == "Organization")
 
     assert "https://github.com/Lore-Hex" in node["sameAs"]
-    assert "https://www.linkedin.com/company/trustedrouter" in node["sameAs"]
+    assert "https://www.linkedin.com/company/nytokenexchange" in node["sameAs"]

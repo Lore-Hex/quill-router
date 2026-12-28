@@ -2,7 +2,9 @@ name: Fast path release
 
 # Builds the fast admission node's binaries from a commit on main whose CI
 # passed, and uploads them to the releases bucket under fastpath/<commit>/,
-# where infra/fastpath.tf's nodes read the release they are told to run.
+# where infra/fastpath.tf's nodes read the release they are told to run. Each
+# region that has nodes, or will, has a bucket of its own, so that a node starts
+# while the other region is gone. The first region's is written first, whole.
 # Only CI's success triggers it, so no commit is uploaded whose checks failed
 # (docs/design/fast-admission-production-rollout.md, W8).
 #
@@ -39,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       COMMIT: ${{ github.event.workflow_run.head_sha }}
-      BUCKET: tr-fastpath-releases-quill-cloud-proxy
+      BUCKETS: tr-fastpath-releases-quill-cloud-proxy tr-fp-releases-us-east4-quill-cloud-proxy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,6 +50,13 @@ jobs:
         with:
           go-version: "1.26.10"
           cache-dependency-path: fastpath/go.sum
+      - name: Fetch the Go modules
+        working-directory: fastpath
+        # A run of an older commit has no fetch.sh.
+        run: |
+          fetch=../scripts/ci/fetch.sh
+          [ -e "$fetch" ] || fetch=
+          $fetch go mod download
       # The binaries are written outside the checkout: a file written into
       # it makes git report the tree modified, and every binary built after
       # it would carry vcs.modified=true. Each binary must name this commit,
@@ -78,11 +87,11 @@ jobs:
             fi
           done
       - name: Authenticate to GCP via WIF
-        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Upload the release
         run: |
           set -euo pipefail
@@ -90,16 +99,19 @@ jobs:
           sha256sum --check --strict SHA256SUMS
           published="$RUNNER_TEMP/published"
           mkdir -p "$published"
-          for file in fastpath fastpathctl loadgen fastpathwatch load-mix.json SHA256SUMS; do
-            if gcloud storage cp "gs://$BUCKET/fastpath/$COMMIT/$file" "$published/$file" 2>/dev/null; then
-              if cmp -s "$published/$file" "$file"; then
-                echo "fastpath/$COMMIT/$file is already published, byte-identical; left alone"
-                continue
+          for bucket in $BUCKETS; do
+            for file in fastpath fastpathctl loadgen fastpathwatch load-mix.json SHA256SUMS; do
+              object="$bucket/fastpath/$COMMIT/$file"
+              if gcloud storage cp "gs://$object" "$published/$file" 2>/dev/null; then
+                if cmp -s "$published/$file" "$file"; then
+                  echo "$object is already published, byte-identical; left alone"
+                  continue
+                fi
+                echo "::error::$object is already published and differs from this build; it is not overwritten"
+                exit 1
               fi
-              echo "::error::fastpath/$COMMIT/$file is already published and differs from this build; it is not overwritten"
-              exit 1
-            fi
-            gcloud storage cp --if-generation-match=0 "$file" "gs://$BUCKET/fastpath/$COMMIT/$file"
+              gcloud storage cp --if-generation-match=0 "$file" "gs://$object"
+            done
           done
           echo "published fastpath/$COMMIT" >> "$GITHUB_STEP_SUMMARY"
           { echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

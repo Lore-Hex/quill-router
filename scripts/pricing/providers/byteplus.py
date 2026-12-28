@@ -8,7 +8,6 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -18,21 +17,25 @@ from scripts.pricing.base import (
     PriceTier,
     ProviderPricingResult,
     fetch_html,
-    fetch_json,
     validate,
+)
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
 )
 from scripts.pricing.manifest import (
     apply_canary_results,
+    guard_fixed_output_prices,
     models_requiring_canary,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 
 SLUG = "byteplus"
 BASE_URL = "https://ark.ap-southeast.bytepluses.com/api/v3"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://docs.byteplus.com/en/docs/modelark/model-pricing"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/byteplus.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "byteplus.json"
 MANIFEST_STALE_FALLBACK = True
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}
@@ -45,7 +48,13 @@ VIDEO_MODELS = {
     "dreamina-seedance-2-0-260128": "bytedance/seedance-2.0",
     "dreamina-seedance-2-0-fast-260128": "bytedance/seedance-2.0-fast",
 }
+IMAGE_MODELS = {
+    "seedream-4-5-251128": "bytedance-seed/seedream-4.5",
+    "dola-seedream-5-0-flash-260915": "bytedance-seed/seedream-5-0-flash",
+    "dola-seedream-5-0-pro-260628": "bytedance-seed/seedream-5-0-pro",
+}
 MODEL_IDS = {
+    **IMAGE_MODELS,
     **VIDEO_MODELS,
     "glm-5-3-flash-260828": "z-ai/glm-5.3-flash",
     "glm-5-2-260617": "z-ai/glm-5.2",
@@ -89,12 +98,28 @@ def _usd(value: str) -> int:
     return int(amount)
 
 
+def _unwrap(cell: str) -> str:
+    """Drop the line breaks BytePlus puts around a whole cell, not those inside."""
+    return re.sub(r"^(?:<br>)?(.*?)(?:<br>)?$", r"\1", cell.strip()).strip()
+
+
+def _cells(line: str) -> list[str]:
+    """The cells of one table row. A row that does not close its last cell is refused, not cut."""
+    line = line.strip()
+    if len(line) < 2 or not line.startswith("|") or not line.endswith("|"):
+        raise RuntimeError("byteplus: unclosed pricing table row")
+    return [cell.strip() for cell in line[1:-1].split("|")]
+
+
 def _table(section: str, columns: int) -> list[list[str]]:
     rows = []
     for line in section.splitlines():
         if not line.startswith("|"):
             continue
-        cells = [c.strip().replace("\\-", "-") for c in line.strip()[1:-1].split("|")]
+        cells = [c.replace("\\-", "-") for c in _cells(line)]
+        # The December tariff wraps individual values for presentation. Never
+        # join text across an interior line break (it may be a second rate).
+        cells = [re.sub(r"^<br>([^<>]+)<br>$", r"\1", c) for c in cells]
         if cells[0].startswith("**Model") or all(c == "---" for c in cells):
             continue
         if len(cells) != columns:
@@ -119,10 +144,74 @@ def _dollar_price(cell: str) -> str:
     return cell[1:]
 
 
+# Inference-tier headings of the non-audio section, in page order. Standard and
+# Flex are required; BytePlus added an optional 5-column Fast table between
+# them on 2026-11-16. Each appears at most once, and any other bold heading
+# fails closed.
+_TIER_ORDER = ("**Standard**", "**Fast**", "**Flex**", "**Batch**")
+_REQUIRED_TIERS = frozenset({"**Standard**", "**Flex**"})
+
+
+def _check_tier_table(heading: str, lines: list[str]) -> None:
+    """Exactly one rectangular table, starting with its header and a named model.
+
+    Rows of one tier must never be read as, or silently dropped into, another
+    tier: a heading moved inside a table leaves a split table, a headerless
+    run of rows, or rows of the wrong width, and each of those fails closed.
+    """
+    tables: list[list[list[str]]] = []
+    previous_was_row = False
+    for line in lines:
+        is_row = line.lstrip().startswith("|")
+        if is_row:
+            if not previous_was_row:
+                tables.append([])
+            tables[-1].append(_cells(line))
+        previous_was_row = is_row
+    if len(tables) != 1 or len(tables[0]) < 3:
+        raise RuntimeError(f"byteplus: {heading} pricing table missing, split or empty")
+    header, separator, *rows = tables[0]
+    if (
+        header.count("Model ID") != 1
+        or any(not re.fullmatch(r":?-{3,}:?", cell) for cell in separator)
+        or any(len(row) != len(header) for row in (separator, *rows))
+        or not rows[0][header.index("Model ID")]
+    ):
+        raise RuntimeError(f"byteplus: {heading} pricing table shape changed")
+
+
+def _tier_sections(non_audio: str) -> dict[str, str]:
+    """Split non-audio pricing by tier heading after validating every tier."""
+    order: list[str] = []
+    sections: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    for line in non_audio.splitlines():
+        # A "|" anywhere but column 0 may be a table row that is indented,
+        # blockquoted or nested in a list. The Standard parser would skip it,
+        # so refuse it outright, whatever the container.
+        if "|" in line and not line.startswith("|"):
+            raise RuntimeError("byteplus: pricing table row not at column 0")
+        if re.fullmatch(r"\*\*[^*]+\*\*", line.strip()):
+            if line != line.strip():
+                raise RuntimeError("byteplus: padded inference tier heading")
+            order.append(line.strip())
+            current = sections.setdefault(line.strip(), [])
+        elif current is not None:
+            current.append(line)
+        elif line.startswith("|"):
+            raise RuntimeError("byteplus: pricing table outside an inference tier")
+    ranks = [_TIER_ORDER.index(name) if name in _TIER_ORDER else -1 for name in order]
+    if -1 in ranks or ranks != sorted(set(ranks)) or not _REQUIRED_TIERS <= set(order):
+        raise RuntimeError("byteplus: unknown, repeated or reordered inference tier")
+    for heading, lines in sections.items():
+        _check_tier_table(heading, lines)
+    return {heading: "\n".join(lines) for heading, lines in sections.items()}
+
+
 def _modern_standard_rows(md: str) -> list[list[str]]:
     llm = _section(md, "## Large language models", "## Video generation models")
     non_audio = _section(llm, "#### Non-audio input", "#### Audio input")
-    rows = _table(_section(non_audio, "**Standard**", "**Flex**"), 7)
+    rows = _table(_tier_sections(non_audio)["**Standard**"], 7)
     header = ["Provider", "Model ID", "Prompt length (K tokens)", "Input", "Cached input", "Cache storage", "Output"]
     if not rows or rows[0] != header:
         raise RuntimeError("byteplus: standard pricing columns changed")
@@ -164,17 +253,28 @@ def _modern_standard_rows(md: str) -> list[list[str]]:
 def _modern_video_prices(md: str) -> dict[str, dict[str, int]]:
     video = _section(md, "## Video generation models", "## Image generation models")
     pricing = _section(video, "### Pricing", "### Billing rules")
-    rows = _table(_section(pricing, "**Input without video**", "**Input with video**"), 5)
-    if rows[:2] != [["Model", "Online inference", "", "", "Offline inference"],
-                    ["", "480p and 720p", "1080p", "4K", ""]]:
+    section = _section(pricing, "**Input without video**", "**Input with video**")
+    header = next((line for line in section.splitlines() if line.startswith("|")), "")
+    width = header.count("|") - 1
+    if width not in (5, 6):
+        raise RuntimeError("byteplus: video pricing columns changed")
+    rows = _table(section, width)
+    base_columns = ["480p and 720p"] if width == 5 else ["480p", "720p"]
+    if rows[:2] != [["Model", "Online inference", *([""] * (width - 3)), "Offline inference"],
+                    ["", *base_columns, "1080p", "4K", ""]]:
         raise RuntimeError("byteplus: video pricing columns changed")
     prices = {}
-    for native, base, high, _four_k, _offline in rows[2:]:
+    for native, *base, high, _four_k, _offline in rows[2:]:
         if native not in VIDEO_MODELS:
             continue
         if native in prices:
             raise RuntimeError("byteplus: conflicting video tariff")
-        rates = dict.fromkeys(("480p", "720p"), _usd(_dollar_price(base)))
+        # The gateway bills both base resolutions at the same rate. Do not
+        # publish either if the independently quoted prices ever diverge.
+        base_rates = {_usd(_dollar_price(cell)) for cell in base}
+        if len(base_rates) != 1:
+            raise RuntimeError("byteplus: different 480p and 720p tariffs")
+        rates = dict.fromkeys(("480p", "720p"), base_rates.pop())
         if high != "Not supported":
             rates["1080p"] = _usd(_dollar_price(high))
         if any(rate <= 0 for rate in rates.values()):
@@ -270,6 +370,44 @@ def parse_prices(md: str) -> dict[str, ModelPrice]:
     return prices
 
 
+def square_image_price(md: str, native: str) -> int:
+    # Only quote text -> one 2048x2048 output. In particular, the Pro
+    # layer-decomposition tariff is not the single-image generation tariff.
+    # The "EU region pricing" section repeats this heading one level down, with
+    # prices of another region. Only the top-level section is the one we use.
+    lines = md.splitlines()
+    if lines.count("## Image generation models") != 1:
+        raise RuntimeError("byteplus: image generation price section changed")
+    section = lines[lines.index("## Image generation models") + 1:]
+    end = next((i for i, line in enumerate(section) if re.match(r"#{1,2} ", line)), len(section))
+    section = section[:end]
+    _check_tier_table("image generation", section)
+    table = [[_unwrap(cell) for cell in _cells(line)] for line in section if line.lstrip().startswith("|")]
+    if table[0] != ["Model ID", "Input image", "Output image"]:
+        raise RuntimeError("byteplus: image price table changed")
+    rows = [row for row in table if row[0] == f"`{native}`"]
+    if len(rows) != 1 or len(rows[0]) != 3:
+        raise RuntimeError("byteplus: missing or ambiguous image price row")
+    price = rows[0][2]
+    if native == "dola-seedream-5-0-pro-260628":
+        # One line of the cell each, without bullets: the page changes how many
+        # line breaks and spaces it puts between them.
+        parts = [re.sub(r"^\*\s*", "", part.strip()).strip()
+                 for part in price.replace("\\-", "-").replace("\\>", ">").split("<br>")]
+        parts = [part for part in parts if part]
+        titles = [part for part in parts if part.endswith(":")]
+        if titles != ["Single-image generation:", "Layer decomposition:"] or [parts.index(t) for t in titles] != [0, 3]:
+            raise RuntimeError("byteplus: missing independent Pro single-image price")
+        match = re.fullmatch(r"P > 2\.61 million \(higher than 1\.5K\): \$(\d+(?:\.\d+)?)", parts[2])
+        if not re.fullmatch(r"P ≤ 2\.61 million \(1\.5K or lower\): \$\d+(?:\.\d+)?", parts[1]):
+            match = None
+    else:
+        match = re.fullmatch(r"\$(\d+(?:\.\d+)?)", price)
+    if not match or (amount := _usd(match[1])) <= 0:
+        raise RuntimeError("byteplus: unverified single-image tariff")
+    return amount
+
+
 def discover(payload: object, md: str) -> tuple[dict[str, ModelPrice], dict[str, dict[str, Any]]]:
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise RuntimeError("byteplus: catalog data missing")
@@ -289,6 +427,11 @@ def discover(payload: object, md: str) -> tuple[dict[str, ModelPrice], dict[str,
             reason = "provider-retired"
         elif source.get("status") not in _LIVE_STATUSES:
             reason = "unknown-provider-status"
+        elif native in IMAGE_MODELS:
+            row.update(model_type="image", endpoints=["images"], input_modalities=["text"], output_modalities=["image"],
+                       context_length=0, routable=True, supported_features=["image-generation"],
+                       fixed_output_price_microdollars={"2k": square_image_price(md, native)})
+            prices[model_id] = ModelPrice(0, 0)
         elif native in VIDEO_MODELS:
             row.update(model_type="video", billing_unit="output_tokens", endpoints=["videos"], input_modalities=["text", "image"], output_modalities=["video"], context_length=0)
             row["output_token_price_per_m_by_resolution"] = video_tariffs[native]
@@ -298,8 +441,12 @@ def discover(payload: object, md: str) -> tuple[dict[str, ModelPrice], dict[str,
             else:
                 row["routable"] = True
         elif source.get("domain") in {"LLM", "VLM"}:
-            price = tariffs.get(PRICE_ALIASES.get(native, native))
-            if price is None:
+            exact = tariffs.get(native)
+            alias = tariffs.get(PRICE_ALIASES.get(native, ""))
+            price = exact or alias
+            if exact is not None and alias is not None and exact != alias:
+                reason = "conflicting-standard-price"
+            elif price is None:
                 reason = "time-dependent-pricing-unsupported" if native == "deepseek-v4-1-flash-260910" else "awaiting-price"
             else:
                 limits = source.get("token_limits", {})
@@ -354,6 +501,7 @@ def fetch() -> ProviderPricingResult:
     prices, rows = discover(fetch_json(URL, extra_headers={"Authorization": f"Bearer {key}"}), pricing_markdown(fetch_html(PRICING_URL)))
     chats = {key for key in prices if rows[key].get("model_type") == "chat"}
     needs_canary = models_requiring_canary(MANIFEST_PATH, chats)
+    needs_canary |= models_requiring_canary(MANIFEST_PATH, chats, failure_reason="conflicting-standard-price")
     if NATIVE_ROUTES_DEPLOYED:
         needs_canary |= models_requiring_canary(
             MANIFEST_PATH, chats, failure_reason="gateway-upgrade-required",
@@ -361,10 +509,12 @@ def fetch() -> ProviderPricingResult:
     checked = sorted(needs_canary)
     def probe(model_id: str) -> bool:
         return probe_openai_chat(base_url=BASE_URL, api_key=key, model=rows[model_id]["upstream_id"],
-                                 max_tokens=512, expected_content="PONG", prompt="Reply with exactly PONG and nothing else.")
+                                 max_tokens=512, expected_content="PONG", prompt="Reply with exactly PONG and nothing else.",
+                                 require_model_match=True, require_usage=True, require_visible_content=True)
     with ThreadPoolExecutor(max_workers=3) as pool:
         healthy = {model_id for model_id, passed in zip(checked, pool.map(probe, checked), strict=True) if passed}
     apply_canary_results(rows, checked_model_ids=checked, healthy_model_ids=healthy)
+    guard_fixed_output_prices(MANIFEST_PATH, rows)
     UPSTREAM_ID_MAP.update({model_id: row["upstream_id"] for model_id, row in rows.items()})
     _DISCOVERED_ROWS = rows
     return ProviderPricingResult(slug=SLUG, prices=prices, source="api", fetched_url=PRICING_URL,

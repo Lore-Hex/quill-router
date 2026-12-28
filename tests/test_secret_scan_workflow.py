@@ -106,7 +106,14 @@ def test_allowlists_extend_the_default_rules_and_stay_rule_scoped() -> None:
     assert "allowlist" not in config  # The legacy unscoped form.
     assert config["allowlists"]
     for allowlist in config["allowlists"]:
-        assert set(allowlist) == {"description", "targetRules", "paths"}, allowlist["description"]
+        allowed_keys = {"description", "targetRules", "paths"}
+        if "regexes" in allowlist or "condition" in allowlist:
+            allowed_keys |= {"condition", "regexes"}
+            assert allowlist.get("condition") == "AND", allowlist["description"]
+            assert allowlist.get("regexes"), allowlist["description"]
+            for pattern in allowlist["regexes"]:
+                re.compile(pattern)
+        assert set(allowlist) == allowed_keys, allowlist["description"]
         assert allowlist["targetRules"], allowlist["description"]
         for path in allowlist["paths"]:
             assert path.startswith("^"), path

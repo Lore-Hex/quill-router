@@ -18,9 +18,16 @@ def proof_oracle_command(job):
     return commands[0]
 
 
+def proof_oracle_files(job):
+    """The files the shards divide: what the planner's step names."""
+    plans = [line for step in job['steps'] for line in step.get('run', '').splitlines()
+             if line.startswith('files=$(') and ' --shard ' in line]
+    assert len(plans) == 1
+    return [name.rstrip(')') for name in plans[0].split() if name.startswith('tests/')]
+
+
 def check_proof_oracle_paths(paths):
-    command = proof_oracle_command(proof_oracle_job())
-    files = {ROOT / arg for arg in command if arg.startswith('tests/')}
+    files = {ROOT / name for name in proof_oracle_files(proof_oracle_job())}
     assert files and all(path.is_file() for path in files)
     missing = set(paths) - files
     assert not missing, f'proof_oracle tests missing from dedicated CI job: {sorted(missing)}'

@@ -9,6 +9,7 @@ import pytest
 from scripts.pricing import refresh
 from scripts.pricing.providers import venice
 from tests.lifecycle_clock import catalog_predates
+from tests.provider_holds import assert_still_served
 from trusted_router import catalog, provider_lifecycle
 
 _CUTOFF = datetime(2026, 9, 15, tzinfo=UTC)
@@ -86,6 +87,26 @@ def test_venice_discovery_respects_retirement_and_preserves_replacement(
     assert _OLD not in refresh._index_provider_prices({"venice": result})
 
 
+@pytest.mark.parametrize(("native", "public_ids"), [
+    ("qwen-4-35b-a3b", ("qwen/qwen4-35b-a3b", "qwen/qwen-4-35b-a3b")),
+    ("venice-uncensored-role-play", ("dphnai/24b-3.2-rp-k2-final",)),
+    ("obliteratus-kimi-k3-1-pro", ("obliteratus/kimi-k3.1-pro-obliterated",)),
+    ("olafangensan-glm-4.7-flash-heretic", ("olafangensan/glm-4.7-flash-heretic",)),
+])
+def test_venice_refresh_preserves_public_ids_and_prices(monkeypatch, native, public_ids) -> None:
+    monkeypatch.setenv("VENICE_API_KEY", "test-only")
+    monkeypatch.setattr(venice, "UPSTREAM_ID_MAP", dict(venice.UPSTREAM_ID_MAP))
+    monkeypatch.setattr(venice, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(venice, "fetch_json", lambda *a, **kw: {"data": [{
+        "id": native, "model_spec": {"pricing": {"input": {"usd": "0.04"}, "output": {"usd": "0.30"}}}
+    }]})
+    result = venice.fetch()
+    for public_id in public_ids:
+        assert venice._DISCOVERED_MANIFEST_ROWS[public_id]["upstream_id"] == native
+        assert (result.prices[public_id].prompt_micro_per_m, result.prices[public_id].completion_micro_per_m) == (
+            40_000, 300_000)
+
+
 def test_venice_committed_catalog_records_migration() -> None:
     rows = {row["id"]: row for row in json.loads(venice.MANIFEST_PATH.read_text())["models"]}
     assert rows[_OLD]["retirement_at"] == "2026-09-15T00:00:00Z"
@@ -107,4 +128,4 @@ def test_venice_committed_catalog_records_migration() -> None:
 def test_venice_serves_the_v4_1_flash_replacement() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert f"{_NEW}@venice/prepaid" in catalog.MODEL_ENDPOINTS
+    assert_still_served(f"{_NEW}@venice/prepaid")

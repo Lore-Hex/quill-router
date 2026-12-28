@@ -536,8 +536,9 @@ def test_exactly_one_of_the_requests_lines_is_counted_and_paired(
     assert left == []
     assert excused == {"headroom raced": 1}
     # Two 503s under the trace: the one mark excuses one, not both.
-    left, _excused = pairing.pair([request, request], [app_line(line) for line in lines])
-    assert left == [request]
+    retry = request_log(503, AUTHORIZE, trace=TRACE, timestamp="2026-11-13T13:04:16.208934Z")
+    left, _excused = pairing.pair([request, retry], [app_line(line) for line in lines])
+    assert left == [retry]
 
 
 @pytest.mark.usefixtures("fixed_operation_catalog")

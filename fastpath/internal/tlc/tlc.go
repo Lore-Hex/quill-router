@@ -5,6 +5,7 @@ package tlc
 
 import (
 	"bufio"
+	"bytes"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -102,7 +103,7 @@ func DumpFile(spec, specText, cfg string, use func(path string) error) error {
 		return err
 	}
 	dot := filepath.Join(work, "graph.dot")
-	cmd := exec.Command(java, "-XX:+UseParallelGC", "-Xmx1g", "-cp", filepath.Join(proofs, "tla2tools.jar"),
+	cmd := javaCommand(java, "-XX:+UseParallelGC", "-Xmx1g", "-cp", filepath.Join(proofs, "tla2tools.jar"),
 		"tlc2.TLC", "-deadlock", "-workers", "1", "-metadir", filepath.Join(work, "states"),
 		"-dump", "dot,actionlabels", dot, "-config", spec+".cfg", spec+".tla")
 	cmd.Dir = work
@@ -841,6 +842,18 @@ func BindConfiguration(dir, spec, cfgFile string, constants []string, declaratio
 	return checkAssumption(proofs, dir, spec, cfgFile, declaration)
 }
 
+// jvmOptions keep the JVM's own messages off stdout, where configFacts reads
+// what TLC's parser found. No performance-data file: one that another
+// process held locked made the JVM warn on stdout, and a test read the
+// warning as a setting of the .cfg. Every other message the JVM logs, of any
+// level, goes to stderr instead of stdout.
+var jvmOptions = []string{"-XX:-UsePerfData", "-Xlog:disable", "-Xlog:all=warning:stderr"}
+
+// javaCommand runs java with jvmOptions before args.
+func javaCommand(java string, args ...string) *exec.Cmd {
+	return exec.Command(java, append(append([]string{}, jvmOptions...), args...)...)
+}
+
 //go:embed ConfigFacts.java
 var configFactsJava []byte
 
@@ -860,9 +873,14 @@ func configFacts(proofs, path string) ([][]string, error) {
 	if err := os.WriteFile(program, configFactsJava, 0o644); err != nil {
 		return nil, err
 	}
-	out, err := exec.Command(java, "-Xmx1g", "-cp", filepath.Join(proofs, "tla2tools.jar"), program, path).CombinedOutput()
+	// Only what the program prints is read: what the JVM itself writes goes
+	// to stderr, which is shown only if the program fails.
+	cmd := javaCommand(java, "-Xmx1g", "-cp", filepath.Join(proofs, "tla2tools.jar"), program, path)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("TLC's parser did not read %s (%v):\n%s", path, err, out)
+		return nil, fmt.Errorf("TLC's parser did not read %s (%v):\n%s%s", path, err, out, stderr.Bytes())
 	}
 	var facts [][]string
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
@@ -909,7 +927,7 @@ func checkAssumption(proofs, dir, spec, cfgFile, assumption string) error {
 	if err := os.WriteFile(filepath.Join(work, "CheckAssumption.tla"), []byte(module), 0o644); err != nil {
 		return err
 	}
-	cmd := exec.Command(java, "-Xmx1g", "-cp", filepath.Join(proofs, "tla2tools.jar"), "tlc2.TLC",
+	cmd := javaCommand(java, "-Xmx1g", "-cp", filepath.Join(proofs, "tla2tools.jar"), "tlc2.TLC",
 		"-simulate", "num=1", "-depth", "1", "-metadir", filepath.Join(work, "states"),
 		"-config", cfgFile, "CheckAssumption.tla")
 	cmd.Dir = work

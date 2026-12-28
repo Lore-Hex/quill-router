@@ -10,23 +10,38 @@ actual usage. TrustedRouter does not send video requests through OpenRouter.
 
 | TrustedRouter model | Family | Default |
 |---|---|---|
+| `sand-ai/magi-2` | Sand AI MAGI-2 via fal | 5 seconds, 1080p, audio on |
 | `bytedance/seedance-2.5` | Seedance 2.5 | 5 seconds, 720p |
 | `bytedance/seedance-2.0-fast` | Seedance 2.0 Fast | 5 seconds, 720p |
 | `bytedance/seedance-2.0` | Seedance 2.0 | 5 seconds, 720p |
 | `lightricks/ltx-2.3-fast` | LTX 2.3 Fast | 6 seconds, 1080p |
 | `lightricks/ltx-2.3` | LTX 2.3 | 6 seconds, 1080p |
-| `google/gemini-omni-flash` | Gemini Omni Flash | 4 seconds, 720p |
-| `minimax/hailuo-3` | MiniMax Hailuo 3, also called H3 | 5 seconds, 2K |
-| `minimax/h3-max` | MiniMax H3 Max on fal | 5 seconds, 768p |
 
 `GET /v1/videos/models` is the source of truth for currently enabled models and
 their supported parameters.
 
+## MAGI-2 via fal
+
+POST to `/v1/videos` with, for example:
+
+```json
+{"model":"sand-ai/magi-2","prompt":"A paper sailboat on a quiet lake.","duration":4,"generate_audio":false}
+```
+
+At $0.12 per requested second including the video fee, this costs $0.48.
+The output is 1080p for 4 to 30 seconds. A text prompt is required. Optionally
+send a first frame (and optionally a last frame) in `frame_images`, or
+`input_references` with up to ten images, one video and one audio clip.
+Do not mix frames with references. The optional seed is an unsigned 32-bit
+integer. The gateway retrieves the MP4 from fal's media host without forwarding
+the API key. TrustedRouter opts out of fal's request history and requests
+[24-hour expiry for the generated file](https://fal.ai/docs/documentation/model-apis/media-expiration).
+This is not a zero-retention route. It is not available on AWS Nitro.
+
 ## Direct BytePlus Seedance
 
 Seedance 2.5, 2.0 and 2.0 Fast are available directly through BytePlus ModelArk.
-Select `"provider": {"only": ["byteplus"]}` to require BytePlus without routing
-through Venice. These routes support text or a first-frame image, 4-15 seconds,
+Seedance is closed-weight, so BytePlus is its only route. These routes support text or a first-frame image, 4-15 seconds,
 and 480p or 720p. Seedance 2.5 and 2.0 also support 1080p on the direct BytePlus
 route with the resolution-aware enclave upgrade; 2.0 Fast stops at 720p.
 Video/audio references, last-frame input, reference-image sets, and 4K are not
@@ -53,13 +68,6 @@ A conservative credit reservation is released at settlement;
 only the completed task's actual output tokens are charged. Polling a completed
 job does not charge again. Its response includes the final token usage and cost.
 
-The separate Venice route for Seedance 2.5 supports text, first/last-frame image, and
-image/audio-reference input. It accepts 4-30 seconds, 480p/720p/1080p, and an
-optional `generate_audio` switch. Image-to-video inherits the source image's
-aspect ratio. Prompts may contain up to 15,000 characters. Video references
-are not enabled on this route. Pricing is quoted live per job, not per text
-token; the route is neither ZDR nor confidential.
-
 ## Create and download
 
 ```bash
@@ -68,12 +76,11 @@ curl https://api.trustedrouter.com/v1/videos \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: launch-video-001" \
   -d '{
-    "model": "minimax/hailuo-3",
+    "model": "bytedance/seedance-2.5",
     "prompt": "A camera glides through a quiet neon city at night",
     "duration": 5,
-    "resolution": "2K",
-    "aspect_ratio": "16:9",
-    "generate_audio": true
+    "resolution": "720p",
+    "aspect_ratio": "16:9"
   }'
 ```
 
@@ -96,9 +103,10 @@ curl -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
   --output result.mp4
 ```
 
-The first successful full download deletes the provider copy and subsequent
-content requests return `410 Gone`. If content is never downloaded,
-TrustedRouter requests provider deletion after 24 hours. Status and billing
+The first successful full download ends access through TrustedRouter and
+subsequent content requests return `410 Gone`. Where supported, TrustedRouter
+requests provider deletion on download or after 24 hours. For MAGI-2, the
+provider file expires separately as described above. Status and billing
 metadata remain available without retaining the prompt or generated media.
 
 ## Image and reference input

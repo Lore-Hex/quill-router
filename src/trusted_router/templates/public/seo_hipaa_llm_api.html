@@ -5,7 +5,7 @@
   <div class="marketing-copy">
     <span class="eyebrow">HIPAA-compatible LLM routing</span>
     <h2>The LLM API whose privacy posture is verifiable, not just contractual.</h2>
-    <p>HIPAA covered entities and their business associates can't legally route PHI through a service whose data-handling claims they can't audit.</p>
+    <p>For healthcare, start with Trusted (<span class="mono">trustedrouter/trusted</span>). Use synthetic data until your BAA is signed and every eligible provider and fallback is approved in writing.</p>
     <p>TrustedRouter's prompt path runs inside a hardware-attested gateway. The source is open. The image hash is published. Privacy isn't promised — it's checkable.</p>
     <p>
       <a class="btn primary" href="/security">Security architecture</a>
@@ -18,9 +18,9 @@
 NONCE=$(openssl rand -hex 16)
 curl -s "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE"
 
-# Returns a JWT signed by the CPU's root key.
-# image_digest matches the artifact published at
-# trustedrouter.com/security — verifiable end to end.</code></pre>
+# Verify the signed evidence and nonce against
+# the published measurements. This separate check
+# does not prove which connection handled a prompt.</code></pre>
   </div>
 </section>
 
@@ -37,8 +37,8 @@ curl -s "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE"
   </div>
   <div class="marketing-card">
     <span class="card-label">Multi-provider</span>
-    <h3>Route to providers with strong posture.</h3>
-    <p>Anthropic Claude, GPT-5, Gemini, Llama via Tinfoil, GLM, DeepSeek — pick by published per-provider retention and ZDR status.</p>
+    <h3>Require more than a retention policy.</h3>
+    <p>Trusted limits routing to Tinfoil and Privatemode. It requires confidential compute and zero data retention. If the approved route is unavailable, do not fall back to a weaker tier.</p>
   </div>
 </section>
 
@@ -50,8 +50,8 @@ curl -s "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE"
   <div>
     <p><strong>An auditable prompt path.</strong> Open source lets your security team trace exactly what happens to PHI from request entry to provider hand-off. No reverse engineering.</p>
     <p><strong>Provider transparency.</strong> Each model page publishes the upstream provider's posture — zero-retention contracts, confidential compute, end-to-end encryption claims — with links to source. You route deliberately.</p>
-    <p><strong>BAA where it matters.</strong> Direct BAAs with TR + the upstream provider you select. The attestation gives you what BAAs can't: cryptographic proof of which code processed a specific request.</p>
-    <p><strong>Fail-closed gateway.</strong> If attestation can't verify, the gateway stops accepting requests. There is no degraded mode that processes PHI without proof.</p>
+    <p><strong>Before production.</strong> Trusted is a routing restriction, not HIPAA certification. Review the <a href="/legal/baa">BAA</a> and <a href="/legal/hipaa-readiness">PHI approval checklist</a>.</p>
+    <p><strong>Verification scope.</strong> Gateway attestation identifies the running code. It does not establish regulatory approval or guarantee a particular datacenter location.</p>
     <p><strong>Self-host option.</strong> Run the same open-source gateway inside your own VPC. Same image hash, same attestation chain, same verifiability.</p>
   </div>
 </section>

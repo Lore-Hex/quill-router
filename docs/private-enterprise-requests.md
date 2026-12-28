@@ -10,9 +10,10 @@ IDs, free text, URLs, or campaign parameters in this table.
 
 The existing anonymous delivery events and tracking opt-outs stay unchanged.
 The optional capture is after input, origin, honeypot, rate and asset checks
-and before SES. A queue failure gives a retryable 503 without sending mail or
-granting a download. An SES failure can therefore leave a genuine request but
-no delivery. ClickHouse unavailability does not block the form while the queue
+and before SES. It is a copy: a queue failure is logged as an error
+(`enterprise_brief.capture_unavailable`) and the mail and the download go ahead,
+so the enterprise inbox still holds the request and the CRM entry can be added by
+hand. An SES failure can leave a genuine request but no delivery. ClickHouse unavailability does not block the form while the queue
 is healthy. There is no subscription to email, Gmail or Axiom in this design.
 
 ## Activation order
@@ -62,6 +63,8 @@ reserved for a verified intake or reviewed import, never inferred from page view
 The job matches exact primary/additional emails, compares updatedAt before
 adding a tag, and does not overwrite names, other fields, or other tags.
 On ambiguous identity or transient errors it leaves the message unacknowledged.
+An unclear contact does not hold up the requests behind it, but the run ends
+with an error until someone resolves it.
 It sends no email and never enrolls anyone in a campaign.
 
 ## Twenty activation

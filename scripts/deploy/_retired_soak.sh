@@ -9,6 +9,7 @@
 # this run just removed. The schedule goes before the job for the same reason.
 
 remove_retired_spend_lease_soak() {
+  export CLOUDSDK_CORE_LOG_HTTP=false
   local region="us-central1"
   local job_name="trusted-router-spend-lease-soak-${region}"
   local scheduler_name="${job_name}-every-minute"
@@ -25,14 +26,17 @@ remove_retired_spend_lease_soak() {
     return 1
   fi
 
+  local job_status=0
   if gc run jobs describe "$job_name" \
       --region "$region" >/dev/null 2>"$error_file"; then
     job_present=true
-  elif ! _retired_soak_not_found "$error_file" run "$job_name"; then
-    cat "$error_file" >&2
-    echo "ERROR: cannot read retired spend-lease soak job ${job_name}" >&2
-    rm -f "$error_file"
-    return 1
+  else
+    job_status=$?
+    if ! _retired_soak_not_found "$error_file" run "$job_name"; then
+      echo "ERROR: cannot read retired spend-lease soak job ${job_name} (exit ${job_status})" >&2
+      rm -f "$error_file"
+      return 1
+    fi
   fi
   rm -f "$error_file"
 
@@ -44,7 +48,7 @@ remove_retired_spend_lease_soak() {
   fi
   if [ "$job_present" = true ]; then
     log "deleting retired spend-lease soak job ${job_name}"
-    gc run jobs delete "$job_name" \
+    redact_addresses --stderr gc run jobs delete "$job_name" \
       --region "$region" \
       --quiet >/dev/null
   fi

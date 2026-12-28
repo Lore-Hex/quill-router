@@ -8,6 +8,8 @@ import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG
+
 
 @pytest.mark.parametrize("path", ["/token-exchange/savings", "/token-exchange/savings/"])
 def test_savings_page_is_public_indexable_and_accessible(client: TestClient, path: str) -> None:
@@ -48,6 +50,6 @@ def test_savings_calculations_and_shared_inputs() -> None:
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run(  # noqa: S603 - fixed repository test file, no external input
         [node, "--test", str(root / "tests/js/token_exchange_savings.test.cjs")],
-        cwd=root, capture_output=True, text=True, timeout=30, check=False,
+        cwd=root, capture_output=True, text=True, timeout=HANG, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr

@@ -279,7 +279,6 @@ def _posthog_properties(
         "$ai_provider": generation.provider or generation.provider_name,
         "$ai_input_tokens": generation.tokens_prompt,
         "$ai_output_tokens": generation.tokens_completion,
-        "$ai_latency": (generation.elapsed_milliseconds or 0) / 1000,
         "$ai_stream": generation.streamed,
         "$ai_http_status": 200 if generation.status == "success" else 500,
         "$ai_stop_reason": generation.finish_reason,
@@ -290,6 +289,8 @@ def _posthog_properties(
     }
     for key, value in generation.tags.items():
         properties[f"trustedrouter.tag.{key}"] = value
+    if generation.elapsed_milliseconds is not None:
+        properties["$ai_latency"] = generation.elapsed_milliseconds / 1000
     if generation.first_token_milliseconds is not None:
         properties["$ai_time_to_first_token"] = generation.first_token_milliseconds / 1000
     if input_messages is not None:
@@ -387,7 +388,8 @@ def _span_times_ns(generation: Generation) -> tuple[int, int]:
     except ValueError:
         created_seconds = int(time.time())
     end_ns = created_seconds * 1_000_000_000
-    elapsed_ns = max(generation.elapsed_milliseconds or 1, 1) * 1_000_000
+    # A span needs a start and an end: no length is the length of one unknown.
+    elapsed_ns = (generation.elapsed_milliseconds or 0) * 1_000_000
     return max(0, end_ns - elapsed_ns), end_ns
 
 

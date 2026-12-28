@@ -1,9 +1,8 @@
 """Novita pricing plus authenticated live-model discovery.
 
 A route is published only when Novita's authenticated model API says the
-operator account can invoke it. The public pricing table remains authoritative
-for billing. This intersection lets new launches appear automatically without
-guessing capabilities or creating zero-priced routes.
+operator account can invoke it. Use that account's prices first. The public
+table can fill absent tariffs, never replace a quoted rate or lift a hold.
 """
 
 from __future__ import annotations
@@ -12,34 +11,29 @@ import json
 import os
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import (
     ModelPrice,
     ProviderPricingResult,
-    fetch_json,
     fetch_provider,
     guard_manifest_prune,
     reconcile_manifest_tombstones,
     validate,
 )
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
+)
 from scripts.pricing.model_ids import (
     canonicalize_native_model_id,
     canonicalize_unqualified_model_id,
 )
+from trusted_router import refreshed_data
 
 SLUG = "novita"
 URL = "https://novita.ai/pricing"
 MODELS_URL = "https://api.novita.ai/openai/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "novita.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "novita.json"
 
 EXPECTED_MODELS = [
     "deepseek/deepseek-v4-flash",
@@ -88,7 +82,9 @@ def _existing_native_ids() -> dict[str, str]:
     return mapped
 
 
-def _known_manifest_model_ids(*, priced_only: bool = False) -> set[str]:
+def _known_manifest_model_ids(
+    *, api_price_eligible_only: bool = False, account_quoted: frozenset[str] = frozenset(),
+) -> set[str]:
     if not MANIFEST_PATH.exists():
         return set()
     try:
@@ -105,7 +101,14 @@ def _known_manifest_model_ids(*, priced_only: bool = False) -> set[str]:
         and isinstance((model_id := row.get("id")), str)
         and model_id
         and (
-            not priced_only
+            not api_price_eligible_only
+            # A relisting can recover in this same snapshot, but only with
+            # a fresh account quote. Never revive the old price or scrape one.
+            or (row.get("routable") is False
+                and row.get("routable_reason") == "delisted-upstream"
+                and model_id in account_quoted)
+            or (row.get("routable") is False
+                and row.get("routable_reason") in {"awaiting-price", "price-unavailable"})
             or (
                 row.get("routable") is not False
                 and _positive_int(row.get("input_token_price_per_m")) is not None
@@ -118,7 +121,7 @@ def _known_manifest_model_ids(*, priced_only: bool = False) -> set[str]:
 def _new_required_price_ids(
     discovered: dict[str, dict[str, Any]],
 ) -> frozenset[str]:
-    """Return newly listed, live chat models that need a public price row."""
+    """Return newly listed, live chat models that need a verified price."""
 
     known = _known_manifest_model_ids()
     return frozenset(
@@ -129,12 +132,16 @@ def _new_required_price_ids(
 
 
 def _api_price_per_m(value: object) -> int | None:
+    decimal_rate = None
     if isinstance(value, dict):
+        decimal_rate = value.get("price_per_m_decimal")
         value = value.get("price_per_m")
     if value is None or isinstance(value, bool):
         return None
     try:
         scaled = Decimal(str(value)) * _API_PRICE_SCALE_TO_MICRODOLLARS_PER_M
+        if decimal_rate is not None and Decimal(str(decimal_rate)) * 1_000_000 != scaled:
+            return None
     except (InvalidOperation, ValueError):
         return None
     if not scaled.is_finite() or scaled < 0 or scaled != scaled.to_integral_value():
@@ -143,22 +150,28 @@ def _api_price_per_m(value: object) -> int | None:
 
 
 def _source_price(source: dict[str, Any]) -> ModelPrice | None:
-    """Parse Novita's account-specific per-million-token price fields."""
+    """Treat the account quote as a unit, not as independent fields from two tariffs."""
+    pricing = source.get("pricing", {})
+    if not isinstance(pricing, dict):
+        raise ValueError("novita: invalid account pricing")
 
-    pricing = source.get("pricing")
-    pricing = pricing if isinstance(pricing, dict) else {}
-    prompt = _api_price_per_m(source.get("input_token_price_per_m", pricing.get("prompt")))
-    completion = _api_price_per_m(source.get("output_token_price_per_m", pricing.get("completion")))
-    if prompt is None or completion is None:
+    def rate(field: str, key: str) -> int | None:
+        amounts = {_api_price_per_m(obj[name]) for obj, name in ((source, field), (pricing, key)) if name in obj}
+        if not amounts:
+            return None
+        if None in amounts or len(amounts) != 1:
+            raise ValueError(f"novita: invalid or conflicting API price for {key}")
+        return amounts.pop()
+
+    prompt = rate("input_token_price_per_m", "prompt")
+    completion = rate("output_token_price_per_m", "completion")
+    cached = rate("cached_input_token_price_per_m", "input_cache_read")
+    if prompt is None and completion is None and cached is None and not pricing:
         return None
-    if prompt == 0 and completion == 0:
+    if prompt == completion == 0:
         return None
-    cached = _api_price_per_m(
-        source.get(
-            "cached_input_token_price_per_m",
-            pricing.get("input_cache_read"),
-        )
-    )
+    if not prompt or not completion or (cached is not None and cached > prompt):
+        raise ValueError("novita: inconsistent account token tariff")
     return ModelPrice(
         prompt_micro_per_m=prompt,
         completion_micro_per_m=completion,
@@ -223,14 +236,13 @@ def _live_catalog() -> tuple[dict[str, dict[str, Any]], dict[str, ModelPrice]]:
             parsed = _positive_int(value)
             if parsed is not None:
                 row[field] = parsed
+        if model_id in discovered:
+            raise RuntimeError(f"novita: ambiguous account pricing for {model_id}")
         discovered[model_id] = row
         price = _source_price(source)
         if price is not None:
             api_prices[model_id] = price
-        elif (
-            source.get("input_token_price_per_m") == 0
-            and source.get("output_token_price_per_m") == 0
-        ):
+        elif source.get("pricing") or "input_token_price_per_m" in source:
             # Novita occasionally exposes time-limited free trials in the
             # paid account catalog. They are real models but cannot enter the
             # prepaid ledger without a nonzero durable billing contract.
@@ -254,42 +266,30 @@ def fetch() -> ProviderPricingResult:
 
     discovered, api_prices = _live_catalog()
     required_price_ids = _new_required_price_ids(discovered)
-    page_expected_models = [model_id for model_id in EXPECTED_MODELS if model_id not in api_prices]
-    result = fetch_provider(
-        slug=SLUG,
-        url=URL,
-        expected_models=page_expected_models,
-        required_models=required_price_ids - api_prices.keys(),
-    )
-    _DISCOVERED_MANIFEST_ROWS = discovered
-    page_prices = {
-        model_id: price
-        for model_id, price in result.prices.items()
-        if model_id in discovered and discovered[model_id].get("routable") is not False
-    }
-    # Newly launched API-priced models must keep refreshing after their first
-    # publication, even while the public HTML pricing table still lags.
-    api_fallback_ids = (
-        required_price_ids
-        | _known_manifest_model_ids(priced_only=True)
-        | (set(EXPECTED_MODELS) - set(page_prices))
-    )
-    api_fallback_prices = {
-        model_id: price for model_id, price in api_prices.items() if model_id in api_fallback_ids
-    }
-    result.prices = api_fallback_prices | page_prices
-    errors = validate(result.prices, EXPECTED_MODELS)
+    eligible = required_price_ids | _known_manifest_model_ids(
+        api_price_eligible_only=True, account_quoted=frozenset(api_prices),
+    ) | set(EXPECTED_MODELS)
+    live = {mid for mid, row in discovered.items() if mid in eligible and row.get("routable") is not False}
+    direct = {mid: price for mid, price in api_prices.items() if mid in live}
+    missing = live - direct.keys()
+    if missing:
+        result = fetch_provider(
+            slug=SLUG, url=URL, expected_models=sorted(missing.intersection(EXPECTED_MODELS)),
+            required_models=required_price_ids & missing,
+        )
+        result.prices = {mid: price for mid, price in result.prices.items() if mid in missing}
+        result.notes.append(f"public tariff for {len(result.prices)} live models without API prices")
+        result.prices.update(direct)
+    else:
+        result = ProviderPricingResult(slug=SLUG, prices=direct, source="api", fetched_url=MODELS_URL)
+    errors = validate(result.prices, EXPECTED_MODELS, required_models=required_price_ids)
     if errors:
         raise RuntimeError("; ".join(errors))
+    for mid in result.prices:
+        discovered[mid]["pricing_source"] = MODELS_URL if mid in direct else URL
+    _DISCOVERED_MANIFEST_ROWS = discovered
     result.source = "api"
-    result.notes.append(
-        f"intersected official prices with {len(discovered)} authenticated live models"
-    )
-    if api_fallback_prices:
-        result.notes.append(
-            "used authenticated API pricing for "
-            f"{len(api_fallback_prices)} newly discovered or required live models"
-        )
+    result.notes.append(f"used authenticated API pricing for {len(direct)} of {len(discovered)} live models")
     return result
 
 

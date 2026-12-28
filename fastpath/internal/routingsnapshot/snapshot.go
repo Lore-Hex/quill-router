@@ -72,6 +72,17 @@ type Snapshot struct {
 // gate async.unpublished, docs/design/fast-admission-e2-g15-async.md §6.1).
 func (s *Snapshot) BillingValidPublished() bool { return s.billingValid }
 
+// KnownProviderFilter admits only the trusted catalog vocabulary into routing telemetry.
+func (s *Snapshot) KnownProviderFilter(name string) bool {
+	_, provider := s.providers[name]
+	_, alias := s.Aliases.ProviderAliases[name]
+	_, group := s.Aliases.ProviderGroupAliases[name]
+	return provider || alias || group
+}
+
+// KnownCatalogModel excludes arbitrary caller-supplied model identifiers from logs.
+func (s *Snapshot) KnownCatalogModel(name string) bool { return s.models[name] != nil }
+
 // Plane is the cloud and region a snapshot was compiled for.
 type Plane struct {
 	Cloud  string `json:"cloud"`

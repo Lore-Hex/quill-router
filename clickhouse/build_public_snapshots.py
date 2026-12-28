@@ -10,6 +10,7 @@ import dataclasses
 import datetime as dt
 import json
 import os
+import statistics
 import subprocess
 import sys
 from typing import Any
@@ -18,12 +19,19 @@ from trusted_router.apps import aggregate_apps
 from trusted_router.catalog import MODELS, endpoints_for_model
 from trusted_router.client_reliability import build_client_reliability
 from trusted_router.encrypted_ai import aggregate_encrypted_ai
+from trusted_router.provider_contracts import PEANUT_ID
 from trusted_router.storage_models import (
     ProviderBenchmarkSample,
     SyntheticProbeSample,
     SyntheticRollup,
 )
-from trusted_router.synthetic.leaderboard import aggregate_leaderboard
+from trusted_router.synthetic.leaderboard import (
+    PEANUT_CUTOVER,
+    PUBLIC_THROUGHPUT_MIN_TOKENS,
+    SuccessfulStarts,
+    aggregate_leaderboard,
+    current_leaderboard_samples,
+)
 from trusted_router.synthetic.video_leaderboard import aggregate_video_leaderboard
 
 SAMPLE_LIMIT = 10_000
@@ -260,43 +268,64 @@ FORMAT JSONEachRow
         print(json.dumps({"event": "model_routing_evidence_build_failed", "error": type(exc).__name__}), file=sys.stderr)
 
 
-def _evidence_samples(password: str) -> list[ProviderBenchmarkSample]:
-    # Equal opportunity for quiet routes without extra paid probes. Keep
-    # source-specific slots so long throughput calls cannot displace uptime.
-    # Rank only keys: carrying full telemetry rows through both window sorts
-    # exhausts the memory cap as the seven-day history grows.
-    output = _query(
-        password,
-        """
-SELECT samples.* EXCEPT (ingest_version)
-FROM provider_benchmark_samples AS samples FINAL
-INNER JOIN (
-  SELECT provider, model, created_at, id, provider_rank
-  FROM (
-    SELECT *, row_number() OVER (
-      PARTITION BY provider ORDER BY route_rank, created_at DESC, id DESC
-    ) AS provider_rank
-    FROM (
-      SELECT provider, model, source, created_at, id, row_number() OVER (
-        PARTITION BY provider, model, source ORDER BY created_at DESC, id DESC
-      ) AS route_rank
-      FROM provider_benchmark_samples FINAL
-      WHERE created_at >= now64(3) - INTERVAL 7 DAY
-    )
-    WHERE route_rank <= 30
-  )
-  WHERE provider_rank <= 500
-  ORDER BY provider_rank, created_at DESC, id DESC
-  LIMIT 10000
-) AS selected USING (provider, model, created_at, id)
-WHERE samples.created_at >= now64(3) - INTERVAL 7 DAY
-ORDER BY selected.provider_rank, samples.created_at DESC, samples.id DESC
-SETTINGS max_execution_time = 15, max_memory_usage = 1073741824, max_threads = 2,
-  max_bytes_before_external_sort = 33554432, max_block_size = 8192
+# One pass over disjoint age bands. Keep exact timing distributions and
+# classify failures in Python, just as for individual samples. No provider
+# or raw-row LIMIT may discard a quieter route before aggregation.
+LEADERBOARD_SQL = """
+WITH {end_at:DateTime64(3)} AS until,
+     status = 'success' AND source != 'synthetic_throughput' AS ordinary
+SELECT provider, model,
+       multiIf(created_at >= until - INTERVAL 1 DAY, 1,
+               created_at >= until - INTERVAL 7 DAY, 7, 30) AS band,
+       max(created_at) AS newest, countIf(ordinary) AS successes,
+       groupArrayIf(first_token_milliseconds, ordinary) AS ttft,
+       groupArrayIf(ttfb_milliseconds, ordinary) AS ttfb,
+       groupArrayIf(tuple(source, status, usage_type, first_token_milliseconds,
+                          ttfb_milliseconds, elapsed_milliseconds, output_tokens,
+                          speed_tokens_per_second, error_type, error_status,
+                          error_message, created_at), NOT ordinary) AS details
+FROM provider_benchmark_samples FINAL
+WHERE created_at >= until - INTERVAL 30 DAY AND created_at < until
+  AND NOT (provider IN ('hixtube', 'trustedrouter') AND model = {peanut:String}
+           AND created_at < {cutover:DateTime64(3)})
+GROUP BY provider, model, band
+SETTINGS max_execution_time=15, max_memory_usage=1073741824, max_threads=2,
+         max_result_rows=30000, max_result_bytes=67108864,
+         result_overflow_mode='throw', group_by_overflow_mode='throw',
+         read_overflow_mode='throw', timeout_overflow_mode='throw'
 FORMAT JSONEachRow
-""",
-    )
-    return _dataclass_rows(ProviderBenchmarkSample, output)
+"""
+
+Observation = ProviderBenchmarkSample | SuccessfulStarts
+
+
+def _leaderboard_bands(password: str, now: dt.datetime) -> dict[int, list[Observation]]:
+    output = _query(password, LEADERBOARD_SQL, params={
+        "end_at": now.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+        "peanut": PEANUT_ID,
+        "cutover": PEANUT_CUTOVER.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    bands: dict[int, list[Observation]] = {1: [], 7: [], 30: []}
+    for line in output.splitlines():
+        row = json.loads(line)
+        provider, model = row["provider"], row["model"]
+        band = bands[row["band"]]
+        if count := int(row["successes"]):
+            band.append(SuccessfulStarts(
+                provider, model, row["newest"].replace(" ", "T") + "Z",
+                count, row["ttft"], row["ttfb"],
+            ))
+        for (source, status, usage, first, ttfb, elapsed, tokens, speed,
+             error_type, error_status, message, created) in row["details"]:
+            band.append(ProviderBenchmarkSample(
+                id="", model=model, provider=provider, provider_name=provider,
+                source=source, status=status, usage_type=usage, streamed=first is not None,
+                first_token_milliseconds=first, ttfb_milliseconds=ttfb,
+                elapsed_milliseconds=elapsed, output_tokens=tokens, speed_tokens_per_second=speed,
+                error_type=error_type, error_status=error_status, error_message=message,
+                created_at=created.replace(" ", "T") + "Z",
+            ))
+    return bands
 
 
 def _video_samples(password: str) -> list[ProviderBenchmarkSample]:
@@ -442,6 +471,44 @@ def _client_rows_by_window(
     }
 
 
+def _board(samples: list[Observation], generated_at: str, window: str) -> dict[str, Any]:
+    board = aggregate_leaderboard(
+        samples, min_samples=1, model_rank_min_samples=10,
+        provider_rank_min_samples=30, rank_min_ttft_samples=3,
+        min_throughput_tokens=PUBLIC_THROUGHPUT_MIN_TOKENS,
+    )
+    board.update(
+        min_throughput_tokens=PUBLIC_THROUGHPUT_MIN_TOKENS,
+        generated_at=generated_at,
+        sample_window_count=sum(s.ordinary_successes if isinstance(s, SuccessfulStarts) else 1 for s in samples),
+        window=window,
+        window_label={"24h": "24-hour window", "7d": "7-day window", "30d": "30-day window"}[window],
+        rank_minimums={"model_availability_samples": 10, "provider_availability_samples": 30, "ttft_samples": 3},
+    )
+    if window != "7d":
+        return board
+    # Keep sustained calls out of uptime and the latency leaderboard. Their
+    # own first-token observations can still fill gaps in the picker, without
+    # a second probe or another ClickHouse query.
+    starts: dict[tuple[str, str], list[int]] = {}
+    for sample in samples:
+        if isinstance(sample, SuccessfulStarts):
+            continue
+        first = sample.first_token_milliseconds
+        if (
+            sample.source == "synthetic_throughput" and sample.status == "success"
+            and sample.usage_type == "Credits" and sample.output_tokens >= PUBLIC_THROUGHPUT_MIN_TOKENS
+            and first and 0 < first <= (sample.elapsed_milliseconds or 0)
+        ):
+            starts.setdefault((sample.provider, sample.model), []).append(first)
+    for row in board["models"]:
+        times = starts.get((row["provider"], row["model"]), [])
+        if len(times) >= 2:
+            row["p50_probe_ttft_ms"] = statistics.median(times)
+            row["probe_ttft_sample_count"] = len(times)
+    return board
+
+
 def build_snapshots(
     samples: list[ProviderBenchmarkSample],
     *,
@@ -450,47 +517,26 @@ def build_snapshots(
     status_samples: list[SyntheticProbeSample] | None = None,
     status_rollups: list[SyntheticRollup] | None = None,
     evidence_samples: list[ProviderBenchmarkSample] | None = None,
+    leaderboard_bands: dict[int, list[Observation]] | None = None,
     client_reliability_rows: list[dict[str, Any]] | None = None,
     client_reliability_signals: dict[str, Any] | None = None,
     client_reliability_all_traffic_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    leaderboard = aggregate_leaderboard(
-        samples,
-        min_samples=1,
-        model_rank_min_samples=10,
-        provider_rank_min_samples=30,
-        rank_min_ttft_samples=3,
-    )
-    leaderboard.update(
-        {
-            "generated_at": generated_at,
-            "sample_window_count": len(samples),
-            "sample_limit": SAMPLE_LIMIT,
-            "window_label": (f"rolling benchmark set of up to {SAMPLE_LIMIT:,} samples"),
-            "rank_minimums": {
-                "model_availability_samples": 10,
-                "provider_availability_samples": 30,
-                "ttft_samples": 3,
-            },
+    if leaderboard_bands is not None:
+        day, week, month = (leaderboard_bands[n] for n in (1, 7, 30))
+        boards = {
+            "leaderboard": _board(day, generated_at, "24h"),
+            "leaderboard_evidence": _board(day + week, generated_at, "7d"),
+            "leaderboard_month": _board(day + week + month, generated_at, "30d"),
         }
-    )
-    evidence = aggregate_leaderboard(
-        evidence_samples or [],
-        min_samples=1,
-        model_rank_min_samples=10,
-        provider_rank_min_samples=30,
-        rank_min_ttft_samples=3,
-    )
-    evidence.update(
-        {
-            "generated_at": generated_at,
-            "sample_window_count": len(evidence_samples or []),
-            "sample_limit": SAMPLE_LIMIT,
-            "window": "7d",
-            "window_label": "7-day evidence sample, balanced across providers and models",
-            "rank_minimums": leaderboard["rank_minimums"],
-        }
-    )
+    else:
+        # A bounded fallback for today only; never publish it as a full window.
+        today = _board(list(current_leaderboard_samples(samples)), generated_at, "24h")
+        today.update(sample_limit=SAMPLE_LIMIT, window_label=f"rolling benchmark set of up to {SAMPLE_LIMIT:,} samples")
+        boards = {"leaderboard": today}
+        boards["leaderboard_evidence"] = _board(
+            list(current_leaderboard_samples(evidence_samples or [])), generated_at, "7d"
+        )
     apps = aggregate_apps(samples)
     apps["generated_at"] = generated_at
     video_rows = video_samples or []
@@ -529,8 +575,7 @@ def build_snapshots(
         ),
     )
     return {
-        "leaderboard": leaderboard,
-        "leaderboard_evidence": evidence,
+        **boards,
         "apps": apps,
         "video_leaderboard": video,
         "status_inputs": status_inputs,
@@ -549,10 +594,10 @@ def main() -> int:
     now = _utcnow()
     generated_at = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
     status_samples, status_rollups = _status_inputs(password)
-    evidence_rows = None
+    bands = None
     try:
-        evidence_rows = _evidence_samples(password)
-    except RuntimeError:
+        bands = _leaderboard_bands(password, now)
+    except (RuntimeError, KeyError, TypeError, ValueError):
         # A bounded research view must not stop current health publication.
         # Leave its last snapshot untouched so the normal freshness check expires it.
         print(json.dumps({"event": "leaderboard_evidence_build_failed"}), file=sys.stderr)
@@ -562,15 +607,15 @@ def main() -> int:
         video_samples=_video_samples(password),
         status_samples=status_samples,
         status_rollups=status_rollups,
-        evidence_samples=evidence_rows,
+        leaderboard_bands=bands,
         client_reliability_rows=_client_reliability_rows(password, now=now),
         client_reliability_signals=_client_reliability_signals(password, now=now),
         client_reliability_all_traffic_rows=_client_reliability_rows(
             password, now=now, scope="fleet_all"
         ),
     )
-    if evidence_rows is None:
-        snapshots.pop("leaderboard_evidence", None)
+    if bands is None:
+        snapshots.pop("leaderboard_evidence")
     _insert_snapshots(password, snapshots, now=now, generated_at=generated_at)
     print(json.dumps({"snapshots": len(snapshots), "generated_at": generated_at}))
     _publish_encrypted_ai(password, now=now, generated_at=generated_at)

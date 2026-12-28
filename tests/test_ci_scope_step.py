@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.patience import HANG
 from tests.test_refresh_workflow_dispatch import publication_prerequisites
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,7 +72,7 @@ class ScopeRepo:
     def git(self, *args: str, cwd: Path | None = None) -> str:
         result = subprocess.run(  # noqa: S603 -- isolated local repositories; file protocol only
             [self.env["REAL_GIT"], *args], cwd=cwd or self.clone, env=self.env,
-            text=True, capture_output=True, timeout=30,
+            text=True, capture_output=True, timeout=HANG,
         )
         assert result.returncode == 0, f"git {args}: {result.stdout}{result.stderr}"
         return result.stdout.strip()
@@ -107,12 +108,13 @@ class ScopeRepo:
     def run(self, *, event: str, head: str, before: str = "", pr_base: str = "",
             runs: list[dict[str, object]] | None = None, mutation: str | None = None,
             dispatch_scope: str = "paths", labels: list[str] | None = None,
-            labels_error: bool = False) -> str:
+            labels_error: bool = False, draft: bool = False, draft_error: bool = False) -> str:
         """data_only; the path-scoped flags are in self.flags afterwards.
         dispatch_scope defaults to the price refresh's scope=paths; labels
         are the pull request's labels when the step runs."""
         (self.root / "scenario.json").write_text(json.dumps(
-            {"runs": runs or [], "labels": labels or [], "labels_error": labels_error}))
+            {"runs": runs or [], "labels": labels or [], "labels_error": labels_error,
+             "draft": draft, "draft_error": draft_error}))
         script = self.script.replace(
             "python3 scripts/ci/commit_scope.py",
             f"python3 {shlex.quote(str(ROOT / 'scripts/ci/commit_scope.py'))}",
@@ -126,7 +128,8 @@ class ScopeRepo:
             script = script.replace(" --text ", " ")
         elif mutation == "no_widening":
             # REF is always the base, validated or not.
-            widening = 'if [ "${EVENT_NAME}" = pull_request ] || [ "${base_validated}" = true ]; then\n    ref="${base}"\n  else'
+            widening = ('if [ "${EVENT_NAME}" = pull_request ] || [ "${base_validated}" = true ] '
+                        '|| [ "${base_pending}" = true ]; then\n    ref="${base}"\n  else')
             assert script.count(widening) == 1
             script = script.replace(widening, 'if true; then\n    ref="${base}"\n  else')
         elif mutation is not None:
@@ -152,6 +155,14 @@ class ScopeRepo:
         tests = [line for line in output.read_text().splitlines() if line.startswith("post_cutover_tests=")]
         assert len(tests) == 1, output.read_text()
         self.post_cutover_tests = tests[0].removeprefix("post_cutover_tests=").split()
+        shards = [line for line in output.read_text().splitlines() if line.startswith("post_cutover_shards=")]
+        assert len(shards) == 1, output.read_text()
+        # The job's matrix, whatever was selected: ci.yml reads it with fromJSON.
+        count = len(json.loads(shards[0].removeprefix("post_cutover_shards=")))
+        assert shards == [f"post_cutover_shards={list(range(1, count + 1))}"] and count >= 1
+        drafts = [line for line in output.read_text().splitlines() if line.startswith("draft=")]
+        assert len(drafts) == 1, output.read_text()
+        self.draft = drafts[0] == "draft=true"
         self.last = result
         return lines[0].removeprefix("data_only=")
 
@@ -171,7 +182,7 @@ def scope_repo(tmp_path: Path) -> ScopeRepo:
     bin_dir.mkdir()
     commands = publication_prerequisites()
     git_exec_path = subprocess.run(  # noqa: S603 -- discover installed git locally
-        [commands["git"], "--exec-path"], text=True, capture_output=True, check=True, timeout=30,
+        [commands["git"], "--exec-path"], text=True, capture_output=True, check=True, timeout=HANG,
     ).stdout.strip()
     real_git = Path(git_exec_path) / "git"
     commands["git"] = str(real_git.resolve()) if real_git.is_file() else commands["git"]
@@ -247,6 +258,89 @@ def test_a_data_only_push_on_an_unvalidated_base_runs_the_complete_matrix(
     runs = [{**run, "head_sha": a if run["head_sha"] == "A" else run["head_sha"]} for run in runs]
     assert scope_repo.run(event="push", head=c, before=a, runs=runs) == "false"
     assert "has no successful ci.yml run" in scope_repo.last.stdout
+
+
+def output_value(repo: ScopeRepo, name: str) -> str:
+    lines = [line for line in (repo.root / "github-output").read_text().splitlines()
+             if line.startswith(f"{name}=")]
+    assert len(lines) == 1, lines
+    return lines[0].split("=", 1)[1]
+
+
+def test_a_refresh_dispatch_on_a_base_whose_push_run_is_running_takes_the_data_only_skips(
+    scope_repo: ScopeRepo,
+) -> None:
+    # The price refresh carries its snapshot onto a main commit merged
+    # minutes earlier. Its skips stand on that base, and base-ci makes the run
+    # wait for the base's own push run to succeed (2026-11-20: without this
+    # the snapshot ran the complete matrix, 45-60 minutes, and lost the race).
+    a = scope_repo.shas["A"]
+    b = scope_repo.commit("B", {DOC: "notes 2\n"})
+    scope_repo.push()
+    d = scope_repo.commit("D", {SNAPSHOT: '{"v": 2}\n'})
+    scope_repo.push("automation/price-refresh-42")
+    running = [run_record(a), run_record(b, status="in_progress", conclusion=None)]
+    assert scope_repo.run(event="workflow_dispatch", head=d, runs=running) == "true"
+    assert output_value(scope_repo, "base_pending") == "true"
+    assert output_value(scope_repo, "base") == b
+    # The path-scoped jobs compare with the base itself, which base-ci checks.
+    assert f"({b}..{d})" in scope_repo.last.stdout
+    assert scope_repo.flags == CATALOG
+    # A validated base needs no wait.
+    assert scope_repo.run(event="workflow_dispatch", head=d, runs=[run_record(b)]) == "true"
+    assert output_value(scope_repo, "base_pending") == "false"
+
+
+@pytest.mark.parametrize("parent", [("in_progress", None), ("completed", "failure"), ("completed", "cancelled")])
+@pytest.mark.parametrize("merged_since", [False, True])
+def test_a_snapshot_already_on_main_runs_the_complete_matrix_unless_its_parent_passed(
+    scope_repo: ScopeRepo, parent: tuple[str, str | None], merged_since: bool,
+) -> None:
+    # The price refresh publishes a checked snapshot onto a main commit whose
+    # own run may still be running, or fail before this step runs, and then
+    # dispatches the published SHA. No skip may stand on that parent: the run
+    # tests all of its code, so the deploy gate can act on it alone.
+    b = scope_repo.commit("B", {GO: "package store // b\n"})
+    d = scope_repo.commit("D", {SNAPSHOT: '{"v": 2}\n'})
+    scope_repo.push("automation/price-refresh-42")
+    scope_repo.push()
+    if merged_since:
+        scope_repo.commit("E", {DOC: "notes 2\n"})
+        scope_repo.push()
+    status, conclusion = parent
+    runs = [run_record(scope_repo.shas["A"]), run_record(b, status=status, conclusion=conclusion)]
+    assert scope_repo.run(event="workflow_dispatch", head=d, runs=runs) == "false"
+    assert output_value(scope_repo, "base_pending") == "false"
+    assert "is its own base" in scope_repo.last.stdout
+    assert scope_repo.flags == ALL
+    assert output_value(scope_repo, "post_cutover_tests") == ""  # The whole suite.
+    # Once the parent has passed, only the data is new.
+    assert scope_repo.run(event="workflow_dispatch", head=d, runs=[*runs, run_record(b)]) == "true"
+    assert output_value(scope_repo, "base_pending") == "false"
+    assert output_value(scope_repo, "base") == b
+    assert scope_repo.flags == CATALOG
+
+
+@pytest.mark.parametrize(("event", "runs"), [
+    # A push never waits: its run is the one main's deploy gate reads.
+    ("push", [run_record("B", status="in_progress", conclusion=None)]),
+    # Only the base's own push run counts as running.
+    ("workflow_dispatch", [run_record("B", status="in_progress", conclusion=None, event="workflow_dispatch")]),
+    ("workflow_dispatch", [run_record("B", status="in_progress", conclusion=None, event="pull_request")]),
+    # Concluded without success: nothing to wait for.
+    ("workflow_dispatch", [run_record("B", conclusion="failure")]),
+])
+def test_no_data_only_skip_without_a_running_or_validated_base(
+    scope_repo: ScopeRepo, event: str, runs: list[dict[str, object]],
+) -> None:
+    b = scope_repo.commit("B", {DOC: "notes 2\n"})
+    scope_repo.push()
+    d = scope_repo.commit("D", {SNAPSHOT: '{"v": 2}\n'})
+    scope_repo.push("automation/price-refresh-42")
+    runs = [{**run, "head_sha": b} for run in runs]
+    before = b if event == "push" else ""
+    assert scope_repo.run(event=event, head=d, before=before, runs=runs) == "false"
+    assert output_value(scope_repo, "base_pending") == "false"
 
 
 def test_inherited_broken_code_on_an_unvalidated_base_is_not_skipped(scope_repo: ScopeRepo) -> None:
@@ -381,9 +475,14 @@ def test_a_dispatch_compares_with_the_merge_base_of_main(scope_repo: ScopeRepo) 
     scope_repo.commit("E", {GO: "package store // e\n"})
     scope_repo.push()
     assert scope_repo.run(event="workflow_dispatch", head=d, runs=[run_record(a)]) == "true"
-    # A dispatch on main's own tip is its own base: nothing to compare.
+    # A dispatch on main's own tip compares with the commit before it, as the
+    # tip's push run does, if that commit passed. Else it is its own base.
     e = scope_repo.shas["E"]
-    assert scope_repo.run(event="workflow_dispatch", head=e, runs=[run_record(a), run_record(e)]) == "false"
+    before_e = scope_repo.git("rev-parse", f"{e}^")
+    assert scope_repo.run(event="workflow_dispatch", head=e, runs=[run_record(before_e)]) == "false"
+    assert f"({before_e}..{e})" in scope_repo.last.stdout
+    assert scope_repo.flags["run_fastpath"] is True
+    assert scope_repo.run(event="workflow_dispatch", head=e, runs=[run_record(e)]) == "false"
     assert "is its own base" in scope_repo.last.stdout
     assert scope_repo.flags == ALL
     # A dispatched branch carrying unmerged code and a final data commit.
@@ -504,6 +603,40 @@ def test_unreadable_labels_run_the_complete_matrix(scope_repo: ScopeRepo) -> Non
     assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)], labels_error=True) == "false"
     assert scope_repo.flags == ALL
     assert "labels could not be read" in scope_repo.last.stdout
+
+
+def test_a_draft_skips_every_path_scoped_job_until_it_is_ready(scope_repo: ScopeRepo) -> None:
+    a = scope_repo.shas["A"]
+    c = scope_repo.commit("C", {GO: "package store // changed\n"})
+    assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)], draft=True) == "false"
+    assert scope_repo.flags == NONE and scope_repo.post_cutover_tests == []
+    assert scope_repo.draft  # which the summary job fails
+    assert "is a draft" in scope_repo.last.stdout
+    assert any("pulls/42" in arg for call in scope_repo.gh_calls for arg in call)
+    # Ready (the ready_for_review run), the same change runs what it reaches.
+    assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)]) == "false"
+    assert scope_repo.flags["run_fastpath"] and not scope_repo.draft
+    # ci:full beats draft; an unreadable state is not a draft.
+    assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)], draft=True,
+                          labels=["ci:full"]) == "false"
+    assert scope_repo.flags == ALL
+    assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)],
+                          draft_error=True) == "false"
+    assert scope_repo.flags["run_fastpath"]
+
+
+def test_a_draft_that_runs_the_complete_matrix_is_not_failed_as_a_draft(scope_repo: ScopeRepo) -> None:
+    # An unfetchable base runs every path-scoped job; the run may then pass.
+    c = scope_repo.commit("C", {GO: "package store // changed\n"})
+    assert scope_repo.run(event="pull_request", head=c, pr_base="f" * 40, draft=True) == "false"
+    assert scope_repo.flags == ALL and not scope_repo.draft
+
+
+def test_a_draft_still_takes_the_data_only_decision(scope_repo: ScopeRepo) -> None:
+    a = scope_repo.shas["A"]
+    c = scope_repo.commit("C", {SNAPSHOT: '{"v": 2}\n'})
+    assert scope_repo.run(event="pull_request", head=c, pr_base=a, runs=[run_record(a)], draft=True) == "true"
+    assert scope_repo.flags == NONE
 
 
 def test_only_a_pull_request_reads_labels(scope_repo: ScopeRepo) -> None:

@@ -1,0 +1,7 @@
+{% macro optional_link(href, label, css_class="") -%}
+  {%- if href -%}
+    <a{% if css_class %} class="{{ css_class }}"{% endif %} href="{{ href }}">{{ label }}</a>
+  {%- else -%}
+    {{ label }}
+  {%- endif -%}
+{%- endmacro %}

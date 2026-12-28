@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -16,6 +15,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import (
     apply_canary_results,
     models_requiring_canary,
@@ -25,6 +25,7 @@ from scripts.pricing.openai_catalog import (
     discover_openai_chat_catalog,
     probe_openai_chat,
 )
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import (
     PEARL_GEMMA_4_31B_HOLD_REASON,
     PEARL_GEMMA_4_31B_MODEL_ID,
@@ -33,14 +34,7 @@ from trusted_router.provider_contracts import (
 SLUG = "pearl"
 BASE_URL = "https://inference.pearlresearch.ai/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "pearl.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "pearl.json"
 EXPECTED_MODELS = [
     # Current serverless catalog: https://pearlresearch.ai/pricing (2026-09-06).
     # Missing legacy rows follow the shared two-fresh-miss tombstone policy.
@@ -100,7 +94,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(
+        response = catalog_get(client,
             URL,
             headers={
                 "Authorization": f"Bearer {api_key}",

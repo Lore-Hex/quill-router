@@ -1,9 +1,15 @@
 {% extends "auth/_base.html" %}
 {% block body %}
+{% if agent_mode %}
+<h1>Sign in to approve an API key</h1>
+<p><strong>{{ app_name }}</strong> asks for a TrustedRouter API key. New here? Signing in creates your account.</p>
+<p class="fine-print">Only continue if your own agent gave you this link.</p>
+{% else %}
 <h1>Sign in to authorize {{ app_name }}</h1>
 <p>This app wants a delegated API key that spends from your TrustedRouter
 workspace credits.</p>
 <p class="fine-print">New accounts created here start at $0. After sign in, you can add $5, $20, or $100 securely and choose the maximum this app may spend.</p>
+{% endif %}
 <div class="actions">
   {% if google_enabled %}
   <a class="btn" href="/v1/auth/google/login?next={{ next_path_encoded }}">Continue with Google</a>

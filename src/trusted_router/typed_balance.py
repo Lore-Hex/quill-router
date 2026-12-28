@@ -63,6 +63,32 @@ def live_credit_summary(
     return None
 
 
+def refill_balance(
+    workspace_id: str,
+    *,
+    store: Any | None = None,
+) -> tuple[int, int] | None:
+    """An auto-refill's balances: (available, lease_held).
+
+    available is unclamped credits less usage less what is reserved;
+    lease_held is what the workspace's open and draining fast-path leases
+    still hold of that reservation, unspent (SpannerStore.typed_refill_balance,
+    one snapshot). The threshold is compared with their sum. Stores with no
+    leases, the in-memory twin and PostgreSQL, answer the plain balance and
+    zero. None when the workspace has no account.
+    """
+    active_store = STORE if store is None else store
+    typed_store = typed_billing_store(active_store)
+    reader = getattr(typed_store, "typed_refill_balance", None) if typed_store is not None else None
+    if reader is not None:
+        value = reader(workspace_id)
+        return None if value is None else (int(value[0]), int(value[1]))
+    summary = live_credit_summary(workspace_id, store=active_store)
+    if summary is None:
+        return None
+    return summary["total_credits"] - summary["total_usage"] - summary["reserved"], 0
+
+
 def remaining_credit_summary(
     workspace_id: str,
     *,

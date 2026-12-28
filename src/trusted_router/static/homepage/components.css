@@ -14,6 +14,8 @@
 .page .action-link.action-link{display:inline-block;min-height:44px;padding:11px 0;border:0;background:transparent;border-radius:0;font:550 16px/1.4 var(--sans,system-ui,sans-serif);color:var(--action-secondary-ink);text-decoration:underline;text-decoration-thickness:1px;text-decoration-color:var(--tr-color-link-underline);text-underline-offset:5px}
 /* Supporting links read as actions: underlined, with a trailing arrow that advances on hover. */
 .page .action-link::after{content:"\2192";content:"\2192" / "";display:inline-block;margin-left:8px;text-decoration:none;transition:transform .15s}
+/* Verify section links carry no arrow. */
+.page .verify-section .action-link::after{content:none}
 .page .action-link:hover{text-decoration-color:currentColor}
 .page .action-link:hover::after{transform:translateX(3px)}
 @media(prefers-reduced-motion:reduce){.page .action-link::after{transition:none}.page .action-link:hover::after{transform:none}}
@@ -33,7 +35,8 @@
 .trpr h2{margin:0}
 .trpr .press-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:24px}
 .trpr .press-lead{grid-column:span 7;display:flex;flex-direction:column;gap:32px;padding:48px;border-radius:var(--tr-square, 6px);background:var(--tr-color-accent-base);color:var(--tr-legacy-0b1410, #0b1410)}
-.trpr .press-vb{display:block;align-self:flex-start;width:auto;height:44px;margin:0}
+.trpr .press-lead-logo{align-self:flex-start;display:block;width:auto;height:40px}
+.trpr .press-bloomberg{font:800 22px/1 Arial,Helvetica,sans-serif;letter-spacing:-1px}
 .trpr .press-lead blockquote{flex:1;margin:0;font:400 28px/1.4 var(--heading-font,Archivo),Arial,sans-serif;letter-spacing:0}
 .page .trpr .press-read{align-self:flex-start;display:inline-flex;align-items:center;gap:10px;min-height:48px;padding:0 22px;border:1.5px solid var(--tr-legacy-0b1410, #0b1410);border-radius:var(--tr-square, 6px);color:var(--tr-legacy-0b1410, #0b1410);font-size:17px;font-weight:600;text-decoration:none}
 .page .trpr .press-read:hover{background:var(--tr-color-surface-control);color:var(--tr-color-accent-base)}
@@ -45,13 +48,15 @@
 .trpr .press-src img{display:block;width:auto;height:22px;filter:brightness(0) invert(1)}
 .trpr .press-src img.li{height:28px}
 .trpr .press-q{font-size:18px;line-height:1.45;color:var(--tr-color-text-on-photo)}
+@media(min-width:1001px){
+ .trpr .press-lead blockquote{flex:0 0 auto}
+}
 @media(max-width:1000px){
  .trpr .press-lead,.trpr .press-list{grid-column:1/-1}
 }
 @media(max-width:600px){
  .trpr{gap:24px}
  .trpr .press-lead{gap:22px;padding:28px 24px}
- .trpr .press-vb{height:34px}
  .trpr .press-lead blockquote{font-size:22px}
  .page .trpr .press-read{align-self:stretch;justify-content:center}
  .page .trpr .press-list a{padding:22px 20px}
@@ -128,7 +133,11 @@
 #migrate pre.mcode .cm{color:var(--tr-code-muted)}
 #migrate pre.mcode.prompt{width:auto;max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere}
 @media(min-width:601px){#migrate .migration-disclosure{background:var(--nyte-ink,#151311)}}
-#migrate .val code{overflow-wrap:anywhere}
+/* Base URL stays on one line: the text scales with its box, 11-14px. 19.4em is
+   the 32-character URL in the mono font; 50px is the copy button and gap. */
+#migrate .val{container-type:inline-size}
+#migrate .val code{font-size:clamp(11px,calc((100cqi - 50px) / 19.4),14px)}
+@media(max-width:440px){#migrate .val{padding:0 0 0 10px;gap:4px}#migrate .val .icon-button{border:0}}
 @media(max-width:600px){
  #migrate .ph2{padding-left:8px}
  #migrate .mode-switch{width:auto}
@@ -136,4 +145,59 @@
  #migrate .code-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:12px 20px 16px}
  #migrate .code-option{display:grid;gap:6px}
  #migrate .code-option select{width:100%;font-size:16px;min-height:44px}
+}
+/* Phones: the Go deeper sign-up button spans the column, its note centred under it,
+   one sentence per line when it has to wrap. */
+@media(max-width:600px){#main>.trf-guides .panel-body>.button{justify-self:stretch;width:100%}#main>.trf-guides .panel-body>p.cta-note{text-align:center;justify-self:stretch}#main>.trf-guides .panel-body>p.cta-note>span{display:inline-block}}
+
+/* "Newest models": a row of cards that scrolls sideways. The part-visible card shows there is more. */
+.trn{max-width:1280px;margin-inline:auto;padding:88px 60px 0;background:transparent;color:var(--tr-color-text-primary);font-family:var(--sans)}
+.trn-head{display:flex;align-items:center;justify-content:space-between;gap:24px;margin-bottom:28px}
+.trn h2{margin:0;font-family:var(--heading-font);font-size:clamp(34px,3.6vw,48px);font-weight:600;letter-spacing:-.045em;line-height:1.12}
+.trn-actions{display:flex;align-items:center;gap:12px}
+.page .trn-actions a{display:inline-flex;align-items:center;min-height:44px;margin-right:12px;color:var(--tr-color-link-base);font-size:16px;text-decoration:underline;text-underline-offset:4px;white-space:nowrap}
+.trn-actions button{box-sizing:border-box;display:grid;place-items:center;width:44px;height:44px;padding:0;border:1.5px solid var(--tr-color-line-emphasis);border-radius:0;background:transparent;color:var(--tr-color-text-primary);cursor:pointer}
+.trn-actions button[hidden]{display:none}
+.trn-actions button[aria-disabled="true"]{border-color:var(--tr-color-line-rule);color:var(--tr-color-line-control);cursor:default}
+.trn-row{overflow-x:auto;border-block:1.5px solid var(--tr-color-line-emphasis);scroll-snap-type:x proximity;scrollbar-width:none}
+.trn-row::-webkit-scrollbar{display:none}
+.trn ul{display:flex;width:max-content;min-width:100%;margin:0;padding:0;list-style:none}
+.trn li{box-sizing:border-box;display:flex;flex-direction:column;width:266px;margin:0;padding:22px 22px 20px;scroll-snap-align:start}
+.trn li+li{border-left:1.5px solid var(--tr-color-line-rule)}
+.trn li:first-child{padding-left:0}
+.trn-top{display:flex;align-items:center;justify-content:space-between;min-height:30px}
+.trn-badge{padding:4px 8px;border:1px solid var(--tr-color-privacy-verified-border);border-radius:0;background:var(--tr-color-privacy-verified-bg);color:var(--tr-color-privacy-verified-text);font:600 12px/1.2 var(--sans);letter-spacing:.06em;text-transform:uppercase}
+/* Room for two lines in every card, so the copy below lines up across the row. */
+.trn h3{min-height:2.5em;margin:18px 0 8px;font-family:var(--sans);font-size:21px;font-weight:550;line-height:1.25;letter-spacing:0}
+.page .trn h3 a{color:inherit;text-decoration:none}
+.page .trn h3 a:hover,.page .trn .trn-pair a{text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:4px}
+.trn p{flex:1;margin:0 0 20px;color:var(--tr-color-text-tertiary);font-size:16px;line-height:1.5}
+.trn-price{font:400 14px/1.4 var(--mono)}
+/* Inside the scroller an outer outline would be cut off. */
+.trn-row:focus-visible,.trn-row :is(a,button):focus-visible{outline:3px solid var(--tr-color-link-base);outline-offset:-3px}
+.trn-actions :is(a,button):focus-visible{outline:3px solid var(--tr-color-link-base);outline-offset:3px}
+@media(max-width:760px){
+ .trn{padding:40px 0 0 20px}
+ .trn-head{margin:0 20px 18px 0}
+ .trn-wide,.trn-actions button{display:none}
+ .page .trn-actions a{margin-right:0}
+ .trn li{width:264px;padding:18px 18px 16px}
+ .trn li:first-child{width:250px}
+ .trn h3{font-size:19px}
+ .trn p{font-size:15px}
+}
+
+/* Coding agent one-command signup strip, directly below the hero. */
+.tra{max-width:1280px;margin-inline:auto;padding:40px 60px 0;background:transparent;color:var(--tr-color-text-primary);font-family:var(--sans)}
+.tra-box{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);align-items:center;gap:20px 36px;padding:24px 28px;border:1px solid var(--tr-color-line-rule);border-radius:var(--tr-square,4px);background:var(--tr-color-surface-panel)}
+.tra-copy{display:flex;flex-direction:column;gap:8px;min-width:0}
+.tra h2{margin:0;font-family:var(--heading-font);font-size:clamp(24px,2.4vw,30px);font-weight:600;letter-spacing:-.03em;line-height:1.18;color:var(--tr-color-text-primary)}
+.tra-lede{margin:0;font-size:15px;line-height:1.5;color:var(--tr-color-text-secondary)}
+.tra-side{display:flex;flex-direction:column;align-items:flex-start;gap:10px;min-width:0}
+#coding-agent .tr-code{width:100%}
+#coding-agent .tr-code pre,#coding-agent pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.tra-side .action-link{min-height:auto;padding:4px 0}
+@media(max-width:880px){
+ .tra{padding:28px 20px 0}
+ .tra-box{grid-template-columns:1fr;gap:16px;padding:20px}
 }

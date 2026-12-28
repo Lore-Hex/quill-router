@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
+from collections.abc import Iterable
 from dataclasses import asdict
 from typing import Any
 
@@ -35,3 +37,22 @@ def json_body(value: Any) -> str:
                 data.pop(field.name)
         value = data
     return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+def fits_a_row(value: Any) -> bool:
+    """Whether a row can hold every number and text in it: a whole number that is an
+    INT64, a float that JSON has, and a text that has a UTF-8 form. The commit that
+    writes the rows can fail on any other."""
+    if isinstance(value, str):
+        try:
+            value.encode()
+        except UnicodeEncodeError:
+            return False
+        return True
+    if isinstance(value, int):
+        return -(2**63) <= value < 2**63
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        value = [*value, *value.values()]
+    return not isinstance(value, Iterable) or isinstance(value, bytes) or all(map(fits_a_row, value))

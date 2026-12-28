@@ -51,6 +51,7 @@ from tests.fakes.spanner import (
     make_fake_store,
 )
 from tests.fakes.spanner_order import credit_before_key, record_statements, transaction_statements
+from tests.patience import HANG
 from tests.test_authorize_speculative_batch import configured_sdk  # noqa: F401  (fixture)
 from tests.test_settle_speculative_batch import clone, invoke
 from tests.test_settle_speculative_batch import state as finalize_state
@@ -260,10 +261,14 @@ def test_one_commit_is_one_ordered_dml_transaction_credit_before_key(
         ("INSERT", "tr_generation"),
         ("INSERT", "tr_operational_analytics_outbox"),
         ("INSERT", "tr_analytics_outbox"),  # PENDING_COMMIT_TIMESTAMP: its only touch
+        ("@{LOCK_SCANNED_RANGES=EXCLUSIVE}", "tr_credit_balance"),  # the row's lock, moving nothing
         ("UPDATE", "tr_credit_balance"),  # the hold, with no payment debt to recover
-        ("UPDATE", "tr_key_limit"),  # current windows
-        ("UPDATE", "tr_key_limit"),  # a window to roll forward; exactly one matches
+        ("@{LOCK_SCANNED_RANGES=EXCLUSIVE}", "tr_key_limit"),  # current windows
+        ("@{LOCK_SCANNED_RANGES=EXCLUSIVE}", "tr_key_limit"),  # a window to roll forward; exactly one matches
     ]
+    # The lock statement names the release's row and hold, and nothing else.
+    assert only[-4][2] == {name: value for name, value in only[-3][2].items() if name != "actual"}
+    assert set(only[-3][2]) == {"hold", "actual", "ws", "shard"}
     inserted = only[2][2]
     assert (inserted["status"], inserted["attempts"], inserted["terminal_at"]) == ("done", 1, NOW_Z)
     assert inserted["settle_body"] is None and inserted["next_attempt_at"] is None
@@ -327,6 +332,92 @@ def test_one_commit_release_row_count_failure_declines_without_writes(
     before, commits = _full_state(db), db.commits
     with pytest.raises(OneCommitSettleDeclined, match=reason):
         invoke(db, dict(options, settle_outbox_intent=intent, actual_micro=actual))
+    assert _full_state(db) == before and db.commits == commits
+
+
+def _zero_hold_one_commit_fixture(
+) -> tuple[FakeSpannerDatabase, dict[str, Any], SettleOutboxRow, ProviderBenchmarkSample]:
+    db = _database()
+    db.now = NOW
+    accepted = storage_gcp_authorize.authorize_atomic(
+        db, param_types, workspace_id="workspace", key_hash="key", estimate=0,
+        has_credit_candidate=True, reservation_usage_type="Credits",
+        idempotency_scope="scope-zero", idempotency_fingerprint="fingerprint-zero",
+        expires_at=NOW + timedelta(minutes=5), request_record_write_mode="typed",
+        build_authorization=lambda aid, rid: dataclasses.replace(
+            _authorization(aid, rid), estimated_microdollars=0,
+        ),
+    )
+    aid, rid = accepted["authorization_id"], accepted["reservation_id"]
+    assert db.reservations[rid]["credit_reserved_micro"] == 0
+    assert db.reservations[rid]["key_reserved_micro"] == 0
+    auth = dataclasses.replace(_authorization(aid, rid), estimated_microdollars=0)
+    generation = Generation.from_settle_body(
+        authorization=auth, provider_name="provider", model_id="model", usage_type="Credits",
+        provider="provider", body={}, input_tokens=5, output_tokens=7,
+        actual_cost_microdollars=70,
+    )
+    generation.id, generation.created_at = "stable-generation-zero", NOW.isoformat()
+    auth.record_finalization(
+        success=True, actual_microdollars=70,
+        selected_usage_type="Credits", generation=generation,
+    )
+    intent = SettleOutboxRow(
+        authorization_id=aid, reservation_id=rid, intent_kind="settle",
+        settle_origin="typed", actual_cost_micro=70,
+        selected_endpoint_id="model@provider/prepaid", model_id="model",
+        selected_usage_type="Credits", settle_body='{"repair":"frozen inputs"}',
+    )
+    sample = ProviderBenchmarkSample.from_generation(generation)
+    options = dict(
+        reservation_id=rid, authorization_id=aid, success=True,
+        actual_micro=70, settled_usage_type="Credits", now=NOW,
+        outbox_available=True, authorization=auth, auth_body_settled=json_body(auth),
+        generation=generation, persist_generation_record=True, generation_writes=[],
+    )
+    return db, options, intent, sample
+
+
+@pytest.mark.usefixtures("frozen_outbox_clock")
+def test_one_commit_zero_credit_hold_books_usage_and_matches_two_commit() -> None:
+    initial, options, intent, sample = _zero_hold_one_commit_fixture()
+    aid = options["authorization_id"]
+
+    two = clone(initial)
+    two.analytics_outbox = []
+    commits = two.commits
+    assert SpannerSettleOutbox(two, param_types).enqueue(intent, initial_delay_seconds=60) == ENQ_INSERTED
+    two_result = invoke(two, dict(options, settle_outbox_done=(aid, "settle")))
+    SpannerAnalyticsOutbox(two, param_types).enqueue(sample)
+    assert two.commits - commits == 3
+
+    one = clone(initial)
+    one.analytics_outbox = []
+    commits = one.commits
+    one_result = invoke(one, dict(
+        options,
+        settle_outbox_intent=intent,
+        intent_initial_delay_seconds=60,
+        benchmark_statement=SpannerAnalyticsOutbox(one, param_types).enqueue_statement(sample),
+    ))
+    assert one.commits - commits == 1
+    assert one.transaction_tags[-1] == "tr_settle_one_commit"
+    one_result.pop("attempts")
+    two_result.pop("attempts")
+    assert one_result == two_result
+    assert _full_state(one) == _full_state(two)
+    credit = one.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]
+    assert (credit["reserved"], credit["total_usage"]) == (0, 70)
+    assert one.typed[KEY_LIMIT_TABLE][("key", 0)]["usage"] == 70
+
+
+@pytest.mark.usefixtures("frozen_outbox_clock")
+def test_one_commit_zero_credit_hold_missing_credit_row_declines_without_writes() -> None:
+    db, options, intent, _sample = _zero_hold_one_commit_fixture()
+    del db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]
+    before, commits = _full_state(db), db.commits
+    with pytest.raises(OneCommitSettleDeclined, match="release_row_count"):
+        invoke(db, dict(options, settle_outbox_intent=intent))
     assert _full_state(db) == before and db.commits == commits
 
 
@@ -483,7 +574,7 @@ def _settle_route(
 
 def _run_background(tasks: BackgroundTasks) -> None:
     anyio.run(tasks)
-    assert POST_COMMIT.wait_idle(10)
+    assert POST_COMMIT.wait_idle(HANG)
 
 
 def _money(db: FakeSpannerDatabase, ws: str, key_hash: str) -> tuple[int, int, int, int]:
@@ -947,7 +1038,7 @@ def test_concurrent_duplicate_deliveries_charge_exactly_once(
             result = fn(txn)
             if first[0]:
                 first[0] = False
-                barrier.wait(timeout=10)  # both claims staged before either commits
+                barrier.wait(timeout=HANG)  # both claims staged before either commits
             return result
 
         return original_run(database, staged_then_meet, **kwargs)
@@ -1147,7 +1238,7 @@ def test_one_commit_commit_boundary_timeout_rolls_back_before_fallback(
             _ResultSet(stats=_ResultSetStats(row_count_exact=1)) for _ in kw['request'].statements
         ])
     def last_update(**kw: Any) -> Any:
-        assert kw['request'].sql.startswith('UPDATE tr_key_limit')
+        assert kw['request'].sql.startswith('@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit')
         # Model the final successful DML returning at the five-second boundary,
         # or just before an in-flight Commit times out.
         sdk.clock[0] = 104.0 if phase == 'during_commit' else 105.001

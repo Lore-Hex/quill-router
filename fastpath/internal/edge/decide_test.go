@@ -17,8 +17,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
@@ -101,7 +103,16 @@ type authorizeCase struct {
 	BYOKEntityIDs       []string                   `json:"byok_entity_ids"`
 	BroadcastPointerIDs []string                   `json:"broadcast_pointer_ids"`
 	PolicyPatch         map[string]json.RawMessage `json:"policy_patch"`
-	Facts               struct {
+	// KeyLimitRow is a strict key's tr_key_limit shard 0 as Python's world
+	// held it: absent for a key that is not strict, null for a row that is
+	// missing, else its four mirrored limits (store.StrictKeyLimit).
+	KeyLimitRow json.RawMessage `json:"key_limit_row"`
+	// KeyCapRows are a capped key's tr_key_limit rows, every shard, as
+	// Python's world held them before the case's request, in the columns the
+	// edge's cap check reads (store.ReadKeyCap): absent for a key with no
+	// lifetime cap, and for a strict one.
+	KeyCapRows []capRowCase `json:"key_cap_rows"`
+	Facts      struct {
 		Key struct {
 			LookupHash  string `json:"lookup_hash"`
 			Hash        string `json:"hash"`
@@ -159,6 +170,9 @@ type authorizeExpect struct {
 	// stream's estimate above its hold (docs/design/fast-admission-streams.md
 	// section 12.4, PR 4): zero, the member absent, when it sent none.
 	Ceiling int64 `json:"ceiling_microdollars"`
+	// Admission is what Python told the lease that the row is admitted with, the
+	// member absent where the workspace's settles are not marked.
+	Admission string `json:"admission"`
 }
 
 type affinityExpect struct {
@@ -315,6 +329,8 @@ type fakeWorld struct {
 	reads atomic.Int64
 	// slow delays every read (the slow-shadow test).
 	slow time.Duration
+	// snapshot is the credit rows' read timestamp (zero: none is named).
+	snapshot time.Time
 }
 
 func (w *fakeWorld) ReadKeyContext(ctx context.Context, lookupHash string) (store.KeyContext, bool, error) {
@@ -327,11 +343,17 @@ func (w *fakeWorld) ReadKeyContext(ctx context.Context, lookupHash string) (stor
 		return store.KeyContext{}, false, nil
 	}
 	var key struct {
-		WorkspaceID string `json:"workspace_id"`
+		WorkspaceID  string          `json:"workspace_id"`
+		BudgetStrict json.RawMessage `json:"budget_strict"`
 	}
 	_ = json.Unmarshal([]byte(*c.Key.KeyBody), &key)
 	kc := store.KeyContext{KeyBody: *c.Key.KeyBody, RangeWorkspaceID: key.WorkspaceID,
 		BYOKIDs: slices.Clone(c.BYOKEntityIDs), BroadcastDestination: len(c.BroadcastPointerIDs) > 0}
+	// A strict key's row, read with the key as store.ReadKeyContext reads
+	// it: only for a body whose budget_strict is true.
+	if string(key.BudgetStrict) == "true" && c.KeyLimitRow != nil {
+		kc.StrictLimit = strictKeyLimitOf(c.KeyLimitRow)
+	}
 	if c.Workspace.Body != nil {
 		kc.WorkspaceBody, kc.WorkspaceFound = *c.Workspace.Body, true
 	}
@@ -356,7 +378,7 @@ func (w *fakeWorld) ReadCreditState(ctx context.Context, workspace string) (stor
 		return store.CreditState{}, store.ErrCreditRowsIncomplete
 	}
 	// As store.ReadCreditState and rowsRefuse read them.
-	out := store.CreditState{Shards: len(rows), Tier: 3}
+	out := store.CreditState{Shards: len(rows), Tier: 3, Snapshot: w.snapshot}
 	for i, r := range rows {
 		if r.Shard != int64(i) {
 			return store.CreditState{}, store.ErrCreditRowsIncomplete
@@ -407,17 +429,13 @@ func warmCache(t *testing.T, w *fakeWorld, lookupHash string, at time.Time) *gws
 	if lookupHash == "" {
 		return cache
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		r := cache.Lookup(lookupHash, at)
-		if r.Key != gwstate.Cold && r.Credit != gwstate.Cold {
+	for range 2 {
+		if r := cache.LookupWithin(lookupHash, at, time.Minute); r.Key != gwstate.Cold && r.Credit != gwstate.Cold {
 			return cache
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the cache did not fill: %+v", r)
-		}
-		time.Sleep(time.Millisecond)
 	}
+	t.Fatalf("the cache did not fill: %+v", cache.Lookup(lookupHash, at))
+	return nil
 }
 
 func lookupHashOf(body []byte) string {
@@ -527,7 +545,7 @@ func endOfLifeOf(t *testing.T, c authorizeCase) time.Time {
 // reason, or, for a reason after the admit, reaches a Decision.
 func TestEveryGoldenCaseThroughThePipeline(t *testing.T) {
 	f := authorizeGoldens(t)
-	answered, passes, admitted, evaluatorPassed, shadowStreams := 0, 0, 0, 0, 0
+	answered, passes, admitted, evaluatorPassed, shadowStreams, secondMarked := 0, 0, 0, 0, 0, 0
 	affinity := map[string]int{}
 	seen := map[string]bool{}
 	for _, c := range f.Cases {
@@ -552,6 +570,9 @@ func TestEveryGoldenCaseThroughThePipeline(t *testing.T) {
 			}
 			if !checkAnswered(t, c, d.ForShadow()) {
 				continue
+			}
+			if c.Expect.AuthorizationRow["lease_mark"] == "settle,hb" {
+				secondMarked++
 			}
 			if c.Expect.Affinity != nil {
 				if !checkAffinity(t, c, d) {
@@ -620,6 +641,9 @@ func TestEveryGoldenCaseThroughThePipeline(t *testing.T) {
 	}
 	if shadowStreams != 1 {
 		t.Errorf("%d streams composed for the shadow as Python leased them, want the goldens' 1", shadowStreams)
+	}
+	if secondMarked == 0 {
+		t.Error("no golden case has lease_mark settle,hb")
 	}
 	if answered < 160 || passes < 90 || admitted < 10 {
 		t.Fatalf("answered %d, passes %d, admitted %d: fewer than the goldens hold", answered, passes, admitted)
@@ -743,6 +767,11 @@ func rowsAreGoldens(t *testing.T, c authorizeCase, composed gwauth.Composed) boo
 	if a.GatewayRequestID != nil {
 		gotA["gateway_request_id"] = *a.GatewayRequestID
 	}
+	// The mark, which a case names only when Python's row has one.
+	columns := 25
+	if _, marked := c.Expect.AuthorizationRow["lease_mark"]; marked || a.LeaseMark != "" {
+		columns, gotA["lease_mark"] = 26, a.LeaseMark
+	}
 	gotR := map[string]any{
 		"reservation_id": r.ReservationID, "workspace_id": r.WorkspaceID, "key_hash": r.KeyHash,
 		"ws_shard": num(0), "credit_shard": num(0), "key_shard": num(0), "credit_reserved_micro": num(0),
@@ -753,10 +782,10 @@ func rowsAreGoldens(t *testing.T, c authorizeCase, composed gwauth.Composed) boo
 		"created_at": "commit_timestamp",
 	}
 	ok := true
-	// Every column of the table (store.StoredAuthorization's 25, the
+	// Every column of the table (store.StoredAuthorization's, the
 	// timestamps as _us): a typed column is caught only by row parity.
-	if len(c.Expect.AuthorizationRow) != 25 {
-		t.Errorf("%s: the authorization row has %d columns, the table 25", c.Name, len(c.Expect.AuthorizationRow))
+	if len(c.Expect.AuthorizationRow) != columns {
+		t.Errorf("%s: the authorization row has %d columns, want %d", c.Name, len(c.Expect.AuthorizationRow), columns)
 		ok = false
 	}
 	for column := range gotA {
@@ -1104,6 +1133,212 @@ func TestAnUncoveredWindowedKeyKeepsItsReason(t *testing.T) {
 	}
 }
 
+// The strict row Python's strict reserve matches as limitless, and the ones
+// it does not.
+var (
+	strictRowOK      = store.StrictKeyLimit{Read: true, Row: true, Limitless: true}
+	strictRowMissing = store.StrictKeyLimit{Read: true}
+	strictRowLimited = store.StrictKeyLimit{Read: true, Row: true}
+	strictRowUnread  = store.StrictKeyLimit{}
+)
+
+// strictInputs is the base case with its key's body changed by fields, the
+// policy's fastpath_pilot_strict_keys at mode and fastpath_pilot_key_windows
+// at windows ("" for absent), and the cache's strict row as row.
+func strictInputs(t *testing.T, fields map[string]any, mode, windows string, row store.StrictKeyLimit) DecideInputs {
+	t.Helper()
+	in := windowedInputs(t, fields, windows)
+	p := *in.Policy
+	p.FastpathPilotStrictKeys = nil
+	if mode != "" {
+		p.FastpathPilotStrictKeys = &mode
+	}
+	in.Policy = &p
+	return withRead(t, in, func(r *gwstate.Read) { r.Facts.StrictRow = row })
+}
+
+// TestTheStrictKeysModeGatesALimitlessStrictKey
+// (docs/design/fast-admission-e2-strict-keys.md section 5): a budget_strict
+// key with no limit passes as key.budget_strict with the policy's
+// fastpath_pilot_strict_keys absent (today's answer, composed for no
+// shadow); under shadow it is composed and passed with the mode as its
+// decision gate, every later pass reading key.budget_strict; under enforce
+// it is decided as an uncapped key. Its row must be one Python's reserve
+// matches as limitless, else it passes before any compose. A strict key
+// with a lifetime limit or any window passes as before, whatever the mode.
+func TestTheStrictKeysModeGatesALimitlessStrictKey(t *testing.T) {
+	strict := map[string]any{"budget_strict": true}
+	shadow, enforce := routingsnapshot.StrictKeysShadow, routingsnapshot.StrictKeysEnforce
+	paused := func(r *gwstate.Read) { r.CreditState.Paused = true }
+	for _, v := range []struct {
+		name    string
+		fields  map[string]any
+		mode    string
+		windows string
+		row     store.StrictKeyLimit
+		change  func(*gwstate.Read)
+		pass    string
+		gate    string
+		decided bool
+	}{
+		{"absent", strict, "", "", strictRowOK, nil, PassKeyBudgetStrict, "", false},
+		{"absent, key windows enforce", strict, "", routingsnapshot.KeyWindowsEnforce, strictRowOK, nil,
+			PassKeyBudgetStrict, "", false},
+		{"shadow", strict, shadow, "", strictRowOK, nil, PassKeyBudgetStrict, PassKeyBudgetStrict, true},
+		{"enforce", strict, enforce, "", strictRowOK, nil, "", "", true},
+		// The row, read with the key: what Python's strict reserve reads.
+		{"shadow, no row", strict, shadow, "", strictRowMissing, nil, PassKeyBudgetStrict, "", false},
+		{"enforce, no row", strict, enforce, "", strictRowMissing, nil,
+			PassKeyBudgetStrictRow + gwstate.StrictRowMissing, "", false},
+		{"enforce, a mirrored limit", strict, enforce, "", strictRowLimited, nil,
+			PassKeyBudgetStrictRow + gwstate.StrictRowLimited, "", false},
+		{"enforce, no row read", strict, enforce, "", strictRowUnread, nil,
+			PassKeyBudgetStrictRow + gwstate.StrictRowUnread, "", false},
+		{"absent, no row", strict, "", "", strictRowMissing, nil, PassKeyBudgetStrict, "", false},
+		// A strict key with two usage shards, which Python's authorize
+		// answers 500, whatever its row says; the shard count first.
+		{"enforce, two shards", map[string]any{"budget_strict": true, "usage_shard_count": 2}, enforce, "",
+			strictRowOK, nil, PassKeyBudgetStrictShards, "", false},
+		{"enforce, two shards, no row", map[string]any{"budget_strict": true, "usage_shard_count": 2}, enforce, "",
+			strictRowMissing, nil, PassKeyBudgetStrictShards, "", false},
+		{"shadow, two shards", map[string]any{"budget_strict": true, "usage_shard_count": 2}, shadow, "",
+			strictRowOK, nil, PassKeyBudgetStrict, "", false},
+		{"absent, sixty-four shards", map[string]any{"budget_strict": true, "usage_shard_count": 64}, "", "",
+			strictRowOK, nil, PassKeyBudgetStrict, "", false},
+		// A later gate: its own reason under enforce, the mode's under shadow.
+		{"shadow, paused", strict, shadow, "", strictRowOK, paused, PassKeyBudgetStrict, "", false},
+		{"enforce, paused", strict, enforce, "", strictRowOK, paused, PassWorkspacePaused, "", false},
+		// Strict keys with a limit pass as before, whatever either mode.
+		{"lifetime limit, enforce", map[string]any{"budget_strict": true, "limit_microdollars": 9_000_000},
+			enforce, routingsnapshot.KeyWindowsEnforce, strictRowOK, nil, PassKeyCap, "", false},
+		{"daily, enforce", map[string]any{"budget_strict": true, "limit_daily_microdollars": 5000}, enforce, "",
+			strictRowOK, nil, PassKeyWindow, "", false},
+		{"weekly, enforce", map[string]any{"budget_strict": true, "limit_weekly_microdollars": 5000}, enforce, "",
+			strictRowOK, nil, PassKeyWindow, "", false},
+		{"monthly, enforce", map[string]any{"budget_strict": true, "limit_monthly_microdollars": 5000}, enforce,
+			"", strictRowOK, nil, PassKeyWindow, "", false},
+		{"daily, both enforce", map[string]any{"budget_strict": true, "limit_daily_microdollars": 5000}, enforce,
+			routingsnapshot.KeyWindowsEnforce, strictRowOK, nil, PassKeyBudgetStrict, "", false},
+		{"alert-only window, both on", map[string]any{"budget_strict": true, "limit_daily_microdollars": 5000,
+			"budget_alert_only": true}, enforce, routingsnapshot.KeyWindowsAlert, strictRowOK, nil,
+			PassKeyBudgetStrict, "", false},
+		// Not strict: the mode changes nothing.
+		{"not strict, enforce", map[string]any{"budget_strict": false}, enforce, "", strictRowUnread, nil, "", "",
+			true},
+	} {
+		in := strictInputs(t, v.fields, v.mode, v.windows, v.row)
+		if v.change != nil {
+			in = withRead(t, in, v.change)
+		}
+		d := Decide(in)
+		if d.Pass != v.pass || d.DecideGate != v.gate || (d.ForShadow() != nil) != v.decided {
+			t.Errorf("%s: passed %q gate %q decision %v, want %q %q %v", v.name, d.Pass, d.DecideGate,
+				d.ForShadow() != nil, v.pass, v.gate, v.decided)
+			continue
+		}
+		dec := d.ForShadow()
+		if dec == nil {
+			continue
+		}
+		limitless := v.fields["budget_strict"] == true
+		if dec.StrictLimitless != limitless {
+			t.Errorf("%s: StrictLimitless %v", v.name, dec.StrictLimitless)
+		}
+		// Python's Stage D reason for a strict key, whatever the switch.
+		if want := "not_streaming"; limitless {
+			want = "stage_d_disabled"
+			if got := dec.Input.StageDReason; got != want {
+				t.Errorf("%s: Stage D %q, want %q", v.name, got, want)
+			}
+		} else if got := dec.Input.StageDReason; got != want {
+			t.Errorf("%s: Stage D %q, want %q", v.name, got, want)
+		}
+		// No key hold: the reservation row is the uncapped key's.
+		composed, err := dec.Finish("envelope", in.Request.At.Add(time.Hour))
+		if err != nil || composed.Reservation.KeyHash != dec.KeyHash {
+			t.Errorf("%s: %v", v.name, err)
+		}
+		if _, ok := d.Admit(); ok != (v.pass == "") {
+			t.Errorf("%s: Admit %v", v.name, ok)
+		}
+	}
+	// Under enforce the decide row is still a decision gate.
+	in := strictInputs(t, strict, enforce, "", strictRowOK)
+	in.Decide = DecideView{}
+	if d := Decide(in); d.Pass != PassCacheDecide || d.ForShadow() == nil {
+		t.Errorf("decide copy stale, enforce: passed %q", d.Pass)
+	}
+	// Under shadow the mode comes before the decide row.
+	in = strictInputs(t, strict, shadow, "", strictRowOK)
+	in.Decide = DecideView{}
+	if d := Decide(in); d.Pass != PassKeyBudgetStrict || d.DecideGate != PassKeyBudgetStrict {
+		t.Errorf("decide copy stale, shadow: passed %q gate %q", d.Pass, d.DecideGate)
+	}
+	// An unknown mode, which the policy's parser refuses, is off.
+	unknown := "alert"
+	in = strictInputs(t, strict, "", "", strictRowOK)
+	p := *in.Policy
+	p.FastpathPilotStrictKeys = &unknown
+	in.Policy = &p
+	if d := Decide(in); d.Pass != PassKeyBudgetStrict || d.ForShadow() != nil {
+		t.Errorf("an unknown mode: passed %q", d.Pass)
+	}
+}
+
+// TestAStrictKeysStageDIsDisabledLikePythons: Python keeps a strict key out
+// of Stage D unless it has no limit and fastpath_strict_streams is on: under
+// the strict mode's enforce and the edge's streams on, a limitless strict
+// key's stream passes as stream.stage_d:stage_d_disabled without the member,
+// where the same uncapped key's stream does not, and goes the uncapped key's
+// way with it. A strict key with a window stays out whatever the member says.
+func TestAStrictKeysStageDIsDisabledLikePythons(t *testing.T) {
+	enforce := routingsnapshot.StrictKeysEnforce
+	streamed := func(in DecideInputs) DecideInputs {
+		var body map[string]any
+		if err := json.Unmarshal(in.Request.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		body["stream"] = true
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.Request.Body = raw
+		p := *in.Policy
+		on := true
+		p.FastpathEdgeStreams = &on
+		in.Policy = &p
+		return in
+	}
+	plain := Decide(streamed(strictInputs(t, map[string]any{"budget_strict": false}, enforce, "", strictRowOK)))
+	strict := Decide(streamed(strictInputs(t, map[string]any{"budget_strict": true}, enforce, "", strictRowOK)))
+	if strict.Pass != PassStreamStageD+"stage_d_disabled" {
+		t.Errorf("a strict key's stream: passed %q (the uncapped key's: %q)", strict.Pass, plain.Pass)
+	}
+	if plain.Pass == strict.Pass {
+		t.Errorf("the control passed as the strict key did: %q", plain.Pass)
+	}
+	withMember := func(in DecideInputs) DecideInputs {
+		p := *in.Policy
+		on := true
+		p.FastpathStrictStreams = &on
+		in.Policy = &p
+		return in
+	}
+	joined := Decide(withMember(streamed(strictInputs(t, map[string]any{"budget_strict": true}, enforce, "",
+		strictRowOK))))
+	if joined.Pass != plain.Pass || joined.DecideGate != plain.DecideGate ||
+		(joined.ForShadow() != nil) != (plain.ForShadow() != nil) {
+		t.Errorf("a strict key's stream with the member: passed %q gate %q, the uncapped key's %q %q",
+			joined.Pass, joined.DecideGate, plain.Pass, plain.DecideGate)
+	}
+	windowed := Decide(withMember(streamed(strictInputs(t, map[string]any{"budget_strict": true,
+		"limit_daily_microdollars": 5_000_000}, enforce, routingsnapshot.KeyWindowsEnforce, strictRowOK))))
+	if windowed.Pass != PassKeyBudgetStrict || windowed.ForShadow() != nil {
+		t.Errorf("a strict key with a window: passed %q, decided %v", windowed.Pass, windowed.ForShadow() != nil)
+	}
+}
+
 // TestAnAbsentOrStalePolicyPassesEverything: no policy, one past its
 // not_after, or one issued more than a second ahead of the request.
 func TestAnAbsentOrStalePolicyPassesEverything(t *testing.T) {
@@ -1337,127 +1572,58 @@ func TestTheFingerprintCorpusThroughThePipeline(t *testing.T) {
 	}
 }
 
-// TestAWorkspaceWithBYOKKeysIsPythons: a workspace's BYOK keys carry policy
-// the edge does not read (model filters, BYOK ahead of Credits, no Credits
-// fallback), so with a key held, no body of the corpus is decided here.
-func TestAWorkspaceWithBYOKKeysIsPythons(t *testing.T) {
-	raw := testdata(t, "authorize_fingerprint_v1.json")
-	var file struct {
-		Policy json.RawMessage `json:"policy"`
-		Cases  []struct {
-			Name        string      `json:"name"`
-			Labels      []string    `json:"labels"`
-			WorkspaceID string      `json:"workspace_id"`
-			KeyHash     string      `json:"key_hash"`
-			Headers     [][2]string `json:"headers"`
-			Body        string      `json:"body"`
-			Expect      struct {
-				Outcome          string  `json:"outcome"`
-				Fingerprint      string  `json:"fingerprint"`
-				IdempotencyKey   *string `json:"idempotency_key"`
-				IdempotencyScope *string `json:"idempotency_scope"`
-			} `json:"expect"`
-		} `json:"cases"`
-	}
-	if err := json.Unmarshal(raw, &file); err != nil {
-		t.Fatal(err)
-	}
-	var p routingsnapshot.EdgePolicy
-	if err := json.Unmarshal(file.Policy, &p); err != nil {
-		t.Fatal(err)
-	}
-	snap := snapshotFor(t, &p)
-	f := authorizeGoldens(t)
-	public, _ := base64.RawURLEncoding.DecodeString(f.BootTestKey.JWK.X)
-	boot := BootSeen{Verdict: Verified, Kid: f.BootTestKey.Kid, Found: true, Boot: Boot{Kid: f.BootTestKey.Kid,
-		PublicKey: public, Verified: true, ImageDigest: p.AcceptedImageDigests[0], DeclaresUsageHeartbeat: true}}
-	at := time.Unix(p.IssuedAt+10, 0)
-	passRequired := map[string]bool{"float_present": true, "lax_coercion": true, "duplicate_key": true,
-		"strip_ambiguous": true, "dict_key_strip": true, "non_ascii_tag": true, "referer_not_strict": true,
-		"canonical_model_rewrite": true, "native_batch_key": true, "partner_key": true,
-		"idempotency_key_too_long": true, "idempotency_header_repeated": true, "idempotency_header_non_ascii": true,
-		"content_type": true, "deep_nesting": true, "int_over_4000_digits": true, "bom": true, "lone_surrogate": true,
-		"estimate_overflow": true}
-	decided, passedReasons := 0, map[string]int{}
-	for _, c := range file.Cases {
-		lookup := func(hash string, now time.Time) gwstate.Read {
-			// FINGERPRINT_KEY (authorize_vectors.py) stores the tag
-			// team=e2, which Python merged into every body's tags.
-			key := `{"hash":` + strconv.Quote(c.KeyHash) + `,"salt":"s","secret_hash":"h","lookup_hash":` +
-				strconv.Quote(hash) + `,"name":"n","label":"l","workspace_id":` + strconv.Quote(c.WorkspaceID) +
-				`,"creator_user_id":"u","disabled":false,"scopes":[],"federated_home":"","app_id":"",` +
-				`"budget_strict":false,"tags":{"team":"e2"}}`
-			facts := gwstate.FromContext(store.KeyContext{KeyBody: key, RangeWorkspaceID: c.WorkspaceID,
-				WorkspaceBody:  `{"id":` + strconv.Quote(c.WorkspaceID) + `,"name":"n","owner_user_id":"u"}`,
-				WorkspaceFound: true, BYOKIDs: []string{c.WorkspaceID + "#deepseek"}})
-			return gwstate.Read{Key: gwstate.Fresh, Found: true, Facts: facts, KeyReadAt: now, Credit: gwstate.Fresh,
-				CreditRows: true, CreditState: store.CreditState{Shards: 1, Tier: 3}, CreditReadAt: now}
-		}
-		h := http.Header{}
-		for _, kv := range c.Headers {
-			h.Add(kv[0], kv[1])
-		}
-		d := Decide(DecideInputs{
-			Request: DecideRequest{At: at, Method: http.MethodPost, Path: authorizePath, EscapedPath: authorizePath,
-				Header: h, Body: []byte(c.Body), Boot: boot},
-			Snapshot: snap, Policy: &p, Lookup: lookup, Decide: decideAll(&p, c.WorkspaceID, at),
-		})
-		if d.ForShadow() != nil {
-			decided++
-			t.Errorf("%s: decided a body of a workspace that holds a BYOK key", c.Name)
-			continue
-		}
-		passedReasons[d.Pass]++
-	}
-	if passedReasons[PassCandidatesBYOK] < 1000 {
-		t.Fatalf("only %d bodies passed for the BYOK key; passes by reason %v", passedReasons[PassCandidatesBYOK], passedReasons)
-	}
-	_, _ = passRequired, decided
-}
-
 // TestTheDecideCopyAgesOut: the refresher reads at once and every
 // interval; a copy whose reads fail is stale (every request cache.decide)
 // once three intervals have passed since the last good read.
 func TestTheDecideCopyAgesOut(t *testing.T) {
-	var mu sync.Mutex
-	now := time.Date(2026, 10, 19, 2, 0, 0, 0, time.UTC)
-	clock := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	r := &fakeDecides{rows: []store.DecideRow{{Workspace: "ws_a", Cloud: "gcp", Region: "us-central1", Decide: true},
-		{Workspace: "ws_b", Cloud: "gcp", Region: "us-central1", Decide: false}}}
-	d := newDecideCopy(r, 10*time.Millisecond, clock, func(string, ...any) {})
-	if got := d.view().gate("ws_a", "gcp", "us-central1", now); got != PassCacheDecide {
-		t.Fatalf("before the first read: %q", got)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		d.run(ctx)
-	}()
-	defer func() {
-		cancel()
-		<-done
-	}()
-	waitFor(t, func() bool { return d.reads.Load() >= 1 && d.current.Load() != nil })
-	v := d.view()
-	if v.gate("ws_a", "gcp", "us-central1", now) != "" || v.gate("ws_b", "gcp", "us-central1", now) != PassDecideOff ||
-		v.gate("ws_a", "gcp", "us-east4", now) != PassDecideOff {
-		t.Fatalf("the copy: %+v", v)
-	}
-	r.fail.Store(true)
-	before := d.reads.Load()
-	waitFor(t, func() bool { return d.failed.Load() >= 1 && d.reads.Load() > before })
-	v = d.view()
-	if got := v.gate("ws_a", "gcp", "us-central1", now.Add(30*time.Millisecond)); got != "" {
-		t.Fatalf("within three intervals of the last good read: %q", got)
-	}
-	if got := v.gate("ws_a", "gcp", "us-central1", now.Add(31*time.Millisecond)); got != PassCacheDecide {
-		t.Fatalf("past three intervals: %q", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Date(2026, 10, 19, 2, 0, 0, 0, time.UTC)
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		r := &fakeDecides{rows: []store.DecideRow{{Workspace: "ws_a", Cloud: "gcp", Region: "us-central1", Decide: true},
+			{Workspace: "ws_b", Cloud: "gcp", Region: "us-central1", Decide: false}}}
+		d := newDecideCopy(r, 10*time.Millisecond, clock, func(string, ...any) {})
+		if got := d.view().gate("ws_a", "gcp", "us-central1", now); got != PassCacheDecide {
+			t.Fatalf("before the first read: %q", got)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			d.run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		synctest.Wait()
+		if d.reads.Load() < 1 || d.current.Load() == nil {
+			t.Fatalf("first read did not finish: reads=%d", d.reads.Load())
+		}
+		v := d.view()
+		if v.gate("ws_a", "gcp", "us-central1", now) != "" || v.gate("ws_b", "gcp", "us-central1", now) != PassDecideOff ||
+			v.gate("ws_a", "gcp", "us-east4", now) != PassDecideOff {
+			t.Fatalf("the copy: %+v", v)
+		}
+		r.fail.Store(true)
+		before := d.reads.Load()
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+		if d.failed.Load() < 1 || d.reads.Load() <= before {
+			t.Fatalf("failed read did not finish: failed=%d reads=%d", d.failed.Load(), d.reads.Load())
+		}
+		v = d.view()
+		if got := v.gate("ws_a", "gcp", "us-central1", now.Add(30*time.Millisecond)); got != "" {
+			t.Fatalf("within three intervals of the last good read: %q", got)
+		}
+		if got := v.gate("ws_a", "gcp", "us-central1", now.Add(31*time.Millisecond)); got != PassCacheDecide {
+			t.Fatalf("past three intervals: %q", got)
+		}
+	})
 }
 
 type fakeDecides struct {
@@ -1472,17 +1638,6 @@ func (f *fakeDecides) ReadDecide(ctx context.Context) ([]store.DecideRow, time.T
 		return nil, time.Time{}, errors.New("spanner away")
 	}
 	return slices.Clone(f.rows), time.Time{}, nil
-}
-
-func waitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out")
-		}
-		time.Sleep(time.Millisecond)
-	}
 }
 
 func readTestdata(name string) ([]byte, error) {

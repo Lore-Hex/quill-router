@@ -124,10 +124,9 @@ def test_telnyx_privacy_evidence_preserves_endpoint_scope_and_training_exception
 def test_provider_social_card_counts_match_current_catalog() -> None:
     manifest_path = STATIC_DIR / "og" / "providers" / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
-    expected = {
-        facts.slug: {"card_version": CARD_VERSION, **facts.as_dict()}
-        for facts in all_provider_og_facts()
-    }
+    expected = {facts.slug: generate_provider_og._manifest_row(facts) for facts in all_provider_og_facts()}
+    # Canonical page name differs from the stable internal provider ID.
+    assert expected["wandb"]["page_slug"] == "coreweave"
     assert manifest == expected
 
 
@@ -166,6 +165,7 @@ def test_provider_count_monitor_skips_only_caller_supplied_overrides(
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.live_catalog
 def test_every_provider_has_current_social_card() -> None:
     manifest = json.loads((STATIC_DIR / "og" / "providers" / "manifest.json").read_text())
     facts = {row.slug: row for row in all_provider_og_facts()}

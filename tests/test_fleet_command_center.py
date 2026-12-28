@@ -32,6 +32,7 @@ from trusted_router.synthetic.fleet import (
     fleet_peers,
     fleet_snapshot,
     record_heartbeat,
+    write_heartbeat,
 )
 
 
@@ -262,6 +263,43 @@ def test_concurrent_heartbeat_calls_write_one_bucket(
         target=target,
         probe_type="heartbeat",
         limit=100,
+    )
+    assert len(samples) == 1
+
+
+def test_write_heartbeat_raises_and_record_heartbeat_logs_without_raising(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store_type = type(STORE.target)
+    original = store_type.record_synthetic_probe_sample
+    should_fail = True
+
+    def maybe_fail(self: object, sample: object) -> None:
+        if should_fail:
+            raise ConnectionError("store write failed")
+        original(self, sample)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store_type, "record_synthetic_probe_sample", maybe_fail)
+    settings = _settings()
+    target = "job:heartbeat-error-split"
+
+    with pytest.raises(ConnectionError, match="store write failed"):
+        write_heartbeat(target, settings=settings)
+
+    with caplog.at_level("ERROR"):
+        record_heartbeat(target, settings=settings)
+    matching = [r for r in caplog.records if f"heartbeat record failed for {target}" in r.getMessage()]
+    assert len(matching) == 1
+    assert matching[0].exc_info is not None
+
+    # Failed writes must not publish the read-your-write bucket mark.
+    should_fail = False
+    write_heartbeat(target, settings=settings)
+    samples = STORE.synthetic_probe_samples(
+        target=target,
+        probe_type="heartbeat",
+        limit=10,
     )
     assert len(samples) == 1
 

@@ -6,7 +6,23 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from tests import lifecycle_clock
+from tests.pinned_manifests import serve_committed_media_routes
+from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.transcription import TRANSCRIPTION_MODELS
+
+# Transcription routes the catalog clock has not retired (Mistral's Voxtral
+# Mini Transcribe 2 retires 2027-04-30; the post-cutover CI clock runs past it).
+LIVE_TRANSCRIPTION_MODELS = {
+    mid: spec for mid, spec in TRANSCRIPTION_MODELS.items()
+    if not provider_model_retired(spec.provider, mid, spec.upstream_id, at=lifecycle_clock.CATALOG_CLOCK)
+}
+
+
+@pytest.fixture(autouse=True)
+def _committed_media_routes(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """These rules ride each model's one host, whatever the refresh holds."""
+    serve_committed_media_routes(monkeypatch, tmp_path / "media-routes")
 
 
 @pytest.fixture
@@ -19,6 +35,7 @@ def authorize(client: TestClient, key: str, **changes: Any) -> Any:
         "api_key_hash": key,
         "model": "openai/whisper-1",
         "route_type": "audio.transcriptions",
+        "region": "us-central1",
         "estimated_input_tokens": 0,
         "max_output_tokens": 1,
         "transcription_duration_ms": 1250,
@@ -38,6 +55,17 @@ def settle(auth: dict[str, Any], **changes: Any) -> dict[str, Any]:
     }
 
 
+def test_chirp_admission_is_us_speech_only():
+    from trusted_router.closed_weight_routes import authorized_closed_weight_providers
+    from trusted_router.provider_contracts import provider_model_available_from_gateway_region
+
+    assert authorized_closed_weight_providers("google/chirp-3") == {"google-cloud-speech"}
+    for region in ("us-central1", "us-east4", "us-west1"):
+        assert provider_model_available_from_gateway_region("google-cloud-speech", "google/chirp-3", region)
+    for region in ("europe-west4", "eu-west-1", "eastus2"):
+        assert not provider_model_available_from_gateway_region("google-cloud-speech", "google/chirp-3", region)
+
+
 def test_audio_quotes_are_not_text_tokens() -> None:
     assert TRANSCRIPTION_MODELS["openai/whisper-1"].quote(60_000) == 6330
     assert TRANSCRIPTION_MODELS["mistralai/voxtral-mini-2602"].quote(60_000) == 3165
@@ -48,7 +76,7 @@ def test_audio_quotes_are_not_text_tokens() -> None:
             TRANSCRIPTION_MODELS["openai/whisper-1"].quote(bad)
 
 
-@pytest.mark.parametrize("model", [model for model, spec in TRANSCRIPTION_MODELS.items() if not spec.token_billed])
+@pytest.mark.parametrize("model", [model for model, spec in LIVE_TRANSCRIPTION_MODELS.items() if not spec.token_billed])
 def test_audio_frozen_quote_exactly_once(client: TestClient, transcription_key: str, model: str, monkeypatch: pytest.MonkeyPatch) -> None:
     response = authorize(client, transcription_key, model=model)
     assert response.status_code == 200, response.text
@@ -69,6 +97,7 @@ def test_audio_frozen_quote_exactly_once(client: TestClient, transcription_key: 
     {"provider": {"only": ["tinfoil"]}},
     {"model": "openai/whisper-1", "provider": {"min_privacy": "confidential"}},
     {"model": "mistralai/voxtral-mini-2602", "provider": {"min_privacy": "confidential"}},
+    {"model": "google/chirp-3", "transcription_duration_ms": 59_001},
     {"estimated_input_tokens": 10}, {"transcription_duration_ms": 0},
     {"transcription_duration_ms": 600_001}, {"request_fingerprint": ""},
     {"transcription_duration_ms": True}, {"transcription_duration_ms": "1250"},
@@ -111,7 +140,7 @@ def test_audio_confidential_route_and_refund(client: TestClient, transcription_k
     assert result.status_code == 200, result.text
 
 
-@pytest.mark.parametrize("model", TRANSCRIPTION_MODELS)
+@pytest.mark.parametrize("model", LIVE_TRANSCRIPTION_MODELS)
 def test_public_audio_pages_use_audio_units(client: TestClient, model: str) -> None:
     page = client.get("/models/" + model)
     assert page.status_code == 200

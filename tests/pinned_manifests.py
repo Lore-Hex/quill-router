@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 from collections.abc import Iterable
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -21,8 +22,10 @@ from typing import Any
 import pytest
 
 from tests.fixture_routes import bypass_catalog_caches
+from tests.provider_holds import committed_row, row_taken_down_by_refresh
 from trusted_router import catalog_ingest, catalog_registry
 from trusted_router.catalog_data import Model, ModelEndpoint
+from trusted_router.provider_manifest_policy import UNSERVED_ROUTE_HELD_AT_FIELD
 from trusted_router.routes import catalog as catalog_routes
 
 
@@ -224,54 +227,6 @@ PHALA_KIMI_K3 = {
         "repetition_penalty", "seed", "stop", "temperature", "top_k", "top_p",
     ],
     "provider_route_class": "standard_pass_through",
-}
-
-# The two approved OpenRouter-only routes as its manifest lists them.
-OPENROUTER_SEED_2_1_TURBO = {
-    "id": "bytedance-seed/seed-2-1-turbo",
-    "upstream_id": "bytedance-seed/seed-2-1-turbo",
-    "display_name": "ByteDance Seed: Seed 2.1 Turbo",
-    "context_length": 262144,
-    "endpoints": ["chat/completions"],
-    "input_modalities": ["text", "image", "video"],
-    "output_modalities": ["text"],
-    "input_token_price_per_m": 500000,
-    "output_token_price_per_m": 2500000,
-    "reliability": {
-        "first_token_timeout_seconds": 45,
-        "completion_timeout_seconds": 600,
-        "stream_idle_timeout_seconds": 120,
-    },
-    "max_completion_tokens": 235929,
-    "supported_parameters": [
-        "reasoning", "include_reasoning", "frequency_penalty", "max_tokens", "temperature",
-        "top_p", "stop", "tools", "response_format", "structured_outputs", "tool_choice",
-    ],
-    "pricing_source": (
-        "https://openrouter.ai/api/v1/models/bytedance-seed/seed-2-1-turbo/endpoints"
-    ),
-}
-OPENROUTER_UNION_ALPHA = {
-    "id": "stealth/union-alpha",
-    "upstream_id": "stealth/union-alpha",
-    "display_name": "Union Alpha",
-    "context_length": 262144,
-    "max_completion_tokens": 131072,
-    "endpoints": ["chat/completions"],
-    "input_modalities": ["text", "image"],
-    "output_modalities": ["text"],
-    "supported_parameters": [
-        "max_tokens", "temperature", "top_p", "tools", "tool_choice", "response_format",
-    ],
-    "input_token_price_per_m": 0,
-    "output_token_price_per_m": 0,
-    "pricing_source": "https://openrouter.ai/api/v1/models/stealth/union-alpha/endpoints",
-    "reliability": {
-        "first_token_timeout_seconds": 45,
-        "completion_timeout_seconds": 600,
-        "stream_idle_timeout_seconds": 120,
-    },
-    "missing_since": "2026-09-17",
 }
 
 # Routes the provider-contract tests check, as their manifests list them.
@@ -1029,23 +984,6 @@ GLM_5_2_ROUTES: tuple[tuple[str, dict[str, Any]], ...] = (
         "endpoints": ["chat/completions"],
         "status": 1,
     }),
-    ("friendli", {
-        "id": "z-ai/glm-5.2",
-        "upstream_id": "zai-org/GLM-5.2",
-        "display_name": "zai-org/GLM-5.2",
-        "title": "zai-org/GLM-5.2",
-        "context_length": 1048576,
-        "max_output_tokens": 131072,
-        "input_token_price_per_m": 1400000,
-        "output_token_price_per_m": 4400000,
-        "cached_input_token_price_per_m": 260000,
-        "model_type": "chat",
-        "features": ["reasoning", "function-calling", "structured-outputs", "serverless"],
-        "input_modalities": ["text"],
-        "output_modalities": ["text"],
-        "endpoints": ["chat/completions"],
-        "status": 1,
-    }),
     ("baseten", {
         "id": "z-ai/glm-5.2",
         "upstream_id": "zai-org/GLM-5.2",
@@ -1181,6 +1119,22 @@ CONFIDENTIAL_MEDIA_ROUTES: tuple[tuple[str, dict[str, Any]], ...] = (
         "routable": True,
         "billing_unit": "request",
         "fixed_request_price_microdollars": 10000,
+    }),
+    # Listed by the refresh from Tinfoil's feed on 2026-12-09.
+    ("tinfoil", {
+        "display_name": "Qwen3 Embedding 0.6B (Tinfoil)",
+        "title": "qwen/qwen3-embedding-0.6b-tinfoil",
+        "model_type": "embedding",
+        "input_modalities": ["text"],
+        "output_modalities": ["embeddings"],
+        "endpoints": ["embeddings"],
+        "status": 1,
+        "id": "qwen/qwen3-embedding-0.6b-tinfoil",
+        "upstream_id": "qwen-embed-text",
+        "features": [],
+        "context_length": 4096,
+        "input_token_price_per_m": 20000,
+        "output_token_price_per_m": 0,
     }),
     # Novita's feed prices 100x below its public table; its manifest header's
     # scale restores them.
@@ -1356,3 +1310,72 @@ def isolate_public_catalog_cache(monkeypatch: pytest.MonkeyPatch) -> None:
         "_public_catalog_payload",
         lru_cache(maxsize=1)(getattr(projection, "__wrapped__", projection)),
     )
+
+
+# What the hourly refresh writes on a row it takes down on its own (a
+# delisting, the unserved-route hold, a canary quarantine): undone, the row is
+# the route it was.
+_REFRESH_TAKE_DOWN_FIELDS = ("routable", "routable_reason", "missing_since", UNSERVED_ROUTE_HELD_AT_FIELD)
+
+
+def serve_committed_route(monkeypatch: pytest.MonkeyPatch, directory: Path, endpoint_id: str) -> None:
+    """Keep a committed route a rule rides on, if the refresh took its row down.
+
+    A billing or routing rule that needs a host's route with its committed
+    tariff (a video resolution table, a price schedule) is not about whether
+    the host serves it this hour. When the hourly refresh has delisted, held
+    or quarantined the row (provider_holds.row_taken_down_by_refresh), the row
+    is served again in this process with only those fields undone, built by
+    the catalog's own ingestion; a row that routes, or is unroutable for any
+    other reason, is left exactly as it is."""
+    model_id, _, rest = endpoint_id.rpartition("@")
+    provider = rest.split("/", 1)[0]
+    # Toolcall shares the provider slug, but ingestion rejects its SKU in
+    # scaledown.json and requires an explicit live flag in its companion.
+    feed = "scaledown_toolcall" if endpoint_id == "scaledown/toolcall@scaledown/prepaid" else provider
+    row = committed_row(feed, model_id)
+    # Voxtral's contract tests exercise token-only audio. Its adapter can
+    # explicitly withdraw that tariff even while Tinfoil still lists it.
+    voxtral_tariff_hold = (endpoint_id == "mistralai/voxtral-small-24b@tinfoil/prepaid"
+                           and row is not None and row.get("routable") is False
+                           and row.get("routable_reason") in {
+                               "tinfoil-unsupported-transcription-tariff", "unsupported-endpoint-or-billing",
+                           })
+    if row is None or not (row_taken_down_by_refresh(row) or voxtral_tariff_hold):
+        return
+    if _media_model(model_id):
+        # Speech and transcription routes are not built from manifest rows:
+        # the catalog builds each from its static model and drops it while the
+        # host's row is dark. Rebuild it the same way.
+        model = catalog_registry.MODELS[model_id]
+        built = catalog_ingest._build_endpoints({model_id: model})[endpoint_id]
+        bypass_catalog_caches(monkeypatch)
+        isolate_public_catalog_cache(monkeypatch)
+        monkeypatch.setitem(
+            catalog_registry.MODEL_ENDPOINTS, endpoint_id, replace(built, input_modalities=model.input_modalities)
+        )
+        return
+    revived = {key: value for key, value in row.items() if key not in _REFRESH_TAKE_DOWN_FIELDS}
+    if feed == "scaledown_toolcall":
+        revived["routable"] = True
+    serve_manifest_rows(monkeypatch, directory, feed, [revived])
+    assert endpoint_id in catalog_registry.MODEL_ENDPOINTS, f"{endpoint_id} was not rebuilt from {revived}"
+
+
+def _media_model(model_id: str) -> bool:
+    from trusted_router.speech import SPEECH_MODELS
+    from trusted_router.transcription import TRANSCRIPTION_MODELS
+
+    return model_id in SPEECH_MODELS or model_id in TRANSCRIPTION_MODELS
+
+
+def serve_committed_media_routes(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
+    """Every speech and transcription model's route on its one host, kept
+    whether or not the refresh has that host's row down this hour. Each of
+    these models has a single host, so one held row would otherwise take the
+    model out of every speech or transcription rule."""
+    from trusted_router.speech import SPEECH_MODELS
+    from trusted_router.transcription import TRANSCRIPTION_MODELS
+
+    for model_id, spec in (*SPEECH_MODELS.items(), *TRANSCRIPTION_MODELS.items()):
+        serve_committed_route(monkeypatch, directory, f"{model_id}@{spec.provider}/prepaid")

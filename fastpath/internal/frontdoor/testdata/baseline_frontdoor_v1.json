@@ -1,0 +1,498 @@
+{
+  "source": "The front door's wire before heartbeats had counts: captured from that code.",
+  "flows": {
+    "authorize_busy": [
+      {
+        "host": "owner-a",
+        "path": "/owner/authorize",
+        "request": "{\"Workspace\":\"ws-1\",\"Shard\":0,\"Estimate\":40,\"Stream\":false,\"Boot\":\"Ym9vdA==\"}",
+        "status": 200,
+        "response": "{\"Status\":\"busy\",\"Envelope\":\"\",\"EndOfLife\":\"0001-01-01T00:00:00Z\"}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/authorize",
+        "request": "{\"Workspace\":\"ws-1\",\"Request\":\"req-3\",\"Estimate\":40,\"Stream\":false,\"Boot\":\"Ym9vdA==\"}",
+        "status": 200,
+        "response": "{\"Status\":\"busy\",\"Envelope\":\"\",\"EndOfLife\":\"0001-01-01T00:00:00Z\"}"
+      }
+    ],
+    "authorize_plain": [
+      {
+        "host": "owner-a",
+        "path": "/owner/authorize",
+        "request": "{\"Workspace\":\"ws-1\",\"Shard\":0,\"Estimate\":40,\"Stream\":false,\"Boot\":\"Ym9vdA==\"}",
+        "status": 200,
+        "response": "{\"Status\":\"admitted\",\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"EndOfLife\":\"2026-10-08T13:00:00Z\"}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/authorize",
+        "request": "{\"Workspace\":\"ws-1\",\"Request\":\"req-1\",\"Estimate\":40,\"Stream\":false,\"Boot\":\"Ym9vdA==\"}",
+        "status": 200,
+        "response": "{\"Status\":\"admitted\",\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"EndOfLife\":\"2026-10-08T13:00:00Z\",\"Lease\":\"lease-1\"}"
+      }
+    ],
+    "authorize_stream_options": [
+      {
+        "host": "owner-a",
+        "path": "/owner/authorize",
+        "request": "{\"Workspace\":\"ws-1\",\"Shard\":0,\"Estimate\":40,\"Stream\":true,\"Boot\":\"Ym9vdA==\",\"OpenHeartbeat\":true,\"Ceiling\":90}",
+        "status": 200,
+        "response": "{\"Status\":\"admitted\",\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"EndOfLife\":\"2026-10-08T13:00:00Z\"}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/authorize",
+        "request": "{\"Workspace\":\"ws-1\",\"Request\":\"req-2\",\"Estimate\":40,\"Stream\":true,\"Boot\":\"Ym9vdA==\",\"OpenHeartbeat\":true,\"Ceiling\":90}",
+        "status": 200,
+        "response": "{\"Status\":\"admitted\",\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"EndOfLife\":\"2026-10-08T13:00:00Z\",\"Lease\":\"lease-1\"}"
+      }
+    ],
+    "disposition_failed": [
+      {
+        "host": "door-a",
+        "path": "/v1/disposition",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\"}",
+        "status": 200,
+        "response": "{\"Status\":\"failed\"}"
+      }
+    ],
+    "disposition_invalid": [
+      {
+        "host": "door-a",
+        "path": "/v1/disposition",
+        "request": "{\"Envelope\":\"bad\"}",
+        "status": 200,
+        "response": "{\"Status\":\"invalid\"}"
+      }
+    ],
+    "disposition_pending": [
+      {
+        "host": "door-a",
+        "path": "/v1/disposition",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\"}",
+        "status": 200,
+        "response": "{\"Status\":\"pending\"}"
+      }
+    ],
+    "disposition_reaped_snapshot": [
+      {
+        "host": "door-a",
+        "path": "/v1/disposition",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\"}",
+        "status": 200,
+        "response": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true}"
+      }
+    ],
+    "disposition_reaped_snapshot_unknown": [
+      {
+        "host": "door-a",
+        "path": "/v1/disposition",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\"}",
+        "status": 200,
+        "response": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\"}"
+      }
+    ],
+    "disposition_reaped_snapshot_zero": [
+      {
+        "host": "door-a",
+        "path": "/v1/disposition",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\"}",
+        "status": 200,
+        "response": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true}"
+      }
+    ],
+    "disposition_released": [
+      {
+        "host": "door-a",
+        "path": "/v1/disposition",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\"}",
+        "status": 200,
+        "response": "{\"Status\":\"settled\",\"Outcome\":\"released\",\"CostKnown\":true}"
+      }
+    ],
+    "disposition_settled_unknown": [
+      {
+        "host": "door-a",
+        "path": "/v1/disposition",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\"}",
+        "status": 200,
+        "response": "{\"Status\":\"settled\",\"Outcome\":\"settled\"}"
+      }
+    ],
+    "heartbeat_relay": [
+      {
+        "host": "owner-a",
+        "path": "/owner/heartbeat",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"GatewaySeq\":2,\"Hash\":\"+Zj+Bq+gz75z4ESdwrFpgwnhtXFJYPAnsoWDErFSwnU=\",\"Usage\":25,\"Running\":31,\"Echoed\":\"0001-01-01T00:00:00Z\",\"EchoGranted\":true,\"Basis\":null}",
+        "status": 200,
+        "response": "{\"Status\":\"accepted\",\"Deadline\":\"2026-10-08T12:00:30Z\"}"
+      },
+      {
+        "host": "peer-a",
+        "path": "/peer/heartbeat",
+        "request": "{\"Owner\":\"owner-a\",\"Request\":{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"GatewaySeq\":2,\"Hash\":\"+Zj+Bq+gz75z4ESdwrFpgwnhtXFJYPAnsoWDErFSwnU=\",\"Usage\":25,\"Running\":31,\"Echoed\":\"0001-01-01T00:00:00Z\",\"EchoGranted\":true,\"Basis\":null}}",
+        "status": 200,
+        "response": "{\"Status\":\"accepted\",\"Deadline\":\"2026-10-08T12:00:30Z\"}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/heartbeat",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"GatewaySeq\":2,\"Hash\":\"+Zj+Bq+gz75z4ESdwrFpgwnhtXFJYPAnsoWDErFSwnU=\",\"Usage\":25,\"Running\":31,\"Echoed\":\"0001-01-01T00:00:00Z\",\"EchoGranted\":true,\"Basis\":null}",
+        "status": 200,
+        "response": "{\"Status\":\"accepted\",\"Deadline\":\"2026-10-08T12:00:30Z\"}"
+      }
+    ],
+    "heartbeat_seq1": [
+      {
+        "host": "owner-a",
+        "path": "/owner/heartbeat",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"GatewaySeq\":1,\"Hash\":\"MxEu4U7kacPrUv6QMi7IHdQEoAk9Vlptcc53y8gSTjs=\",\"Usage\":10,\"Running\":20,\"Echoed\":\"0001-01-01T00:00:00Z\",\"Basis\":\"dGVybXM=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"accepted\",\"Deadline\":\"2026-10-08T12:00:30Z\"}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/heartbeat",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"GatewaySeq\":1,\"Hash\":\"MxEu4U7kacPrUv6QMi7IHdQEoAk9Vlptcc53y8gSTjs=\",\"Usage\":10,\"Running\":20,\"Echoed\":\"0001-01-01T00:00:00Z\",\"Basis\":\"dGVybXM=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"accepted\",\"Deadline\":\"2026-10-08T12:00:30Z\"}"
+      }
+    ],
+    "heartbeat_seq2_echo_granted": [
+      {
+        "host": "owner-a",
+        "path": "/owner/heartbeat",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"GatewaySeq\":2,\"Hash\":\"+Zj+Bq+gz75z4ESdwrFpgwnhtXFJYPAnsoWDErFSwnU=\",\"Usage\":25,\"Running\":31,\"Echoed\":\"0001-01-01T00:00:00Z\",\"EchoGranted\":true,\"Basis\":null}",
+        "status": 200,
+        "response": "{\"Status\":\"accepted\",\"Deadline\":\"2026-10-08T12:00:30Z\"}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/heartbeat",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"GatewaySeq\":2,\"Hash\":\"+Zj+Bq+gz75z4ESdwrFpgwnhtXFJYPAnsoWDErFSwnU=\",\"Usage\":25,\"Running\":31,\"Echoed\":\"0001-01-01T00:00:00Z\",\"EchoGranted\":true,\"Basis\":null}",
+        "status": 200,
+        "response": "{\"Status\":\"accepted\",\"Deadline\":\"2026-10-08T12:00:30Z\"}"
+      }
+    ],
+    "heartbeat_seq2_echoed": [
+      {
+        "host": "owner-a",
+        "path": "/owner/heartbeat",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"GatewaySeq\":2,\"Hash\":\"+Zj+Bq+gz75z4ESdwrFpgwnhtXFJYPAnsoWDErFSwnU=\",\"Usage\":25,\"Running\":31,\"Echoed\":\"2026-10-08T12:00:15Z\",\"Basis\":null}",
+        "status": 200,
+        "response": "{\"Status\":\"accepted\",\"Deadline\":\"2026-10-08T12:00:30Z\"}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/heartbeat",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"GatewaySeq\":2,\"Hash\":\"+Zj+Bq+gz75z4ESdwrFpgwnhtXFJYPAnsoWDErFSwnU=\",\"Usage\":25,\"Running\":31,\"Echoed\":\"2026-10-08T12:00:15Z\",\"Basis\":null}",
+        "status": 200,
+        "response": "{\"Status\":\"accepted\",\"Deadline\":\"2026-10-08T12:00:30Z\"}"
+      }
+    ],
+    "heartbeat_seq2_nil_hash": [
+      {
+        "host": "owner-a",
+        "path": "/owner/heartbeat",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"GatewaySeq\":2,\"Hash\":null,\"Usage\":25,\"Running\":31,\"Echoed\":\"0001-01-01T00:00:00Z\",\"EchoGranted\":true,\"Basis\":null}",
+        "status": 200,
+        "response": "{\"Status\":\"rejected\",\"Deadline\":\"0001-01-01T00:00:00Z\"}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/heartbeat",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"GatewaySeq\":2,\"Hash\":null,\"Usage\":25,\"Running\":31,\"Echoed\":\"0001-01-01T00:00:00Z\",\"EchoGranted\":true,\"Basis\":null}",
+        "status": 200,
+        "response": "{\"Status\":\"rejected\",\"Deadline\":\"0001-01-01T00:00:00Z\"}"
+      }
+    ],
+    "refund_won_reap": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"refund\",\"Charge\":0,\"Digest\":null}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/refund",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Money\":\"eyJjb3N0IjowfQ==\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "refund_won_refund": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"refund\",\"Charge\":0,\"Digest\":null}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"refund\",\"Charge\":0}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/refund",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Money\":\"eyJjb3N0IjowfQ==\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"refund\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "settle_failed": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"failed\",\"Kind\":\"\",\"Charge\":0}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"failed\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "settle_invalid": [
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"bad\",\"Charge\":0,\"Full\":null,\"Money\":null}",
+        "status": 200,
+        "response": "{\"Status\":\"invalid\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "settle_past_cutoff_appended": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"past_cutoff\",\"Kind\":\"\",\"Charge\":0}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"recorded\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "settle_recorded": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"recorded\",\"Kind\":\"\",\"Charge\":0}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"recorded\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "settle_refused_pending": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"past_cutoff\",\"Kind\":\"\",\"Charge\":0}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"pending\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "settle_refused_reaped_snapshot": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"past_cutoff\",\"Kind\":\"\",\"Charge\":0}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true}"
+      }
+    ],
+    "settle_refused_reaped_snapshot_unknown": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"past_cutoff\",\"Kind\":\"\",\"Charge\":0}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "settle_refused_reaped_snapshot_zero": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"past_cutoff\",\"Kind\":\"\",\"Charge\":0}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":true}"
+      }
+    ],
+    "settle_refused_settled_unknown": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"past_cutoff\",\"Kind\":\"\",\"Charge\":0}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"settled\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "settle_won_reap": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "settle_won_reap_zero": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":0}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "settle_won_settle": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "terminal_relay_won_reap": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31}"
+      },
+      {
+        "host": "peer-a",
+        "path": "/peer/terminal",
+        "request": "{\"Owner\":\"owner-a\",\"Request\":{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "terminal_relay_won_reap_zero": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":0}"
+      },
+      {
+        "host": "peer-a",
+        "path": "/peer/terminal",
+        "request": "{\"Owner\":\"owner-a\",\"Request\":{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":0}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ],
+    "terminal_relay_won_settle": [
+      {
+        "host": "owner-a",
+        "path": "/owner/terminal",
+        "request": "{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55}"
+      },
+      {
+        "host": "peer-a",
+        "path": "/peer/terminal",
+        "request": "{\"Owner\":\"owner-a\",\"Request\":{\"Lease\":\"lease-1\",\"Auth\":\"gwa-1\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"W01G8zpI2KtPlLmQ/Sm31FxS6u3UzC14UbgsFnJvHBc=\"}}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55}"
+      },
+      {
+        "host": "door-a",
+        "path": "/v1/settle",
+        "request": "{\"Envelope\":\"v1.eyJhIjoiZ3dhLTEiLCJ3Ijoid3MtMSIsImwiOiJsZWFzZS0xIiwibyI6Im93bmVyLWEiLCJlIjo0MCwicyI6dHJ1ZSwiZW9sIjoiMjAyNi0xMC0wOFQxMzowMDowMFoifQ.K4qtmPPKNGomquYwUiQC_5oCgIcJsFL-K74WE8SgNQc\",\"Charge\":55,\"Full\":\"eyJmdWxsIjoicmVjb3JkIn0=\",\"Money\":\"eyJjb3N0Ijo1NX0=\"}",
+        "status": 200,
+        "response": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}"
+      }
+    ]
+  }
+}

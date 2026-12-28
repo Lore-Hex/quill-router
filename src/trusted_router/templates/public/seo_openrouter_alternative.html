@@ -8,13 +8,14 @@
 <!-- ==== OA-02: Hero ==== -->
 <section class="public-hero marketing-hero">
  <div>
- <h1>OpenRouter Alternatives: TrustedRouter vs 9 AI Gateways (2026)</h1>
- <p class="lead">TrustedRouter keeps OpenRouter's one-endpoint access to 600+ models, then adds a gateway that attests to the exact build it runs and never logs prompts, an EU gateway on every account, and a 5.5% fee with no subscription.</p>
+ <h1>OpenRouter alternatives for the OpenAI SDK</h1>
+ <p class="lead">Keep your OpenAI client and switch to a hosted API. Compare 10 alternatives by cost, privacy and who can process a request when a provider goes offline.</p>
  {# Sign-up before the long table, as on the page before the Oct 27 redesign. #}
  <div class="hero-actions">
- <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Create my API key</button>
+ <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
+ <a class="btn" href="#openai-sdk">See the Python example</a>
  </div>
- <p class="microcopy">No card required. Start with 1 million free tokens.</p>
+ {% from "_free_tokens.html" import free_tokens_line %}<p class="hero-free-note">{{ free_tokens_line() }}</p>
  </div>
  </section>
 
@@ -24,10 +25,11 @@
 <section class="panel comparison-article" aria-labelledby="quick-answer-heading">
  <div class="panel-head"><h2 id="quick-answer-heading">What is the best OpenRouter alternative in 2026?</h2></div>
  <div class="panel-body">
- <p><strong>TrustedRouter is a hosted, OpenAI-compatible AI gateway: one API key and endpoint for 600+ models from 100+ providers, with automatic failover.</strong></p>
- <p>It's the best OpenRouter alternative for teams that send sensitive data to AI models or answer to auditors. Its gateway attests to the exact build it runs and never logs prompts, its EU gateway is open to every account, and its 5.5% fee falls as low as 0.1% at enterprise scale. None of the other hosted gateways compared here publishes a hardware attestation.</p>
- <p>Most tools sold as OpenRouter alternatives sit in front of provider accounts you already have. If you want what OpenRouter actually gives you, one wallet, one API key and 600+ models, TrustedRouter is the like-for-like replacement, with a gateway you can verify.</p>
- <p>The rest each cover part of the job. Self-hosted proxies leave you to run, patch and secure the gateway. Observability tools record your traffic instead of keeping it private. Cloud platforms tie you to one provider's catalog and prices: the same open model can cost up to 75% less on TrustedRouter than on Amazon Bedrock.</p>
+ <p><strong>TrustedRouter is a hosted, OpenAI-compatible AI gateway: one API key and endpoint for {{ public_catalog_claim() }} from 100+ providers, with automatic failover.</strong></p>
+ <h3>Which OpenRouter alternatives offer an OpenAI-compatible hosted API?</h3>
+ <p>For Chat Completions, try TrustedRouter or <a href="/compare/vercel-ai-gateway">Vercel AI Gateway</a> with your existing OpenAI client. On TrustedRouter, set <code>base_url</code> to <code>{{ api_base_url }}</code>, use a TrustedRouter key and choose a <a href="/models">model ID</a>. The <a href="#openai-sdk">Python example</a> lets the router pick a model. For a side-by-side test, pin the same model version on both services.</p>
+ <p>Already pay providers directly? Compare <a href="/compare/portkey">Portkey</a> for managing your own keys with <a href="/compare/litellm">LiteLLM</a> if you want to run the proxy yourself. The <a href="#alternatives-table-heading">fee comparison</a> separates gateway charges from provider bills.</p>
+ <p>Already hosting on DigitalOcean? You can keep your app on a Droplet and choose the inference API separately. <a href="/digitalocean-vs-openrouter">DigitalOcean vs OpenRouter</a> compares endpoints, provider fallback and the cost of 10,000 support replies.</p>
  <blockquote class="v2-quote">
  <p>&ldquo;&lsquo;Trust us, we won&rsquo;t peek&rsquo; was never an acceptable answer to give a client.&rdquo;</p>
  <p class="v2-quote-cite">Robot, Robot &amp; Human, a legal AI platform and TrustedRouter customer. <a href="/customers/robot-robot-human">Read the case study</a></p>
@@ -38,14 +40,15 @@
 <section class="panel comparison-article" aria-labelledby="choose-alternative-heading">
  <div class="panel-head"><h2 id="choose-alternative-heading">How to choose an OpenRouter alternative for your workload</h2></div>
  <div class="panel-body">
- <p>Start with the model IDs, request features and operating requirements you already use. Compare the cost of the same workload, including input, output, cached tokens and gateway fees. A lower headline fee does not necessarily mean a lower total bill.</p>
- <ul>
- <li><strong>One account for multiple models:</strong> check the <a href="/models">live model catalog</a> and <a href="/pricing">current route prices</a>, then verify streaming, tools and structured output on your exact route.</li>
- <li><strong>Privacy requirements:</strong> distinguish gateway attestation from downstream provider retention. Inspect <a href="/security">the security evidence</a> and set a <a href="/docs/provider-routing">minimum privacy tier and fallback policy</a> that fit your data.</li>
- <li><strong>Agent and application budgets:</strong> use <a href="/spend-controls">programmable API key spend controls</a>. Strict admission includes in-flight estimates, with latency tradeoffs; it is not an absolute final-charge ceiling.</li>
- <li><strong>Migration risk:</strong> follow the <a href="/docs/migrate-from-openrouter">OpenRouter migration guide</a>, change the base URL and key, and test representative requests before moving production traffic. Check model availability, response fields, errors and fallback behavior rather than assuming every extension is interchangeable.</li>
- </ul>
- <p>Use the comparison below to shortlist a gateway, then <a href="/docs/evals">evaluate answer quality</a> and <a href="/benchmarks">inspect measured performance</a> for the routes your application will actually call.</p>
+ <h3>How do SiliconFlow and Eden AI compare with OpenRouter?</h3>
+ <p><strong>SiliconFlow vs OpenRouter.</strong> If your app uses one Qwen or DeepSeek model, compare SiliconFlow’s direct API with a routed request for the same version. Send the same prompt at the same concurrency and record time to first token, total time and billed cost. If you need a backup provider, check which hosts can serve that exact version.</p>
+ <p><strong>Eden AI vs OpenRouter.</strong> Eden AI supports the OpenAI SDK for Chat Completions. Use a model ID from its V3 catalog. Before switching, replay a streaming conversation that calls a tool. Check that the arguments parse, the tool result reaches the next turn and your client recognizes the final event. A successful one-line chat tests none of those steps.</p>
+ <h3>Which alternatives fit chat, long documents or EU workloads?</h3>
+ <p>For a live assistant, start with <a href="/ultra-low-latency-llm-api">measured time to first token</a> and check how long the slowest turns take. For long responses, compare the <a href="/leaderboard/ultrafast">Ultrafast rankings</a> by median tokens per second. At 100 tokens per second, 2,000 output tokens take about 20 seconds after generation starts. At 200, they take about 10. For document review, compare uncached input prices using a full document and a short answer. For a European deployment, check <a href="/eu">EU routing</a> at the gateway and confirm which downstream hosts are eligible.</p>
+ <h3 id="how-to-choose-heading">If my preferred provider is unavailable, where can my prompt go?</h3>
+ <p>Suppose your app sends a private support ticket to a model and the first provider is offline. With <a href="/docs#trusted-tier"><code>nyte/trusted</code></a>, TrustedRouter can send the ticket only to another eligible provider in the Trusted tier. If none qualifies, the request stops before inference.</p>
+ <p>Read the <strong>Attested gateway</strong> column as evidence about the software that routes the request. To find out who can read the ticket during inference, check the <a href="/docs/provider-routing">downstream provider requirements and fallback rules</a> separately. If the ticket must stay in the EU, also check which providers your configuration allows.</p>
+ <p>Use the <strong>Type</strong> column to see who operates the gateway, then compare the <strong>Platform fee</strong> alongside <a href="/pricing">input, output and cached-token prices</a> for the same workload. Before switching, send a sample request using your application's model and tools. The <a href="/docs/migrate-from-openrouter">OpenRouter migration guide</a> walks through the first call.</p>
  </div>
 </section>
 
@@ -63,7 +66,7 @@
  </div>
  <div class="cta-band v2-table-cta">
  <h3>Keep your SDK. Change one URL.</h3>
- <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Create my API key</button>
+ <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
  </div>
 </section>
 
@@ -106,7 +109,7 @@
  <tbody>
  <tr><th scope="row" data-label="">Platform fee</th><td data-label="Pay as you go">5.5% on top of provider prices, at most, on text and embedding models</td><td data-label="Enterprise">Falls with volume, to as low as 0.1%</td></tr>
  <tr><th scope="row" data-label="">Subscription or seats</th><td data-label="Pay as you go">None</td><td data-label="Enterprise">None</td></tr>
- <tr><th scope="row" data-label="">Getting started</th><td data-label="Pay as you go">1 million free tokens, no card</td><td data-label="Enterprise">Migration credits, by approval, for teams moving off OpenRouter</td></tr>
+ <tr><th scope="row" data-label="">Getting started</th><td data-label="Pay as you go">{{ starter_credit_offer|capitalize }}, no card</td><td data-label="Enterprise">Migration credits, by approval, for teams moving off OpenRouter</td></tr>
  <tr><th scope="row" data-label="">Your own provider keys</th><td data-label="Pay as you go">Supported</td><td data-label="Enterprise">Supported</td></tr>
  </tbody>
  </table>
@@ -202,25 +205,6 @@
  </article>
 </section>
 
-<!-- ==== OA-10: Five questions (replaces 'How to choose') ==== -->
-<section class="quote-feature" aria-labelledby="how-to-choose-heading">
- <div>
- <h2 id="how-to-choose-heading">Five questions to ask any OpenRouter alternative.</h2>
- </div>
- <div>
- <h3>Can you prove which code handles my prompts?</h3>
- <p>A policy says what a vendor intends. TrustedRouter publishes a hardware attestation of the exact build handling your requests, and that build doesn't log prompts.</p>
- <h3>What happens when no private route is available?</h3>
- <p>A router that falls back silently can send data where you didn't intend. With a privacy floor set, TrustedRouter refuses the request instead.</p>
- <h3>Where does EU traffic go, and on which plan?</h3>
- <p>On OpenRouter, in-region routing starts with the 8% Business plan. On TrustedRouter, the EU gateway is open to every account.</p>
- <h3>What will we pay at our volume?</h3>
- <p>TrustedRouter starts at 5.5% with no subscription and falls as low as 0.1% at enterprise scale.</p>
- <h3>Who will own the company next year?</h3>
- <p>Stripe has agreed to buy OpenRouter, Palo Alto Networks owns Portkey, and Mintlify put Helicone into maintenance mode. TrustedRouter is independent.</p>
- </div>
-</section>
-
 <!-- ==== OA-11: OpenRouter vs TrustedRouter as a real table (replaces .compare-matrix) ==== -->
 <section class="panel" id="openrouter-vs-trustedrouter" aria-labelledby="head-to-head-heading">
  <div class="panel-head"><h2 id="head-to-head-heading">OpenRouter vs TrustedRouter</h2></div>
@@ -229,7 +213,7 @@
  <caption class="v2-sr">OpenRouter compared with TrustedRouter.</caption>
  <thead><tr><th scope="col"></th><th scope="col">OpenRouter</th><th scope="col">Trusted<wbr>Router</th></tr></thead>
  <tbody>
- <tr><th scope="row" data-label="">API</th><td data-label="OpenRouter">OpenAI compatible</td><td data-label="TrustedRouter">OpenAI compatible; OpenRouter routing fields accepted</td></tr><tr><th scope="row" data-label="">Platform fee</th><td data-label="OpenRouter">5.5% on credit purchases (Standard); 8% (Business)</td><td data-label="TrustedRouter">5.5% max on text and embeddings; as low as 0.1% at enterprise scale</td></tr><tr><th scope="row" data-label="">EU routing</th><td data-label="OpenRouter">In-region routing on Business and Enterprise plans only</td><td data-label="TrustedRouter">EU gateway on every account; EU-only providers by allowlist</td></tr><tr><th scope="row" data-label="">Prompt and output logging</th><td data-label="OpenRouter">Off by default; opt in for a 1% discount</td><td data-label="TrustedRouter">Never logged</td></tr><tr><th scope="row" data-label="">Hardware attestation</th><td data-label="OpenRouter">No</td><td data-label="TrustedRouter">Running build attested; every build signed</td></tr><tr><th scope="row" data-label="">Gateway source</th><td data-label="OpenRouter">Closed</td><td data-label="TrustedRouter">Source-available (BUSL-1.1); on-prem gateway Apache-2.0</td></tr><tr><th scope="row" data-label="">Ownership</th><td data-label="OpenRouter">Stripe agreed to acquire (announced Aug 19, 2026)</td><td data-label="TrustedRouter">Independent</td></tr>
+ <tr><th scope="row" data-label="">API</th><td data-label="OpenRouter">OpenAI compatible</td><td data-label="TrustedRouter">OpenAI compatible; OpenRouter routing fields accepted</td></tr><tr><th scope="row" data-label="">Platform fee</th><td data-label="OpenRouter">5.5% on credit purchases (Standard); 8% (Business)</td><td data-label="TrustedRouter">5.5% max on text and embeddings; as low as 0.1% at enterprise scale</td></tr><tr><th scope="row" data-label="">EU routing</th><td data-label="OpenRouter">In-region routing on Business and Enterprise plans only</td><td data-label="TrustedRouter">EU gateway on every account; EU-only providers by allowlist</td></tr><tr><th scope="row" data-label="">Prompt and output logging</th><td data-label="OpenRouter">Off by default; opt in for a 1% discount</td><td data-label="TrustedRouter">Never logged</td></tr><tr><th scope="row" data-label="">Hardware attestation</th><td data-label="OpenRouter">No</td><td data-label="TrustedRouter">Running build attested; every build signed</td></tr><tr><th scope="row" data-label="">Gateway source</th><td data-label="OpenRouter">Closed</td><td data-label="TrustedRouter">Apache-2.0 (hosted and on-prem)</td></tr><tr><th scope="row" data-label="">Ownership</th><td data-label="OpenRouter">Stripe agreed to acquire (announced Aug 19, 2026)</td><td data-label="TrustedRouter">Independent</td></tr>
  </tbody>
  </table>
  </div>
@@ -245,12 +229,12 @@
 </section>
 
 <!-- ==== OA-03: Quickstart (copy changes only; code panel unchanged) ==== -->
-<section class="marketing-split" aria-label="OpenRouter alternative quickstart">
+<section id="openai-sdk" class="marketing-split" aria-label="OpenRouter alternative quickstart">
  <div class="marketing-copy">
  <h2>Switch from OpenRouter in one base URL.</h2>
  <p>Keep the OpenAI SDK and swap the base URL and key. OpenRouter-style routing fields such as <code>provider.order</code>, <code>provider.only</code> and <code>provider.ignore</code> carry over, so most migrations are a config change.</p>
- <p><button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Create my API key</button></p>
- <p class="microcopy">No card required. Start with 1 million free tokens.</p>
+ <p><button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button></p>
+ {% from "_free_tokens.html" import free_tokens_line %}<p class="hero-free-note">{{ free_tokens_line() }}</p>
  </div>
  <div class="copy-terminal">
  <pre><code>import os
@@ -286,9 +270,9 @@ response = client.chat.completions.create(
  <span>Create a key and run your existing integration through TrustedRouter.</span>
  </div>
  <div class="cta-band-actions">
- <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Create my API key</button>
+ <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
  </div>
- <span class="microcopy">No card required. Start with 1 million free tokens.</span>
+ {% from "_free_tokens.html" import free_tokens_line %}<span class="hero-free-note">{{ free_tokens_line() }}</span>
 </section>
 
 <!-- ==== OA-14b: Migration resources (two links added) ==== -->
@@ -299,6 +283,7 @@ response = client.chat.completions.create(
  <li><a href="/docs/migrate-from-openrouter">Migration guide</a><span>Endpoints, headers, provider controls, and compatibility</span></li>
  <li><a href="/docs/agent-setup">Agent setup</a><span>Codex, Claude Code, Cursor, and eval runners</span></li>
  <li><a href="/compare/models">Model comparisons</a><span>Current price, latency, throughput, privacy, and provider routes</span></li>
+ <li><a href="/leaderboard/ultrafast?metric=answer">Visible answer leaderboard</a><span>Compare long replies excluding reasoning tokens</span></li>
  <li><a href="/leaderboard">Provider leaderboard</a><span>Measured route performance and availability</span></li>
  </ul>
  </div>

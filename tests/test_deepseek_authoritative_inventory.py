@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests import catalog_vehicles
+from tests.provider_holds import assert_still_served
 from trusted_router import catalog_ingest
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
 from trusted_router.catalog_data import ModelEndpoint
@@ -32,7 +33,7 @@ def test_deepseek_endpoints_match_authenticated_manifest(usage_type: str) -> Non
 def test_deepseek_serves_rolling_flash_and_another_host_the_v41_release(usage: str) -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert f"deepseek/deepseek-flash@deepseek/{usage}" in MODEL_ENDPOINTS
+    assert_still_served(f"deepseek/deepseek-flash@deepseek/{usage}")
     # Other providers' independently verified immutable release stays available.
     assert any(
         endpoint.model_id == "deepseek/deepseek-v4.1-flash"

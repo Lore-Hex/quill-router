@@ -237,12 +237,12 @@ restore_promotion_history() {
     region="${HISTORY_REGIONS[$index]}"
     old_revision="${HISTORY_OLD_REVISIONS[$index]}"
     old_ingress="${HISTORY_OLD_INGRESSES[$index]}"
-    if ! gc run services update-traffic "$INTERNAL_SERVICE" --region "$region" \
+    if ! redact_addresses --stderr gc run services update-traffic "$INTERNAL_SERVICE" --region "$region" \
         --to-revisions="${old_revision}=100" --quiet >/dev/null; then
       echo "CRITICAL: restore traffic with: gcloud --project ${PROJECT_ID} run services update-traffic ${INTERNAL_SERVICE} --region ${region} --to-revisions=${old_revision}=100 --quiet" >&2
       restore_failed=1
     fi
-    if ! gc run services update "$INTERNAL_SERVICE" --region "$region" \
+    if ! redact_addresses --stderr gc run services update "$INTERNAL_SERVICE" --region "$region" \
         --ingress "$old_ingress" --quiet >/dev/null; then
       echo "CRITICAL: restore ingress with: gcloud --project ${PROJECT_ID} run services update ${INTERNAL_SERVICE} --region ${region} --ingress ${old_ingress} --quiet" >&2
       restore_failed=1
@@ -261,14 +261,14 @@ restore_in_flight_promotion() {
   [ "$marker_status" -ne 1 ] || return 0
   [ "$marker_status" -eq 0 ] || return 1
   if [ "$IN_FLIGHT_PHASE" = promotion-armed ]; then
-    if ! gc run services update-traffic "$INTERNAL_SERVICE" \
+    if ! redact_addresses --stderr gc run services update-traffic "$INTERNAL_SERVICE" \
         --region "$IN_FLIGHT_REGION" \
         --to-revisions="${IN_FLIGHT_OLD_REVISION}=100" --quiet >/dev/null; then
       echo "CRITICAL: restore traffic with: gcloud --project ${PROJECT_ID} run services update-traffic ${INTERNAL_SERVICE} --region ${IN_FLIGHT_REGION} --to-revisions=${IN_FLIGHT_OLD_REVISION}=100 --quiet" >&2
       restore_failed=1
     fi
   fi
-  if ! gc run services update "$INTERNAL_SERVICE" --region "$IN_FLIGHT_REGION" \
+  if ! redact_addresses --stderr gc run services update "$INTERNAL_SERVICE" --region "$IN_FLIGHT_REGION" \
       --ingress "$IN_FLIGHT_OLD_INGRESS" --quiet >/dev/null; then
     echo "CRITICAL: restore ingress with: gcloud --project ${PROJECT_ID} run services update ${INTERNAL_SERVICE} --region ${IN_FLIGHT_REGION} --ingress ${IN_FLIGHT_OLD_INGRESS} --quiet" >&2
     restore_failed=1
@@ -375,6 +375,7 @@ fi
 ENV_VARS=(
   "TR_ENVIRONMENT=production"
   "TR_SERVICE_SURFACE=internal"
+  "TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED=true"
   "TR_RELEASE=$(legacy_env_required TR_RELEASE)"
   "TR_TRUSTED_DOMAIN=$(legacy_env_required TR_TRUSTED_DOMAIN)"
   "TR_TRUSTED_DOMAIN_ALIASES=$(legacy_env_required TR_TRUSTED_DOMAIN_ALIASES)"
@@ -410,12 +411,12 @@ ENV_VARS=(
   "TR_TRUST_GCP_RELEASE_FALLBACK_URLS=$(legacy_env_required TR_TRUST_GCP_RELEASE_FALLBACK_URLS)"
   "TR_TRUST_AWS_RELEASE_URL=$(legacy_env_required TR_TRUST_AWS_RELEASE_URL)"
   "TR_TRUST_AZURE_RELEASE_URL=$(legacy_env_required TR_TRUST_AZURE_RELEASE_URL)"
-  "TR_OPERATOR_IDENTITIES=$(legacy_env_required TR_OPERATOR_IDENTITIES)"
 )
 
 # Preserve the federation and synthetic switches exactly as the legacy
 # revision carries them; an absent optional value is simply not rendered.
 for optional_plain_name in \
+  TR_JUICE_DESIGNS_ENABLED \
   TR_FEDERATION_HOME_BASE_URL \
   TR_FEDERATION_CREDIT_PEER_BASE_URL \
   TR_FEDERATION_DEFERRED_SETTLEMENT_ENABLED \
@@ -436,6 +437,7 @@ SECRET_ENVS=()
 for required_secret_env in \
   TR_INTERNAL_GATEWAY_TOKEN \
   TR_OPERATOR_TOKEN \
+  TR_OPERATOR_IDENTITIES \
   TR_OBSERVER_INTERNAL_TOKEN \
   TR_SYNTHETIC_MONITOR_API_KEY \
   TR_SENTRY_DSN; do
@@ -482,6 +484,8 @@ SECRET_ENVS+=("TR_OPERATIONAL_ANALYTICS_CLICKHOUSE_PASSWORD=${secret_reference}"
 NETWORK_ARGS=(
   --network "${TR_CLOUD_RUN_NETWORK:-default}"
   --subnet "${TR_CLOUD_RUN_SUBNET:-default}"
+  # The fast path nodes' internal port is for tagged services (infra/fastpath_door_firewall.tf).
+  --network-tags tr-fastpath-client
   --vpc-egress private-ranges-only
 )
 
@@ -584,7 +588,12 @@ if [ "$STAGE" = routed ]; then
     fi
     active_revision="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["name"])' <<<"$active_json")"
     active_mode="$(revision_env "$active_json" TR_RATE_LIMIT_CLIENT_IP_MODE __missing__)"
-    service_json="$(gc run services describe "$INTERNAL_SERVICE" --region "$target" --format=json)" || exit 1
+    describe_status=0
+    service_json="$(gc run services describe "$INTERNAL_SERVICE" --region "$target" --format=json 2>/dev/null)" || describe_status=$?
+    if [ "$describe_status" -ne 0 ]; then
+      echo "ERROR: cannot read service ${INTERNAL_SERVICE} in ${target} (exit ${describe_status})" >&2
+      exit 1
+    fi
     state="$(python3 -c '
 import json
 import sys
@@ -619,8 +628,12 @@ verify_internal_restore() {
   active_revision="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["name"])' \
     <<<"$active_json")" || return 1
   [ "$active_revision" = "$old_revision" ] || return 1
-  service_json="$(gc run services describe "$INTERNAL_SERVICE" --region "$region" --format=json)" || \
+  local describe_status=0
+  service_json="$(gc run services describe "$INTERNAL_SERVICE" --region "$region" --format=json 2>/dev/null)" || describe_status=$?
+  if [ "$describe_status" -ne 0 ]; then
+    echo "ERROR: cannot read service ${INTERNAL_SERVICE} in ${region} (exit ${describe_status})" >&2
     return 1
+  fi
   python3 -c '
 import json
 import sys
@@ -648,12 +661,12 @@ fail_routed_region() {
     old_revision="${ORIGINAL_REVISIONS[$index]}"
     old_ingress="${ORIGINAL_INGRESSES[$index]}"
     if [ "$index" != "$failed_index" ] || [ "$restore_current_traffic" -eq 1 ]; then
-      if ! gc run services update-traffic "$INTERNAL_SERVICE" --region "$region" \
+      if ! redact_addresses --stderr gc run services update-traffic "$INTERNAL_SERVICE" --region "$region" \
           --to-revisions="${old_revision}=100" --quiet >/dev/null; then
         restore_failed=1
       fi
     fi
-    if ! gc run services update "$INTERNAL_SERVICE" --region "$region" \
+    if ! redact_addresses --stderr gc run services update "$INTERNAL_SERVICE" --region "$region" \
         --ingress "$old_ingress" --quiet >/dev/null; then
       restore_failed=1
     fi
@@ -694,7 +707,7 @@ for index in "${!TARGET_REGIONS[@]}"; do
     --set-env-vars "$SET_ENV_VARS" --set-secrets "$SET_SECRETS"
   )
   if [ "$STAGE" = companion ]; then
-    gc_router_revision run deploy "$INTERNAL_SERVICE" "${deploy_args[@]}" --quiet
+    redact_addresses -- gc_router_revision run deploy "$INTERNAL_SERVICE" "${deploy_args[@]}" --quiet
     continue
   fi
 
@@ -704,7 +717,7 @@ for index in "${!TARGET_REGIONS[@]}"; do
     echo "ERROR: refusing to widen ingress without durable recovery state" >&2
     exit 1
   }
-  if ! new_revision="$(gc_router_revision run deploy "$INTERNAL_SERVICE" "${deploy_args[@]}" \
+  if ! new_revision="$(redact_addresses -- gc_router_revision run deploy "$INTERNAL_SERVICE" "${deploy_args[@]}" \
       --no-traffic --format 'value(status.latestCreatedRevisionName)' --quiet)"; then
     fail_routed_region "$index" "no-traffic deploy failed"
   fi
@@ -778,10 +791,10 @@ PY
   # Marker is durable before the mutation whose outcome can be ambiguous.
   arm_promotion "$target" "$old_revision" "$new_revision" "$old_ingress" || \
     fail_routed_region "$index" "promotion marker failed"
-  gc run services update-traffic "$INTERNAL_SERVICE" --region "$target" \
+  redact_addresses --stderr gc run services update-traffic "$INTERNAL_SERVICE" --region "$target" \
     --to-revisions="${new_revision}=100" --quiet >/dev/null || \
     fail_routed_region "$index" "promotion failed"
-  gc run services update "$INTERNAL_SERVICE" --region "$target" \
+  redact_addresses --stderr gc run services update "$INTERNAL_SERVICE" --region "$target" \
     --ingress internal-and-cloud-load-balancing --quiet >/dev/null || \
     fail_routed_region "$index" "ingress restriction failed"
   record_promotion_history "$target" "$old_revision" "$new_revision" "$old_ingress" || \

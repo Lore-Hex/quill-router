@@ -78,6 +78,7 @@ body.console:has(.activation-flow) { background: var(--tr-color-surface-bg-alt);
 .activation-code-head .btn { flex: 0 0 auto; }
 .activation-code-panel pre { display: grid; gap: 10px; margin: 0; padding: 20px; overflow: auto; max-height: 320px; background: var(--tr-color-surface-panel); color: var(--tr-color-text-primary); font-family: var(--tr-font-family-mono); font-size: 13px; line-height: 1.7; white-space: pre; }
 .activation-onboarding-agent pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.activation-rotation-note { margin: 0; padding: 12px 16px; border-top: 1px solid var(--tr-color-line-rule); font-size: 14px; line-height: 1.5; }
 .activation-code-panel .copy-status { min-height: 0; margin: 0; padding: 0 16px; }
 .activation-code-panel .copy-status:not(:empty) { padding-top: 8px; padding-bottom: 8px; border-top: 1px solid var(--tr-color-line-rule); }
 .activation-console-link { display: flex; justify-content: flex-end; margin-top: 16px; font-size: 14px; }

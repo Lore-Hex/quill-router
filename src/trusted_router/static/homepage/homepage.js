@@ -47,10 +47,50 @@ async function copyText(text, button) {
 $$('.trc .fl button').forEach(button=>button.addEventListener('click',()=>{
  $$('.trc .fl button').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));
  $$('.trc tbody').forEach(t=>t.hidden=t.dataset.f!==button.dataset.f);
- const count=$$('.trc tbody:not([hidden]) tr').length;
- $('.trc .cnt').textContent=button.dataset.f==='all'?`Featured · ${count} of ${DATA.catalog_total}`:`${button.textContent.trim()} · ${count} shown`;
+ const count=$$('.trc tbody:not([hidden]) tr.hm-row').length;
+ $('.trc .cnt').textContent=button.dataset.f==='all'?`Featured · ${count} shown`:`${button.textContent.trim()} · ${count} shown`;
  track('home.catalog_filter',{filter:button.textContent.toLowerCase()});
 }));
+// Phones: each model is a row that opens. Tapping the row, or its + button,
+// shows the model ID and exact prices. Links and info tips work on their own.
+const catalogTable=$('.trc .hm-table');
+if(catalogTable){
+ catalogTable.classList.add('hm-js');
+ $$('tr.hm-row',catalogTable).forEach(row=>{
+  const button=$('.hm-toggle',row);
+  row.addEventListener('click',event=>{
+   if(!matchMedia('(max-width:880px)').matches) return;
+   if(event.target.closest('a,.tipt')) return;
+   const open=!row.classList.contains('is-open');
+   row.classList.toggle('is-open',open);
+   button.setAttribute('aria-expanded',String(open));
+  });
+ });
+}
+// "Newest models" scrolls sideways. Arrows appear only when there is more to see. Reaching an
+// end dims its arrow without disabling it, so keyboard focus stays put.
+const newestRow=$('#newest-models-row');
+if(newestRow){
+ const steps=$$('[data-newest-step]');
+ const ended=step=>step<0?newestRow.scrollLeft<4:newestRow.scrollLeft+newestRow.clientWidth>newestRow.scrollWidth-4;
+ const sync=()=>steps.forEach(button=>{
+  button.hidden=newestRow.scrollWidth<=newestRow.clientWidth;
+  button.setAttribute('aria-disabled',String(ended(Number(button.dataset.newestStep))));
+ });
+ steps.forEach(button=>button.addEventListener('click',()=>{
+  const step=Number(button.dataset.newestStep);
+  if(ended(step))return;
+  const card=$('li:last-child',newestRow).offsetWidth;
+  const smooth=!matchMedia('(prefers-reduced-motion:reduce)').matches;
+  newestRow.scrollBy({left:step*card*Math.max(1,Math.floor(newestRow.clientWidth/card)-1),behavior:smooth?'smooth':'auto'});
+ }));
+ // Once per page view, so the count is visitors who looked past the first cards.
+ let scrolled=false;
+ newestRow.addEventListener('scroll',()=>{hideTip();sync();if(!scrolled&&newestRow.scrollLeft>40){scrolled=true;track('home.newest_models_scrolled');}},{passive:true});
+ newestRow.addEventListener('click',event=>{if(event.target.closest('[data-newest-model]'))track('home.newest_model_opened');});
+ addEventListener('resize',sync);
+ sync();
+}
 $$('[data-alias]').forEach(button=>button.addEventListener('click',async()=>{
  if(await copyText(button.dataset.alias,button)){
   feedback('Copied '+button.dataset.alias);
@@ -112,22 +152,35 @@ document.addEventListener('DOMContentLoaded',()=>window.TRCode?.wireCopy($('[dat
  fallback:'Clipboard unavailable. Select the text and copy it manually.',resetAfter:1600,
  onCopy:()=>track(lang==='agent'?'home.agent_prompt_copied':'home.code_copied',{tab:lang,from:source})}));
 renderCode();
-// Hero migration shortcut: copy the prompt and reveal it in the migration block.
-const heroMigrate=$('[data-migrate-with-agent]');
-heroMigrate?.addEventListener('click',async()=>{
- // Start the clipboard write inside the click gesture; show the prompt even
- // if the browser is still waiting for clipboard permission.
- const copying=copyText(AGENT,heroMigrate);
+// Hero "Use your agent": copy the agent prompt in place, like a copy button.
+// It keeps focus (no disabled state) and its width while it reads "Copied".
+// Only if the clipboard is unavailable, open the prompt in the migration
+// block so it can be copied by hand.
+const heroAgent=$('[data-hero-agent-prompt]');
+let heroAgentBusy=false;
+heroAgent?.addEventListener('click',async()=>{
+ if(heroAgentBusy)return;
+ heroAgentBusy=true;
+ let copied=false;
+ // Start the clipboard write inside the click gesture.
+ try{await navigator.clipboard.writeText(AGENT);copied=true;}catch{}
+ if(copied){
+  const label=heroAgent.innerHTML;
+  heroAgent.style.minWidth=heroAgent.offsetWidth+'px';
+  heroAgent.textContent='Copied';
+  feedback('Agent prompt copied. Paste it into your coding agent.');
+  track('home.hero_agent_prompt_copied');
+  setTimeout(()=>{heroAgent.innerHTML=label;heroAgent.style.minWidth='';heroAgentBusy=false;},1600);
+  return;
+ }
+ heroAgentBusy=false;
  const example=$('#migration-example');
  if(example)example.open=true;
  setLang('agent');
  pre.focus({preventScroll:true});
  const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
  $('#migrate')?.scrollIntoView({behavior:reduce?'auto':'smooth',block:'start'});
- if(await copying){
-  feedback('Agent prompt copied. Paste it into your agent.');
-  track('home.hero_agent_prompt_copied');
- }else feedback('Could not copy. Use the prompt’s copy button or select the text to copy it.');
+ feedback('Could not copy. Select the prompt below and copy it.');
 });
 const labs=$('.trh .labs');let keyboardInput=false;
 document.addEventListener('keydown',()=>{keyboardInput=true;},true);document.addEventListener('pointerdown',()=>{keyboardInput=false;},true);
@@ -150,7 +203,6 @@ $$('#faq details').forEach((el,index)=>{
  });
 });
 $$('.trc .m a').forEach(a=>a.addEventListener('click',()=>track('home.catalog_row_clicked',{model_id:a.href.split('/models/')[1]})));
-$$('[data-token-exchange-banner]').forEach(a=>a.addEventListener('click',()=>track('home.token_exchange_clicked')));
 // Shared auth-aware chrome replaces signed-in links; delegate so tracking survives.
 function trackHomepageCta(event){
  const a=event.target.closest('.button-primary[href="/console/api-keys"]:not(.signin)');

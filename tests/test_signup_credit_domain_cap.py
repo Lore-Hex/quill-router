@@ -7,9 +7,7 @@ in an hour, each collecting the starter credit.
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -19,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
+from tests.spanner_races import run_threads
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.signup_gate import (
@@ -29,7 +28,7 @@ from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_postgres import PostgresStore
 from trusted_router.typed_balance import live_credit_summary
 
-CREDIT = 300_000
+CREDIT = 30_000
 
 
 @pytest.mark.parametrize(
@@ -89,6 +88,18 @@ def _credit_for(store: Any, email: str, *, limit: int | None, credit: int = CRED
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("previous", [0, 30_000, 300_000])
+def test_new_default_does_not_replace_or_repeat_a_historical_grant(backend: str, previous: int) -> None:
+    store = BACKENDS[backend]()
+    current = Settings(environment="test").signup_trial_credit_microdollars
+    old_email, new_email = "old@gmail.com", "new@gmail.com"
+    assert _credit_for(store, old_email, limit=None, credit=previous) == previous
+    assert _credit_for(store, new_email, limit=None, credit=current) == 30_000
+    assert _credit_for(store, old_email, limit=None, credit=current) == previous
+    assert _credit_for(store, new_email, limit=None, credit=current) == 30_000
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_only_first_accounts_on_a_domain_get_credit(backend: str) -> None:
     store = BACKENDS[backend]()
     credits = [_credit_for(store, f"u{i}@Corp.Example", limit=3) for i in range(5)]
@@ -111,8 +122,8 @@ def test_returning_user_and_zero_credit_signup_do_not_use_the_allowance(backend:
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_capped_signup_is_not_enrolled_in_social_rewards(backend: str) -> None:
     store = BACKENDS[backend]()
-    assert _credit_for(store, "a@corp.example", limit=1, credit=150_000, issuer="issuer") == 150_000
-    assert _credit_for(store, "b@corp.example", limit=1, credit=150_000, issuer="issuer") == 0
+    assert _credit_for(store, "a@corp.example", limit=1, credit=30_000, issuer="issuer") == 30_000
+    assert _credit_for(store, "b@corp.example", limit=1, credit=30_000, issuer="issuer") == 0
     a = store.find_user_by_email("a@corp.example")
     b = store.find_user_by_email("b@corp.example")
     assert store.get_social_reward_enrollment(a.id) is not None
@@ -158,9 +169,10 @@ def _google_signup(client: TestClient, email: str) -> int:
 
 def test_google_signups_on_one_workspace_domain_stop_getting_credit(google_client: TestClient) -> None:
     allowance = STARTER_CREDIT_ACCOUNTS_PER_DOMAIN
-    farm = [_google_signup(google_client, f"bot{i}@farm.example") for i in range(allowance + 2)]
-    assert farm[:allowance] == [CREDIT] * allowance
-    assert farm[allowance:] == [0, 0]
+    for domain in ("farmcorp.com", "farmcorp.ai"):
+        farm = [_google_signup(google_client, f"bot{i}@{domain}") for i in range(allowance + 2)]
+        assert farm[:allowance] == [CREDIT] * allowance
+        assert farm[allowance:] == [0, 0]
     gmail = [_google_signup(google_client, f"person{i}@gmail.com") for i in range(allowance + 2)]
     assert gmail == [CREDIT] * (allowance + 2)
 
@@ -169,11 +181,9 @@ def test_concurrent_first_signups_on_a_domain_grant_at_most_the_limit_spanner() 
     """Every transaction reads the absent counter before any commits; the fake
     store's commit validation must abort and retry the losers."""
     racers = 6
-    store, db = make_fake_store(ready_barrier=threading.Barrier(racers))
-    with ThreadPoolExecutor(racers) as pool:
-        credits = list(pool.map(
-            lambda i: _credit_for(store, f"r{i}@race.example", limit=3), range(racers)
-        ))
+    store, db = make_fake_store()
+    credits = run_threads(
+        [lambda i=i: _credit_for(store, f"r{i}@race.example", limit=3) for i in range(racers)], db=db)
     assert sorted(credits) == [0, 0, 0, CREDIT, CREDIT, CREDIT]
     assert db.aborts > 0
 

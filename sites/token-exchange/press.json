@@ -3,7 +3,7 @@
   "short_name": "NYTE",
   "website": "https://nytokenexchange.com",
   "updated": "2026-11-05",
-  "contact": "help@trustedrouter.com",
+  "contact": "https://trustedrouter.com/support",
   "one_sentence": "NY Token Exchange (NYTE) is the marketplace for buyers and sellers of inference.",
   "boilerplate": "NY Token Exchange (NYTE) is an enterprise AI inference service powered by TrustedRouter and operated by Lore Hex Corp, a Delaware corporation. It brings model and provider selection, routing, cost controls and privacy requirements into one OpenAI-compatible API. Buyers can evaluate representative workloads and select providers against their quality, cost and confidentiality requirements. Inference providers can apply to make capacity available through the exchange. NYTE requires confidential AI routes, with verification evidence and eligibility assessed for the selected route. AI tokens measure model inputs and outputs; NYTE is not a securities or cryptocurrency exchange. Learn more at nytokenexchange.com.",
   "founder_bio": "Joseph Perla is the founder and CEO of Lore Hex Corp, the company behind TrustedRouter and NY Token Exchange. TrustedRouter was built around the principle that a model gateway should not become another place that collects every prompt. Its gateway publishes source code and hardware-attestation evidence so customers can verify the software handling their requests.",
@@ -15,7 +15,7 @@
     ["Operator", "Lore Hex Corp, a Delaware corporation"],
     ["Founder and CEO", "Joseph Perla"],
     ["Website", "nytokenexchange.com"],
-    ["Press contact", "help@trustedrouter.com"]
+    ["Press contact", "https://trustedrouter.com/support"]
   ],
   "questions": [
     ["What is a token?", "A token is a unit used to measure model inputs and outputs, such as pieces of text. Here, tokens refer to AI inference usage, not cryptocurrency or a financial asset."],
@@ -25,6 +25,6 @@
     ["Does New York mean requests stay in New York?", "No. The name identifies the market audience, not an inference location, office address or residency guarantee. Processing locations and eligibility depend on the selected provider, route and agreed terms."],
     ["Are capacity futures or derivatives live?", "No. Those are roadmap topics, not live products. The current offering is access to AI inference. NYTE is not a securities or cryptocurrency exchange and is not affiliated with the New York Stock Exchange."],
     ["Where can I check prices, availability and security claims?", "Use the live model catalog, provider pages, status page and trust center linked below. Catalog totals, rates and availability change. Request a dated confirmation before quoting a figure; public assets and illustrative demos are not service-level or savings guarantees."],
-    ["Can I request an interview, founder photo or a custom asset?", "Yes. Email help@trustedrouter.com with your publication, topic, deadline and time zone. The team can coordinate interviews, current company figures, approved photography and additional formats. This kit contains public materials only; commercial decks are shared through their separate request flows."]
+    ["Can I request an interview, founder photo or a custom asset?", "Yes. Use the form at https://trustedrouter.com/support and include your publication, topic, deadline and time zone. The team can coordinate interviews, current company figures, approved photography and additional formats. This kit contains public materials only; commercial decks are shared through their separate request flows."]
   ]
 }

@@ -3,21 +3,18 @@
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.providers._direct_openai import (
     DirectOpenAIProvider,
     DirectOpenAIProviderSpec,
 )
+from trusted_router import refreshed_data
 
 SLUG = "io-net"
 BASE_URL = "https://api.intelligence.io.solutions/api/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src/trusted_router/data/provider_models/io-net.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "io-net.json"
 MANIFEST_STALE_FALLBACK = True
 
 

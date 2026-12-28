@@ -11,10 +11,15 @@ marks an invalid manifest, stays non-current.
 The pin is set at import, not in a fixture: ``trusted_router.main`` builds an
 app at import, and that app prewarms the public catalog cache before any
 fixture runs. conftest imports this module before the app.
+
+Tests of today's catalog (TR_TEST_CATALOG=live) judge it as production will,
+on the real clock: an expired manifest's routes are not sold, and another
+provider's price becomes the published one.
 """
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime
 
 from trusted_router import catalog_data
@@ -23,4 +28,5 @@ from trusted_router import catalog_data
 CATALOG_FRESHNESS_INSTANT = datetime(2000, 1, 1, tzinfo=UTC)
 
 REAL_CATALOG_CLOCK = catalog_data._utc_now
-catalog_data._utc_now = lambda: CATALOG_FRESHNESS_INSTANT
+if os.environ.get("TR_TEST_CATALOG") != "live":
+    catalog_data._utc_now = lambda: CATALOG_FRESHNESS_INSTANT

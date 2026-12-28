@@ -377,7 +377,7 @@ Deployment sequence:
 5. Stage the same image with `--backend lexe` and a new suffix. The deployment
    guard refuses this while pre-Lexe funding revisions exist. Verify dependency
    preflight, promote, and run the public unpaid create/cancel smoke.
-6. Greg pays a small invoice through the unchanged website. Verify settled
+6. The Lightning partner pays a small invoice through the unchanged website. Verify settled
    gross equals net plus fee, the promised USD credit is applied exactly once,
    and an API call works. Until that payment lands, report invoice-path
    verification separately from funded end-to-end verification.

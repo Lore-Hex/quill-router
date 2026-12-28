@@ -134,6 +134,45 @@ def is_users_chat_browser_key(api_key: ApiKey, workspace_id: str, user_id: str) 
     return api_key.workspace_id == workspace_id and api_key.creator_user_id == user_id
 
 
+def chat_browser_key_consumed(snapshot: ApiKeyUsageSnapshot) -> int:
+    """What a chat key's lifetime limit is measured against."""
+    byok = snapshot.byok_usage_microdollars if snapshot.api_key.include_byok_in_limit else 0
+    return snapshot.usage_microdollars + byok + snapshot.reserved_microdollars
+
+
+def chat_browser_key_freeze(snapshot: ApiKeyUsageSnapshot) -> dict[str, Any]:
+    """The update that freezes a chat key: disabled, and its lifetime limit
+    lowered (never raised) to what it has used and holds. Disabling alone is a
+    metadata write that a request which already read the key can outrun; the
+    lower refuses its hold."""
+    return {"disabled": True, "limit_microdollars_at_most": chat_browser_key_consumed(snapshot)}
+
+
+def chat_browser_key_frozen(snapshot: ApiKeyUsageSnapshot) -> bool:
+    """Disabled and with no headroom under its lifetime limit. Either alone
+    is not enough: a key only disabled (an owner's console disable, a
+    metadata write) can still take a hold from a request that read it
+    before, and a key only at its limit gets headroom back when one of its
+    holds is refunded or settles below its estimate."""
+    key = snapshot.api_key
+    return (
+        key.disabled
+        and key.limit_microdollars is not None
+        and key.limit_microdollars <= chat_browser_key_consumed(snapshot)
+    )
+
+
+def freeze_chat_browser_keys(store: Any, workspace_id: str, user_id: str) -> None:
+    """Freeze every indexed chat key of the user's in the workspace that has
+    not expired and is not frozen already. API key auth reads no membership,
+    so a removed user's keys would otherwise stay usable."""
+    now = utcnow().isoformat()
+    for snapshot in store.list_chat_browser_keys(workspace_id, user_id):
+        expired = chat_browser_key_index_expired({"expires_at": snapshot.api_key.expires_at}, now)
+        if not expired and not chat_browser_key_frozen(snapshot):
+            store.update_key(snapshot.api_key.hash, chat_browser_key_freeze(snapshot))
+
+
 def api_key_usage_from_typed(
     api_key: ApiKey,
     typed: dict[str, Any] | None,

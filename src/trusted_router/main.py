@@ -13,10 +13,12 @@ Heavy logic lives elsewhere:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import re
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from fastapi import APIRouter, FastAPI, Request
@@ -25,11 +27,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from trusted_router.analytics_sink import create_analytics_sink
+from trusted_router.authorize_refusal_log import note_refusal, raise_site, schema_site
 from trusted_router.axiom_config import init_axiom
 from trusted_router.catalog import validate_auto_model_order
 from trusted_router.catalog_ingest import report_refused_manifest_rows
-from trusted_router.config import Settings, get_settings, in_v2_cohort
+from trusted_router.config import Settings, get_settings
 from trusted_router.dashboard import public_not_found_html, public_not_found_markdown
+from trusted_router.domains import request_hostname, subdomain_signin_origin
 from trusted_router.errors import error_response
 from trusted_router.gateway_timing import gateway_error_timing_fields
 from trusted_router.markdown_negotiation import (
@@ -83,6 +87,10 @@ from trusted_router.routes.internal import (
     register_operator_internal_routes,
     register_routing_snapshot_routes,
 )
+from trusted_router.routes.internal.gateway import (
+    register_fal_primary_402_route,
+    register_managed_key_funding_routes,
+)
 from trusted_router.routes.keys import register_key_routes
 from trusted_router.routes.mcp import register_mcp_routes
 from trusted_router.routes.mcp_advisor import register_advisor_mcp_routes
@@ -92,15 +100,28 @@ from trusted_router.routes.oauth_apps import register_oauth_app_routes
 from trusted_router.routes.oauth_authorized_apps import register_oauth_authorized_app_routes
 from trusted_router.routes.oauth_keys import register_oauth_key_routes
 from trusted_router.routes.payouts import register_payout_routes
+from trusted_router.routes.pool_orders import register_pool_orders_routes
+from trusted_router.routes.pool_prices import register_pool_prices
 from trusted_router.routes.provider_portal import register_provider_portal_routes
-from trusted_router.routes.public import register_public_action_routes, register_public_routes
+from trusted_router.routes.public import (
+    register_control_plane_evidence,
+    register_public_action_routes,
+    register_public_routes,
+)
 from trusted_router.routes.ses_notifications import register_ses_notification_routes
 from trusted_router.routes.settlements import register_settlement_routes
 from trusted_router.routes.signup import register_signup_routes
+from trusted_router.routes.token_exchange_not_found import (
+    register as register_exchange_not_found,
+)
 from trusted_router.routes.verification_status import register_verification_status_routes
 from trusted_router.routes.wallet_oauth import register_wallet_oauth_routes
 from trusted_router.routes.workspaces import register_workspace_routes
-from trusted_router.sentry_config import init_sentry
+from trusted_router.sentry_config import (
+    SENSITIVE_STRING_FRAGMENTS,
+    SENSITIVE_STRING_PREFIXES,
+    init_sentry,
+)
 from trusted_router.stage_d_policy import StageDPolicyResolver, StorePolicyWatermark
 from trusted_router.storage import (
     STORE,
@@ -113,6 +134,9 @@ from trusted_router.storage_errors import (
     transient_store_error_types,
 )
 from trusted_router.types import ErrorType
+
+if TYPE_CHECKING:
+    from trusted_router.services.batch_mount import BatchBindings
 
 # Storage-level 503s leave no other trace: the request log shows a bare 503.
 _storage_error_logger = logging.getLogger(__name__)
@@ -135,12 +159,16 @@ _ACQUISITION_CLOUD_FIELDS = (
     "first_creative_id",
     "landing_path",
     "page_path",
+    "catalog_model_id", "catalog_provider_id", "catalog_pick", "catalog_filter", "catalog_sort",
     "device_category",
     "reward_action",
     "cta", "position", "form", "destination_host", "unit", "underlying_kind", "grade",
+    "click_section", "click_kind", "click_element", "destination_path",
     "reward_placement",
     "observation_id",
     "site_domain",
+    "requester_domain",
+    "website_client_ip",
     "experiment_id",
     "experiment_cell_id",
     "has_gclid",
@@ -160,7 +188,116 @@ _ACQUISITION_CLOUD_FIELDS = (
     "exchange_market",
     "exchange_visitor_fingerprint",
     "amount_microdollars",
+    # First touch: where an account's visitor first came from, kept apart from the last
+    # touch above so a sign-up spike can be traced to the site that started it. Only
+    # normalised labels are logged (see _first_touch_log_value); the campaign text and
+    # landing path stay in the stored attribution record, not in Cloud Logging.
+    "first_utm_source",
+    "first_utm_medium",
+    "first_referrer_domain",
+    "first_touch_basis",
+    "signup_provider",
 )
+_FIRST_TOUCH_LOG_FIELDS = frozenset({
+    "first_utm_source", "first_utm_medium", "first_referrer_domain", "first_touch_basis", "signup_provider",
+})
+_FIRST_TOUCH_LABEL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,39}")
+_HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+# Identifiers a campaign label or host name never needs: a run of five digits (phone
+# and account numbers), sixteen hex characters (opaque tokens), or a UUID.
+_FIRST_TOUCH_IDENTIFIER_RE = re.compile(
+    r"[0-9]{5}|[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+# Credential words, as scripts/axiom_growth/model.SECRET_RE, after removing our own
+# public "token exchange" names (nytokenexchange.com, londontoken.exchange, ...).
+_FIRST_TOUCH_CREDENTIAL_RE = re.compile(
+    r"passw|secret|bearer|token|authoriz|credential|sk[-_]|xaat-|xapt-|xox[a-z]-"
+)
+_PUBLIC_TOKEN_PHRASES_RE = re.compile(r"token[-.]?exchange")
+# The exclusions of scripts/axiom_growth/model.domain (which exports these fields), plus
+# the reserved home network (RFC 8375 home.arpa, and reverse-DNS .arpa) and common
+# private LAN suffixes.
+_NONPUBLIC_HOST_SUFFIXES = (
+    ".local", ".internal", ".localhost", ".invalid", ".test",
+    ".arpa", ".lan", ".home", ".corp", ".intranet", ".localdomain", ".private",
+)
+_SECRET_MARKERS = tuple(
+    marker.lower() for marker in (*SENSITIVE_STRING_PREFIXES, *SENSITIVE_STRING_FRAGMENTS)
+)
+_FIRST_TOUCH_FIXED_VALUES = {
+    "first_touch_basis": frozenset({"stored_cookie", "missing_pre_auth_touch"}),
+}
+
+
+def _identifier_free(text: str) -> bool:
+    # Seven digits in all catch a grouped phone number such as 415-555-0137.
+    return (
+        any(c.isalpha() for c in text)
+        and not _FIRST_TOUCH_IDENTIFIER_RE.search(text)
+        and sum(c.isdigit() for c in text) < 7
+    )
+
+
+def _credential_free(text: str) -> bool:
+    public = _PUBLIC_TOKEN_PHRASES_RE.sub("", text)
+    return not _FIRST_TOUCH_CREDENTIAL_RE.search(public) and not any(
+        marker in text for marker in _SECRET_MARKERS
+    )
+
+
+def _referrer_host(host: str) -> str:
+    """A well-formed public host name (gemini.google.com stays apart from
+    www.google.com). A real IP address becomes "ip-address". A single-label
+    (intranet) host, a host with an identifier-like part, or anything that is
+    not a host name becomes "other"."""
+    host = host.strip().lower()
+    host = host[:-1] if host.endswith(".") else host
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        pass
+    else:
+        return "ip-address"
+    # acquisition._external_referer_host cuts hosts at 128 characters, so a host that
+    # long may have lost the suffix that marks it private.
+    if len(host) >= 127 or host.endswith(_NONPUBLIC_HOST_SUFFIXES):
+        return "other"
+    labels = host.split(".")
+    if not 2 <= len(labels) <= 6 or not all(_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        return "other"
+    if (
+        not _credential_free(host)
+        or sum(c.isdigit() for c in host) >= 7
+        or not all(_identifier_free(label) for label in labels)
+    ):
+        return "other"
+    return host
+
+
+def _first_touch_log_value(field: str, value: object, *, referrer: object = None) -> object:
+    """Allowlist, not redaction: a first touch can be months older than the last touch
+    that used to replace it in the log, so only plain labels and host names are written."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return "other"
+    if field in _FIRST_TOUCH_FIXED_VALUES:
+        return value if value in _FIRST_TOUCH_FIXED_VALUES[field] else "other"
+    # With no utm_source, acquisition._touch_from_request uses the referring host as
+    # the source, so such a source gets exactly the referrer's host checks.
+    label = value.strip().lower()
+    # A host-shaped label (the referrer, a source copied from it when there was no
+    # utm_source, or any value with a dot) gets every host check, IPs included.
+    same_as_referrer = (
+        field == "first_utm_source"
+        and isinstance(referrer, str)
+        and label.removesuffix(".") == referrer.strip().lower().removesuffix(".")
+    )
+    if field == "first_referrer_domain" or same_as_referrer or "." in label or ":" in label:
+        return _referrer_host(value)
+    if _FIRST_TOUCH_LABEL_RE.fullmatch(label) and _identifier_free(label) and _credential_free(label):
+        return label
+    return "other"
 
 
 class _ApplicationConsoleFormatter(logging.Formatter):
@@ -186,10 +323,59 @@ class _ApplicationConsoleFormatter(logging.Formatter):
                     and all(character in "0123456789abcdef" for character in value)
                 ):
                     continue
+                if field in _FIRST_TOUCH_LOG_FIELDS:
+                    value = _first_touch_log_value(
+                        field, value, referrer=getattr(record, "first_referrer_domain", None)
+                    )
                 if value is not None:
                     payload[field] = value
             return json.dumps(payload, separators=(",", ":"), sort_keys=True)
         return super().format(record)
+
+
+# create_app includes the API router twice: at "/" and under this prefix.
+_API_VERSION_PREFIX = "/v1"
+
+
+def matched_route_template(scope: Any) -> str | None:
+    """The template of the route that served a request, with every prefix.
+
+    Logged instead of the concrete path, which can carry a key hash. FastAPI
+    0.141 stopped copying an included router's routes under the include
+    prefix: ``scope["route"]`` is now the router's own route, so a request to
+    ``/v1/internal/gateway/authorize`` reports ``/internal/gateway/authorize``,
+    the same as the unprefixed route. Earlier versions reported the prefixed
+    copy. The ``/v1`` prefix is restored when the route matches only with it
+    removed, so one request logs one template on either layout, and a route
+    whose own template already accepts the full path is left alone.
+    """
+    route = scope.get("route")
+    own = getattr(route, "path", None)
+    if not isinstance(own, str) or not own:
+        return None
+    # Routes under a mounted sub-app carry the mount in root_path.
+    root_path = scope.get("root_path") or ""
+    path = scope.get("path")
+    path_regex = getattr(route, "path_regex", None)
+    if isinstance(path, str) and path_regex is not None:
+        routed = _route_path(path, root_path)
+        if (
+            routed.startswith(_API_VERSION_PREFIX + "/")
+            and path_regex.match(routed) is None
+            and path_regex.match(routed[len(_API_VERSION_PREFIX) :]) is not None
+        ):
+            return f"{root_path}{_API_VERSION_PREFIX}{own}"
+    return f"{root_path}{own}"
+
+
+def _route_path(path: str, root_path: str) -> str:
+    """The path the router matched: Starlette's rule, which strips root_path
+    only when it ends at a segment boundary of the concrete path."""
+    if not root_path or not path.startswith(root_path):
+        return path
+    if path == root_path:
+        return ""
+    return path[len(root_path) :] if path[len(root_path)] == "/" else path
 
 
 def _configure_application_logging() -> None:
@@ -210,31 +396,17 @@ def _configure_application_logging() -> None:
     app_logger.disabled = False
     app_logger.setLevel(logging.INFO)
     app_logger.propagate = True
-    if any(
+    if not any(
         getattr(handler, _APP_CONSOLE_HANDLER_MARKER, False)
         for handler in app_logger.handlers
     ):
-        return
-
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setLevel(logging.INFO)
-    handler.setFormatter(
-        _ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")
-    )
-    setattr(handler, _APP_CONSOLE_HANDLER_MARKER, True)
-    app_logger.addHandler(handler)
-
-
-def _v2_install_hook(app: Any, settings: Settings, backend: Any, workspace: str) -> None:
-    if not in_v2_cohort(settings.regional_async_settle_shadow_policy(), workspace,
-                        settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids):
-        return None
-    from trusted_router.services.async_settle_shadow_cohort_runtime import install
-    install(app, settings, backend)
-    from trusted_router.services.async_settle_shadow_startup_harness import (
-        install as install_startup,
-    )
-    install_startup(app, settings, getattr(app.state, "async_settle_shadow_cohort", None))
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(
+            _ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")
+        )
+        setattr(handler, _APP_CONSOLE_HANDLER_MARKER, True)
+        app_logger.addHandler(handler)
 
 
 def create_app(
@@ -319,6 +491,19 @@ def create_app(
     async def _close_post_commit() -> None:
         close_post_commit()
 
+    if surface in {"combined", "internal"}:
+
+        @app.on_event("startup")
+        async def _start_shape_counts() -> None:
+            from trusted_router.services import shape_counts
+
+            # One that compares says so each minute, and when it has drained,
+            # though no heartbeat reached it.
+            shape_counts.HEARTBEAT_RULES.on = settings.fastpath_heartbeat_rules
+            # And one that can hold a settle back.
+            shape_counts.start_held_back(settings)
+            shape_counts.start()
+
     if surface in {"combined", "internal"} and settings.speculative_provider_shadow_enabled:
         from trusted_router.services.speculation_shadow import install
         install(app, settings)
@@ -344,22 +529,6 @@ def create_app(
             install as install_admission_refresh,
         )
         install_admission_refresh(app, settings)
-        # An expired or region-excluded v2 canary installs neither v2 nor v1,
-        # because v1 still requires the raw policy pin to be empty.
-        if settings.effective_async_settle_shadow_policy() == "shadow-v2" and settings.async_settle_shadow_workspace_ids and not settings.async_settle_enabled:
-            from trusted_router.services.async_settle_shadow_health import (
-                install as install_shadow_health,
-            )
-            install_shadow_health(app, settings, typed_billing_store(STORE))
-            _v2_install_hook(app, settings, typed_billing_store(STORE),
-                next(iter(settings.async_settle_shadow_workspace_ids)))
-        elif settings.async_settle_shadow_workspace_ids and not settings.async_settle_shadow_policy:
-            from trusted_router.services.async_settle_shadow import install as install_settle_shadow
-            install_settle_shadow(app, settings, typed_billing_store(STORE))
-    from trusted_router.services.async_settle_shadow_startup_harness import (
-        install as install_startup_harness,
-    )
-    install_startup_harness(app, settings)
     app.state.settings = settings
     stage_d_policy_resolver = StageDPolicyResolver(
         settings,
@@ -468,6 +637,95 @@ def create_app(
 
             _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
 
+    # Auto-refill checks for settles booked after their answer (leased and
+    # async-v1 settles, services/refill_followups): the settle path notes
+    # them in memory and this pass checks each once its charge is booked.
+    # Only where payments are owned, with the Stripe credential; elsewhere
+    # a note does nothing.
+    if surface in {"combined", "control"} and settings.stripe_secret_key:
+
+        @app.on_event("startup")
+        async def _start_refill_follow_ups() -> None:
+            import asyncio as _asyncio
+            import logging as _logging
+
+            from trusted_router.services.refill_followups import FOLLOW_UPS, PASS_INTERVAL_SECONDS
+
+            FOLLOW_UPS.enable()
+
+            async def loop() -> None:
+                while True:
+                    try:
+                        await _asyncio.to_thread(FOLLOW_UPS.run_pass, settings)
+                    except Exception:
+                        _logging.getLogger(__name__).exception("auto-refill follow-up pass failed")
+                    await _asyncio.sleep(PASS_INTERVAL_SECONDS)
+
+            _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
+
+    # Milestones and budget alerts for async-v1 settles once booked
+    # (services/settle_followups): the settle path notes them in memory, and
+    # this pass claims and checks once a settle's charge is booked. Only
+    # where budget emails are sent, which production's async settles reach.
+    if surface in {"combined", "control"} and settings.ses_enabled:
+
+        @app.on_event("startup")
+        async def _start_settle_follow_ups() -> None:
+            import asyncio as _asyncio
+            import logging as _logging
+
+            from trusted_router.services.settle_followups import (
+                PASS_INTERVAL_SECONDS,
+                SETTLE_FOLLOW_UPS,
+            )
+
+            SETTLE_FOLLOW_UPS.enable()
+
+            async def loop() -> None:
+                while True:
+                    try:
+                        await _asyncio.to_thread(SETTLE_FOLLOW_UPS.run_pass, settings)
+                    except Exception:
+                        _logging.getLogger(__name__).exception("settle follow-up pass failed")
+                    await _asyncio.sleep(PASS_INTERVAL_SECONDS)
+
+            _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
+
+    # The same checks for settles that a lease's auditor wrote, which asked for
+    # them as rows (services/settle_followup_drain). Where the drain does not run,
+    # the fleet page and the remediator read its heartbeat.
+    if settings.fastpath_settle_followups:
+        from trusted_router.synthetic.fleet import (
+            SETTLE_FOLLOWUPS_HEARTBEAT,
+            register_heartbeat_target,
+        )
+
+        register_heartbeat_target(SETTLE_FOLLOWUPS_HEARTBEAT, expected=True)
+    if surface in {"combined", "control"} and settings.fastpath_settle_followups:
+
+        @app.on_event("startup")
+        async def _start_settle_followup_drain() -> None:
+            import asyncio as _asyncio
+            import logging as _logging
+
+            from trusted_router.services.settle_followup_drain import (
+                PASS_INTERVAL_SECONDS,
+                SettleFollowupDrainPass,
+            )
+            from trusted_router.synthetic.fleet import record_heartbeat
+
+            async def loop() -> None:
+                drain_pass = SettleFollowupDrainPass()
+                while True:
+                    try:
+                        if await _asyncio.to_thread(drain_pass.run, settings) is not None:
+                            await _asyncio.to_thread(record_heartbeat, SETTLE_FOLLOWUPS_HEARTBEAT, settings=settings)
+                    except Exception:
+                        _logging.getLogger(__name__).exception("settle follow-up drain pass failed")
+                    await _asyncio.sleep(PASS_INTERVAL_SECONDS)
+
+            _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
+
     if (
         surface in {"combined", "control"}
         and settings.activation_reminder_interval_seconds > 0
@@ -509,16 +767,25 @@ def create_app(
             import logging as _logging
             import random as _random
 
-            from trusted_router.services.retirement_notices import run_retirement_notice_pass
+            from trusted_router.services.retirement_notices import (
+                PASS_OFFSET_SECONDS,
+                pass_now,
+                run_retirement_notice_pass,
+                seconds_to_next_pass,
+            )
 
             async def loop() -> None:
                 await _asyncio.sleep(_random.uniform(5, 30))  # noqa: S311
+                # This instance's time in every UTC hour, so that its passes
+                # keep to the hours however long each takes.
+                offset = _random.uniform(*PASS_OFFSET_SECONDS)  # noqa: S311
                 while True:
+                    started = pass_now()
                     try:
                         await _asyncio.to_thread(run_retirement_notice_pass, settings)
                     except Exception:
                         _logging.getLogger(__name__).exception("retirement notice pass failed")
-                    await _asyncio.sleep(24 * 60 * 60)
+                    await _asyncio.sleep(seconds_to_next_pass(started, pass_now(), offset))
 
             _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
 
@@ -629,13 +896,26 @@ def create_app(
             location = (exc.headers or {}).get("Location")
             if location:
                 return RedirectResponse(url=location, status_code=exc.status_code)
-        if isinstance(exc.detail, dict) and "error" in exc.detail:
+        detail = exc.detail
+        enveloped = isinstance(detail, dict) and "error" in detail
+        error = detail.get("error") if isinstance(detail, dict) else None
+        note_refusal(
+            request,
+            exc.status_code,
+            (error.get("type") if isinstance(error, dict) else None) if enveloped else ErrorType.HTTP_ERROR,
+            lambda: raise_site(exc),
+        )
+        if enveloped:
             return JSONResponse(exc.detail, status_code=exc.status_code, headers=exc.headers)
         if exc.status_code == 404 and _is_public_html_request(request):
             headers = dict(exc.headers or {})
             headers["vary"] = "Accept"
             return HTMLResponse(
-                public_not_found_html(settings, request.scope["path"]),
+                public_not_found_html(
+                    settings,
+                    request.scope["path"],
+                    signin_origin=subdomain_signin_origin(settings, request_hostname(request)),
+                ),
                 status_code=404,
                 headers=headers,
             )
@@ -664,11 +944,12 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(
-        _request: Request, exc: RequestValidationError
+        request: Request, exc: RequestValidationError
     ) -> JSONResponse:
         first = exc.errors()[0] if exc.errors() else {}
         loc = ".".join(str(part) for part in first.get("loc", []) if part != "body") or "body"
         message = first.get("msg") or "Invalid request body"
+        note_refusal(request, 400, ErrorType.BAD_REQUEST, lambda: schema_site(first))
         return error_response(400, f"{loc}: {message}", ErrorType.BAD_REQUEST)
 
     def _log_storage_503(request: Request, exc: Exception, event: str) -> None:
@@ -678,10 +959,7 @@ def create_app(
         # prompt, or body must never reach a log line. That is also why this
         # logs the matched ROUTE TEMPLATE and not the concrete path: several
         # routes carry a key or lookup hash as a path segment.
-        template = getattr(request.scope.get("route"), "path", None)
-        if template:
-            # Routes under a mounted sub-app carry the mount in root_path.
-            template = f"{request.scope.get('root_path') or ''}{template}"
+        template = matched_route_template(request.scope)
         workspace_id = getattr(request.state, "billing_workspace_id", None)
         try:
             workspace_id = str(UUID(workspace_id)) if isinstance(workspace_id, str) else "unknown"
@@ -749,9 +1027,12 @@ def create_app(
 
     if surface in {"combined", "public", "observer"}:
         register_public_routes(app, settings)
+    elif surface == "control":
+        register_control_plane_evidence(app, settings)
     if surface in {"combined", "public"}:
         register_bedrock_group_buy_public_routes(app, settings)
         register_advisor_mcp_routes(app, settings)
+        register_exchange_not_found(app)
     if surface in {"combined", "actions"}:
         register_public_action_routes(app, settings)
     if surface in {"combined", "control"}:
@@ -762,8 +1043,15 @@ def create_app(
     api = _make_api_router(settings, surface)
     if surface in {"combined", "control"}:
         register_oauth_routes(app, api)
+        register_pool_prices(app, settings)
         register_console_routes(app)
         register_provider_portal_routes(app)
+        if settings.auction_enabled:
+            from trusted_router.routes.console.pool import register as register_console_pool_routes
+            from trusted_router.routes.provider_pool import register_provider_pool_routes
+
+            register_provider_pool_routes(app)
+            register_console_pool_routes(app)
         register_mcp_routes(app, settings)
         # Same-origin streaming pipe for the authenticated chat playground.
         # It is deliberately absent from anonymous and billing processes.
@@ -795,6 +1083,37 @@ def create_app(
             include_in_schema=False,
         )
     install_operation_servers(app, api)
+    return app
+
+
+def create_internal_batch_app(
+    settings: Settings,
+    *,
+    batch_bindings: BatchBindings,
+    configure_store_arg: bool = True,
+    init_observability: bool = True,
+) -> FastAPI:
+    """Create an internal FastAPI application with signed batch routes mounted."""
+    if type(settings) is not Settings:
+        raise ValueError("invalid batch settings")
+
+    from trusted_router.services.batch_mount import mount_batch_routes, validate_batch_startup
+
+    validate_batch_startup(
+        surface=settings.service_surface,
+        service=settings.internal_gateway_token,
+        bindings=batch_bindings,
+    )
+    app = create_app(
+        settings,
+        configure_store_arg=configure_store_arg,
+        init_observability=init_observability,
+    )
+    mount_batch_routes(
+        app.router,
+        surface=settings.service_surface,
+        bindings=batch_bindings,
+    )
     return app
 
 
@@ -910,6 +1229,7 @@ def _make_api_router(settings: Settings, surface: str) -> APIRouter:
         register_oauth_authorized_app_routes(router)
         register_oauth_key_routes(router)
         register_payout_routes(router)
+        register_pool_orders_routes(router)
         register_activity_routes(router)
         register_settlement_routes(router)
         register_client_events_routes(router)
@@ -944,6 +1264,21 @@ def _make_api_router(settings: Settings, surface: str) -> APIRouter:
         register_observer_internal_routes(router)
     if surface in {"combined", "internal"} and settings.operator_token:
         register_operator_internal_routes(router)
+    if (
+        surface in {"combined", "internal"}
+        and settings.internal_gateway_token
+        and settings.fal_primary_402_enabled
+        and settings.managed_key_generations.get("fal")
+    ):
+        register_fal_primary_402_route(router)
+    if (
+        surface in {"combined", "internal"}
+        and settings.managed_key_generations.get("minimax")
+        and settings.managed_key_receipt_public_key
+        and settings.managed_key_receipt_audience
+        and settings.managed_key_funding_token
+    ):
+        register_managed_key_funding_routes(router)
     if surface in {"combined", "internal"} and settings.routing_snapshot_publish_enabled:
         register_routing_snapshot_routes(router)
     if surface in {"combined", "internal"} and settings.edge_policy_publish_enabled:

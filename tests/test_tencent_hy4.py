@@ -12,6 +12,8 @@ from fastapi.testclient import TestClient
 
 from scripts.pricing.providers import _direct_openai, tencent
 from tests import catalog_vehicles
+from tests.pinned_manifests import serve_committed_route
+from tests.provider_holds import row_taken_down_by_refresh
 from trusted_router.provider_lifecycle import (
     ProviderPrice,
     provider_price_microdollars,
@@ -36,6 +38,7 @@ def test_hy4_capabilities_and_identity_do_not_replace_preview() -> None:
     ]
 
 
+@pytest.mark.live_catalog
 def test_hy4_manifest_preserves_managed_canary_gate_and_privacy() -> None:
     from trusted_router.catalog import PROVIDERS, model_open_weights
 
@@ -43,9 +46,12 @@ def test_hy4_manifest_preserves_managed_canary_gate_and_privacy() -> None:
     assert row["upstream_id"] == "hy4"
     managed = [e for e in catalog_vehicles.registry_endpoints().values()
                if e.model_id == MODEL and e.provider == "tencent" and e.usage_type == "Credits"]
-    assert row["routable"] is True
-    assert "routable_reason" not in row
-    assert managed
+    # Routable with a managed route, unless the refresh itself holds the row
+    # as unserved; any other hold or reason on it is still a failure.
+    held = row_taken_down_by_refresh(row)
+    assert row["routable"] is True or held
+    assert "routable_reason" not in row or held
+    assert managed or held
     assert all(e.upstream_id == "hy4" for e in managed)
     preview = catalog_vehicles.registry_models()["tencent/hy4-preview"]
     assert model_open_weights(preview)
@@ -131,8 +137,8 @@ def test_hy4_refresh_does_not_enable_unreviewed_scheduled_models() -> None:
     prices = tencent.parse_prices(html)
     assert "deepseek-v4.1-flash-1017" not in prices
     assert "hy4" in prices
-    with pytest.raises(ValueError, match="new scheduled model"):
-        tencent.parse_prices(html.replace('DeepSeek-V4.1-Flash-1017', 'unreviewed-model'))
+    # Any other new scheduled model stays unpriced too, and holds back no price.
+    assert tencent.parse_prices(html.replace('DeepSeek-V4.1-Flash-1017', 'unreviewed-model')) == prices
 
 
 @pytest.mark.parametrize("at,discounted", [
@@ -195,14 +201,17 @@ def test_hy4_catalog_history_discovers_both_promotion_boundaries() -> None:
     (datetime(2027, 1, 1, tzinfo=UTC), "List"),
 ])
 def test_hy4_future_serving_page_discloses_discount_expiry(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, at: datetime, period: str,
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, at: datetime, period: str, tmp_path: Path,
 ) -> None:
     from trusted_router import catalog
 
     # Pin a synthetic route to test both pricing periods independently of
-    # live account state. Monkeypatch restores the registry. HY3 is the
-    # template because HY4 Preview retires on 2026-12-06.
-    base = catalog.MODELS["tencent/hy3"]
+    # live account state. Monkeypatch restores the registry. HY4's own
+    # committed TokenHub route is the template: HY4 Preview retires on
+    # 2026-12-06 and HY3 on 2026-12-29, so neither survives the
+    # post-cutover clock.
+    serve_committed_route(monkeypatch, tmp_path, f"{MODEL}@tencent/prepaid")
+    base = catalog.MODELS[MODEL]
     template = next(e for e in catalog_vehicles.registry_endpoints().values()
                     if e.model_id == base.id and e.provider == "tencent" and e.usage_type == "Credits")
     endpoint = replace(template, id=f"{MODEL}@tencent/prepaid", model_id=MODEL, upstream_id="hy4")

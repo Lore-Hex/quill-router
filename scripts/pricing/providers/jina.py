@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -13,19 +12,19 @@ from scripts.pricing.base import (
     PROVIDER_FETCH_UA,
     ModelPrice,
     ProviderPricingResult,
-    fetch_json,
     validate,
 )
-from scripts.pricing.manifest import write_discovered_embedding_manifest
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
+)
+from scripts.pricing.manifest import models_requiring_canary, write_discovered_embedding_manifest
 from scripts.pricing.openai_catalog import dollars_per_token_to_micro_per_m, positive_int
+from trusted_router import refreshed_data
 
 SLUG = "jina"
 BASE_URL = "https://api.jina.ai/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src/trusted_router/data/provider_models/jina.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "jina.json"
 MANIFEST_STALE_FALLBACK = True
 INCLUDE_IN_PRICE_INDEX = False
 EXPECTED_MODELS = (
@@ -79,6 +78,7 @@ def fetch() -> ProviderPricingResult:
     )
     prices: dict[str, ModelPrice] = {}
     discovered: dict[str, dict[str, Any]] = {}
+    notes: list[str] = []
     for source in rows:
         native_id = source.get("id")
         if not isinstance(native_id, str) or not native_id.startswith("jina-ai/"):
@@ -86,13 +86,17 @@ def fetch() -> ProviderPricingResult:
         output_modalities = {
             str(value).casefold() for value in (source.get("output_modalities") or [])
         }
-        if "embeddings" not in output_modalities:
+        rerank = output_modalities == {"scores"}
+        if "embeddings" not in output_modalities and not rerank:
             continue
         price = _embedding_price(source)
         if price is None:
+            if rerank:
+                notes.append(f"skipped {native_id}: no positive per-token input price")
             continue
         upstream_id = native_id.removeprefix("jina-ai/")
         row: dict[str, Any] = {
+            "model_type": "rerank" if rerank else "embedding",
             "id": native_id,
             "upstream_id": upstream_id,
             "display_name": str(source.get("name") or native_id),
@@ -111,9 +115,20 @@ def fetch() -> ProviderPricingResult:
         raise RuntimeError("; ".join(errors))
     representative = "jina-ai/jina-embeddings-v5-text-nano"
     healthy = _probe(api_key, discovered[representative]["upstream_id"])
-    for row in discovered.values():
-        row["routable"] = healthy
-        if not healthy:
+    embeddings = {mid for mid, row in discovered.items() if row["model_type"] != "rerank"}
+    # One model's answer says nothing about another's. Jina still lists and
+    # prices jina-embedding-b-en-v1, but its API no longer accepts the name, so
+    # every request failed while the representative passed. A new model, or one
+    # that failed before, answers for itself.
+    checked = models_requiring_canary(MANIFEST_PATH, embeddings - {representative})
+    failed = {
+        mid for mid in checked
+        if not healthy or not _probe(api_key, discovered[mid]["upstream_id"])
+    }
+    for mid in embeddings:
+        row = discovered[mid]
+        row["routable"] = healthy and mid not in failed
+        if not row["routable"]:
             row["routable_reason"] = "provider-canary-failed"
     _discovered_rows = discovered
     return ProviderPricingResult(
@@ -122,8 +137,11 @@ def fetch() -> ProviderPricingResult:
         source="api",
         fetched_url=URL,
         notes=[
-            f"discovered {len(discovered)} priced embedding models",
+            f"discovered {len(discovered)} priced embedding and rerank models",
+            *notes,
             f"representative embedding canary {'passed' if healthy else 'failed'}",
+            *([f"not routable, failed its own canary: {', '.join(sorted(failed))}"]
+              if healthy and failed else []),
         ],
         include_in_price_index=False,
     )

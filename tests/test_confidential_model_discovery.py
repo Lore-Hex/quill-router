@@ -2,9 +2,13 @@ import json
 from decimal import Decimal
 
 from scripts.pricing.providers import privatemode, tinfoil
+from tests.lifecycle_clock import pin_request_clock_before
+from trusted_router.provider_lifecycle import TINFOIL_NOMIC_EMBED_TEXT_RETIREMENT_AT
 
 
 def test_tinfoil_discovers_reviewed_safety_embedding_and_chat(monkeypatch, tmp_path):
+    # Tinfoil's only reviewed embedding row retires on 2026-12-15.
+    pin_request_clock_before(monkeypatch, TINFOIL_NOMIC_EMBED_TEXT_RETIREMENT_AT)
     path = tmp_path / "tinfoil.json"
     monkeypatch.setattr(tinfoil, "MANIFEST_PATH", path)
     rows = [

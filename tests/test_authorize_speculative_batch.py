@@ -16,6 +16,7 @@ from google.rpc.status_pb2 import Status
 from tests.fakes import authorize_sequential as frozen
 from tests.fakes.spanner import _FakeTransaction
 from tests.fakes.spanner_order import RESERVE_CREDIT, RESERVE_KEY, record_statements
+from tests.spanner_races import run_threads
 from tests.test_spanner_batch_dml import NOW, _authorization, _database, _state
 from trusted_router import storage_gcp_authorize as current
 from trusted_router.storage_gcp_codec import json_body
@@ -236,20 +237,15 @@ def test_sequential_fallback_shares_authorize_deadline(
 
 
 def test_concurrent_authorizes_same_key_never_overreserve() -> None:
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-
     db = _database()
     db.typed['tr_credit_balance'][('workspace', 0)]['total_credits'] = 2000
-    db._ready_barrier = Barrier(2)
 
     def authorize(index: int) -> Any:
         return current.authorize_atomic(db, param_types, **{
             **_options(), 'estimate': 700, 'idempotency_scope': f'scope-{index}',
         })
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(authorize, range(2)))
+    results = run_threads([lambda i=i: authorize(i) for i in range(2)], db=db)
     assert sorted(r['outcome'] for r in results) == ['accepted', 'key_limit_exceeded']
     assert db.typed['tr_credit_balance'][('workspace', 0)]['reserved'] == 700
     assert db.typed['tr_key_limit'][('key', 0)]['reserved'] == 700

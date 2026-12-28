@@ -129,10 +129,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import subprocess
+from pathlib import Path
 from typing import Any
 
 import cbor2
 import pytest
+import yaml
 
 from scripts import verify_trust_measurements as drift
 
@@ -506,6 +510,79 @@ def test_a_region_serving_its_neighbours_policy_is_drift() -> None:
     assert "another region" in result.detail
 
 
+def test_the_shared_name_failing_over_is_a_gap_and_not_drift(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Azure moving its shared name to the other region is not a false record.
+
+    api-azure.trustedrouter.com is a Traffic Manager profile over both regions,
+    and the record attributes it to UAE North. On 2026-12-07 Azure restarted
+    that region and Sydney answered for six minutes, with exactly what the
+    record publishes for Sydney; the check called it a measurement that is not
+    what is running. It stays a failure: UAE North was not checked.
+    """
+    transport = whole_fleet(uaen_live=azure_token(SYD_HOSTDATA, SYD_ISSUER))
+    result = results_by_plane(transport)["azure"]
+
+    assert result.gap and not result.ok
+    assert f"answered by the region published at {SYD_URL}" in result.detail
+    assert result.unreached == (UAEN_ISSUER,)
+
+    assert drift.main(["--strict", "--control-plane", CONTROL_PLANE], transport) == 1
+    printed = capsys.readouterr()
+    assert "[GAP] azure" in printed.out
+    assert "DRIFT" not in printed.out
+    assert "not what is running" not in printed.err
+
+
+@pytest.mark.parametrize(
+    ("hostdata", "issuer"), [(SYD_HOSTDATA, UAEN_ISSUER), (UAEN_HOSTDATA, SYD_ISSUER)]
+)
+def test_the_shared_name_answering_as_half_a_region_is_drift(hostdata: str, issuer: str) -> None:
+    """A failover presents one region whole. A mixed pair is no region we run."""
+    result = results_by_plane(whole_fleet(uaen_live=azure_token(hostdata, issuer)))["azure"]
+
+    assert not result.ok and not result.gap
+
+
+def test_a_regions_own_name_never_fails_over() -> None:
+    """Only the advertised name fronts both regions; Sydney's points at Sydney."""
+    transport = whole_fleet(syd_live=azure_token(UAEN_HOSTDATA, UAEN_ISSUER))
+    result = results_by_plane(transport)["azure"]
+
+    assert not result.ok and not result.gap
+    assert f"{SYD_URL} serves hostdata the record attributes to another region" in result.detail
+
+
+def test_a_failover_does_not_hide_drift_in_the_region_that_took_over() -> None:
+    transport = whole_fleet(
+        uaen_live=azure_token(SYD_HOSTDATA, SYD_ISSUER),
+        syd_live=azure_token("ab" * 32, SYD_ISSUER),
+    )
+    result = results_by_plane(transport)["azure"]
+
+    assert not result.ok and not result.gap
+    assert f"{SYD_URL} serves hostdata that is not in the published set" in result.detail
+
+
+def test_a_failover_to_a_region_whose_issuer_is_unlisted_is_drift() -> None:
+    record = azure_record(attestation_issuers=[UAEN_ISSUER])
+    transport = whole_fleet(azure=record, uaen_live=azure_token(SYD_HOSTDATA, SYD_ISSUER))
+    result = results_by_plane(transport)["azure"]
+
+    assert not result.ok and not result.gap
+    assert f"live MAA issuer {SYD_ISSUER} is not in the published issuer list" in result.detail
+
+
+def test_a_region_published_without_its_issuer_cannot_vouch_for_a_failover() -> None:
+    record = azure_record()
+    record["regions"][1].pop("attestation_issuer")
+    transport = whole_fleet(azure=record, uaen_live=azure_token(SYD_HOSTDATA, SYD_ISSUER))
+    result = results_by_plane(transport)["azure"]
+
+    assert not result.ok and not result.gap
+
+
 def test_a_serving_region_the_record_cannot_reach_is_a_gap_not_a_pass(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -815,8 +892,6 @@ def test_a_scheduled_workflow_runs_the_checker_in_strict_mode() -> None:
     or that a failure reaches a human. This asserts wiring, which is the part
     that was missing.
     """
-    from pathlib import Path
-
     workflow = (
         Path(__file__).resolve().parents[1] / ".github/workflows/trust-drift.yml"
     ).read_text(encoding="utf-8")
@@ -827,6 +902,126 @@ def test_a_scheduled_workflow_runs_the_checker_in_strict_mode() -> None:
     # Prod state must never redden a PR — the offline proofs above are what
     # gate PRs. Same rule prod-smoke.yml states for itself.
     assert "pull_request" not in workflow
+
+
+def test_a_failed_deploy_does_not_skip_the_check() -> None:
+    """A skipped run reads as passing on the badge the notification watches."""
+    workflow = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / ".github/workflows/trust-drift.yml").read_text()
+    )
+
+    assert "conclusion" not in workflow["jobs"]["drift"]["if"]
+
+
+# What GitHub answers about a rollout: its run, and its jobs.
+_ROLLOUT = {
+    "waits its turn": ([{"databaseId": 7}], {"admit-cloud": "in_progress", "dubai": "queued"}),
+    "replaces dubai": ([{"databaseId": 7}], {"admit-cloud": "completed", "dubai": "in_progress"}),
+    "replaces sydney": ([{"databaseId": 7}], {"dubai": "completed", "sydney": "in_progress"}),
+    "closes": ([{"databaseId": 7}], {"sydney": "completed", "finalize-cloud": "in_progress"}),
+    "none": ([], {}),
+}
+
+
+@pytest.mark.parametrize(
+    ("fails", "passes_on", "rollout", "until", "status", "checks"),
+    [
+        ("azure", 1, "none", 99, 0, 1),
+        ("azure", 3, "none", 99, 0, 3),
+        ("azure", 4, "none", 99, 0, 4),
+        ("azure", 99, "none", 99, 1, 4),
+        # While a region is replaced, Azure's own mismatch does not count...
+        ("azure", 9, "replaces dubai", 8, 0, 9),
+        ("azure", 9, "replaces sydney", 8, 0, 9),
+        # ...and after it, four more do.
+        ("azure", 99, "replaces sydney", 8, 1, 12),
+        # A rollout that has no region out excuses nothing.
+        ("azure", 99, "waits its turn", 99, 1, 4),
+        ("azure", 99, "closes", 99, 1, 4),
+        # Another plane's mismatch, and a checker that reported nothing, count.
+        ("aws", 99, "replaces dubai", 99, 1, 4),
+        ("azure and aws", 99, "replaces dubai", 99, 1, 4),
+        ("", 99, "replaces dubai", 99, 1, 4),
+        # GitHub did not answer.
+        ("azure", 99, "replaces dubai", 0, 1, 4),
+    ],
+)
+def test_the_workflow_rechecks_before_it_fails(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fails: str,
+    passes_on: int,
+    rollout: str,
+    until: int,
+    status: int,
+    checks: int,
+) -> None:
+    """The step itself, on the checker's own report, with stand-ins for the
+    checker and GitHub and no real waiting. The rollout is as named for `until`
+    checks and over after them; with 0, GitHub answers nothing."""
+    workflow = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / ".github/workflows/trust-drift.yml").read_text()
+    )
+    job = workflow["jobs"]["drift"]
+    (step,) = [s for s in job["steps"] if "verify_trust_measurements.py" in s.get("run", "")]
+    assert step["env"]["GH_TOKEN"] == "${{ github.token }}"  # noqa: S105 - no secret
+    drifted: dict[str, Any] = {}
+    if "azure" in fails:
+        drifted["syd_live"] = azure_token("f" * 64, SYD_ISSUER)
+    if "aws" in fails:
+        drifted["aws"] = aws_record(pcr0="f" * 96, accepted_pcr0s=["f" * 96])
+    if fails:
+        argv = ["--control-plane", CONTROL_PLANE, "--strict"]
+        assert drift.main(argv, transport=whole_fleet(**drifted)) == 1
+    (tmp_path / "report").write_text(capsys.readouterr().out)
+    runs, jobs = _ROLLOUT[rollout]
+    (tmp_path / "list").write_text(json.dumps(runs))
+    (tmp_path / "view").write_text(
+        json.dumps({"jobs": [{"name": name, "status": state} for name, state in jobs.items()]})
+    )
+    calls, waits = tmp_path / "calls", tmp_path / "waits"
+    (tmp_path / "uv").write_text(
+        f'#!/bin/sh\necho "$@" >> "{calls}"\n'
+        f'[ "$(wc -l < "{calls}")" -ge {passes_on} ] || {{ cat "{tmp_path}/report"; exit 1; }}\n'
+    )
+    # A step that would check for ever ends at its 50th wait.
+    (tmp_path / "sleep").write_text(
+        f'#!/bin/sh\necho "$1" >> "{waits}"\n[ "$(wc -l < "{waits}")" -lt 50 ]\n'
+    )
+    # `gh run list|view ... --jq EXPR`: EXPR on the canned answer.
+    (tmp_path / "gh").write_text(
+        f"#!/bin/sh\n[ {until} -gt 0 ] || exit 1\n"
+        'case "$*" in *"--repo Lore-Hex/quill-cloud-proxy "*) ;; *) exit 2 ;; esac\n'
+        'case "$*" in "run list "*"--workflow rollout-azure-gateway.yml "*"--status in_progress "*) ;;\n'
+        '  "run view 7 "*) ;; *) exit 2 ;; esac\n'
+        f'answer="{tmp_path}/$2"\n'
+        f'[ "$(wc -l < "{calls}")" -le {until} ] || answer="{tmp_path}/over"\n'
+        'for expr; do :; done\njq -r "$expr" "$answer"\n'
+    )
+    (tmp_path / "over").write_text("[]")
+    for stub in ("uv", "sleep", "gh"):
+        (tmp_path / stub).chmod(0o755)
+    run = subprocess.run(  # noqa: S603
+        ["/bin/bash", "-e", "-c", step["run"]],
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "CONTROL_PLANE": CONTROL_PLANE,
+            "RUNNER_TEMP": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert run.returncode == status, run.stderr
+    lines = calls.read_text().splitlines()
+    assert lines == [
+        f"run python scripts/verify_trust_measurements.py --strict --control-plane {CONTROL_PLANE}"
+    ] * checks
+    waited = [int(line) for line in waits.read_text().splitlines()] if waits.exists() else []
+    assert waited == [600] * (checks - 1)
+    assert sum(waited) < job["timeout-minutes"] * 60
+    assert ("::warning::" in run.stdout) == (status == 0 and checks > 1)
 
 
 # ---------------------------------------------------------------------------

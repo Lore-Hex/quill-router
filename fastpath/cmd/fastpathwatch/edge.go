@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/keycap"
 )
 
 // The edge report (fastpathwatch edge, G12 of
@@ -26,7 +28,10 @@ import (
 // Logging: periods gives each node's lines, to hold against the span's
 // minutes. It reads; it stops nothing.
 //
-//	fastpathwatch edge -project P -since 2026-10-17T00:00:00Z [-until 2026-10-24T00:00:00Z]
+//	fastpathwatch edge -project P -since 2026-10-17T00:00:00Z [-until 2026-10-24T00:00:00Z] [-region us-central1]
+//
+// It counts one region's nodes: a second region's have a front door and
+// traffic of their own, so their counts say nothing of the first's.
 
 // logEntry is what the report reads of a log entry: its id (Cloud Logging
 // can hand an entry over twice), its node and its message.
@@ -135,6 +140,56 @@ type i2 struct {
 	// DistinctKeys and DistinctKeysExcludedLines: above.
 	DistinctKeys              int64 `json:"distinct_keys"`
 	DistinctKeysExcludedLines int64 `json:"distinct_keys_excluded_lines"`
+	// The gate of fastpath_pilot_strict_keys
+	// (docs/design/fast-admission-e2-strict-keys.md section 6), from the
+	// shadow's strict map, the classes of the limitless strict keys'
+	// decisions: StrictCompared their comparable requests (agree_full and
+	// differ), StrictAgreeFull those that agreed, StrictWouldAdmit Python's
+	// refusals of one Go would admit (the gate's zero) and StrictPythonBusy
+	// Python's strict-budget-busy 503s to them (neither).
+	StrictCompared   int64 `json:"strict_compared"`
+	StrictAgreeFull  int64 `json:"strict_agree_full"`
+	StrictWouldAdmit int64 `json:"strict_would_admit_python_refused"`
+	StrictPythonBusy int64 `json:"strict_python_busy"`
+	// The gate of fastpath_pilot_soft_caps
+	// (docs/design/fast-admission-e2-soft-caps.md section 6). From the
+	// shadow's soft_cap map, the classes of the capped keys' decisions:
+	// SoftCapCompared their comparable requests (agree_full and differ),
+	// SoftCapAgreeFull those that agreed, SoftCapWouldAdmit Python's
+	// refusals of one Go would admit (the gate's zero), SoftCapNear the
+	// requests Go would pass as near the cap, whatever Python answered,
+	// SoftCapWouldPass every request Go would pass for a key_cap.* reason
+	// (near among them) and SoftCapUnchecked Python's cap refusals of a
+	// decision whose rows the shadow did not read. SoftCapRace are Python's
+	// cap refusals of a request Go would admit that a re-read confirmed as
+	// a race (cap_race.*: counted, each one read, never paged), and
+	// SoftCapRaceUnconfirmed those no re-read settled
+	// (cap_race_unconfirmed.*: paged, and against the gate's zero as a
+	// would-admit is). From its caps map, the cap checks: SoftCapReads the
+	// reads made, SoftCapAdmits the checks that would admit whose answer
+	// from Python arrived (admit.answered, the gate's count: a refusal of
+	// one would have been seen), SoftCapNearPythonRefused the checks that
+	// passed as key_cap.near where Python answered the cap's 402
+	// (near.cap_refused, the gate's floor: Python's cap refusals seen on
+	// checked requests), SoftCapNearPythonRefusedKeys the distinct keys
+	// among those (soft_cap_near_refused_keys: a node's figure since its
+	// set began, taken as distinct_keys is, the largest of a set begun at
+	// or after the span's start and never a sum, so the floor is not one
+	// spent key retried) and SoftCapUnread the reads that failed or ran
+	// late.
+	SoftCapCompared              int64 `json:"soft_cap_compared"`
+	SoftCapAgreeFull             int64 `json:"soft_cap_agree_full"`
+	SoftCapWouldAdmit            int64 `json:"soft_cap_would_admit_python_refused"`
+	SoftCapRace                  int64 `json:"soft_cap_race"`
+	SoftCapRaceUnconfirmed       int64 `json:"soft_cap_race_unconfirmed"`
+	SoftCapNear                  int64 `json:"soft_cap_near"`
+	SoftCapWouldPass             int64 `json:"soft_cap_would_pass"`
+	SoftCapUnchecked             int64 `json:"soft_cap_unchecked"`
+	SoftCapReads                 int64 `json:"soft_cap_reads"`
+	SoftCapAdmits                int64 `json:"soft_cap_admits"`
+	SoftCapNearPythonRefused     int64 `json:"soft_cap_near_python_refused"`
+	SoftCapNearPythonRefusedKeys int64 `json:"soft_cap_near_python_refused_keys"`
+	SoftCapUnread                int64 `json:"soft_cap_unread"`
 }
 
 // i3 are the I3 gate's figures (docs/design/fast-admission-e2-g15-async.md
@@ -167,6 +222,8 @@ type i3 struct {
 type edgeReport struct {
 	Since time.Time `json:"since"`
 	Until time.Time `json:"until"`
+	// Region is the one whose nodes' lines the report sums.
+	Region string `json:"region"`
 	// Periods are each node's period lines, by kind: a line of the decide
 	// path, and the shadow's line of the requests it did not follow, one
 	// each a period.
@@ -178,8 +235,10 @@ type edgeReport struct {
 
 	seen map[string]bool
 	// distinctKeys is the largest distinct_keys taken, distinctExcluded
-	// the lines whose figure was not (i2's DistinctKeys).
+	// the lines whose figure was not (i2's DistinctKeys). capRefusedKeys is
+	// the largest soft_cap_near_refused_keys, taken from the same lines.
 	distinctKeys, distinctExcluded int64
+	capRefusedKeys                 int64
 }
 
 // add counts one entry's line; a count line that does not read fails the
@@ -198,10 +257,15 @@ func (r *edgeReport) add(e logEntry) error {
 	if !ok {
 		return nil
 	}
-	sums := r.Decide
-	if l.Of == edge.CountsDecideShadow {
+	var sums *edgeSums
+	switch l.Of {
+	case edge.CountsDecide:
+		sums = r.Decide
+	case edge.CountsDecideShadow:
 		sums = r.DecideShadow
 		r.distinct(l)
+	default:
+		return nil
 	}
 	sums.add(l)
 	if l.Digest == "" {
@@ -217,7 +281,13 @@ func (r *edgeReport) add(e logEntry) error {
 // the period's to sum and this is not: the node's figure since its set
 // began (distinct_keys_since), taken as the span's when it is the largest
 // of a set begun at or after the span's start, else counted excluded.
+//
+// soft_cap_near_refused_keys is a figure of the same kind, on the same line
+// and since the same instant: it is taken out and kept on the same terms,
+// never summed.
 func (r *edgeReport) distinct(l edge.CountsLine) {
+	refused := l.Counts["soft_cap_near_refused_keys"]
+	delete(l.Counts, "soft_cap_near_refused_keys")
 	keys, ok := l.Counts["distinct_keys"]
 	if !ok {
 		return
@@ -230,6 +300,7 @@ func (r *edgeReport) distinct(l edge.CountsLine) {
 		return
 	}
 	r.distinctKeys = max(r.distinctKeys, keys)
+	r.capRefusedKeys = max(r.capRefusedKeys, refused)
 }
 
 // gates fills the I2 figures from the sums.
@@ -283,6 +354,47 @@ func (r *edgeReport) gates() {
 	g.SettlementHeaderPassShare = ratio(g.SettlementHeaderPasses, g.Followed)
 	g.WindowReads = sh.ByName["windows"]["read.made"]
 	g.WindowRaceRatio = ratio(g.WindowRace, g.WindowReads)
+	for class, n := range sh.ByName["strict"] {
+		switch {
+		case class == edge.ClassAgreeFull:
+			g.StrictAgreeFull += n
+			g.StrictCompared += n
+		case class == edge.ClassDifferAny:
+			g.StrictCompared += n
+		case class == edge.ClassStrictPythonBusy:
+			g.StrictPythonBusy += n
+		case strings.HasPrefix(class, edge.ClassWouldAdmit+"."):
+			g.StrictWouldAdmit += n
+		}
+	}
+	for class, n := range sh.ByName["soft_cap"] {
+		switch {
+		case class == edge.ClassAgreeFull:
+			g.SoftCapAgreeFull += n
+			g.SoftCapCompared += n
+		case class == edge.ClassDifferAny:
+			g.SoftCapCompared += n
+		case strings.HasPrefix(class, edge.ClassWouldAdmit+"."):
+			g.SoftCapWouldAdmit += n
+		case strings.HasPrefix(class, edge.ClassCapRace+"."):
+			g.SoftCapRace += n
+		case strings.HasPrefix(class, edge.ClassCapRaceUnconfirmed+"."):
+			g.SoftCapRaceUnconfirmed += n
+		case strings.HasPrefix(class, edge.ClassCapUnchecked+"."):
+			g.SoftCapUnchecked += n
+		case strings.HasPrefix(class, edge.ClassPythonAnsweredGoPassed+".key_cap."),
+			strings.HasPrefix(class, edge.ClassGoPassed+".key_cap."):
+			g.SoftCapWouldPass += n
+			if strings.HasSuffix(class, "."+keycap.PassNear) {
+				g.SoftCapNear += n
+			}
+		}
+	}
+	caps := sh.ByName["caps"]
+	g.SoftCapReads, g.SoftCapAdmits, g.SoftCapUnread = caps["read.made"], caps["admit.answered"],
+		caps["verdict."+keycap.PassUnread]
+	g.SoftCapNearPythonRefused = caps["near.cap_refused"]
+	g.SoftCapNearPythonRefusedKeys = r.capRefusedKeys
 	r.I2 = g
 	r.I3 = r.asyncGates(g.Followed)
 }
@@ -346,12 +458,16 @@ func ratio(n, of int64) *float64 {
 }
 
 // edgeFilter selects the span's lines of the edge's decide path and shadow
-// from the nodes' journal; the report reads which are count lines.
-func edgeFilter(project string, since, until time.Time) string {
-	return fmt.Sprintf(`logName="projects/%s/logs/fastpath_journal" AND timestamp>="%s" AND timestamp<"%s" AND `+
-		`jsonPayload.MESSAGE:"fastpath edge decide"`, project, since.UTC().Format(time.RFC3339),
-		until.UTC().Format(time.RFC3339))
+// from the journal of one region's nodes, told by their zones; the report
+// reads which are count lines.
+func edgeFilter(project, region string, since, until time.Time) string {
+	return fmt.Sprintf(`logName="projects/%s/logs/fastpath_journal" AND resource.labels.zone=~"^%s-[a-z]$" AND `+
+		`timestamp>="%s" AND timestamp<"%s" AND jsonPayload.MESSAGE:"fastpath edge decide"`, project, region,
+		since.UTC().Format(time.RFC3339), until.UTC().Format(time.RFC3339))
 }
+
+// regionName is a region as Google writes it: us-central1.
+var regionName = regexp.MustCompile(`^[a-z]+(-[a-z]+)+[0-9]+$`)
 
 // logReader reads a span's entries from Cloud Logging, oldest first, a
 // page at a time: at least pace apart, since entries.list allows 60 calls a
@@ -367,13 +483,13 @@ var productionLogs = logReader{pace: 1100 * time.Millisecond}
 
 const readAttempts = 6
 
-func (lr logReader) entries(ctx context.Context, project string, since, until time.Time, each func(logEntry) error) error {
+func (lr logReader) entries(ctx context.Context, project, region string, since, until time.Time, each func(logEntry) error) error {
 	svc, err := logging.NewService(ctx, lr.opts...)
 	if err != nil {
 		return err
 	}
 	req := &logging.ListLogEntriesRequest{ResourceNames: []string{"projects/" + project},
-		Filter: edgeFilter(project, since, until), OrderBy: "timestamp asc", PageSize: 1000}
+		Filter: edgeFilter(project, region, since, until), OrderBy: "timestamp asc", PageSize: 1000}
 	for first := true; ; first = false {
 		resp, err := lr.page(ctx, svc, req, first)
 		if err != nil {
@@ -430,6 +546,7 @@ func (lr logReader) page(ctx context.Context, svc *logging.Service, req *logging
 func runEdge(ctx context.Context, args []string, out io.Writer, d deps) (int, error) {
 	fs := flag.NewFlagSet("fastpathwatch edge", flag.ContinueOnError)
 	project := fs.String("project", "", "the project whose Cloud Logging has the nodes' journal")
+	region := fs.String("region", "us-central1", "the region whose nodes' lines are summed")
 	since := fs.String("since", "", "the span's start, RFC 3339")
 	until := fs.String("until", "", "the span's end, RFC 3339; now when empty")
 	if err := fs.Parse(args); err != nil {
@@ -438,11 +555,14 @@ func runEdge(ctx context.Context, args []string, out io.Writer, d deps) (int, er
 		}
 		return 2, err
 	}
-	r := &edgeReport{Until: d.clock().UTC(), Periods: map[string]map[string]int64{}, DecideShadow: newEdgeSums(),
-		Decide: newEdgeSums(), seen: map[string]bool{}}
+	r := &edgeReport{Until: d.clock().UTC(), Region: *region, Periods: map[string]map[string]int64{},
+		DecideShadow: newEdgeSums(), Decide: newEdgeSums(), seen: map[string]bool{}}
 	var err error
 	if r.Since, err = time.Parse(time.RFC3339, *since); err != nil || *project == "" || fs.NArg() != 0 {
 		return 2, errors.New("edge: -project, and -since in RFC 3339; no arguments past the flags")
+	}
+	if !regionName.MatchString(*region) {
+		return 2, fmt.Errorf("edge: -region %q is no region's name", *region)
 	}
 	if *until != "" {
 		if r.Until, err = time.Parse(time.RFC3339, *until); err != nil {
@@ -452,7 +572,7 @@ func runEdge(ctx context.Context, args []string, out io.Writer, d deps) (int, er
 	if !r.Since.Before(r.Until) {
 		return 2, errors.New("edge: -since must be before -until")
 	}
-	if err := d.entries(ctx, *project, r.Since, r.Until, r.add); err != nil {
+	if err := d.entries(ctx, *project, r.Region, r.Since, r.Until, r.add); err != nil {
 		return 1, err
 	}
 	r.gates()

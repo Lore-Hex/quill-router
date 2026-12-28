@@ -189,7 +189,13 @@ def test_monitor_configuration_errors_stay_out_of_the_component() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_monitor_authorize_applies_monthly_grant_exactly_once() -> None:
+def test_monitor_authorize_applies_monthly_grant_exactly_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    class December(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:  # type: ignore[override]
+            return dt.datetime(2026, 12, 15, tzinfo=dt.UTC).astimezone(tz)
+
+    monkeypatch.setattr(funding, "datetime", December)
     monitor_key = "sk-tr-monitor-funding-test"  # noqa: S105 - test key.
     app = create_app(
         Settings(environment="test", synthetic_monitor_api_key=monitor_key),
@@ -218,7 +224,7 @@ def test_monitor_authorize_applies_monthly_grant_exactly_once() -> None:
     after_first = STORE.credit_money_snapshot(monitor_workspace.id)
     assert after_first is not None
     granted = after_first[0] - before[0]
-    assert granted == 200_000_000  # $200 in microdollars
+    assert granted == 300_000_000  # $300 in microdollars
 
     second = local_client.post("/v1/internal/gateway/authorize", json=body)
     assert second.status_code == 200, second.text
@@ -241,7 +247,7 @@ def test_monitor_authorize_applies_monthly_grant_exactly_once() -> None:
     assert ensure_monitor_funding(STORE, settings, monitor_workspace.id, now=next_month)
     after_next_month = STORE.credit_money_snapshot(monitor_workspace.id)
     assert after_next_month is not None
-    assert after_next_month[0] == after_first[0] + 200_000_000
+    assert after_next_month[0] == after_first[0] + 300_000_000
 
 
 def test_non_monitor_authorize_never_grants(client: TestClient, inference_key: str) -> None:
@@ -259,7 +265,7 @@ def test_non_monitor_authorize_never_grants(client: TestClient, inference_key: s
     snapshot = STORE.credit_money_snapshot(workspace_id)
     assert snapshot is not None
     # Trial credit only — no $200 monitor grant leaked onto a customer key.
-    assert snapshot[0] < 200_000_000
+    assert snapshot[0] < 300_000_000
 
 
 def test_zero_grant_setting_disables_funding() -> None:
@@ -296,12 +302,12 @@ def test_zero_grant_setting_disables_funding() -> None:
 
 
 class _StreakStore:
-    def __init__(self, statuses_newest_first: list[str]) -> None:
+    def __init__(self, statuses_newest_first: list[str], probe_type: str = "openai_sdk_pong") -> None:
         now = utcnow()
         self.rows = [
             _sample(
                 id=f"syn_streak_{index}",
-                probe_type="openai_sdk_pong",
+                probe_type=probe_type,
                 status=status,
                 created_at=_recent(now, index),
             )
@@ -338,6 +344,22 @@ def test_alert_fires_at_exactly_the_third_consecutive_failure(
     assert "openai_sdk_pong" in sentry_events[0]
     assert store.queries[0]["probe_type"] == "openai_sdk_pong"
     assert store.queries[0]["target"] == "canonical"
+
+
+@pytest.mark.parametrize("probe", ["confidential_alias_pong", "trusted_alias_pong"])
+def test_privacy_alias_streak_has_its_own_sentry_issue(monkeypatch, probe):
+    import sentry_sdk
+
+    seen = []
+    def capture(_msg, level):
+        event = sentry_sdk.get_current_scope().apply_to_event({}, {})
+        seen.append((event["fingerprint"], level))
+
+    monkeypatch.setattr(sentry_sdk, "capture_message", capture)
+    store = _StreakStore(["down", "down", "down", "up"], probe)
+    assert alert_on_failure_streak(store, store.rows[0])
+    assert store.queries[0]["probe_type"] == probe
+    assert seen == [(["synthetic-streak", probe, "canonical"], "error")]
 
 
 def test_alert_stays_silent_below_threshold(sentry_events: list[str]) -> None:

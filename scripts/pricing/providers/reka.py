@@ -2,7 +2,6 @@
 
 import re
 from decimal import Decimal
-from pathlib import Path
 
 from bs4 import BeautifulSoup
 
@@ -13,20 +12,20 @@ from scripts.pricing.base import (
     runtime_required_models,
 )
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "reka"
 BASE_URL = "https://api.reka.ai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://docs.reka.ai/pricing"
 PRICING_FEED_URL = f"{PRICING_URL}.md"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/reka.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "reka.json"
 MANIFEST_STALE_FALLBACK = True
 EXPLICIT_MODEL_MAP = {
     "reka-edge": "reka/reka-edge",
     "reka-edge-2603": "reka/reka-edge-2603",
     "reka-flash": "reka/reka-flash",
+    "reka-flash-3": "rekaai/reka-flash-3",
     "reka-core": "reka/reka-core",
 }
 
@@ -114,6 +113,12 @@ CATALOG = DirectOpenAIProvider(
         # Reka moved authoritative per-token prices to GET /v1/models.
         # Only already-reviewed native identities are admitted here.
         include=lambda row: row.get("id") in EXPLICIT_MODEL_MAP,
+        # Flash 3 reasons before producing text; 16 tokens can yield a 200
+        # with no answer. The paid canary used 218 output tokens.
+        canary_max_tokens=512,
+        canary_prompt="What is the capital of France? Give only the city name.",
+        canary_require_visible_content=True,
+        canary_require_usage=True,
         expected_models=("reka/reka-edge-2603",),
         pricing_source_url=URL,
     ),

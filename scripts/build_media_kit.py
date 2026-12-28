@@ -18,7 +18,7 @@ TrustedRouter is operated by Lore Hex Corp, a Delaware corporation founded by Jo
 
 Website: https://trustedrouter.com
 Media kit: https://trustedrouter.com/media-kit
-Contact: help@trustedrouter.com
+Contact: https://trustedrouter.com/support
 Founder and CEO: Joseph Perla
 Company details: https://trustedrouter.com/about
 Provider privacy policies: https://trustedrouter.com/providers

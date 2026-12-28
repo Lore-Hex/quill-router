@@ -9,8 +9,11 @@ name: Repository actions self-test
 # sub-directory: a local path would resolve against whatever is checked out,
 # and a rollback to a commit older than .github/actions would lose its
 # authentication steps.
+# The two test workflows (ci.yml, post-cutover-daily.yml) are the exception:
+# their jobs check out the run's own commit and use its setup-uv from there. A
+# pin makes GitHub download the whole repository again for every job.
 #
-# A change to an action therefore reaches no workflow until its pins move.
+# A change to an action therefore reaches no other workflow until its pins move.
 # This workflow runs the changed actions from the pull request's own tree
 # (./.github/actions) so the change is exercised before it merges. The cloud
 # identity actions (gcp-auth, aws-credentials, azure-login) only work on main

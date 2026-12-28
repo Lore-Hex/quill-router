@@ -22,9 +22,10 @@ conditions:
         count: 1
   - displayName: "Commit p99 exceeds 1 second in a minute"
     # A one-minute commit-latency event on nam6 (2026-10-11 09:13Z: every
-    # transaction shape slowed about 7x, pure inserts included) pages the
+    # transaction shape slowed about 7x, pure inserts included) paged the
     # API-failure policy through the budgeted callers' deadlines without
-    # naming its cause. This condition names it: 60 s alignment and no
+    # naming its cause, while that policy held five minutes (ten now, which
+    # one slow minute does not reach). This condition names it: 60 s alignment and no
     # duration, so one slow minute pages on its own aligned point. The
     # threshold is from a replay of this exact aggregation over the seven
     # days to 2026-10-11 15:00Z (10,069 minutes): median p99 32 ms, p90

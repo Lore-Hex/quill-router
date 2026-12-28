@@ -19,8 +19,8 @@ section 8.2). Nobody else can spend from such a workspace, so identity
 verification proves nothing about it.
 
 Example:
-  uv run python scripts/provision_fastpath_p1_workspace.py --email joseph@jperla.com --apply
-  uv run python scripts/provision_fastpath_p1_workspace.py --email joseph@jperla.com --tier 3 --identity-bypass --apply
+  uv run python scripts/provision_fastpath_p1_workspace.py --email operator@example.com --apply
+  uv run python scripts/provision_fastpath_p1_workspace.py --email operator@example.com --tier 3 --identity-bypass --apply
 """
 
 from __future__ import annotations

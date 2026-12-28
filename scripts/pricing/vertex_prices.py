@@ -30,7 +30,10 @@ def _model(label: str, today: date) -> str | None:
         ):
             return None
         label = label[: period.start()].rstrip(" (")
-    match = _MODEL.fullmatch(label.replace("*", "").strip())
+    label = label.replace("*", "").strip()
+    if label == "Gemini Helium":
+        return "google/gemini-helium"
+    match = _MODEL.fullmatch(label)
     if match is None:
         return None
     suffix = (match[3] or "").strip().lower()

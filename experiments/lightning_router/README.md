@@ -19,8 +19,8 @@ git worktree add --detach ../quill-router-a49bab023 a49bab0237890fc0957f344cfe81
 [@lightningrouter](https://x.com/lightningrouter) |
 [@trustedrouter](https://x.com/trustedrouter)
 
-Source-available under [Business Source License 1.1](LICENSE), not an
-OSI-approved open-source license. Lore Hex Corp accepts support questions and
+This copy is licensed under the [Apache License, Version 2.0](LICENSE).
+Lore Hex Corp accepts support questions and
 bug reports, not code contributions. Never post keys, invoices or payment
 details publicly. Payment support: support@trustedrouter.com.
 Security reports: security@trustedrouter.com.

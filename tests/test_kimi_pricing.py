@@ -9,6 +9,7 @@ import pytest
 from scripts import check_price_coverage
 from scripts.pricing.parsers import kimi as kimi_parser
 from scripts.pricing.providers import kimi
+from trusted_router import catalog_ingest, routing
 
 
 def _pricing_doc(*, include_k3: bool = True, include_ghost: bool = False) -> str:
@@ -205,12 +206,57 @@ def test_known_live_model_with_missing_price_does_not_become_delisted(
     monkeypatch.setattr(kimi, "MANIFEST_PATH", manifest_path)
     monkeypatch.setattr(kimi, "fetch_html", lambda *_args: _pricing_doc(include_k3=False))
     monkeypatch.setattr(kimi, "fetch_json", lambda *_args, **_kwargs: _live_payload())
-    monkeypatch.setattr(kimi, "runtime_required_models", lambda _slug: frozenset())
 
     for _ in range(2):
         with pytest.raises(RuntimeError, match="moonshotai/kimi-k3"):
             kimi.fetch()
     assert manifest_path.read_text() == previous
+
+
+def test_a_new_model_without_a_price_is_left_out_and_the_others_are_renewed(monkeypatch, tmp_path):
+    # Held from 2026-12-25: Moonshot's list and OpenRouter's both named
+    # kimi-k3.2-flash, whose price Moonshot gives only on request.
+    from scripts.pricing import base
+
+    path = tmp_path / "kimi.json"
+    path.write_text(json.dumps({"models": [
+        {"id": "moonshotai/kimi-k3", "upstream_id": "kimi-k3", "input_token_price_per_m": 1, "output_token_price_per_m": 1},
+        # Known without a price and not on sale: no reason to refuse the rest.
+        {"id": "moonshotai/kimi-k3.2-flash", "upstream_id": "kimi-k3.2-flash",
+         "routable": False, "routable_reason": "awaiting-price"},
+    ]}))
+    live = _live_payload()
+    live["data"] += [{"id": "kimi-k3.2-flash", "context_length": 1_048_576}, {"id": "moonshot-v1-auto"}]
+    monkeypatch.setenv("KIMI_API_KEY", "test-kimi-key")
+    monkeypatch.setattr(kimi, "MANIFEST_PATH", path)
+    monkeypatch.setattr(kimi, "fetch_html", _fake_docs)
+    monkeypatch.setattr(kimi, "fetch_json", lambda *_args, **_kwargs: live)
+    before = {slug: set(ids) for slug, ids in base._RUNTIME_REQUIRED_MODELS.items()}
+    try:
+        base.configure_runtime_required_models({"kimi": {"moonshotai/kimi-k3.2-flash"}})
+        result = kimi.fetch()
+        kimi.write_provider_manifest(result)
+    finally:
+        base.configure_runtime_required_models(before)
+    assert result.notes == ["left out, no published price: moonshotai/kimi-k3.2-flash"]
+    assert set(result.prices) == {"moonshotai/kimi-" + name for name in ("k3", "k2.6", "k2.7-code", "k2.7-code-highspeed")}
+    rows = {row["id"]: row for row in json.loads(path.read_text())["models"]}
+    assert rows["moonshotai/kimi-k3"]["input_token_price_per_m"] == 3_000_000
+    flash = rows["moonshotai/kimi-k3.2-flash"]
+    assert flash["routable"] is False and "input_token_price_per_m" not in flash
+
+
+def test_a_model_on_sale_whose_price_left_the_page_still_holds_the_provider(monkeypatch, tmp_path):
+    path = tmp_path / "kimi.json"
+    path.write_text(json.dumps({"models": [{"id": "moonshotai/kimi-k3.1-pro", "upstream_id": "kimi-k3.1-pro"}]}))
+    live = _live_payload()
+    live["data"].append({"id": "kimi-k3.1-pro", "context_length": 1_048_576})
+    monkeypatch.setenv("KIMI_API_KEY", "test-kimi-key")
+    monkeypatch.setattr(kimi, "MANIFEST_PATH", path)
+    monkeypatch.setattr(kimi, "fetch_html", _fake_docs)
+    monkeypatch.setattr(kimi, "fetch_json", lambda *_args, **_kwargs: live)
+    with pytest.raises(RuntimeError, match="moonshotai/kimi-k3.1-pro"):
+        kimi.fetch()
 
 
 def test_writer_rejects_unpriced_live_rows_before_mutation(monkeypatch, tmp_path):
@@ -366,3 +412,40 @@ def test_fetch_reads_prices_from_the_rendered_page(monkeypatch: Any, tmp_path: P
     }
     assert "https://platform.kimi.ai/docs/pricing/chat" in fetched
     assert all(url.startswith("https://platform.kimi.ai/docs/") for url in fetched)
+
+
+@pytest.mark.parametrize(
+    ("said", "expected"),
+    [(True, ["text", "image"]), (False, ["text"]), (None, ["text"]), ("false", ["text"])],
+)
+def test_a_model_takes_images_exactly_when_moonshot_says_so(
+    monkeypatch: Any, tmp_path: Path, said: Any, expected: list[str],
+) -> None:
+    """A row without input_modalities routes as text only, so image requests to
+    Kimi were refused while its own API read images (2026-12-28)."""
+    payload = _live_payload(include_k3=True)
+    for row in payload["data"]:
+        if row["id"] == "kimi-k3":
+            row["supports_image_in"] = said
+    manifest_path = tmp_path / "kimi.json"
+    # The saved row says the opposite, so the live answer must replace it.
+    manifest_path.write_text(json.dumps({"provider": "kimi", "models": [{
+        "id": "moonshotai/kimi-k3", "upstream_id": "kimi-k3",
+        "input_modalities": ["text"] if said is True else ["text", "image"],
+    }]}), encoding="utf-8")
+    monkeypatch.setenv("KIMI_API_KEY", "test-kimi-key")
+    monkeypatch.setattr(kimi, "fetch_html", _fake_docs)
+    monkeypatch.setattr(kimi, "fetch_json", lambda _url, **_kwargs: payload)
+    monkeypatch.setattr(kimi, "MANIFEST_PATH", manifest_path)
+
+    kimi.write_provider_manifest(kimi.fetch())
+
+    rows = {row["id"]: row for row in json.loads(manifest_path.read_text(encoding="utf-8"))["models"]}
+    assert rows["moonshotai/kimi-k3"]["input_modalities"] == expected
+
+    monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
+    _models, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints()  # noqa: SLF001
+    for kind in ("prepaid", "byok"):
+        endpoint = endpoints[f"moonshotai/kimi-k3@kimi/{kind}"]
+        asked = frozenset({"text", "image"})
+        assert routing.endpoint_supports_input_modalities(endpoint, asked) is (said is True)

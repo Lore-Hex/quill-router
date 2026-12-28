@@ -50,7 +50,9 @@ def test_every_media_kit_download_is_public_and_in_the_archive(client: TestClien
                     if "social" not in name:
                         assert image.mode == "RGBA"
                         assert image.getpixel((0, 0))[3] == 0
-        assert b"help@trustedrouter.com" in archive.read("about-trustedrouter.txt")
+        about = archive.read("about-trustedrouter.txt")
+        assert b"Contact: https://trustedrouter.com/support" in about
+        assert b"help@" not in about.lower()
 
 
 def test_media_kit_uses_the_existing_approved_marks() -> None:

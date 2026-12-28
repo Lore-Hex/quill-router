@@ -3,10 +3,16 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
-from trusted_router.auth import InferencePrincipal, ManagementPrincipal, Principal
+from trusted_router.auth import (
+    AuthenticatedPrincipal,
+    InferencePrincipal,
+    ManagementPrincipal,
+    Principal,
+)
 from trusted_router.errors import api_error, assert_workspace_billing_active
 from trusted_router.money import dollars_to_microdollars
 from trusted_router.request_tags import InvalidTags, validate_tags
@@ -19,12 +25,23 @@ from trusted_router.schemas import (
 from trusted_router.scopes import SCOPE_PROFILE, validate_api_key_scopes
 from trusted_router.serialization import key_shape
 from trusted_router.storage import STORE, ApiKey
+from trusted_router.storage_key_patch import StrictKeyFirstLimit
 from trusted_router.types import ErrorType
 
 # The application validation handler returns 400, not FastAPI's default 422.
 # A 4XX response also suppresses that automatic 422 OpenAPI declaration.
 _KEY_VALIDATION_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"description": "Invalid parameters; standard error envelope with type bad_request."},
+    "4XX": {"description": "Client error; authentication or request rejected."},
+}
+_KEY_PATCH_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {
+        "description": (
+            "Invalid parameters, or a limit for a strict-budget key that has none "
+            "(a strict key cannot gain a first limit); standard error envelope with "
+            "type bad_request."
+        ),
+    },
     "4XX": {"description": "Client error; authentication or request rejected."},
 }
 
@@ -91,6 +108,37 @@ def register_key_routes(router: APIRouter) -> None:
     def key(principal: InferencePrincipal) -> dict[str, Any]:
         assert principal.api_key is not None
         return {"data": self_key_shape(principal.api_key)}
+
+    @router.post(
+        "/keys/self/disable",
+        responses={
+            400: {"description": "Send one Authorization header, no query parameters and no body."},
+            401: {"description": "Missing, invalid, expired or already disabled key."},
+            403: {"description": "A session cannot disable a key here."},
+        },
+    )
+    async def disable_current_key(
+        request: Request, principal: AuthenticatedPrincipal,
+    ) -> dict[str, dict[str, bool]]:
+        """Disable only the API key sent as the bearer token.
+
+        No management permission or key hash is needed. This preserves usage
+        history and does not cancel requests already authorized.
+        """
+        key = principal.api_key
+        if key is None:
+            raise api_error(403, "An API key is required", ErrorType.FORBIDDEN)
+        if len(request.headers.getlist("authorization")) != 1 or request.query_params:
+            raise api_error(400, "Send only one bearer key and no parameters", ErrorType.BAD_REQUEST)
+        async for chunk in request.stream():
+            if chunk:
+                raise api_error(400, "Send no request body", ErrorType.BAD_REQUEST)
+
+        # Even a scoped key can surrender itself. Never take a target or patch from the caller.
+        updated = await run_in_threadpool(STORE.update_key, key.hash, {"disabled": True})
+        if updated is None:
+            raise api_error(401, "Invalid API key", "unauthorized")
+        return {"data": {"disabled": True}}
 
     # These storage-heavy management operations run in FastAPI's worker pool,
     # so a batch or a slow database round trip cannot block the ASGI event loop.
@@ -213,12 +261,22 @@ def register_key_routes(router: APIRouter) -> None:
     def get_key(hash: str, principal: ManagementPrincipal) -> dict[str, Any]:  # noqa: A002
         return {"data": _enriched_key_shape(_require_key_in_workspace(hash, principal))}
 
-    @router.patch("/keys/{hash}")
+    @router.patch("/keys/{hash}", responses=_KEY_PATCH_RESPONSES)
     def patch_key(
         hash: str,  # noqa: A002
         body: PatchKeyRequest,
         principal: ManagementPrincipal,
     ) -> dict[str, Any]:
+        """Update a key's name, limits, tags and flags.
+
+        `budget_strict` is fixed at creation. A strict key that has no limit
+        (no `limit`, `limit_daily`, `limit_weekly` or `limit_monthly`) cannot
+        gain one: the request is refused with 400 and the key is unchanged.
+        Create a new strict key with the limits instead. A strict key's
+        existing limits can still be changed here (and removed in the
+        console); once its last limit is removed it can never have a limit
+        again.
+        """
         _require_key_in_workspace(hash, principal)
         if "scopes" in (body.model_extra or {}):
             raise api_error(
@@ -245,6 +303,10 @@ def register_key_routes(router: APIRouter) -> None:
                 patch[f"limit_{window}_microdollars"] = micro
         try:
             updated = STORE.update_key(hash, patch)
+        except StrictKeyFirstLimit as exc:
+            # Refused like a change to budget_strict itself (schemas.py's
+            # PatchKeyRequest, answered 400 by the validation handler).
+            raise api_error(400, str(exc), ErrorType.BAD_REQUEST) from exc
         except ValueError as exc:
             raise api_error(409, str(exc), ErrorType.CONFLICT) from exc
         if updated is None:

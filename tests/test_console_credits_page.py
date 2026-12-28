@@ -93,6 +93,8 @@ def test_checkout_services_charge_the_fee_the_page_previews() -> None:
     same rates the page embeds, so the summary equals the line items."""
     settings = Settings(environment="local")
     _, user, workspace = _console_client()
+    # Established, so the $100 PayPal checkout is past the new-workspace cap.
+    user.identity_status = "approved"
     for dollars in (5, 20, 100):
         for method in ("auto", "ach", "stablecoin"):
             data = create_checkout_session(
@@ -214,6 +216,7 @@ def test_each_payment_method_names_its_time_to_credit_before_checkout() -> None:
 def test_console_checkout_bad_amount_is_400(amount) -> None:
     client, _, _ = _console_client()
     response = client.post("/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
                            data={"amount": amount, "payment_method": "card"},
                            follow_redirects=False)
     assert response.status_code == 400, response.text
@@ -224,6 +227,7 @@ def test_console_checkout_bad_amount_is_400(amount) -> None:
 def test_console_checkout_exact_maximum_succeeds() -> None:
     client, _, _ = _console_client()
     response = client.post("/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
                            data={"amount": "other", "other_amount": "9570.76",
                                  "payment_method": "card"}, follow_redirects=False)
     assert response.status_code == 303, response.text
@@ -265,6 +269,7 @@ def test_other_amount_posts_through_the_existing_checkout() -> None:
 
     other = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "other", "other_amount": "50", "payment_method": "auto"},
         follow_redirects=False,
     )
@@ -274,6 +279,7 @@ def test_other_amount_posts_through_the_existing_checkout() -> None:
     for bad in ("", "0", "abc", "10001"):
         response = client.post(
             "/console/credits/checkout",
+            headers={"Origin": "http://testserver"},
             data={"amount": "other", "other_amount": bad, "payment_method": "auto"},
             follow_redirects=False,
         )
@@ -341,6 +347,7 @@ def test_console_checkout_above_principal_ceiling_reports_rail_maximum(
 ):
     client, _, _ = _console_client(stripe_paypal_fee_multiplier_basis_points=multiplier)
     response = client.post("/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
                            data={"amount": "10000.01", "payment_method": method},
                            follow_redirects=False)
     assert response.status_code == 400, response.text
@@ -352,6 +359,7 @@ def test_console_checkout_above_principal_ceiling_reports_rail_maximum(
 def test_console_checkout_submicro_precision_stays_accepted(amount):
     client, _, _ = _console_client()
     response = client.post("/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
                            data={"amount": amount, "payment_method": "card"},
                            follow_redirects=False)
     assert response.status_code == 303, response.text

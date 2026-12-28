@@ -17,6 +17,8 @@ from pydantic import UUID4, BaseModel, ConfigDict, StrictBool, StrictInt
 from trusted_router.config import Settings
 from trusted_router.content import token_index
 from trusted_router.errors import api_error
+from trusted_router.exchange_analytics import EXCHANGE_DOMAINS, EXCHANGE_MARKET_SLUGS, market_for
+from trusted_router.safe_logging import safe_log
 from trusted_router.services.email import EmailMessage, get_email_service
 from trusted_router.services.stripe_fees import processing_fee
 from trusted_router.storage import STORE
@@ -61,7 +63,6 @@ class ReservationRequest(BaseModel):
 def exchange_attribution_metadata(site_host: str, visitor_id: uuid.UUID | None) -> dict[str, str]:
     """Which exchange site and (hashed) visitor started a checkout; rides in Stripe metadata to the webhook."""
     from trusted_router.acquisition import exchange_visitor_fingerprint
-    from trusted_router.exchange_analytics import market_for
 
     host = site_host.lower()
     market = market_for(host)
@@ -72,22 +73,41 @@ def exchange_attribution_metadata(site_host: str, visitor_id: uuid.UUID | None) 
 
 
 def purchase_attribution(metadata: dict[str, Any], total_cents: int) -> dict[str, Any]:
-    """Metadata-only fields for the growth export: the exchange site, market, hashed visitor and amount."""
+    """Metadata-only fields for the growth export: the exchange site, market, hashed visitor and amount.
+
+    Stripe metadata can be edited as free text, so the site and market are kept
+    only when the exchange registry knows them and they agree.
+    """
     from trusted_router.acquisition import exchange_visitor_fingerprint
 
     fingerprint = metadata.get("visitor_fingerprint")
     known = isinstance(fingerprint, str) and re.fullmatch(r"[a-f0-9]{64}", fingerprint) is not None
     anonymous = fingerprint if known else exchange_visitor_fingerprint(uuid.uuid4().hex)
-    site = metadata.get("site_domain")
-    market = metadata.get("market")
+    raw_site = metadata.get("site_domain")
+    site = raw_site if isinstance(raw_site, str) and raw_site in EXCHANGE_DOMAINS else ""
+    raw_market = metadata.get("market")
+    market = raw_market if isinstance(raw_market, str) and raw_market in EXCHANGE_MARKET_SLUGS else ""
+    if site and market != market_for(site):
+        market = ""
     return {
         "anonymous_fingerprint": anonymous,
         "exchange_visitor_fingerprint": anonymous if known else "",
-        "site_domain": site if isinstance(site, str) else "",
-        "market": market if isinstance(market, str) else "",
+        "site_domain": site,
+        "market": market,
         "page_path": "/buy",
         "amount_microdollars": total_cents * 10_000,
     }
+
+
+def valid_index_date(value: Any) -> str | None:
+    """``value`` when it is a real calendar date written exactly as YYYY-MM-DD, else None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        # fromisoformat also reads other ISO spellings, so compare the round trip.
+        return value if date.fromisoformat(value).isoformat() == value else None
+    except ValueError:
+        return None
 
 
 def _utc_now() -> datetime:
@@ -258,7 +278,6 @@ def handle_reservation_event(event: dict[str, Any], settings: Settings, backgrou
             and metadata["resale_fee_bps"] == "500"
             and int(metadata["list_price_cents"]) > 0
             and 0 <= int(metadata["discount_bps"]) < 10_000
-            and isinstance(metadata["index_as_of"], str)
             and isinstance(obj.get("id"), str) and obj["id"].startswith("cs_")
         )
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
@@ -285,7 +304,12 @@ def handle_reservation_event(event: dict[str, Any], settings: Settings, backgrou
         raise api_error(503, "Reservation notification is being processed; retry", ErrorType.SERVICE_UNAVAILABLE)
     purchased_at = datetime.fromtimestamp(purchase_timestamp, UTC)
     refund_deadline = purchased_at + timedelta(days=int(WINDOW["refund_window_days"]))
-    details = {key: metadata[key] for key in ("grade", "lots", "per_lot_cents", "list_price_cents", "discount_bps", "index_as_of", *WINDOW)}
+    details = {key: metadata[key] for key in ("grade", "lots", "per_lot_cents", *WINDOW)}
+    details.update({key: str(int(metadata[key])) for key in ("list_price_cents", "discount_bps")})
+    # Free text in Stripe, and not part of the price: a missing or invalid date is
+    # left out of the log and the email, and the paid order is still recorded.
+    if (index_as_of := valid_index_date(metadata.get("index_as_of"))) is not None:
+        details["index_as_of"] = index_as_of
     details.update({key: str(int(metadata.get(key, "0"))) for key in FEE_FIELDS})
     details.update(subtotal_cents=str(subtotal), total_cents=str(total))
     details.update(position_id=position_id, purchase_completed_at=purchased_at.isoformat(), refund_deadline_at=refund_deadline.isoformat(), stripe_session_id=session_id, stripe_customer_id=obj.get("customer") if isinstance(obj.get("customer"), str) else None)
@@ -295,7 +319,9 @@ def handle_reservation_event(event: dict[str, Any], settings: Settings, backgrou
                 attribution = purchase_attribution(metadata, total)
             except Exception:  # noqa: BLE001 - analytics never blocks the payment record
                 attribution = {}
-            log.info("acquisition.reserved_tokens_recorded", extra={
+            # A broken log sink must not hold back the order email or make
+            # Stripe retry; an email that was not sent still does, below.
+            safe_log(log, logging.INFO, "acquisition.reserved_tokens_recorded", extra={
                 "event": "acquisition.reserved_tokens_recorded", **details, **attribution,
             })
         sent = get_email_service(settings).send(EmailMessage(

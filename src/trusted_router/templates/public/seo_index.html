@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% from "public/_epoch.html" import epoch_note %}
 {% from "public/_provider_identity.html" import provider_identity, publisher_identity %}
 {% block body %}
 <section class="public-proof-strip">
@@ -22,7 +23,6 @@
         <tr>
           <th>Model</th>
           <th>Publisher</th>
-          <th>AI IQ</th>
           <th>Providers</th>
           <th>Prompt</th>
           <th>Completion</th>
@@ -32,15 +32,8 @@
       <tbody>
         {% for model in models %}
         <tr>
-          <td><a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}</td>
+          <td><a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}{{ epoch_note(model.id) }}</td>
         <td>{{ publisher_identity(model) }}</td>
-          <td>
-            {% if model.ai_iq %}
-            <a class="ai-iq-link" href="{{ model.ai_iq.url }}" rel="nofollow noopener"><strong>IQ {{ model.ai_iq.iq }}</strong><span>#{{ model.ai_iq.rank }}</span></a>
-            {% else %}
-            <span class="muted-copy">—</span>
-            {% endif %}
-          </td>
           <td>{{ model.provider_count }}</td>
           <td>{{ model.prompt_price }}</td>
           <td>{{ model.completion_price }}</td>

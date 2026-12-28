@@ -53,6 +53,7 @@ jobs:
   drift:
     name: published vs running
     runs-on: ubuntu-latest
+    timeout-minutes: 150
     # Same rule as prod-smoke: never fail a PR on the state of production. PRs
     # get the offline proofs (tests/test_trust_measurement_drift.py) via ci.yml,
     # which is what keeps this script honest without depending on prod being up.
@@ -60,15 +61,17 @@ jobs:
     # request can add a workflow with any name, so a workflow_run trigger
     # counts only when it came from this repository's own push or dispatch
     # deploy (tests/test_workflow_run_guard.py).
+    # A deploy that failed counts as well: a skipped run reads as passing on
+    # the status badge infra/trust_check_alerts.tf watches, so skipping here
+    # would clear a red check that nothing had fixed.
     if: >-
       github.repository == 'Lore-Hex/quill-router'
-      && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
       && (github.event_name != 'workflow_run' || (github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')))
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       # --strict is the whole reason this runs here rather than only on a
@@ -108,8 +111,46 @@ jobs:
       # then feeds that served record to the checker and asserts both endpoints
       # were fetched. Nobody has yet observed the deployed control plane serving
       # a regions[] array; that is what the first green run of this job will be.
+      #
+      # RE-CHECKED for half an hour before it is called a failure. Azure moves
+      # its shared name between regions by itself: on 2026-12-07 it restarted
+      # one container group, the other region answered for about six minutes,
+      # and three runs that landed inside it went red for a fault that was over
+      # before anyone could read them. A red run here notifies the operator
+      # (infra/trust_check_alerts.tf), so it has to mean a mismatch that lasted.
+      #
+      # A planned Azure rollout replaces each region in turn, in a job named for
+      # it, and for that half hour or more Azure cannot match: on 2026-12-16 two
+      # runs went red that way. So while one of those jobs runs, a check that
+      # only Azure fails does not count towards the four. Every other plane's
+      # does, and so does Azure's at any other time: while the rollout waits its
+      # turn, which can take hours, and once it has ended, however it ended.
       - name: Published measurements vs live attestations
-        run: >
-          uv run python scripts/verify_trust_measurements.py
-          --strict
-          --control-plane "${{ inputs.control_plane || 'https://trustedrouter.com' }}"
+        env:
+          CONTROL_PLANE: ${{ inputs.control_plane || 'https://trustedrouter.com' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/trust-check.txt"
+          only_azure_failed() {
+            [ "$(grep '^\[' "$report" | grep -v '^\[ok\]' | cut -d' ' -f2)" = "azure:" ]
+          }
+          azure_region_is_replaced() {
+            local rollout
+            rollout=$(gh run list --repo Lore-Hex/quill-cloud-proxy --workflow rollout-azure-gateway.yml \
+              --status in_progress --limit 1 --json databaseId --jq '.[].databaseId')
+            [ -n "$rollout" ] && [ "$(gh run view "$rollout" --repo Lore-Hex/quill-cloud-proxy --json jobs \
+              --jq 'any(.jobs[]; (.name == "dubai" or .name == "sydney") and .status == "in_progress")')" = true ]
+          }
+          checks=1 failed=0
+          until uv run python scripts/verify_trust_measurements.py --strict --control-plane "$CONTROL_PLANE" | tee "$report"; do
+            if only_azure_failed && azure_region_is_replaced; then
+              echo "A rollout is replacing an Azure region, so this check does not count."
+            else
+              failed=$((failed + 1))
+              [ "$failed" -lt 4 ] || exit 1
+            fi
+            sleep 600
+            checks=$((checks + 1))
+          done
+          [ "$checks" = 1 ] || echo "::warning::matched only on check $checks; the earlier checks in this log did not"

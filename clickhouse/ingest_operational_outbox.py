@@ -352,7 +352,8 @@ class SpannerOperationalOutboxSource:
         # One statement, thirty-two key-range seeks, one watermark.
         #
         # This table churns: every drained row is deleted, and under the
-        # database's 7-day version retention each deleted row stays behind as
+        # database's version retention (seven days when this was written, one
+        # day since 2026-11-29) each deleted row stays behind as
         # a dead version the storage layer must step over. The previous
         # unfiltered ``LIMIT @limit`` therefore walked garbage from the head of
         # the table on EVERY poll: SPANNER_SYS.QUERY_STATS_TOP_HOUR on

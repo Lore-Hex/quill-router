@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from scripts.pricing.providers import _direct_openai, abliterate
+from tests.provider_holds import manifest_rows, row_taken_down_by_refresh
 
 
 def docs_prices():
@@ -95,6 +96,7 @@ def test_reviewed_estimated_routes_require_successful_canary(monkeypatch, tmp_pa
     assert all(check["require_usage"] is False for check in checked)
 
 
+@pytest.mark.live_catalog
 def test_registration_privacy_secret_and_reviewed_live_routes():
     from scripts.check_price_coverage import _DISCOVERABLE_MANIFEST_PROVIDERS
     from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS
@@ -167,6 +169,8 @@ def test_estimated_billing_disclosed_without_changing_published_prices():
     assert ABLITERATE_ESTIMATED_USAGE_NOTICE in PROVIDER_BRANDS["abliterate"].description
     assert provider_usage_estimation_policy("sambanova") is None
     expected = set(abliterate.EXPLICIT_MODEL_MAP.values()) - abliterate.OPERATOR_HOLDS.keys()
+    # A route the refresh itself holds as unserved is dark until that hold lifts.
+    expected -= {row["id"] for row in manifest_rows("abliterate") if row_taken_down_by_refresh(row)}
     assert {endpoint.model_id for endpoint in MODEL_ENDPOINTS.values() if endpoint.provider == "abliterate"} == expected
     prices = abliterate._parse_prices(docs_prices())
     for model in MODELS.values():

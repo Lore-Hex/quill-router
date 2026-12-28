@@ -17,10 +17,11 @@ locals {
   github_oidc_provider_arn = "arn:aws:iam::${local.aws_account_id}:oidc-provider/token.actions.githubusercontent.com"
 }
 
-# quill-cloud-proxy: deploy-enclave-gcp.yml, reconcile-enclave-dns.yml and
-# relieve-mig-stockout.yml (secret AWS_DEPLOY_ROLE_ARN) sync the backup
-# domain's Route 53 records. Only the trust policy is managed here; the role's
-# inline policy Route53BackupApiSync stays as it is.
+# quill-cloud-proxy: deploy-enclave-gcp.yml, reconcile-enclave-dns.yml,
+# relieve-mig-stockout.yml and set-gateway-balancer-mode.yml (secret
+# AWS_DEPLOY_ROLE_ARN) sync the backup domain's Route 53 records. Only the
+# trust policy is managed here; the role's inline policy Route53BackupApiSync
+# stays as it is.
 resource "aws_iam_role" "trustedrouter_github_route53_sync" {
   name        = "trustedrouter-github-route53-sync"
   description = "GitHub Actions sync of TrustedRouter backup-domain API records"

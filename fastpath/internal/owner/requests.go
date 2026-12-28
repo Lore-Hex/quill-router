@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
@@ -33,9 +35,11 @@ var (
 	// ErrDecided: a heartbeat for a hold whose terminal is decided.
 	ErrDecided = errors.New("owner: the hold has its terminal")
 	// ErrStale, ErrRejected and ErrDeadlinePassed are a heartbeat's (§4.5).
-	ErrStale          = errors.New("owner: a stale heartbeat")
-	ErrRejected       = errors.New("owner: a heartbeat the hold cannot take")
-	ErrDeadlinePassed = errors.New("owner: the heartbeat's record was acknowledged after the deadline it echoed")
+	ErrStale            = errors.New("owner: a stale heartbeat")
+	ErrRejected         = errors.New("owner: a heartbeat the hold cannot take")
+	ErrEndpointMismatch = fmt.Errorf("%w: endpoint mismatch", ErrRejected)
+	ErrUsageRegression  = fmt.Errorf("%w: usage regression", ErrRejected)
+	ErrDeadlinePassed   = errors.New("owner: the heartbeat's record was acknowledged after the deadline it echoed")
 	// ErrTooLarge: a record larger than the settle log carries.
 	ErrTooLarge = errors.New("owner: a record past the settle log's size")
 	// ErrOff: the workspace is not enabled for the fast path (the
@@ -217,6 +221,13 @@ func (l *Lease) booksLocked() Books {
 		Shortfall: l.shortfall, NextSeq: l.nextSeq, Open: len(l.holds)}
 }
 
+// Rule names for the heartbeat rules shared with the authorization row.
+const (
+	RuleStaleSeq         = "stale_seq"
+	RuleEndpointMismatch = "endpoint_mismatch"
+	RuleUsageRegression  = "usage_regression"
+)
+
 // HeartbeatOf is a gateway's heartbeat: its sequence, from 1, and its
 // snapshot's SHA-256 hash, the tokens delivered so far, the running charge
 // priced from them, the deadline it echoes, which every heartbeat after the
@@ -226,7 +237,12 @@ func (l *Lease) booksLocked() Books {
 // (docs/design/fast-admission-streams.md section 4.6 item 1): a gateway that
 // relays heartbeats and keeps no deadline of its own, the control plane,
 // asserts by it that its answer was the last one granted; one that lost an
-// answer sends the same sequence again, a replay.
+// answer sends the same sequence again, a replay. Counts and Endpoint, both
+// or neither, are the token counts and the endpoint so far, which a reap at
+// this heartbeat hands on; when both the hold and the heartbeat carry them,
+// the owner enforces the row's endpoint and non-regressing count rules.
+// Check judges the heartbeat by the shared rules without logging, keeping or
+// changing anything; it needs no basis, and its Running is not judged.
 type HeartbeatOf struct {
 	GatewaySeq  int64
 	Hash        []byte
@@ -235,6 +251,28 @@ type HeartbeatOf struct {
 	Echoed      time.Time
 	EchoGranted bool
 	Basis       []byte
+	Counts      *record.Counts
+	Endpoint    string
+	Check       bool
+}
+
+// HeartbeatHold is what an open hold said to a heartbeat or a check: the
+// gateway's sequence it held before (0 for none), the rule that refused it
+// when one of the shared rules did, and the counts and endpoint the hold
+// keeps after an accepted heartbeat (omitted on a check or refusal).
+type HeartbeatHold struct {
+	Before   int64
+	Rule     string
+	Counts   *record.Counts
+	Endpoint string
+}
+
+// HeartbeatResult is a heartbeat's or a check's answer: the deadline it
+// grants (zero for a check), and what the open hold said when the owner
+// found it and answered accepted, stale or rejected.
+type HeartbeatResult struct {
+	Deadline time.Time
+	Hold     *HeartbeatHold
 }
 
 // Heartbeat validates a stream's heartbeat as today (§4.5), publishes the
@@ -243,14 +281,32 @@ type HeartbeatOf struct {
 // and hash, is answered as the heartbeat it repeats, without a second
 // publish. Until the lease's drain log is adopted, each is answered retry.
 func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (time.Time, error) {
-	began := l.o.tally.clock()
-	defer func() { l.o.tally.heartbeat(l.o.tally.clock().Sub(began)) }()
+	res, err := l.HeartbeatWith(ctx, auth, hb)
+	return res.Deadline, err
+}
+
+// HeartbeatWith is Heartbeat, also returning what the open hold said to the
+// heartbeat or check.
+func (l *Lease) HeartbeatWith(ctx context.Context, auth string, hb HeartbeatOf) (HeartbeatResult, error) {
+	if !hb.Check {
+		began := l.o.tally.clock()
+		defer func() { l.o.tally.heartbeat(l.o.tally.clock().Sub(began)) }()
+	}
 	// A basis whose encoding alone passes a heartbeat record's size is
 	// refused before the lease's lock, at a cost that does not grow with
 	// it: encoding it under the lock would keep a hand-off waiting. The
-	// record's own size is checked once it is encoded, as before.
+	// record's own size is checked once it is encoded, as before. So are
+	// counts without an endpoint, an endpoint without counts, and either
+	// invalid, a replay's too.
 	if base64.StdEncoding.EncodedLen(len(hb.Basis)) > maxHeartbeat {
-		return time.Time{}, ErrRejected
+		return HeartbeatResult{}, ErrRejected
+	}
+	if hb.Counts != nil {
+		if !hb.Counts.Valid() || !record.ValidEndpoint(hb.Endpoint) {
+			return HeartbeatResult{}, ErrRejected
+		}
+	} else if hb.Endpoint != "" {
+		return HeartbeatResult{}, ErrRejected
 	}
 	l.mu.Lock()
 	h := l.holds[auth]
@@ -258,33 +314,72 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 		_, decided := l.decided[auth]
 		l.mu.Unlock()
 		if decided {
-			return time.Time{}, ErrDecided
+			return HeartbeatResult{}, ErrDecided
 		}
-		return time.Time{}, ErrUnknownHold
+		return HeartbeatResult{}, ErrUnknownHold
 	}
+	before := h.gatewaySeq
 	if !h.stream {
 		// Only a stream heartbeats; another hold keeps its end of life.
 		l.mu.Unlock()
-		return time.Time{}, ErrRejected
+		return HeartbeatResult{Hold: &HeartbeatHold{Before: before}}, ErrRejected
 	}
 	if l.unadopted {
 		// The drain log a renewal left to adopt may have this hold's
 		// terminal, so no deadline is answered, a replay's either.
 		l.mu.Unlock()
-		return time.Time{}, ErrRetry
+		return HeartbeatResult{}, ErrRetry
 	}
+	if hb.Check && (!l.withinCutoff(l.o.cfg.Clock()) || l.failed || l.handedOff) {
+		// Past the cutoff or on a failed lease, what the owner holds may no
+		// longer be the lease's.
+		l.mu.Unlock()
+		return HeartbeatResult{}, ErrRetry
+	}
+	// Rules shared with the authorization row, in its order, for both
+	// heartbeats and checks.
+	replay := false
 	if h.heartbeat {
 		switch {
 		case hb.GatewaySeq < h.gatewaySeq, hb.GatewaySeq == h.gatewaySeq && !bytes.Equal(hb.Hash, h.hash):
 			l.mu.Unlock()
-			return time.Time{}, ErrStale
+			return HeartbeatResult{Hold: &HeartbeatHold{Before: before, Rule: RuleStaleSeq}}, ErrStale
 		case hb.GatewaySeq == h.gatewaySeq:
-			// A replay is answered as the heartbeat it repeats, by the
-			// deadline that one echoed.
-			s, granted, echoed := h.sent, h.deadline, h.echoed
-			l.mu.Unlock()
-			return l.heartbeatAnswer(ctx, s, granted, echoed)
+			replay = true
 		}
+	}
+	if !replay {
+		if (!h.heartbeat && hb.GatewaySeq != 1) ||
+			(h.heartbeat && h.endpoint != "" && hb.Endpoint != "" && hb.Endpoint != h.endpoint) {
+			l.mu.Unlock()
+			return HeartbeatResult{Hold: &HeartbeatHold{Before: before, Rule: RuleEndpointMismatch}}, ErrEndpointMismatch
+		}
+		if hb.Usage < h.usage || (h.counts != nil && hb.Counts != nil &&
+			(hb.Counts.CacheCreationInputTokens < h.counts.CacheCreationInputTokens ||
+				hb.Counts.CacheReadInputTokens < h.counts.CacheReadInputTokens ||
+				hb.Counts.InputTokens < h.counts.InputTokens ||
+				hb.Counts.OutputTokens < h.counts.OutputTokens ||
+				hb.Counts.PriceTierInputTokens < h.counts.PriceTierInputTokens ||
+				hb.Counts.ReasoningTokens < h.counts.ReasoningTokens)) {
+			l.mu.Unlock()
+			return HeartbeatResult{Hold: &HeartbeatHold{Before: before, Rule: RuleUsageRegression}}, ErrUsageRegression
+		}
+	}
+	if hb.Check {
+		l.mu.Unlock()
+		return HeartbeatResult{Hold: &HeartbeatHold{Before: before}}, nil
+	}
+	if replay {
+		// A replay is answered as the heartbeat it repeats, by the
+		// deadline that one echoed.
+		s, granted, echoed := h.sent, h.deadline, h.echoed
+		counts, endpoint := h.counts.Clone(), h.endpoint
+		l.mu.Unlock()
+		d, err := l.heartbeatAnswer(ctx, s, granted, echoed)
+		if err != nil {
+			return HeartbeatResult{}, err
+		}
+		return HeartbeatResult{Deadline: d, Hold: &HeartbeatHold{Before: before, Counts: counts, Endpoint: endpoint}}, nil
 	}
 	echoed := hb.Echoed
 	if hb.EchoGranted && h.heartbeat {
@@ -297,11 +392,11 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 	// passes the hold, or a stream's ceiling when its records state one: a
 	// record refuses a snapshot above its estimate that carries no ceiling
 	// (section 12.4, PR 3).
-	if hb.GatewaySeq < 1 || len(hb.Hash) != record.DigestSize || (!h.heartbeat && len(hb.Basis) == 0) ||
-		(hb.EchoGranted && !hb.Echoed.IsZero()) || (h.heartbeat && echoed.IsZero()) || hb.Usage < h.usage ||
+	if len(hb.Hash) != record.DigestSize || (!h.heartbeat && len(hb.Basis) == 0) ||
+		(hb.EchoGranted && !hb.Echoed.IsZero()) || (h.heartbeat && echoed.IsZero()) ||
 		hb.Running < 0 || hb.Running > l.runningBound(h) {
 		l.mu.Unlock()
-		return time.Time{}, ErrRejected
+		return HeartbeatResult{Hold: &HeartbeatHold{Before: before}}, ErrRejected
 	}
 	// A stream's buffer joins the lease's at its first heartbeat.
 	buffer := l.buffer
@@ -309,13 +404,13 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 		var ok bool
 		if buffer, ok = add(l.buffer, h.overrun); !ok {
 			l.mu.Unlock()
-			return time.Time{}, ErrRejected
+			return HeartbeatResult{Hold: &HeartbeatHold{Before: before}}, ErrRejected
 		}
 	}
 	now := l.o.cfg.Clock()
 	if !l.withinCutoff(now) || l.failed {
 		l.mu.Unlock()
-		return time.Time{}, ErrRetry
+		return HeartbeatResult{}, ErrRetry
 	}
 	deadline := now.Add(l.o.cfg.HeartbeatEvery)
 	if deadline.After(h.endOfLife) {
@@ -324,12 +419,17 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 	usage, err := json.Marshal(map[string]int64{"tokens": hb.Usage})
 	if err != nil {
 		l.mu.Unlock()
-		return time.Time{}, err
+		return HeartbeatResult{}, err
 	}
 	reapDeadline := l.o.cfg.StreamReap.reapDeadline(h, now, deadline, l.o.cfg.Grace, l.o.cfg.Skew)
+	var counts *record.Counts
+	var endpoint string
+	if l.o.cfg.RecordFullHeartbeat && hb.Counts != nil {
+		counts, endpoint = hb.Counts.Clone(), hb.Endpoint
+	}
 	r := record.Record{Kind: record.Heartbeat, Auth: auth, Estimate: h.estimate,
 		Snapshot: &record.Snapshot{GatewaySeq: hb.GatewaySeq, Hash: hb.Hash, Usage: usage, Running: hb.Running,
-			Deadline: deadline.UTC()}}
+			Deadline: deadline.UTC(), Counts: counts, Endpoint: endpoint}}
 	if l.o.cfg.RecordReapFloor {
 		r.Snapshot.ReapDeadline = reapDeadline
 	}
@@ -352,7 +452,10 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 	}
 	if err != nil {
 		l.mu.Unlock()
-		return time.Time{}, err
+		if errors.Is(err, ErrRejected) {
+			return HeartbeatResult{Hold: &HeartbeatHold{Before: before}}, err
+		}
+		return HeartbeatResult{}, err
 	}
 	l.buffer = buffer
 	if r.First {
@@ -361,8 +464,13 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 	h.heartbeat, h.echoed, h.gatewaySeq, h.hash, h.usage, h.running, h.deadline, h.snapSeq, h.sent = true, echoed,
 		hb.GatewaySeq, append([]byte(nil), hb.Hash...), hb.Usage, hb.Running, deadline, s.seq, s
 	h.reapDeadline = reapDeadline
+	h.counts, h.endpoint = counts, endpoint
 	l.mu.Unlock()
-	return l.heartbeatAnswer(ctx, s, deadline, echoed)
+	d, err := l.heartbeatAnswer(ctx, s, deadline, echoed)
+	if err != nil {
+		return HeartbeatResult{}, err
+	}
+	return HeartbeatResult{Deadline: d, Hold: &HeartbeatHold{Before: before, Counts: counts.Clone(), Endpoint: endpoint}}, nil
 }
 
 // heartbeatAnswer answers a heartbeat whose record is s: the deadline it
@@ -389,56 +497,121 @@ func (l *Lease) heartbeatAnswer(ctx context.Context, s *sent, granted, echoed ti
 
 // Outcome is a terminal's answer: the winner's kind and charge, and whether
 // it is only recorded, its record acknowledged after the owner's cutoff, so
-// the lease's order decides (§4.5).
+// the lease's order decides (§4.5). For a settle or a reap, Digest is the
+// winning full record's SHA-256; a refund and a release have none. With
+// Config.RecordFullHeartbeat a reap's also has the record sequence of the
+// heartbeat it charged at, and that heartbeat's counts and endpoint if it had
+// any.
 type Outcome struct {
-	Kind     record.Kind
-	Charge   int64
-	Recorded bool
+	Kind        record.Kind
+	Charge      int64
+	Digest      []byte
+	Recorded    bool
+	SnapshotSeq *int64
+	Snapshot    *record.ReapSnapshot
 }
 
 // Settle decides a settle of charge for auth, its full record named by
 // digest. One the record format cannot carry, a negative charge or a digest
 // not SHA-256's, decides nothing.
 func (l *Lease) Settle(ctx context.Context, auth string, charge int64, digest []byte) (Outcome, error) {
+	return l.SettleWith(ctx, auth, charge, digest, record.SettleOrigin{})
+}
+
+// SettleWith is Settle with the settle's origin and its full record's publish
+// interval, written to the settle record when Config.RecordOrigin is on. An
+// invalid origin or interval is refused even while Config.RecordOrigin is off.
+func (l *Lease) SettleWith(ctx context.Context, auth string, charge int64, digest []byte,
+	origin record.SettleOrigin) (Outcome, error) {
+	return l.SettleWithEndpoint(ctx, auth, charge, digest, origin, "")
+}
+
+// SettleWithEndpoint is SettleWith with an optional endpoint for a
+// second-marked open row whose settle names an endpoint the catalog no longer
+// lists. When endpoint is non-empty and the open hold's heartbeats named
+// another endpoint, the settle is refused with ErrEndpointMismatch without
+// deciding or changing anything.
+func (l *Lease) SettleWithEndpoint(ctx context.Context, auth string, charge int64, digest []byte,
+	origin record.SettleOrigin, endpoint string) (Outcome, error) {
 	began := l.o.tally.clock()
 	defer func() { l.o.tally.terminal(l.o.tally.clock().Sub(began)) }()
-	return l.terminal(ctx, auth, record.Settle, charge, digest)
+	if err := origin.Validate(); err != nil {
+		return Outcome{}, fmt.Errorf("owner: %w", err)
+	}
+	if endpoint != "" && !utf8.ValidString(endpoint) {
+		return Outcome{}, errors.New("owner: invalid settle endpoint")
+	}
+	return l.terminal(ctx, auth, record.Settle, charge, digest, origin, endpoint)
 }
 
 // Refund decides a refund for auth.
 func (l *Lease) Refund(ctx context.Context, auth string) (Outcome, error) {
 	began := l.o.tally.clock()
 	defer func() { l.o.tally.terminal(l.o.tally.clock().Sub(began)) }()
-	return l.terminal(ctx, auth, record.Refund, 0, nil)
+	return l.terminal(ctx, auth, record.Refund, 0, nil, record.SettleOrigin{}, "")
+}
+
+// Decided is the outcome the lease decided for auth, and whether it has: as a
+// terminal sent again is answered, once the decision's record is acknowledged
+// before the cutoff. It has none for a hold still open, for one the lease never
+// had, and while the lease's order is still to say. It decides nothing.
+func (l *Lease) Decided(ctx context.Context, auth string) (Outcome, bool) {
+	l.mu.Lock()
+	d := l.decided[auth]
+	if d == nil {
+		l.mu.Unlock()
+		return Outcome{}, false
+	}
+	s, out := d.sent, d.outcome()
+	l.mu.Unlock()
+	out, err := l.terminalAnswer(ctx, s, out)
+	return out, err == nil && !out.Recorded
+}
+
+func (d *decision) outcome() Outcome {
+	out := Outcome{Kind: d.kind, Charge: d.charge}
+	if d.kind == record.Settle || d.kind == record.Reap {
+		out.Digest = slices.Clone(d.digest[:])
+	}
+	if d.snapSeq != 0 {
+		seq := d.snapSeq
+		out.SnapshotSeq = &seq
+		out.Snapshot = d.snap.Clone()
+	}
+	return out
 }
 
 // terminal decides auth's terminal under the lease's lock (decide), or
 // answers a later one with the winner's outcome, published once.
-func (l *Lease) terminal(ctx context.Context, auth string, kind record.Kind, charge int64, digest []byte) (Outcome, error) {
+func (l *Lease) terminal(ctx context.Context, auth string, kind record.Kind, charge int64, digest []byte,
+	origin record.SettleOrigin, endpoint string) (Outcome, error) {
 	l.mu.Lock()
 	if d := l.decided[auth]; d != nil {
-		s := d.sent
-		out := Outcome{Kind: d.kind, Charge: d.charge}
+		s, out := d.sent, d.outcome()
 		l.mu.Unlock()
 		return l.terminalAnswer(ctx, s, out)
 	}
-	s, err := l.decide(auth, terminalOf{kind: kind, charge: charge, digest: digest})
-	l.mu.Unlock()
+	s, err := l.decide(auth, terminalOf{kind: kind, charge: charge, digest: digest, origin: origin, endpoint: endpoint})
 	if err != nil {
+		l.mu.Unlock()
 		return Outcome{}, err
 	}
-	return l.terminalAnswer(ctx, s, Outcome{Kind: kind, Charge: charge})
+	out := l.decided[auth].outcome()
+	l.mu.Unlock()
+	return l.terminalAnswer(ctx, s, out)
 }
 
 // terminalOf is a terminal to decide: its kind and charge, its full
 // record's digest, the drain-log row it adopts, if any, and for a reap, the
 // owner sequence number of the heartbeat record whose snapshot it charges.
 type terminalOf struct {
-	kind    record.Kind
-	charge  int64
-	digest  []byte
-	drain   string
-	snapSeq int64
+	kind     record.Kind
+	charge   int64
+	digest   []byte
+	drain    string
+	snapSeq  int64
+	origin   record.SettleOrigin
+	endpoint string
 }
 
 // recordCeiling is the ceiling a hold's records carry: a stream's, when
@@ -471,6 +644,9 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 	if h == nil {
 		return nil, ErrUnknownHold
 	}
+	if t.kind == record.Settle && t.endpoint != "" && h.endpoint != "" && h.endpoint != t.endpoint {
+		return nil, ErrEndpointMismatch
+	}
 	if !l.withinCutoff(l.o.cfg.Clock()) {
 		return nil, ErrPastCutoff
 	}
@@ -499,6 +675,9 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 	}
 	r := record.Record{Kind: t.kind, Auth: auth, Estimate: h.estimate, Charge: t.charge, Shortfall: shortfall,
 		Digest: t.digest, Drain: t.drain, SnapshotSeq: t.snapSeq}
+	if t.kind == record.Settle && l.o.cfg.RecordOrigin {
+		r.Origin, r.PublishBegan, r.PublishAcked = t.origin.Origin, t.origin.PublishBegan, t.origin.PublishAcked
+	}
 	if t.kind == record.Refund || t.kind == record.Release {
 		r.Boot = h.boot
 	}
@@ -516,6 +695,9 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 	}
 	l.held, l.consumed, l.allocation, l.shortfall = held, consumed, allocation, shortfall
 	l.buffer -= h.counted()
+	if t.kind == record.Settle {
+		s.hasSettleSeq, s.settleSeq = true, h.gatewaySeq
+	}
 	l.pending += freed
 	delete(l.holds, auth)
 	heap.Remove(&l.ends, h.endIndex)
@@ -526,7 +708,17 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 		default:
 		}
 	}
-	l.decided[auth] = &decision{kind: t.kind, charge: t.charge, sent: s}
+	d := &decision{kind: t.kind, charge: t.charge, sent: s}
+	if t.kind == record.Settle || t.kind == record.Reap {
+		copy(d.digest[:], t.digest)
+	}
+	if t.kind == record.Reap && l.o.cfg.RecordFullHeartbeat {
+		d.snapSeq = t.snapSeq
+		if h.counts != nil {
+			d.snap = &record.ReapSnapshot{Counts: *h.counts, Endpoint: h.endpoint, Charge: t.charge}
+		}
+	}
+	l.decided[auth] = d
 	return s, nil
 }
 

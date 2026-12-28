@@ -8,17 +8,17 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 	"google.golang.org/api/option"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 )
 
 // edgeEntries are a span's journal entries as the edge writes its count
@@ -53,8 +53,8 @@ var edgeEntries = []logEntry{
 func edgeDeps(entries []logEntry, failWith error) (deps, *[]string) {
 	var asked []string
 	d := deps{clock: func() time.Time { return time.Date(2026, 10, 24, 13, 0, 0, 0, time.UTC) },
-		entries: func(_ context.Context, project string, since, until time.Time, each func(logEntry) error) error {
-			asked = append(asked, edgeFilter(project, since, until))
+		entries: func(_ context.Context, project, region string, since, until time.Time, each func(logEntry) error) error {
+			asked = append(asked, edgeFilter(project, region, since, until))
 			for _, e := range entries {
 				if err := each(e); err != nil {
 					return err
@@ -82,7 +82,7 @@ func TestTheEdgeReportSumsTheSpansLines(t *testing.T) {
 		t.Fatalf("%d %v", code, err)
 	}
 	if len(*asked) != 1 || (*asked)[0] != `logName="projects/p/logs/fastpath_journal" AND `+
-		`timestamp>="2026-10-24T11:00:00Z" AND timestamp<"2026-10-24T13:00:00Z" AND `+
+		`resource.labels.zone=~"^us-central1-[a-z]$" AND timestamp>="2026-10-24T11:00:00Z" AND timestamp<"2026-10-24T13:00:00Z" AND `+
 		`jsonPayload.MESSAGE:"fastpath edge decide"` {
 		t.Fatalf("the filter: %q", *asked)
 	}
@@ -251,6 +251,28 @@ func TestTheEdgeReportFailsRatherThanUndercount(t *testing.T) {
 	}
 }
 
+// TestTheEdgeReportIsOfOneRegion: the read takes the nodes of the region
+// named, by their zones, and the report says which that was.
+func TestTheEdgeReportIsOfOneRegion(t *testing.T) {
+	for region, args := range map[string][]string{"us-central1": nil, "us-east4": {"-region", "us-east4"},
+		"s-central1": {"-region", "s-central1"}} {
+		d, asked := edgeDeps(edgeEntries, nil)
+		var out bytes.Buffer
+		code, err := run(context.Background(),
+			append([]string{"edge", "-project", "p", "-since", "2026-10-24T11:00:00Z"}, args...), &out, d)
+		if code != 0 || err != nil {
+			t.Fatalf("%s: %d %v", region, code, err)
+		}
+		if len(*asked) != 1 || !strings.Contains((*asked)[0], ` AND resource.labels.zone=~"^`+region+`-[a-z]$" AND `) {
+			t.Errorf("%s: the filter: %q", region, *asked)
+		}
+		var r edgeReport
+		if err := json.Unmarshal(out.Bytes(), &r); err != nil || r.Region != region {
+			t.Errorf("%s: the report's region is %q: %v", region, r.Region, err)
+		}
+	}
+}
+
 func TestTheEdgeReportsUsage(t *testing.T) {
 	d, asked := edgeDeps(edgeEntries, nil)
 	for _, args := range [][]string{
@@ -260,6 +282,9 @@ func TestTheEdgeReportsUsage(t *testing.T) {
 		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "-until", "noon"},
 		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "-until", "2026-10-24T11:00:00Z"},
 		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "extra"},
+		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "-region", ""},
+		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "-region", "us-central1-a"},
+		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "-region", `us-east4" OR "`},
 	} {
 		code, err := run(context.Background(), append([]string{"edge"}, args...), &bytes.Buffer{}, d)
 		if code != 2 || err == nil {
@@ -275,12 +300,14 @@ func TestTheEdgeReportsUsage(t *testing.T) {
 	}
 }
 
-// fakeLogging is entries.list: each request's body kept with when it came,
-// and answered by the next of its answers, a status and a body.
+// fakeLogging is entries.list: each request's body kept, with how long after
+// the last answer it came, and answered by the next of its answers, a status
+// and a body, which takes it a while.
 type fakeLogging struct {
-	mu      sync.Mutex
+	t       *testing.T
+	last    time.Time
 	asked   []map[string]any
-	at      []time.Time
+	waited  []time.Duration
 	answers []fakeAnswer
 }
 
@@ -289,28 +316,30 @@ type fakeAnswer struct {
 	body   string
 }
 
-func (f *fakeLogging) serve(t *testing.T) logReader {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var asked map[string]any
-		if r.Method != http.MethodPost || r.URL.Path != "/v2/entries:list" || json.Unmarshal(body, &asked) != nil {
-			t.Errorf("%s %s %s", r.Method, r.URL.Path, body)
-		}
-		f.mu.Lock()
-		f.asked, f.at = append(f.asked, asked), append(f.at, time.Now())
-		a := fakeAnswer{http.StatusInternalServerError, `{"error":{"code":500,"message":"no more answers"}}`}
-		if len(f.answers) > 0 {
-			a, f.answers = f.answers[0], f.answers[1:]
-		}
-		f.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(a.status)
-		_, _ = io.WriteString(w, a.body)
-	}))
-	t.Cleanup(srv.Close)
-	return logReader{opts: []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithoutAuthentication(),
-		option.WithHTTPClient(srv.Client())}, pace: 20 * time.Millisecond}
+func (f *fakeLogging) RoundTrip(r *http.Request) (*http.Response, error) {
+	body, _ := io.ReadAll(r.Body)
+	var asked map[string]any
+	if r.Method != http.MethodPost || r.URL.Path != "/v2/entries:list" || json.Unmarshal(body, &asked) != nil {
+		f.t.Errorf("%s %s %s", r.Method, r.URL.Path, body)
+	}
+	if f.asked, f.waited = append(f.asked, asked), append(f.waited, time.Since(f.last)); len(f.asked) > 6 {
+		f.t.Fatalf("more reads than any case has: they waited %v", f.waited) // on the test's own goroutine
+	}
+	a := fakeAnswer{http.StatusInternalServerError, `{"error":{"code":500,"message":"no more answers"}}`}
+	if len(f.answers) > 0 {
+		a, f.answers = f.answers[0], f.answers[1:]
+	}
+	time.Sleep(3*time.Second + 7*time.Millisecond)
+	f.last = time.Now()
+	return &http.Response{Status: http.StatusText(a.status), StatusCode: a.status, Request: r,
+		Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(a.body))}, nil
+}
+
+// reader reads f with pace p, from now on.
+func (f *fakeLogging) reader(p time.Duration) logReader {
+	f.last = time.Now()
+	return logReader{opts: []option.ClientOption{option.WithEndpoint("http://logging.test/"),
+		option.WithoutAuthentication(), option.WithHTTPClient(&http.Client{Transport: f})}, pace: p}
 }
 
 func entryJSON(id, node, message string) string {
@@ -326,61 +355,62 @@ func entryJSON(id, node, message string) string {
 // payload, waits its pace between reads and twice as long again after a 429
 // or a 5xx; a 4xx otherwise, or a 5xx past its attempts, is the read's error.
 func TestTheLogReaderPagesPacesAndBacksOff(t *testing.T) {
-	since, until := time.Date(2026, 10, 24, 11, 0, 0, 0, time.UTC), time.Date(2026, 10, 24, 13, 0, 0, 0, time.UTC)
-	f := &fakeLogging{answers: []fakeAnswer{
-		{http.StatusTooManyRequests, `{"error":{"code":429,"message":"quota"}}`},
-		{http.StatusOK, `{"entries":[` + entryJSON("a", "tr-fastpath-5", "line one") + `,` +
-			entryJSON("b", "tr-fastpath-6", "line two") + `],"nextPageToken":"page-2"}`},
-		{http.StatusServiceUnavailable, `{"error":{"code":503,"message":"later"}}`},
-		{http.StatusOK, `{"entries":[` + entryJSON("c", "tr-fastpath-5", "line three") + `]}`},
-	}}
-	lr := f.serve(t)
-	var got []logEntry
-	err := lr.entries(context.Background(), "p", since, until, func(e logEntry) error { got = append(got, e); return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(got, []logEntry{{"a", "tr-fastpath-5", "line one"}, {"b", "tr-fastpath-6", "line two"},
-		{"c", "tr-fastpath-5", "line three"}}) {
-		t.Fatalf("the entries: %+v", got)
-	}
-	if len(f.asked) != 4 {
-		t.Fatalf("%d reads", len(f.asked))
-	}
-	for i, a := range f.asked {
-		if a["filter"] != edgeFilter("p", since, until) || a["orderBy"] != "timestamp asc" || a["pageSize"] != 1000.0 ||
-			!slices.Equal(a["resourceNames"].([]any), []any{"projects/p"}) {
-			t.Errorf("read %d: %v", i, a)
+	bubble.Test(t, func(t *testing.T) {
+		const pace = 1100 * time.Millisecond
+		since, until := time.Date(2026, 10, 24, 11, 0, 0, 0, time.UTC), time.Date(2026, 10, 24, 13, 0, 0, 0, time.UTC)
+		f := &fakeLogging{t: t, answers: []fakeAnswer{
+			{http.StatusTooManyRequests, `{"error":{"code":429,"message":"quota"}}`},
+			{http.StatusOK, `{"entries":[` + entryJSON("a", "tr-fastpath-5", "line one") + `,` +
+				entryJSON("b", "tr-fastpath-6", "line two") + `],"nextPageToken":"page-2"}`},
+			{http.StatusServiceUnavailable, `{"error":{"code":503,"message":"later"}}`},
+			{http.StatusOK, `{"entries":[` + entryJSON("c", "tr-fastpath-5", "line three") + `]}`},
+		}}
+		lr := f.reader(pace)
+		var got []logEntry
+		err := lr.entries(context.Background(), "p", "us-east4", since, until, func(e logEntry) error { got = append(got, e); return nil })
+		if err != nil {
+			t.Fatal(err)
 		}
-		want := ""
-		if i >= 2 {
-			want = "page-2"
+		if !slices.Equal(got, []logEntry{{"a", "tr-fastpath-5", "line one"}, {"b", "tr-fastpath-6", "line two"},
+			{"c", "tr-fastpath-5", "line three"}}) {
+			t.Fatalf("the entries: %+v", got)
 		}
-		if token, _ := a["pageToken"].(string); token != want {
-			t.Errorf("read %d: the token %q, want %q", i, token, want)
+		if len(f.asked) != 4 {
+			t.Fatalf("%d reads", len(f.asked))
 		}
-	}
-	// After the 429, twice the pace; then the pace; after the 503, twice
-	// the last wait.
-	for i, least := range []time.Duration{2 * lr.pace, lr.pace, 2 * lr.pace} {
-		if gap := f.at[i+1].Sub(f.at[i]); gap < least {
-			t.Errorf("read %d came %v after the last, under %v", i+1, gap, least)
+		for i, a := range f.asked {
+			if a["filter"] != edgeFilter("p", "us-east4", since, until) || a["orderBy"] != "timestamp asc" || a["pageSize"] != 1000.0 ||
+				!slices.Equal(a["resourceNames"].([]any), []any{"projects/p"}) {
+				t.Errorf("read %d: %v", i, a)
+			}
+			want := ""
+			if i >= 2 {
+				want = "page-2"
+			}
+			if token, _ := a["pageToken"].(string); token != want {
+				t.Errorf("read %d: the token %q, want %q", i, token, want)
+			}
 		}
-	}
-	for name, answers := range map[string][]fakeAnswer{
-		"a 400":      {{http.StatusBadRequest, `{"error":{"code":400,"message":"bad filter"}}`}},
-		"5xx always": nil,
-	} {
-		f := &fakeLogging{answers: answers}
-		err := f.serve(t).entries(context.Background(), "p", since, until, func(logEntry) error { return nil })
-		want := 1
-		if answers == nil {
-			want = readAttempts
+		// The first at once; after the 429, twice the pace; then the pace;
+		// after the 503, twice the last wait: each from the last answer on.
+		if want := []time.Duration{0, 2 * pace, pace, 2 * pace}; !slices.Equal(f.waited, want) {
+			t.Errorf("the reads waited %v, want %v", f.waited, want)
 		}
-		if err == nil || len(f.asked) != want {
-			t.Errorf("%s: %v after %d reads, want an error after %d", name, err, len(f.asked), want)
+		for name, answers := range map[string][]fakeAnswer{
+			"a 400":      {{http.StatusBadRequest, `{"error":{"code":400,"message":"bad filter"}}`}},
+			"5xx always": nil,
+		} {
+			f := &fakeLogging{t: t, answers: answers}
+			err := f.reader(pace).entries(context.Background(), "p", "us-east4", since, until, func(logEntry) error { return nil })
+			want := []time.Duration{0}
+			if answers == nil {
+				want = []time.Duration{0, 2 * pace, 4 * pace, 8 * pace, 16 * pace, 32 * pace}
+			}
+			if err == nil || !slices.Equal(f.waited, want) {
+				t.Errorf("%s: %v after reads that waited %v, want an error after %v", name, err, f.waited, want)
+			}
 		}
-	}
+	})
 }
 
 // TestTheEdgeReportPrintsTheWindowRaceFigures (docs/design/
@@ -415,6 +445,111 @@ func TestTheEdgeReportPrintsTheWindowRaceFigures(t *testing.T) {
 		*g.WindowRaceRatio != 3.0/2000 || g.WouldAdmitPythonRefused != 1 ||
 		len(g.WouldAdmitByClass) != 1 || g.WouldAdmitByClass["429.key_window_limit_exceeded"] != 1 {
 		t.Errorf("the window race figures: %s", out.Bytes())
+	}
+}
+
+// TestTheEdgeReportPrintsTheStrictKeyFigures
+// (docs/design/fast-admission-e2-strict-keys.md section 6): the shadow's
+// strict map summed over the span's lines, from a line without one too (a
+// node from before the map): the limitless strict keys' comparable
+// requests and their agreements, Python's refusals of one Go would admit
+// (the gate's zero), and Python's strict-budget-busy 503s, neither.
+func TestTheEdgeReportPrintsTheStrictKeyFigures(t *testing.T) {
+	entries := []logEntry{
+		{"1", "tr-fastpath-5", `2026/10/24 12:00:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=10 ` +
+			`differ=1 would_admit_python_refused=1 read_back=0 classes={"agree_full":10,"differ":1,` +
+			`"strict.python_busy":2,"would_admit_python_refused.402.key_limit_exceeded":1} fields={} rows={} ` +
+			`decide={"key.budget_strict":14} cohort={} windows={} ` +
+			`strict={"agree_full":9,"differ":1,"strict.python_busy":2,` +
+			`"would_admit_python_refused.402.key_limit_exceeded":1,"python_error.503":1}`},
+		{"2", "tr-fastpath-6", `2026/10/24 12:01:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=7 ` +
+			`differ=0 would_admit_python_refused=0 read_back=0 classes={"agree_full":7} fields={} rows={} ` +
+			`decide={"key.budget_strict":7} cohort={} windows={} strict={"agree_full":7}`},
+		{"3", "tr-fastpath-6", `2026/10/24 12:02:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=3 ` +
+			`differ=0 would_admit_python_refused=0 read_back=0 classes={"agree_full":3} fields={} rows={} ` +
+			`decide={"on":3} cohort={} windows={}`},
+	}
+	d, _ := edgeDeps(entries, nil)
+	var out bytes.Buffer
+	if code, err := run(context.Background(), []string{"edge", "-project", "p", "-since", "2026-10-22T13:00:00Z"},
+		&out, d); code != 0 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	var r edgeReport
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %s", err, out.Bytes())
+	}
+	g := r.I2
+	if g.StrictCompared != 17 || g.StrictAgreeFull != 16 || g.StrictWouldAdmit != 1 || g.StrictPythonBusy != 2 {
+		t.Errorf("the strict figures: compared %d agree %d would-admit %d busy %d: %s", g.StrictCompared,
+			g.StrictAgreeFull, g.StrictWouldAdmit, g.StrictPythonBusy, out.Bytes())
+	}
+}
+
+// TestTheEdgeReportPrintsTheSoftCapFigures
+// (docs/design/fast-admission-e2-soft-caps.md section 6): the shadow's
+// soft_cap and caps maps summed over the span's lines, from a line without
+// them too (a node from before the maps): the capped keys' comparable
+// requests and their agreements, Python's refusals of one Go would admit
+// (the gate's zero), the cap races a re-read confirmed and those none
+// settled, the requests Go would pass near the cap or for any other doubt,
+// the cap refusals it had no verdict for, and the cap checks' reads, the
+// admits whose answer from Python arrived (the gate's count, not every
+// check that admits), the near checks that met Python's cap refusal (the
+// gate's floor) and the unread.
+func TestTheEdgeReportPrintsTheSoftCapFigures(t *testing.T) {
+	entries := []logEntry{
+		{"1", "tr-fastpath-5", `2026/10/24 12:00:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=10 ` +
+			`differ=1 would_admit_python_refused=1 read_back=0 classes={"agree_full":10,"differ":1,` +
+			`"would_admit_python_refused.402.key_limit_exceeded":1} fields={} rows={} ` +
+			`decide={"key.key_cap":20} cohort={} windows={} strict={} ` +
+			`soft_cap={"agree_full":9,"differ":1,"would_admit_python_refused.402.key_limit_exceeded":1,` +
+			`"python_answered_go_passed.key_cap.near":4,"passed.key_cap.near":2,` +
+			`"python_answered_go_passed.key_cap.unread":1,"passed.key_cap.rows":1,` +
+			`"cap_unchecked.402.key_limit_exceeded":1,"python_error.503":1,` +
+			`"cap_race.402.key_limit_exceeded":2,"cap_race_unconfirmed.402.key_limit_exceeded":1} ` +
+			`caps={"read.made":19,"read.none":2,"verdict.admit":11,"verdict.key_cap.near":6,` +
+			`"verdict.key_cap.unread":1,"verdict.key_cap.rows":1,"latency.le_10ms":19,"admit.answered":10,` +
+			`"near.cap_refused":2,"race.confirmed":2,"race.unconfirmed.unread":1}`},
+		{"2", "tr-fastpath-6", `2026/10/24 12:01:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=7 ` +
+			`differ=0 would_admit_python_refused=0 read_back=0 classes={"agree_full":7} fields={} rows={} ` +
+			`decide={"key.key_cap":7} cohort={} windows={} strict={} soft_cap={"agree_full":7} ` +
+			`caps={"read.made":7,"verdict.admit":7,"admit.answered":7,"near.cap_refused":3}`},
+		{"3", "tr-fastpath-6", `2026/10/24 12:02:00 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=3 ` +
+			`differ=0 would_admit_python_refused=0 read_back=0 classes={"agree_full":3} fields={} rows={} ` +
+			`decide={"on":3} cohort={} windows={} strict={"agree_full":3}`},
+	}
+	d, _ := edgeDeps(entries, nil)
+	var out bytes.Buffer
+	if code, err := run(context.Background(), []string{"edge", "-project", "p", "-since", "2026-10-22T13:00:00Z"},
+		&out, d); code != 0 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	var r edgeReport
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %s", err, out.Bytes())
+	}
+	g := r.I2
+	if g.SoftCapCompared != 17 || g.SoftCapAgreeFull != 16 || g.SoftCapWouldAdmit != 1 || g.SoftCapNear != 6 ||
+		g.SoftCapWouldPass != 8 || g.SoftCapUnchecked != 1 {
+		t.Errorf("the soft cap figures: compared %d agree %d would-admit %d near %d would-pass %d unchecked %d: %s",
+			g.SoftCapCompared, g.SoftCapAgreeFull, g.SoftCapWouldAdmit, g.SoftCapNear, g.SoftCapWouldPass,
+			g.SoftCapUnchecked, out.Bytes())
+	}
+	// The admits are the ones Python answered (17), not every check that
+	// admitted (18).
+	if g.SoftCapReads != 26 || g.SoftCapAdmits != 17 || g.SoftCapUnread != 1 || g.SoftCapNearPythonRefused != 5 {
+		t.Errorf("the cap checks: reads %d admits %d unread %d near refused %d: %s", g.SoftCapReads, g.SoftCapAdmits,
+			g.SoftCapUnread, g.SoftCapNearPythonRefused, out.Bytes())
+	}
+	// The races are counted apart from the would-admits.
+	if g.SoftCapRace != 2 || g.SoftCapRaceUnconfirmed != 1 {
+		t.Errorf("the cap races: %d confirmed, %d unconfirmed: %s", g.SoftCapRace, g.SoftCapRaceUnconfirmed,
+			out.Bytes())
+	}
+	// The strict keys' figures are their own map's.
+	if g.StrictCompared != 3 || g.StrictAgreeFull != 3 {
+		t.Errorf("the strict figures moved: %d %d", g.StrictCompared, g.StrictAgreeFull)
 	}
 }
 
@@ -456,6 +591,40 @@ func TestTheEdgeReportTakesTheLargestDistinctKeys(t *testing.T) {
 		if _, summed := r.DecideShadow.Counts[name]; summed {
 			t.Errorf("%s was summed: %v", name, r.DecideShadow.Counts)
 		}
+	}
+	// The soft caps' floor counts keys the same way
+	// (docs/design/fast-admission-e2-soft-caps.md section 6):
+	// soft_cap_near_refused_keys is the node's figure since the same
+	// instant, so the report's is the largest of a set begun at or after
+	// the span's start, never a sum, and a larger one from an older set or
+	// a line with no start is not taken.
+	refused := func(id, node string, keys int, since string) logEntry {
+		return logEntry{id, node, `2026/10/24 12:00:00 fastpath edge decide shadow: dropped=1 evictions=0 distinct_keys=40` +
+			since + ` cache_unrefreshed=0 cache_dropped=0 cache_read_failures=0 cache_read_timeouts=0 ` +
+			`soft_cap_near_refused_keys=` + strconv.Itoa(keys)}
+	}
+	d, _ = edgeDeps([]logEntry{
+		refused("1", "tr-fastpath-5", 7, at(spanStart)), refused("2", "tr-fastpath-6", 12, at(spanStart+600)),
+		refused("3", "tr-fastpath-5", 9, at(spanStart)), refused("4", "tr-fastpath-6", 12, at(spanStart+600)),
+		refused("5", "tr-fastpath-7", 300, at(spanStart-1)), refused("6", "tr-fastpath-8", 400, ""),
+		// A line from before the figure: none to take.
+		line("7", "tr-fastpath-5", 40, at(spanStart)),
+	}, nil)
+	out.Reset()
+	if code, err := run(context.Background(), []string{"edge", "-project", "p", "-since", "2026-10-24T11:00:00Z"}, &out,
+		d); code != 0 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	r = edgeReport{}
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %s", err, out.Bytes())
+	}
+	if r.I2.SoftCapNearPythonRefusedKeys != 12 || r.I2.DistinctKeys != 40 || r.I2.DistinctKeysExcludedLines != 2 {
+		t.Fatalf("soft_cap_near_python_refused_keys %d (distinct_keys %d, %d lines excluded), want 12: %s",
+			r.I2.SoftCapNearPythonRefusedKeys, r.I2.DistinctKeys, r.I2.DistinctKeysExcludedLines, out.Bytes())
+	}
+	if _, summed := r.DecideShadow.Counts["soft_cap_near_refused_keys"]; summed || r.DecideShadow.Counts["dropped"] != 7 {
+		t.Errorf("soft_cap_near_refused_keys was summed, or the period's counts were not: %v", r.DecideShadow.Counts)
 	}
 	// Every set begun before the span: the bar cannot be read, and says so.
 	d, _ = edgeDeps([]logEntry{line("1", "tr-fastpath-5", 400, at(spanStart-3600))}, nil)
@@ -554,5 +723,53 @@ func TestTicketTimerMaximumAcrossPeriods(t *testing.T) {
 		sums.Counts["insert_call_ms_sum"] != 25 || sums.Counts["insert_call_ms_max"] != 11 ||
 		sums.ByName["tickets"]["asked"] != 3 || sums.ByName["tickets"]["spliced"] != 1 {
 		t.Fatal(sums)
+	}
+}
+
+func TestTheEdgeReportIgnoresSettleCountLines(t *testing.T) {
+	entries := append(slices.Clone(edgeEntries), logEntry{
+		InsertID: "10",
+		Node:     "tr-fastpath-5",
+		Message: `2026/10/24 12:00:00 fastpath edge settles: arrived=9 answered=4 ` +
+			`wires={"async_v1":9} ends={"answered":4,"same":5} reasons={}`,
+	})
+	d, _ := edgeDeps(entries, nil)
+	var out bytes.Buffer
+	if code, err := run(context.Background(), []string{"edge", "-project", "p", "-since", "2026-10-24T11:00:00Z"},
+		&out, d); code != 0 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	var r edgeReport
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %s", err, out.Bytes())
+	}
+	if r.Decide.Counts["answered"] != 7 || r.Decide.Counts["arrived"] != 0 ||
+		len(r.Decide.ByName["wires"]) != 0 || len(r.Decide.ByName["ends"]) != 0 ||
+		r.Periods["tr-fastpath-5"][edge.CountsSettles] != 0 {
+		t.Fatalf("settles line disturbed edge report: decide=%+v periods=%+v", r.Decide, r.Periods)
+	}
+}
+
+func TestTheEdgeReportIgnoresHeartbeatCountLines(t *testing.T) {
+	entries := append(slices.Clone(edgeEntries), logEntry{
+		InsertID: "11",
+		Node:     "tr-fastpath-5",
+		Message: `2026/10/24 12:00:00 fastpath edge heartbeats: arrived=9 ` +
+			`ends={"differs":1,"owner_refused":2,"passed":1,"same":5} diffs={"running_micro":1} reasons={"not_marked":1}`,
+	})
+	d, _ := edgeDeps(entries, nil)
+	var out bytes.Buffer
+	if code, err := run(context.Background(), []string{"edge", "-project", "p", "-since", "2026-10-24T11:00:00Z"},
+		&out, d); code != 0 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	var r edgeReport
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %s", err, out.Bytes())
+	}
+	if r.Decide.Counts["answered"] != 7 || r.Decide.Counts["arrived"] != 0 ||
+		len(r.Decide.ByName["diffs"]) != 0 || len(r.Decide.ByName["ends"]) != 0 ||
+		r.Periods["tr-fastpath-5"][edge.CountsHeartbeats] != 0 {
+		t.Fatalf("heartbeats line disturbed edge report: decide=%+v periods=%+v", r.Decide, r.Periods)
 	}
 }

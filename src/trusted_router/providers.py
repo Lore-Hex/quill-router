@@ -45,7 +45,6 @@ OPENAI_COMPATIBLE_PROVIDERS: dict[str, tuple[tuple[str, ...], str]] = {
     "abliterate": (("ABLITERATE_API_KEY",), "https://abliterate.ai/api/v1"),
     "abliteration": (("ABLITERATION_API_KEY",), "https://api.abliteration.ai/v1"),
     "meta": (("META_API_KEY",), "https://api.meta.ai/v1"),
-    "openrouter": (("OPENROUTER_API_KEY",), "https://openrouter.ai/api/v1"),
     "openai": (("OPENAI_API_KEY",), "https://api.openai.com/v1"),
     "cerebras": (("CEREBRAS_API_KEY",), "https://api.cerebras.ai/v1"),
     "deepseek": (("DEEPSEEK_API_KEY",), "https://api.deepseek.com"),
@@ -125,6 +124,17 @@ OPENAI_COMPATIBLE_PROVIDERS: dict[str, tuple[tuple[str, ...], str]] = {
     "greenference": (("GREENFERENCE_API_KEY",), "https://llm.eu.greenference.com/trustedrouter/v1"),
     "muna": (("MUNA_API_KEY",), "https://inference.muna.ai/v1"),
     "negbeta": (("NEGBETA_API_KEY",), "https://inference.negbeta.com/v1"),
+    "onton": (("ONTON_API_KEY",), "https://2csff3s6ypgymlqa.ontology.onton.com/v1"),
+    "particle": (("PARTICLE_API_KEY",), "https://api.particle.ai/v1"),
+    "primalabs": (("PRIMA_LABS_API_KEY",), "https://api.primalabs.ai/v1"),
+    "liquid": (("LIQUID_API_KEY",), "https://api.liquid.ai/openai/v1"),
+    "general-reasoning": (("GENERAL_REASONING_API_KEY",), "https://api.gr.inc/v1"),
+    "lyber": (("LYBER_API_KEY",), "https://api.lyber.ai/v1"),
+    "doubleword": (("DOUBLEWORD_API_KEY",), "https://api.doubleword.ai/v1"),
+    "hetzner": (("HETZNER_API_KEY",), "https://inference.hetzner.com/v1"),
+    "lithosai": (("LITHOS_API_KEY",), "https://api.lithosai.cloud/v1"),
+    "river": (("RIVER_API_KEY",), "https://api.river.ai/v1"),
+    "subquadratic": (("SUBQ_API_KEY",), "https://api.subq.ai/v1"),
     "coralbricks": (("CORALBRICKS_API_KEY",), "https://inference.coralbricks.ai/v1"),
     "boundless": (("BOUNDLESS_API_KEY",), "https://api.inference.boundless.network/v1"),
     "zro": (("ZRO_API_KEY",), "https://zro.moonmath.ai/v1"),
@@ -148,6 +158,15 @@ class ProviderClient:
     def __init__(self, key_file: LocalKeyFile, live: bool = False) -> None:
         self.key_file = key_file
         self.live = live
+
+    def uses_live_provider(self, model: Model) -> bool:
+        if not self.live:
+            return False
+        return (
+            model.provider in OPENAI_COMPATIBLE_PROVIDERS
+            or model.provider in {"anthropic", "google-ai-studio"}
+            or (model.provider == "google-vertex" and is_vertex_openai_model(model))
+        )
 
     async def chat(self, model: Model, request: dict[str, Any]) -> ProviderResult:
         provider = PROVIDERS[model.provider]
@@ -350,6 +369,12 @@ class ProviderClient:
         state.provider_name = result.provider_name
         state.input_tokens = result.input_tokens
         state.output_tokens = result.output_tokens
+        state.input_tokens_reported = not result.usage_estimated
+        state.output_tokens_reported = not result.usage_estimated
+        state.cached_input_tokens = result.cached_input_tokens
+        state.reasoning_tokens = result.reasoning_tokens
+        state.cache_creation_input_tokens = result.cache_creation_input_tokens
+        state.cache_creation_1h_input_tokens = result.cache_creation_1h_input_tokens
         state.finish_reason = result.finish_reason
         state.usage_estimated = result.usage_estimated
         state.elapsed_seconds = result.elapsed_seconds
@@ -374,6 +399,12 @@ class ProviderClient:
         state.provider_name = result.provider_name
         state.input_tokens = result.input_tokens
         state.output_tokens = result.output_tokens
+        state.input_tokens_reported = not result.usage_estimated
+        state.output_tokens_reported = not result.usage_estimated
+        state.cached_input_tokens = result.cached_input_tokens
+        state.reasoning_tokens = result.reasoning_tokens
+        state.cache_creation_input_tokens = result.cache_creation_input_tokens
+        state.cache_creation_1h_input_tokens = result.cache_creation_1h_input_tokens
         state.finish_reason = result.finish_reason
         state.usage_estimated = result.usage_estimated
         state.elapsed_seconds = result.elapsed_seconds

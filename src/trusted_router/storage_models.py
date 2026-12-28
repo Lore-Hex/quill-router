@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import json
+import math
 import re
 import uuid
 from collections.abc import Iterable
@@ -11,6 +12,7 @@ from typing import Any, TypeVar, cast
 
 from trusted_router.client_context import parse_client_context, parse_gateway_request_id
 from trusted_router.money import microdollars_to_float
+from trusted_router.openai_safety import valid_digest
 from trusted_router.types import UsageType
 
 T = TypeVar("T")
@@ -78,13 +80,13 @@ def _is_byok(usage_type: str | UsageType) -> bool:
 SYNTHETIC_APP_NAME = "TrustedRouter Synthetic"
 
 
-def _is_synthetic_metadata(metadata: Any) -> bool:
-    return isinstance(metadata, dict) and str(metadata.get("trustedrouter_synthetic")).lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+def is_synthetic_metadata(metadata: Any) -> bool:
+    """Whether a request's metadata says that it is monitor traffic. The one
+    reading of it: what a settle freezes for its repair goes by it too, so a
+    repaired settle's generation is the one that the route writes."""
+    if not isinstance(metadata, dict):
+        return False
+    return str(metadata.get("trustedrouter_synthetic")).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def resolve_synthetic(*, metadata: Any = None, app: Any = None) -> bool:
@@ -102,7 +104,7 @@ def resolve_synthetic(*, metadata: Any = None, app: Any = None) -> bool:
     * the reserved app name, which the gateway stamps on synthetic
       settlements and which survives when metadata does not.
     """
-    return _is_synthetic_metadata(metadata) or app == SYNTHETIC_APP_NAME
+    return is_synthetic_metadata(metadata) or app == SYNTHETIC_APP_NAME
 
 
 def _coerce_tool_calls(value: Any) -> list[dict[str, Any]] | None:
@@ -188,6 +190,10 @@ class User:
     # GitHub account the user signed up with, kept for abuse review.
     github_login: str | None = None
     github_account_created_at: str | None = None
+    # Whether the payer email PayPal reported on this user's latest captured
+    # top-up equals the account email. Only the boolean is kept, never the
+    # payer's address; None until a capture that reports a payer email.
+    paypal_payer_email_matches: bool | None = None
     identity_verified_at: str | None = None
     identity_verified_name: str | None = None
     veriff_session_id: str | None = None
@@ -206,8 +212,8 @@ class User:
     # a cached display count: every ownership-changing transaction rewrites it.
     owner_workspace_count: int = 0
     # Operator safety states. Either one blocks user-to-user money movement in
-    # both directions; they stay separate because suspension is reversible
-    # while disabling is an account lifecycle decision.
+    # both directions. Disabling also ends every sign-in: an operator's block
+    # sets it and can clear it, and closing an account sets it for good.
     suspended: bool = False
     disabled: bool = False
 
@@ -272,6 +278,11 @@ class Workspace:
     # workspaces, and a boolean would not say WHICH home to reconcile against.
     federated_home: str = ""
 
+    # Missing on historical workspace documents; restrictions are opt-in.
+    origin_policy: str = "unrestricted"
+    # Write once. Historical records omit this field.
+    batch_restriction: str | None = field(default=None, repr=False)
+
     def __post_init__(self) -> None:
         # A pre-cause workspace document can still carry the old migration
         # quiesce bit. Preserve that pause as the legacy migration owner; new
@@ -290,6 +301,15 @@ class TrustOverride:
     operator_identity: str
     reason: str
     set_at: dt.datetime
+
+
+def owner_workspace_record(workspace: Workspace | None) -> Workspace | None:
+    """Keep both live and retired records. Callers check the exact ID and restrictions."""
+    if workspace is None or type(workspace.deleted) is not bool:
+        return None
+    if type(workspace.id) is not str or not workspace.id:
+        return None
+    return workspace
 
 
 def workspace_billing_paused(workspace: object | None) -> bool:
@@ -362,6 +382,13 @@ def document_pause_causes(
     )
 
 
+# The roles that manage a workspace. A store's add_members never rewrites
+# one, so adding a user by email never demotes an owner or admin. Ownership
+# moves only through transfer_workspace_ownership, which leaves both users
+# managers.
+MANAGER_ROLES = frozenset({"owner", "admin"})
+
+
 @dataclass
 class Member:
     workspace_id: str
@@ -393,6 +420,7 @@ class ApiKey:
     # A peer must never substitute an app row from its own slug namespace.
     federated_app_markup_basis_points: int = 0
     federated_app_owner_user_id: str = ""
+    federated_openai_safety_identifier: str = ""
     disabled: bool = False
     management: bool = False
     limit_microdollars: int | None = None
@@ -412,6 +440,14 @@ class ApiKey:
     # Creation-time admission policy. Strict keys keep one counter shard and
     # count every in-flight hold against each configured UTC window.
     budget_strict: bool = False
+    # Creation-time admission policy: Python admits every request on the key.
+    # The fast path edge answers none of them (gwstate.ParseKey reads the key
+    # as key_limit, with a cap or without) and Python's pilot keeps the key
+    # off a lease (fastpath_frontdoor.pilot_key_capped), so each request's
+    # estimate is in the key's rows (`reserved`) from the moment it is
+    # admitted. Set on every chat page key, from whose rows a member's
+    # reissue counts their allowance (routes/internal/chat_browser_key.py).
+    python_admission_only: bool = False
     budget_alerted: dict[str, str] = field(default_factory=dict)
     include_byok_in_limit: bool = True
     # Lenient request parsing: the gateway drops unknown and unsupported
@@ -433,6 +469,8 @@ class ApiKey:
     # key has NO usable secret_hash, so it can only ever authenticate through
     # the attested gateway (lookup-hash) path, never the direct raw-bearer one.
     federated_home: str = ""
+    # A restriction independent of scopes and any current authorization.
+    batch_restriction: str | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -490,48 +528,8 @@ class EncryptedGoogleClickEnvelope:
     nonce: str
 
 
-# The id of the key stored in a provider row's own top-level fields. Rows
-# written before several keys per provider existed hold only this key.
-DEFAULT_BYOK_KEY_ID = "default"
-MAX_BYOK_KEYS_PER_PROVIDER = 20
-
-
-@dataclass
-class ByokKey:
-    """One provider credential of a workspace, with its routing policy.
-
-    ``models`` are model-id patterns (``*`` matches any run of characters);
-    empty means every model of the provider. Lower ``priority`` is tried
-    first. ``fallback_to_credits`` False keeps a request this key can serve
-    off Credits routes, so it fails rather than spend shared capacity."""
-
-    id: str
-    secret_ref: str
-    key_hint: str | None = None
-    encrypted_secret: EncryptedSecretEnvelope | None = None
-    label: str = ""
-    models: list[str] = field(default_factory=list)
-    priority: int = 0
-    fallback_to_credits: bool = True
-    disabled: bool = False
-    created_at: str = field(default_factory=iso_now)
-    updated_at: str | None = None
-
-    def __post_init__(self) -> None:
-        if isinstance(self.encrypted_secret, dict):
-            self.encrypted_secret = EncryptedSecretEnvelope(**self.encrypted_secret)
-
-
 @dataclass
 class ByokProviderConfig:
-    """A workspace's credentials for one provider: one row per provider.
-
-    The top-level secret fields are the ``default`` key, so rows written
-    before several keys existed keep their meaning. ``additional_keys`` holds
-    the rest. All keys of a row share the envelope context (workspace,
-    provider), so none of them can be replayed into another workspace or
-    provider."""
-
     workspace_id: str
     provider: str
     secret_ref: str
@@ -539,81 +537,10 @@ class ByokProviderConfig:
     encrypted_secret: EncryptedSecretEnvelope | None = None
     created_at: str = field(default_factory=iso_now)
     updated_at: str | None = None
-    label: str = ""
-    models: list[str] = field(default_factory=list)
-    priority: int = 0
-    fallback_to_credits: bool = True
-    # Not "disabled": rows from before several keys carry legacy "enabled" and
-    # "disabled" fields that never switched a key off, and must not start to.
-    key_disabled: bool = False
-    additional_keys: list[ByokKey] = field(default_factory=list)
-    # The id of the key in the top-level slot. A key promoted there when the
-    # default is deleted keeps its own id, so ids never move between keys and
-    # a retried delete cannot remove the key that replaced the deleted one.
-    default_key_id: str = DEFAULT_BYOK_KEY_ID
 
     def __post_init__(self) -> None:
         if isinstance(self.encrypted_secret, dict):
             self.encrypted_secret = EncryptedSecretEnvelope(**self.encrypted_secret)
-        self.additional_keys = [
-            ByokKey(**key) if isinstance(key, dict) else key for key in self.additional_keys
-        ]
-
-    def default_key(self) -> ByokKey:
-        return ByokKey(
-            id=self.default_key_id,
-            secret_ref=self.secret_ref,
-            key_hint=self.key_hint,
-            encrypted_secret=self.encrypted_secret,
-            label=self.label,
-            models=list(self.models),
-            priority=self.priority,
-            fallback_to_credits=self.fallback_to_credits,
-            disabled=self.key_disabled,
-            created_at=self.created_at,
-            updated_at=self.updated_at,
-        )
-
-    def all_keys(self) -> list[ByokKey]:
-        """Every key, in the order requests try them: priority, then age."""
-        keys = [self.default_key(), *self.additional_keys]
-        return sorted(keys, key=lambda key: (key.priority, key.created_at, key.id))
-
-    def usable_keys(self, model_ids: tuple[str, ...]) -> list[ByokKey]:
-        """Enabled keys whose model filter admits any of ``model_ids``."""
-        return [
-            key
-            for key in self.all_keys()
-            if not key.disabled and byok_key_admits_model(key.models, model_ids)
-        ]
-
-
-def byok_key_admits_model(patterns: list[str], model_ids: tuple[str, ...]) -> bool:
-    if not patterns:
-        return True
-    for pattern in patterns:
-        for model_id in model_ids:
-            if model_id and _byok_pattern_matches(pattern.strip().lower(), model_id.lower()):
-                return True
-    return False
-
-
-def _byok_pattern_matches(pattern: str, value: str) -> bool:
-    # Only "*" is special, so a model id with "?" or "[" cannot be misread
-    # the way fnmatch would.
-    parts = pattern.split("*")
-    if len(parts) == 1:
-        return pattern == value
-    if not value.startswith(parts[0]) or not value.endswith(parts[-1]):
-        return False
-    position = len(parts[0])
-    end = len(value) - len(parts[-1])
-    for middle in parts[1:-1]:
-        found = value.find(middle, position, end)
-        if found < 0:
-            return False
-        position = found + len(middle)
-    return position <= end
 
 
 @dataclass
@@ -841,6 +768,388 @@ class CreditAccount:
     # and surface a helpful error if the saved card declines.
     last_auto_refill_at: str | None = None
     last_auto_refill_status: str | None = None  # "succeeded" | "failed:<code>" | "pending"
+    # Failed automatic charges since the last success or the last change of
+    # card. At MAX_CONSECUTIVE_DECLINES (refill_claim) automatic charges stop
+    # until the owner saves a different card or turns auto-refill back on.
+    auto_refill_consecutive_declines: int = 0
+
+
+TOPUP_FAILURE_NOTICE_KIND = "topup_failure_notice"
+TOPUP_FAILURE_EMAIL_USER_KIND = "topup_failure_email_user"
+TOPUP_FAILURE_EMAIL_COOLDOWN = dt.timedelta(hours=6)
+TOPUP_FAILURE_NOTICE_TTL = dt.timedelta(hours=24)
+TOPUP_FAILURE_NOTICE_MAX_RECENT_IDS = 10
+
+
+@dataclass
+class TopupFailureNotice:
+    workspace_id: str
+    failed_at: str | None = None
+    failure_event_created: int | None = None
+    failure_event_id: str | None = None
+    payment_intent_id: str | None = None
+    credit_amount_microdollars: int | None = None
+    credits_at_failure_microdollars: int | None = None
+    reason: str | None = None
+    initiating_user_id: str | None = None
+    initiating_user_invalid: bool = False
+    expired_payment_intent_ids: list[str] = field(default_factory=list)
+    emailed_payment_intent_ids: list[str] = field(default_factory=list)
+    emailed_payment_intent_tokens: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class TopupFailureEmailUser:
+    user_id: str
+    last_sent_at: str | None = None
+    last_claim_token: str | None = None
+
+
+@dataclass(frozen=True)
+class TopupFailureEmailClaim:
+    """Token returned when a failure email claim succeeds, used to release unsent claims."""
+
+    claimed_at: str
+    previous_last_sent_at: str | None
+    token: str
+
+
+def _append_bounded_payment_intent_id(existing: list[str], payment_intent_id: str) -> list[str]:
+    deduped = [item for item in existing if item != payment_intent_id]
+    deduped.append(payment_intent_id)
+    return deduped[-TOPUP_FAILURE_NOTICE_MAX_RECENT_IDS:]
+
+
+def format_topup_failure_timestamp(epoch_seconds: int) -> str:
+    """Format a UTC Unix epoch timestamp (seconds) as ISO-8601 with trailing ``Z``."""
+    return (
+        dt.datetime.fromtimestamp(epoch_seconds, tz=dt.UTC)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def active_topup_failure_time(
+    notice: TopupFailureNotice | None,
+    *,
+    now: dt.datetime,
+    current_credits_microdollars: int,
+) -> dt.datetime | None:
+    """Return the failure's Stripe event time if ``notice`` is still active, else ``None``.
+
+    A notice is active only while it is strictly less than 24 hours old (by the
+    failure event's ``created`` timestamp) and the workspace's total credited
+    amount is not greater than ``credits_at_failure_microdollars``.
+    """
+    if (
+        notice is None
+        or notice.failure_event_created is None
+        or notice.credits_at_failure_microdollars is None
+    ):
+        return None
+    if current_credits_microdollars > notice.credits_at_failure_microdollars:
+        return None
+    try:
+        failed_at = dt.datetime.fromtimestamp(notice.failure_event_created, tz=dt.UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    now_utc = now.astimezone(dt.UTC) if now.tzinfo is not None else now.replace(tzinfo=dt.UTC)
+    if now_utc - failed_at >= TOPUP_FAILURE_NOTICE_TTL:
+        return None
+    return failed_at
+
+
+def apply_topup_failure_notice(
+    existing: TopupFailureNotice | None,
+    workspace_id: str,
+    *,
+    payment_intent_id: str | None,
+    failure_event_created: int,
+    failure_event_id: str | None,
+    credit_amount_microdollars: int | None,
+    credits_at_failure_microdollars: int,
+    reason: str,
+    initiating_user_id: str | None,
+    initiating_user_invalid: bool,
+    failed_at: str,
+) -> TopupFailureNotice | None:
+    """Return an updated notice only when ``(created, event_id)`` is strictly newer."""
+    expired_payment_intent_ids: list[str] = []
+    emailed_payment_intent_ids: list[str] = []
+    emailed_payment_intent_tokens: dict[str, str] = {}
+    if existing is not None:
+        if existing.failure_event_created is not None:
+            incoming_key = (failure_event_created, failure_event_id or "")
+            existing_key = (existing.failure_event_created, existing.failure_event_id or "")
+            if incoming_key <= existing_key:
+                return None
+        expired_payment_intent_ids = list(existing.expired_payment_intent_ids)[
+            -TOPUP_FAILURE_NOTICE_MAX_RECENT_IDS:
+        ]
+        emailed_payment_intent_ids = list(existing.emailed_payment_intent_ids)[
+            -TOPUP_FAILURE_NOTICE_MAX_RECENT_IDS:
+        ]
+        emailed_id_set = set(emailed_payment_intent_ids)
+        emailed_payment_intent_tokens = {
+            key: value
+            for key, value in existing.emailed_payment_intent_tokens.items()
+            if key in emailed_id_set and isinstance(value, str) and value
+        }
+    return TopupFailureNotice(
+        workspace_id=workspace_id,
+        failed_at=failed_at,
+        failure_event_created=failure_event_created,
+        failure_event_id=failure_event_id,
+        payment_intent_id=payment_intent_id,
+        credit_amount_microdollars=credit_amount_microdollars,
+        credits_at_failure_microdollars=credits_at_failure_microdollars,
+        reason=reason,
+        initiating_user_id=initiating_user_id,
+        initiating_user_invalid=initiating_user_invalid,
+        expired_payment_intent_ids=expired_payment_intent_ids,
+        emailed_payment_intent_ids=emailed_payment_intent_ids,
+        emailed_payment_intent_tokens=emailed_payment_intent_tokens,
+    )
+
+
+def apply_topup_session_expired(
+    existing: TopupFailureNotice | None,
+    workspace_id: str,
+    *,
+    payment_intent_id: str,
+    now: dt.datetime,
+    current_credits_microdollars: int,
+) -> tuple[TopupFailureNotice, bool, bool]:
+    """Return ``(notice, changed, should_enqueue)`` for an unpaid session expiry."""
+    if (
+        existing is not None
+        and existing.payment_intent_id == payment_intent_id
+        and active_topup_failure_time(
+            existing,
+            now=now,
+            current_credits_microdollars=current_credits_microdollars,
+        )
+        is not None
+    ):
+        if payment_intent_id in existing.emailed_payment_intent_ids:
+            return existing, False, False
+        if payment_intent_id in existing.expired_payment_intent_ids:
+            return existing, False, True
+        return (
+            dataclasses.replace(
+                existing,
+                expired_payment_intent_ids=_append_bounded_payment_intent_id(
+                    existing.expired_payment_intent_ids, payment_intent_id
+                ),
+            ),
+            True,
+            True,
+        )
+    if existing is None:
+        return (
+            TopupFailureNotice(
+                workspace_id=workspace_id,
+                expired_payment_intent_ids=[payment_intent_id],
+            ),
+            True,
+            False,
+        )
+    if (
+        payment_intent_id in existing.expired_payment_intent_ids
+        or payment_intent_id in existing.emailed_payment_intent_ids
+    ):
+        return existing, False, False
+    return (
+        dataclasses.replace(
+            existing,
+            expired_payment_intent_ids=_append_bounded_payment_intent_id(
+                existing.expired_payment_intent_ids, payment_intent_id
+            ),
+        ),
+        True,
+        False,
+    )
+
+
+def topup_failure_recipient_eligible(user: User | None, expected_email: str) -> bool:
+    """Return True iff ``user`` is enabled, verified, and matches ``expected_email``."""
+    if user is None or user.disabled or not user.email_verified or not user.email:
+        return False
+    if not isinstance(expected_email, str):
+        return False
+    expected = expected_email.strip().lower()
+    if (
+        not expected
+        or "@" not in expected
+        or not expected.isascii()
+        or any(ch.isspace() or not ch.isprintable() for ch in expected)
+    ):
+        return False
+    return user.email.strip().lower() == expected
+
+
+def can_claim_topup_failure_notice(
+    notice: TopupFailureNotice | None,
+    *,
+    payment_intent_id: str,
+    expected_failure_event_id: str | None,
+    user_id: str,
+    now: dt.datetime,
+    current_credits_microdollars: int | None = None,
+) -> bool:
+    """Return whether ``notice`` itself is eligible to be claimed for ``payment_intent_id``.
+
+    Pass ``current_credits_microdollars=None`` only for the cheap pre-check
+    before reading the workspace's credited total inside the claim transaction.
+    """
+    if (
+        notice is None
+        or notice.payment_intent_id != payment_intent_id
+        or notice.failure_event_id != expected_failure_event_id
+        or payment_intent_id in notice.emailed_payment_intent_ids
+        or notice.initiating_user_invalid
+        or (notice.initiating_user_id is not None and notice.initiating_user_id != user_id)
+        or notice.credits_at_failure_microdollars is None
+    ):
+        return False
+    credits_for_check = (
+        notice.credits_at_failure_microdollars
+        if current_credits_microdollars is None
+        else current_credits_microdollars
+    )
+    return (
+        active_topup_failure_time(
+            notice,
+            now=now,
+            current_credits_microdollars=credits_for_check,
+        )
+        is not None
+    )
+
+
+def apply_topup_failure_email_claim(
+    notice: TopupFailureNotice | None,
+    existing_user: TopupFailureEmailUser | None,
+    user_id: str,
+    payment_intent_id: str,
+    now: dt.datetime,
+    current_credits_microdollars: int,
+    *,
+    expected_failure_event_id: str | None,
+) -> tuple[TopupFailureNotice, TopupFailureEmailUser, TopupFailureEmailClaim] | None:
+    """Return updated ``(notice, user, claim)``, or ``None`` if ineligible or cooling down."""
+    if not can_claim_topup_failure_notice(
+        notice,
+        payment_intent_id=payment_intent_id,
+        expected_failure_event_id=expected_failure_event_id,
+        user_id=user_id,
+        now=now,
+        current_credits_microdollars=current_credits_microdollars,
+    ):
+        return None
+    assert notice is not None
+    now_utc = now.astimezone(dt.UTC) if now.tzinfo is not None else now.replace(tzinfo=dt.UTC)
+    previous_last_sent_at = existing_user.last_sent_at if existing_user is not None else None
+    if previous_last_sent_at:
+        try:
+            parsed = dt.datetime.fromisoformat(previous_last_sent_at.replace("Z", "+00:00"))
+        except ValueError:
+            last_sent: dt.datetime | None = None
+        else:
+            last_sent = (
+                parsed.astimezone(dt.UTC)
+                if parsed.tzinfo is not None
+                else parsed.replace(tzinfo=dt.UTC)
+            )
+        if last_sent is not None and now_utc - last_sent < TOPUP_FAILURE_EMAIL_COOLDOWN:
+            return None
+    stamp = now_utc.isoformat().replace("+00:00", "Z")
+    token = f"{stamp}|{notice.workspace_id}|{payment_intent_id}|{uuid.uuid4().hex}"
+    updated_emailed_ids = _append_bounded_payment_intent_id(
+        notice.emailed_payment_intent_ids, payment_intent_id
+    )
+    updated_emailed_set = set(updated_emailed_ids)
+    updated_emailed_tokens = {
+        key: value
+        for key, value in notice.emailed_payment_intent_tokens.items()
+        if key in updated_emailed_set and isinstance(value, str) and value
+    }
+    updated_emailed_tokens[payment_intent_id] = token
+    return (
+        dataclasses.replace(
+            notice,
+            emailed_payment_intent_ids=updated_emailed_ids,
+            emailed_payment_intent_tokens=updated_emailed_tokens,
+        ),
+        TopupFailureEmailUser(user_id=user_id, last_sent_at=stamp, last_claim_token=token),
+        TopupFailureEmailClaim(
+            claimed_at=stamp,
+            previous_last_sent_at=previous_last_sent_at,
+            token=token,
+        ),
+    )
+
+
+def apply_topup_failure_email_release(
+    notice: TopupFailureNotice | None,
+    existing_user: TopupFailureEmailUser | None,
+    *,
+    workspace_id: str,
+    payment_intent_id: str,
+    claim_token: str,
+    previous_last_sent_at: str | None,
+) -> tuple[TopupFailureNotice | None, TopupFailureEmailUser | None]:
+    """Return updated ``(notice, user)`` (``None`` when unchanged) to release an unsent claim."""
+    if not isinstance(claim_token, str) or not claim_token:
+        return None, None
+    parts = claim_token.split("|")
+    if (
+        len(parts) != 4
+        or not parts[0]
+        or parts[1] != workspace_id
+        or parts[2] != payment_intent_id
+        or not parts[3]
+    ):
+        return None, None
+    claimed_at = parts[0]
+    marker_present = False
+    notice_token: str | None = None
+    if notice is not None and notice.workspace_id == workspace_id:
+        marker_present = payment_intent_id in notice.emailed_payment_intent_ids
+        notice_token = notice.emailed_payment_intent_tokens.get(payment_intent_id)
+    if (marker_present or notice_token is not None) and notice_token != claim_token:
+        return None, None
+    updated_notice: TopupFailureNotice | None = None
+    if (
+        notice is not None
+        and notice.workspace_id == workspace_id
+        and marker_present
+        and notice_token == claim_token
+    ):
+        updated_notice = dataclasses.replace(
+            notice,
+            emailed_payment_intent_ids=[
+                item for item in notice.emailed_payment_intent_ids if item != payment_intent_id
+            ],
+            emailed_payment_intent_tokens={
+                key: value
+                for key, value in notice.emailed_payment_intent_tokens.items()
+                if key != payment_intent_id
+            },
+        )
+    updated_user: TopupFailureEmailUser | None = None
+    if (
+        existing_user is not None
+        and existing_user.last_claim_token == claim_token
+        and existing_user.last_sent_at == claimed_at
+    ):
+        updated_user = TopupFailureEmailUser(
+            user_id=existing_user.user_id,
+            last_sent_at=previous_last_sent_at,
+            last_claim_token=None,
+        )
+    return updated_notice, updated_user
 
 
 @dataclass(frozen=True, slots=True)
@@ -987,6 +1296,13 @@ class EarningsCashout:
     created_at: str = field(default_factory=iso_now)
     updated_at: str = field(default_factory=iso_now)
 
+    def can_submit_payable(self) -> bool:
+        return self.balance_status == "reserved" and not self.routable_payable_id
+
+    def can_release_rejected_create(self) -> bool:
+        # A rejection on a later attempt says nothing about a prior ambiguous POST.
+        return self.can_submit_payable() and self.attempts == 1 and self.state == "submitting"
+
 
 @dataclass
 class Reservation:
@@ -1040,6 +1356,7 @@ class GatewayAuthorization:
     # Total TrustedRouter fee, not an additive surcharge. Zero means standard
     # catalog pricing. Signed receipts currently freeze 1,200 (12%).
     receipt_fee_basis_points: int = 0
+    rampart_fee_basis_points: int | None = None
     custom_model_id: str | None = None
     custom_model_revision: int | None = None
     custom_model_markup_basis_points: int = 0
@@ -1112,6 +1429,16 @@ class GatewayAuthorization:
     # present there, and the hold's end of life. Both live in the payload.
     fastpath_envelope: str | None = None
     fastpath_end_of_life: str | None = None
+    # Commit timestamp stamped in the typed zero_reap_at column when a writer
+    # records an auditor zero reap's refund (docs/design/fast-admission-terminals.md
+    # section 4.4). Always read from the typed column, never stored in payload.
+    zero_reap_at: str | None = None
+    # The marks the row was admitted with (services/fastpath_marks): whose its
+    # terminals' records are. Written with the row and never after, in the typed
+    # lease_mark column and in the payload, and a row where the two differ is not
+    # read. A marked row has its lease's id too, from its typed column alone.
+    lease_mark: str | None = None
+    lease_id: str | None = None
 
     def __post_init__(self) -> None:
         # JSON round-trip stores usage_type as a string; coerce so the field
@@ -1130,21 +1457,18 @@ class GatewayAuthorization:
             return 0
         return max(0, int(self.key_reserved_microdollars))
 
-    def record_finalization(
-        self,
-        *,
-        success: bool,
-        actual_microdollars: int,
-        selected_usage_type: UsageType | str,
-        generation: Generation | None,
-        outcome: str | None = None,
-    ) -> None:
-        """Persist the authoritative replay result beside the billing claim."""
-        usage_type = UsageType.coerce(selected_usage_type)
-        self.settled = True
-        self.finalization_outcome = outcome or ("settled" if success else "refunded")
-        self.finalized_cost_microdollars = max(0, int(actual_microdollars)) if success else 0
-        self.finalized_usage_type = usage_type.value
+    def rampart_external_usage(
+        self, success: bool, selected_usage_type: UsageType | str, generation: Generation | None,
+    ) -> int | None:
+        """None is ordinary billing; zero is a scanned BYOK generation with no external usage."""
+        if not (success and self.rampart_fee_basis_points and UsageType.coerce(selected_usage_type).is_byok()):
+            return None
+        value = generation.rampart_byok_reference_microdollars if generation is not None else None
+        if type(value) is not int or value < 0:
+            raise ValueError("scanned BYOK settlement is missing its frozen external usage")
+        return value
+
+    def _record_generation_facts(self, generation: Generation | None) -> None:
         self.finalized_generation_id = generation.id if generation is not None else None
         self.finalized_model_id = generation.model if generation is not None else self.model_id
         self.finalized_provider = (
@@ -1165,6 +1489,37 @@ class GatewayAuthorization:
         )
         if self.gateway_request_id is None and generation is not None:
             self.gateway_request_id = generation.gateway_request_id
+
+    def record_finalization(
+        self,
+        *,
+        success: bool,
+        actual_microdollars: int,
+        selected_usage_type: UsageType | str,
+        generation: Generation | None,
+        outcome: str | None = None,
+    ) -> None:
+        """Persist the authoritative replay result beside the billing claim."""
+        usage_type = UsageType.coerce(selected_usage_type)
+        self.settled = True
+        self.finalization_outcome = outcome or ("settled" if success else "refunded")
+        self.finalized_cost_microdollars = max(0, int(actual_microdollars)) if success else 0
+        self.finalized_usage_type = usage_type.value
+        self._record_generation_facts(generation)
+
+    def record_zero_reap_generation(self, generation: Generation) -> None:
+        """Persist a delayed settle's generation facts on a zero-reaped row.
+
+        Keeps the refund's settled flag, outcome, cost and usage type intact.
+        """
+        self._record_generation_facts(generation)
+
+
+def authorization_is_synthetic(authorization: Any) -> bool:
+    """Whether our own synthetic monitor made the request: authorize puts this
+    tag on the monitor key's. A customer may set the same tag on their own."""
+    tags = getattr(authorization, "tags", None)
+    return isinstance(tags, dict) and tags.get("purpose") == "synthetic_monitoring"
 
 
 @dataclass(frozen=True)
@@ -1222,6 +1577,8 @@ class Generation:
     # Registered OAuth app attribution, distinct from the free-form `app`
     # request metadata above.
     app_id: str = ""
+    # Only populated for scanned BYOK. External usage is never a workspace debit.
+    rampart_byok_reference_microdollars: int | None = None
     app_markup_microdollars: int = 0
     custom_model_markup_microdollars: int = 0
     usage_estimated: bool = True
@@ -1396,8 +1753,13 @@ class Generation:
         app_markup_microdollars: int = 0,
         custom_model_markup_microdollars: int = 0,
         operator_cost_microdollars: int | None = None,
+        rampart_byok_reference_microdollars: int | None = None,
     ) -> Generation:
-        elapsed = max(float(body.get("elapsed_seconds") or 0.001), 0.001)
+        # An async-v1 settle's body carries no timing. Unknown is not a
+        # millisecond: that would record a thousand times its output tokens
+        # as its speed.
+        stated = float(body.get("elapsed_seconds") or 0)
+        elapsed = max(stated, 0.001) if 0 < stated < math.inf else None
         first_token_raw = body.get("first_token_seconds") or body.get("time_to_first_token_seconds")
         first_token = max(float(first_token_raw), 0.001) if first_token_raw is not None else None
         first_byte_raw = body.get("first_byte_seconds") or body.get("time_to_first_byte_seconds")
@@ -1420,13 +1782,14 @@ class Generation:
             provider_name=provider_name,
             app=app,
             app_id=authorization.app_id,
+            rampart_byok_reference_microdollars=rampart_byok_reference_microdollars,
             app_markup_microdollars=app_markup_microdollars,
             custom_model_markup_microdollars=custom_model_markup_microdollars,
             tokens_prompt=input_tokens,
             tokens_completion=output_tokens,
             total_cost_microdollars=actual_cost_microdollars,
             usage_type=UsageType.coerce(usage_type or authorization.usage_type),
-            speed_tokens_per_second=output_tokens / elapsed,
+            speed_tokens_per_second=output_tokens / elapsed if elapsed is not None else 0.0,
             finish_reason=str(body.get("finish_reason") or "stop"),
             status=str(body.get("status") or "success"),
             streamed=bool(body.get("streamed", False)),
@@ -1450,7 +1813,9 @@ class Generation:
             # control-plane activity index never persists them.
             tool_calls=None,
             provider=provider,
-            elapsed_milliseconds=_seconds_to_milliseconds(elapsed),
+            elapsed_milliseconds=(
+                _seconds_to_milliseconds(elapsed) if elapsed is not None else None
+            ),
             first_token_milliseconds=(
                 _seconds_to_milliseconds(first_token) if first_token is not None else None
             ),
@@ -1629,7 +1994,9 @@ class ProviderBenchmarkSample:
     error_status: int | None = None
     # Truncated upstream/provider error detail from synthetic probes. Organic
     # samples leave it None; privacy-safe because this is a provider error
-    # string, never tenant content.
+    # string, never tenant content. A synthetic success that needed the probe's
+    # budget retry carries "probe_budget_escalated max_tokens=N->2048" here;
+    # readers classify a sample by status first.
     error_message: str | None = None
     region: str | None = None
     # Internal-only provenance: "organic" (real production traffic),
@@ -1669,7 +2036,13 @@ class ProviderBenchmarkSample:
             input_tokens=generation.tokens_prompt,
             output_tokens=generation.tokens_completion,
             total_cost_microdollars=generation.total_cost_microdollars,
-            speed_tokens_per_second=generation.speed_tokens_per_second,
+            # A generation with no time says 0 for its speed; a sample can say
+            # it does not know, so no median counts it.
+            speed_tokens_per_second=(
+                None
+                if generation.elapsed_milliseconds is None and not generation.speed_tokens_per_second
+                else generation.speed_tokens_per_second
+            ),
             elapsed_milliseconds=generation.elapsed_milliseconds,
             first_token_milliseconds=generation.first_token_milliseconds,
             ttfb_milliseconds=generation.ttfb_milliseconds,
@@ -2124,12 +2497,53 @@ class GatewayBoot:
     image_digest: str
     attestation_kind: str
     registered_at: str
-    # What the enclave declared at its latest registration. A registration
-    # that omits one withdraws it: an absent declaration means undeclared.
+    # What the enclave declared at its latest registration. When neither the
+    # stored boot nor the new registration declares messages_heartbeat, a later
+    # registration replaces the declarations so an absent one withdraws it.
+    # Once either declares messages_heartbeat, all five declarations stay fixed
+    # for that kid.
     declares_usage_heartbeat: bool = False
     declares_stream_open_heartbeat: bool = False
     declares_idempotency_key_source: bool = False
     declares_settle_outbox: bool = False
+    declares_messages_heartbeat: bool = False
+
+
+def merge_gateway_boot(existing: GatewayBoot | None, record: GatewayBoot) -> GatewayBoot:
+    """Validate and merge a gateway boot observation against any stored boot.
+
+    Identity mismatches always collide. Capability declarations stay replaceable
+    for legacy boots, but become immutable under one kid once either the stored
+    boot or the new registration declares messages_heartbeat.
+    """
+    if existing is None:
+        return record
+    if (
+        existing.jwk != record.jwk
+        or existing.image_digest != record.image_digest
+        or existing.attestation_kind != record.attestation_kind
+    ):
+        raise ValueError("spend-lease boot kid collision")
+    if existing.declares_messages_heartbeat or record.declares_messages_heartbeat:
+        if (
+            existing.declares_usage_heartbeat != record.declares_usage_heartbeat
+            or existing.declares_stream_open_heartbeat != record.declares_stream_open_heartbeat
+            or existing.declares_idempotency_key_source != record.declares_idempotency_key_source
+            or existing.declares_settle_outbox != record.declares_settle_outbox
+            or existing.declares_messages_heartbeat != record.declares_messages_heartbeat
+        ):
+            raise ValueError("spend-lease boot kid collision")
+    return dataclasses.replace(
+        existing,
+        approved=existing.approved or record.approved,
+        verified=existing.verified or record.verified,
+        image_digest=record.image_digest or existing.image_digest,
+        declares_usage_heartbeat=record.declares_usage_heartbeat,
+        declares_stream_open_heartbeat=record.declares_stream_open_heartbeat,
+        declares_idempotency_key_source=record.declares_idempotency_key_source,
+        declares_settle_outbox=record.declares_settle_outbox,
+        declares_messages_heartbeat=record.declares_messages_heartbeat,
+    )
 
 
 @dataclass(frozen=True)
@@ -2144,6 +2558,17 @@ class ApiKeyAuthContext:
     boot_record_body: str | None = None
     # Distinguish a completed missing-row lookup from an unfetched boot.
     boot_record_loaded: bool = False
+    # An operator blocked, or they closed, the account of the key's creator.
+    creator_disabled: bool = False
+
+    @property
+    def barred(self) -> bool:
+        """Whether the key would let a blocked person carry on without signing in.
+
+        A management key made with another names the same creator. Inference
+        keys are for the workspace's own pause to stop.
+        """
+        return self.api_key.management and self.creator_disabled
 
 
 @dataclass
@@ -2338,6 +2763,7 @@ def federated_workspace_from_record(record: dict[str, Any]) -> Workspace:
     return Workspace(
         id=str(record.get("workspace_id") or ""),
         name=FEDERATED_WORKSPACE_NAME,
+        origin_policy=str(record.get("workspace_origin_policy", "unrestricted")),
         owner_user_id="",
         deleted=False,
         content_storage_enabled=False,
@@ -2401,6 +2827,7 @@ def federated_api_key_from_record(record: dict[str, Any]) -> ApiKey:
         federated_app_suspended=bool(record.get("app_suspended", False)),
         federated_app_markup_basis_points=int(record.get("app_markup_basis_points") or 0),
         federated_app_owner_user_id=str(record.get("app_owner_user_id") or ""),
+        federated_openai_safety_identifier=valid_digest(record.get("openai_safety_identifier")),
         disabled=bool(record.get("disabled", False)),
         management=False,  # never federated; the home plane refuses to serve them
         limit_microdollars=record.get("limit_microdollars"),
