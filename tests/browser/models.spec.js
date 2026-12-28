@@ -5,8 +5,7 @@ const { expect, test } = require("@playwright/test");
 test.describe.configure({ mode: "parallel" });
 
 test("model providers default to privacy and keep details paired when sorted", async ({ page }) => {
-  // Confidential.ai's 1017 route retires on 2026-12-25; Maple's managed
-  // 1214 route is the confidential row that stays.
+  // Maple's managed 1214 route is one of the three approved Trusted identities.
   await page.goto("/models/deepseek/deepseek-v4.1-flash-1214");
   const control = page.getByRole("radiogroup", { name: "Sort providers" });
   const privacy = control.getByRole("radio", { name: "Privacy" });
@@ -23,7 +22,8 @@ test("model providers default to privacy and keep details paired when sorted", a
   expect(new Set(initial.map((r) => r.privacy)).size).toBeGreaterThan(1);
   expect(initial).toEqual([...initial].sort((a, b) => b.privacy - a.privacy || a.price - b.price));
   const selected = page.locator("#provider-maple");
-  await expect(selected).toHaveAttribute("data-sort-privacy", "3");
+  await expect(selected).toHaveAttribute("data-sort-privacy", "4");
+  await expect(selected.locator('[data-privacy="trusted"]')).toHaveText("Trusted");
   await selected.locator(".md-toggle").click();
   await price.click();
   await expect(price).toBeChecked();

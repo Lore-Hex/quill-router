@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 123,
+    "model_count": 124,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 227,
+    "route_count": 229,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -1027,10 +1027,10 @@
   },
   "tinfoil": {
     "card_version": 2,
-    "model_count": 17,
+    "model_count": 16,
     "name": "Tinfoil",
     "privacy": "Verified",
-    "route_count": 27,
+    "route_count": 25,
     "route_mode": "Prepaid + BYOK",
     "slug": "tinfoil"
   },
@@ -1108,11 +1108,11 @@
   },
   "wandb": {
     "card_version": 2,
-    "model_count": 23,
+    "model_count": 24,
     "name": "CoreWeave",
     "page_slug": "coreweave",
     "privacy": "Policy documented",
-    "route_count": 23,
+    "route_count": 24,
     "route_mode": "Prepaid",
     "slug": "wandb"
   },
