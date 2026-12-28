@@ -16971,6 +16971,98 @@
     "kid": "boot-made-up",
     "state": "verified"
    },
+   "catalog_endpoints": [],
+   "expect": {
+    "accepted": true,
+    "canonical_hash": "4c51b23f1859868dc8ece56af15fd9bbadcd3cc8591a80fa6f54e41227842288",
+    "cap_micro": 10000,
+    "clamped_running": 121,
+    "expires_at_ms": 1791979500123,
+    "owner_ask": {
+     "basis": "{\"app_markup_basis_points\":0,\"authorization_id\":\"gwa-v-fallback-fugu\",\"boot\":\"Ym9vdC1tYWRlLXVw\",\"endpoint_id\":\"sakana-ai/fugu-ultra-v1.1@sakana/prepaid\",\"estimate\":10000,\"key_hash\":\"key-made-up\",\"model_id\":\"openai/gpt-made-up\",\"price\":{\"endpoint_id\":\"sakana-ai/fugu-ultra-v1.1@sakana/prepaid\",\"price_history_version\":1,\"rates\":{\"cache_creation_micro_per_million\":1250000,\"cached_input_micro_per_million\":1000000,\"input_micro_per_million\":1000000,\"output_micro_per_million\":2000000},\"request_fee_micro\":0,\"rounding\":\"half_up_per_million\",\"tiers\":[{\"max_prompt_tokens\":100,\"rates\":{\"cache_creation_micro_per_million\":1250000,\"cached_input_micro_per_million\":500000,\"input_micro_per_million\":1000000,\"output_micro_per_million\":2000000}},{\"max_prompt_tokens\":null,\"rates\":{\"cache_creation_micro_per_million\":5000000,\"cached_input_micro_per_million\":2000000,\"input_micro_per_million\":4000000,\"output_micro_per_million\":8000000}}]},\"pricing_snapshot_sha256\":\"cfc799998c11b837a133e530a05382bedf3810dcde7f52dbfb6f118ef83f5a59\",\"provider\":\"openai\",\"receipt_fee_basis_points\":0,\"stage_d_max_output_tokens\":100,\"stage_d_prompt_tokens\":500,\"v\":1,\"workspace_id\":\"ws-made-up\"}",
+     "counts": {
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0,
+      "input_tokens": 101,
+      "output_tokens": 10,
+      "price_tier_input_tokens": 50,
+      "reasoning_tokens": 0
+     },
+     "echo_granted": false,
+     "endpoint": "sakana-ai/fugu-ultra-v1.1@sakana/prepaid",
+     "envelope": "ENVELOPE|hb-vectors",
+     "gateway_seq": 1,
+     "hash_hex": "4c51b23f1859868dc8ece56af15fd9bbadcd3cc8591a80fa6f54e41227842288",
+     "row": {
+      "Admission": "951aed3e7054c9efba4420f8b95c88c7b76ee5a43403b2c6e4a22d2240736f41",
+      "EndOfLife": "2026-10-14T14:00:00Z",
+      "Lease": "lease-made-up"
+     },
+     "running": 121,
+     "tell": true,
+     "usage": 111
+    },
+    "reason": "",
+    "refusal_by": "",
+    "response_body": "{\"accepted\":true,\"seq\":1,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":121}",
+    "response_headers": {
+     "content-length": "93",
+     "content-type": "application/json",
+     "referrer-policy": "strict-origin-when-cross-origin",
+     "strict-transport-security": "max-age=63072000; includeSubDomains",
+     "x-content-type-options": "nosniff",
+     "x-frame-options": "SAMEORIGIN",
+     "x-trustedrouter-request-id": "hb-accept_fallback_fugu_retired_honors_price_tier_basis"
+    },
+    "running_micro": 121,
+    "seq": 1,
+    "status": 200
+   },
+   "heartbeat_enabled": true,
+   "name": "accept_fallback_fugu_retired_honors_price_tier_basis",
+   "owner_deadline": "2026-10-14T12:05:00.123456789Z",
+   "request_body": "{\"authorization_id\":\"gwa-v-fallback-fugu\",\"seq\":1,\"started_at_ms\":1791979200000,\"selected_endpoint_id\":\"sakana-ai/fugu-ultra-v1.1@sakana/prepaid\",\"usage\":{\"input_tokens\":101,\"output_tokens\":10,\"price_tier_input_tokens\":50},\"elapsed_ms\":1000,\"stream\":true}",
+   "request_headers": {
+    "X-Request-Id": "hb-accept_fallback_fugu_retired_honors_price_tier_basis"
+   },
+   "row": {
+    "authorization_id": "gwa-v-fallback-fugu",
+    "created_at": "2026-10-14T12:00:00Z",
+    "delivered_usage": null,
+    "estimated_microdollars": 10000,
+    "finalization_outcome": null,
+    "finalized_cost_microdollars": null,
+    "finalized_generation_id": null,
+    "gateway_request_id": null,
+    "heartbeat_at": null,
+    "heartbeat_hash": null,
+    "heartbeat_seq": 0,
+    "idempotency_fingerprint": "254ae0cd492e6994159e7515153f303a65886d5ced4576ebc26d53bd607efe2a",
+    "invocation_nonce": "nonce-gwa-v-fallback-fugu",
+    "key_hash": "key-made-up",
+    "lease_id": "lease-made-up",
+    "lease_mark": "settle,hb",
+    "model_id": "openai/gpt-made-up",
+    "payload": "{\"additional_cost_reservation_microdollars\":0,\"app_id\":\"\",\"app_markup_basis_points\":0,\"app_owner_user_id\":\"\",\"candidate_endpoint_ids\":[\"openai/gpt-made-up@openai/prepaid\",\"sakana-ai/fugu-ultra-v1.1@sakana/prepaid\"],\"candidate_model_ids\":[\"openai/gpt-made-up\",\"sakana-ai/fugu-ultra-v1.1\"],\"created_at\":\"2026-10-14T12:00:00Z\",\"credit_reservation_id\":\"res-gwa-v-fallback-fugu\",\"custom_model_markup_basis_points\":0,\"custom_model_owner_user_id\":\"\",\"endpoint_id\":\"openai/gpt-made-up@openai/prepaid\",\"estimated_microdollars\":10000,\"fastpath_end_of_life\":\"2026-10-14T14:00:00Z\",\"fastpath_envelope\":\"ENVELOPE|hb-vectors\",\"heartbeat_seq\":0,\"id\":\"gwa-v-fallback-fugu\",\"idempotency_fingerprint\":\"254ae0cd492e6994159e7515153f303a65886d5ced4576ebc26d53bd607efe2a\",\"idempotency_key\":\"idem-gwa-v-fallback-fugu\",\"invocation_nonce\":\"nonce-gwa-v-fallback-fugu\",\"key_hash\":\"key-made-up\",\"lease_mark\":\"settle,hb\",\"model_id\":\"openai/gpt-made-up\",\"native_batch_eligible\":false,\"pricing_snapshot\":\"{\\\"candidates\\\":[{\\\"endpoint_id\\\":\\\"openai/gpt-made-up@openai/prepaid\\\",\\\"price_history_version\\\":1,\\\"rates\\\":{\\\"cache_creation_micro_per_million\\\":1250000,\\\"cached_input_micro_per_million\\\":500000,\\\"input_micro_per_million\\\":1000000,\\\"output_micro_per_million\\\":2000000},\\\"request_fee_micro\\\":0,\\\"rounding\\\":\\\"half_up_per_million\\\",\\\"tiers\\\":[]},{\\\"endpoint_id\\\":\\\"sakana-ai/fugu-ultra-v1.1@sakana/prepaid\\\",\\\"price_history_version\\\":1,\\\"rates\\\":{\\\"cache_creation_micro_per_million\\\":1250000,\\\"cached_input_micro_per_million\\\":1000000,\\\"input_micro_per_million\\\":1000000,\\\"output_micro_per_million\\\":2000000},\\\"request_fee_micro\\\":0,\\\"rounding\\\":\\\"half_up_per_million\\\",\\\"tiers\\\":[{\\\"max_prompt_tokens\\\":100,\\\"rates\\\":{\\\"cache_creation_micro_per_million\\\":1250000,\\\"cached_input_micro_per_million\\\":500000,\\\"input_micro_per_million\\\":1000000,\\\"output_micro_per_million\\\":2000000}},{\\\"max_prompt_tokens\\\":null,\\\"rates\\\":{\\\"cache_creation_micro_per_million\\\":5000000,\\\"cached_input_micro_per_million\\\":2000000,\\\"input_micro_per_million\\\":4000000,\\\"output_micro_per_million\\\":8000000}}]}],\\\"kind\\\":\\\"endpoint\\\",\\\"v\\\":1}\",\"provider\":\"openai\",\"receipt_fee_basis_points\":0,\"settled\":false,\"settlement\":\"local\",\"stage_d_boot_kid\":\"boot-made-up\",\"stage_d_max_output_tokens\":100,\"stage_d_prompt_tokens\":500,\"stage_d_reason\":\"ok\",\"usage_type\":\"Credits\",\"workspace_id\":\"ws-made-up\"}",
+    "pricing_snapshot": "{\"candidates\":[{\"endpoint_id\":\"openai/gpt-made-up@openai/prepaid\",\"price_history_version\":1,\"rates\":{\"cache_creation_micro_per_million\":1250000,\"cached_input_micro_per_million\":500000,\"input_micro_per_million\":1000000,\"output_micro_per_million\":2000000},\"request_fee_micro\":0,\"rounding\":\"half_up_per_million\",\"tiers\":[]},{\"endpoint_id\":\"sakana-ai/fugu-ultra-v1.1@sakana/prepaid\",\"price_history_version\":1,\"rates\":{\"cache_creation_micro_per_million\":1250000,\"cached_input_micro_per_million\":1000000,\"input_micro_per_million\":1000000,\"output_micro_per_million\":2000000},\"request_fee_micro\":0,\"rounding\":\"half_up_per_million\",\"tiers\":[{\"max_prompt_tokens\":100,\"rates\":{\"cache_creation_micro_per_million\":1250000,\"cached_input_micro_per_million\":500000,\"input_micro_per_million\":1000000,\"output_micro_per_million\":2000000}},{\"max_prompt_tokens\":null,\"rates\":{\"cache_creation_micro_per_million\":5000000,\"cached_input_micro_per_million\":2000000,\"input_micro_per_million\":4000000,\"output_micro_per_million\":8000000}}]}],\"kind\":\"endpoint\",\"v\":1}",
+    "provider": "openai",
+    "reservation_id": "res-gwa-v-fallback-fugu",
+    "selected_endpoint_id": null,
+    "settled": false,
+    "stage_d_boot_kid": "boot-made-up",
+    "started_at": null,
+    "usage_type": "Credits",
+    "workspace_id": "ws-made-up",
+    "zero_reap_at": null
+   },
+   "row_found": true,
+   "typed_records": true
+  },
+  {
+   "boot": {
+    "kid": "boot-made-up",
+    "state": "verified"
+   },
    "catalog_endpoints": [
     {
      "id": "openai/gpt-made-up@openai/prepaid",

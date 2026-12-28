@@ -1484,6 +1484,20 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
             "input_tokens": 101, "output_tokens": 10, "price_tier_input_tokens": 200,
         }),
     ))
+    # Fugu as a fallback of another provider's row, retired from the catalog: only the endpoint's
+    # own id says that it is Fugu, whose tier count is read. By the row's provider it would be 484.
+    a = _auth(
+        "gwa-v-fallback-fugu", endpoints=[OPENAI_EP, FUGU_EP], estimated_microdollars=10_000, prompt_tokens=500,
+        max_output_tokens=100,
+    )
+    cases.append(_run_handler_case(
+        name="accept_fallback_fugu_retired_honors_price_tier_basis",
+        catalog_endpoints=[],
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=FUGU_ENDPOINT, usage={
+            "input_tokens": 101, "output_tokens": 10, "price_tier_input_tokens": 50,
+        }),
+    ))
 
     # 13. Prompt overrun allowance and clamped running total!
     # prompt_limit=100 (@ 1/tok = 100), cap=200 (allows 50 output @ 2/tok = 100).
