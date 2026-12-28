@@ -217,6 +217,29 @@ def test_a_node_is_made_only_once_its_account_may_read_what_it_reads() -> None:
     )} <= names
 
 
+def test_the_second_regions_nodes_have_a_way_out_and_none_in() -> None:
+    """No node has an address outside the network, and what one installs and calls is
+    outside it. The first region's gateway is older than the configuration."""
+    infra = _fleet()
+    for name, node in infra.of(NODE).items():
+        (network,) = node.blocks("network_interface")
+        assert not network.blocks("access_config") and not network.blocks("ipv6_access_config"), name
+        assert (network.get("network"), network.get("subnetwork")) == ("default", "default"), name
+    router, gateway = (infra.of(f"google_compute_{kind}.fastpath_second") for kind in ("router", "router_nat"))
+    subnets = infra.of("google_compute_subnetwork.default")
+    assert [router.get(key) for key in ("region", "network")] == ["us-east4", "default"]
+    assert [gateway.get(key) for key in ("region", "router")] == [router.get(key) for key in ("region", "name")]
+    assert {thing.get("project") for thing in (router, gateway)} == {infra.local("gcp_project_id")}
+    # Google finds its own addresses, and gives them to this subnet alone.
+    assert gateway.get("nat_ip_allocate_option") == "AUTO_ONLY"
+    assert gateway.get("source_subnetwork_ip_ranges_to_nat") == "LIST_OF_SUBNETWORKS"
+    (served,) = gateway.blocks("subnetwork")
+    assert served.get("source_ip_ranges_to_nat") == ["ALL_IP_RANGES"]
+    assert (subnets["us-east4"].get("name"), subnets["us-east4"].get("network")) == ("default", "default")
+    # It is told of the subnet by reference, and of the second region's.
+    assert served.get("name") == subnets["us-east4"].get("self_link") != subnets["us-central1"].get("self_link")
+
+
 def test_the_first_regions_nodes_have_their_range_before_the_second_has_a_node() -> None:
     """Without it they would count the second's among their own, and publish for
     leases that another log has. A release from before the flag refuses it, and
