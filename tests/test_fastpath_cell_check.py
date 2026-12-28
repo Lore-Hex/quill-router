@@ -759,7 +759,7 @@ def test_the_runbooks_query_finds_the_second_regions_lines(tmp_path: Path, runbo
     logging, read, query = asked.rest
     assert (command, logging, read, asked.project) == ("gcloud", "logging", "read", ["quill-cloud-proxy"])
     # What the line says is shown, unless whole entries are.
-    assert not asked.format or "jsonPayload.MESSAGE" in asked.format[-1]
+    assert not asked.format or asked.format[-1] in {"json", "yaml"} or "jsonPayload.MESSAGE" in asked.format[-1]
     lines = {True: "fastpath cell check: ok=true took_ms=9", False: "fastpath cell check: ok=false took_ms=9 what={}"}
     for zone in ("us-east4-b", "us-east4-c"):
         assert matches(query, _journal_entry(lines[good], zone=zone))
