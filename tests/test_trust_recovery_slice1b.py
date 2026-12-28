@@ -218,7 +218,7 @@ def test_inbox_before_payment_drains_in_payment_transaction() -> None:
     workspace = store.create_workspace("owner", "inbox", trial_credit_microdollars=0)
     adverse = _adverse(amount=600)
     assert store.record_adverse_trust_event(adverse).outcome == "inbox"
-    assert ("stripe", "re_1") in database.typed["tr_trust_inbox"]
+    assert list(database.typed["tr_trust_inbox"]) == [("stripe", "re_1:succeeded")]
 
     assert store.credit_workspace_typed_direct(
         workspace.id,
@@ -510,8 +510,8 @@ def test_stripe_dispute_webhook_claims_all_then_won_restores(client: Any, nonres
 def test_inbox_sweeper_alerts_after_provider_consistency_delay(monkeypatch: Any) -> None:
     store = InMemoryStore()
     assert store.record_adverse_trust_event(_adverse()).outcome == "inbox"
-    row = store.trust_inbox[("stripe", "re_1")]
-    store.trust_inbox[("stripe", "re_1")] = type(row)(
+    ((key, row),) = store.trust_inbox.items()
+    store.trust_inbox[key] = type(row)(
         row.provider,
         row.adverse_ref,
         row.payload,
@@ -527,7 +527,7 @@ def test_inbox_sweeper_alerts_after_provider_consistency_delay(monkeypatch: Any)
     )
 
     assert trust_recovery.alert_stale_trust_inbox(store, now=NOW) == 1
-    assert calls[0][0].startswith("trust.inbox_stale provider=stripe adverse_ref=re_1")
+    assert calls[0][0].startswith("trust.inbox_stale provider=stripe adverse_ref=re_1 received_at=")
 
 
 def test_postgres_adverse_recovery_uses_explicit_dedup_key() -> None:

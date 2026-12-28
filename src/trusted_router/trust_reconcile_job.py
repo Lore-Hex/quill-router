@@ -428,7 +428,8 @@ def plan_historical_backfill(
                 action=action,
                 recovery_target_micro=target,
                 recovery_debit_micro=debit,
-                latch_implied=action == "apply" and adverse_event_latches(adverse),
+                # A replay moves no money and latches all the same.
+                latch_implied=paid is not None and adverse_event_latches(adverse),
             )
         )
     return BackfillPlan(
@@ -503,16 +504,35 @@ def run_recurring_reconciliation(
                 continue
             if outstanding_is_beyond_horizon(refreshed, now=now):
                 alert_horizon(refreshed)
+                # The provider keeps its Events for far less time than the
+                # horizon, so the object usually comes back stamped with its
+                # own creation, before the fact stored from an Event. It was
+                # read just now, and is newer than anything stored.
+                stored = row.provider_ordering_watermark or ""
+                if (
+                    event.lifecycle_status != row.lifecycle_status
+                    and event.provider_ordering_watermark <= stored
+                ):
+                    event = dataclasses.replace(
+                        event, provider_ordering_watermark=stored + ":refetched"
+                    )
                 # Record what the provider said before retiring the row. The
                 # horizon status is ours and says nothing of the dispute: put
                 # in place of a chargeback first seen here, it would drop the
-                # evidence and the claim, and no later refetch looks again.
-                repository.write_adverse_fact(event)
+                # evidence and the claim, and no later refetch looks again. A
+                # row whose state could not be recorded stays outstanding.
+                observed = repository.write_adverse_fact(event)
+                if observed == "inbox":
+                    failed_refetches += 1
+                    continue
+                if observed not in {"applied", "replay"}:
+                    refetch_semantic_mismatches += 1
+                    continue
                 event = dataclasses.replace(
                     event,
                     lifecycle_status="terminal_by_horizon",
                     provider_ordering_watermark=(
-                        event.provider_ordering_watermark + ":terminal_by_horizon"
+                        max(event.provider_ordering_watermark, stored) + ":terminal_by_horizon"
                     ),
                 )
             outcome = repository.write_adverse_fact(event)

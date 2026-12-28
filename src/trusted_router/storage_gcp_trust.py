@@ -822,12 +822,17 @@ def drain_matching_trust_inbox_tx(
         )
     )
     results: list[AdverseTrustResult] = []
-    if provider in {"paypal", "adyen"}:
-        rows.sort(key=lambda row: (adverse_event_from_payload(str(row[2])).provider_ordering_watermark, str(row[1])))
-    for _provider, adverse_ref, payload, _received_at in rows:
-        event = adverse_event_from_payload(str(payload))
-        if event.original_payment_ref != original_payment_ref:
-            continue
+    waiting = [
+        (event, adverse_ref)
+        for event, adverse_ref in (
+            (adverse_event_from_payload(str(payload)), str(adverse_ref))
+            for _provider, adverse_ref, payload, _received_at in rows
+        )
+        if event.original_payment_ref == original_payment_ref
+    ]
+    # In the provider's order, not the order of arrival.
+    waiting.sort(key=lambda row: (row[0].provider_ordering_watermark, row[1]))
+    for event, adverse_ref in waiting:
         result = apply_adverse_trust_event_tx(
             transaction,
             param_types,
@@ -841,7 +846,7 @@ def drain_matching_trust_inbox_tx(
         results.append(result)
         deleted = transaction.execute_update(
             "DELETE FROM tr_trust_inbox WHERE provider=@provider AND adverse_ref=@adverse_ref",
-            params={"provider": provider, "adverse_ref": str(adverse_ref)},
+            params={"provider": provider, "adverse_ref": adverse_ref},
             param_types={"provider": param_types.STRING, "adverse_ref": param_types.STRING},
         )
         if int(deleted) != 1:

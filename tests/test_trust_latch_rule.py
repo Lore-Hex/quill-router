@@ -30,6 +30,7 @@ from trusted_router.trust_tiers import (
     adverse_event_from_payload,
     adverse_event_latches,
     adverse_event_payload,
+    adverse_transition_outcome,
 )
 
 NOW = datetime(2026, 9, 4, 12, tzinfo=UTC)
@@ -306,3 +307,49 @@ def test_legacy_inbox_refund_without_a_readable_reason_is_a_courtesy_refund(raw:
 
     assert restored.refund_reason == ""
     assert adverse_event_latches(restored) is False
+
+
+# ---------------------------------------------------------- order of one second
+
+
+def _stamp(second: int, event_id: str) -> str:
+    return f"{second:020d}:{event_id}"
+
+
+@pytest.mark.parametrize(
+    ("kind", "earlier", "later"),
+    [
+        ("dispute", "pending", "succeeded"),
+        ("dispute", "pending", "closed"),
+        ("dispute", "succeeded", "won"),
+        ("dispute", "succeeded", "lost"),
+        ("refund", "pending", "succeeded"),
+        ("refund", "pending", "failed"),
+        ("refund", "succeeded", "reversed"),
+    ],
+)
+def test_the_lifecycle_orders_events_of_one_second(kind: str, earlier: str, later: str) -> None:
+    def outcome(old: str, new: str, old_watermark: str, new_watermark: str) -> str:
+        return adverse_transition_outcome(
+            kind=kind, old_status=old, old_watermark=old_watermark, new_status=new, new_watermark=new_watermark,
+        )
+
+    for first, second in (("evt_a", "evt_z"), ("evt_z", "evt_a")):
+        # Whatever the Event ids, the later state wins and the earlier is stale.
+        assert outcome(earlier, later, _stamp(7, first), _stamp(7, second)) == "applied"
+        assert outcome(later, earlier, _stamp(7, first), _stamp(7, second)) == "stale"
+    # Seconds that differ are an order, and an older Event never applies.
+    assert outcome(earlier, later, _stamp(8, "evt_a"), _stamp(7, "evt_z")) == "stale"
+    assert outcome(earlier, later, _stamp(7, "evt_z"), _stamp(8, "evt_a")) == "applied"
+    assert outcome(later, earlier, _stamp(7, "evt_a"), _stamp(8, "evt_a")) == "illegal"
+    # Another provider's watermark ranks its ties itself.
+    assert outcome(earlier, later, "2026-09-06T12:00:00.000000+00:00:1:a", "2026-09-06T12:00:00.000000+00:00:0:b") == "stale"
+
+
+@pytest.mark.parametrize("terminal", ["won", "lost", "closed", "failed", "reversed"])
+def test_a_state_no_edge_leads_from_or_to_is_illegal_in_one_second(terminal: str) -> None:
+    kind = "refund" if terminal in {"failed", "reversed"} else "dispute"
+    rival = {"won": "lost", "lost": "won", "closed": "won", "failed": "succeeded", "reversed": "failed"}[terminal]
+    assert adverse_transition_outcome(
+        kind=kind, old_status=terminal, old_watermark=_stamp(7, "evt_a"), new_status=rival, new_watermark=_stamp(7, "evt_z"),
+    ) == "illegal"
