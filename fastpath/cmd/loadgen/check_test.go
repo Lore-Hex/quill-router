@@ -1687,32 +1687,43 @@ func TestCellCheckUsesEachConnectionOnce(t *testing.T) {
 	})
 }
 
-// TestCellCheckTakesTheNodesCommand runs the command that a node's unit has, as the
-// file that the unit is held to has it (tests/test_fastpath_cell_check.py).
+// TestCellCheckTakesTheNodesCommand runs what a node of the second region runs each
+// minute, after the program's name. The unit that a node writes is held to the same
+// file (tests/test_fastpath_cell_check.py), so a release that has the file takes the
+// unit's command.
 func TestCellCheckTakesTheNodesCommand(t *testing.T) {
 	said, err := os.ReadFile("../../testdata/cell_check_command_v1.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var command struct{ Args []string }
-	if err := json.Unmarshal(said, &command); err != nil || len(command.Args) == 0 {
+	var command []string
+	if err := json.Unmarshal(said, &command); err != nil || len(command) == 0 {
 		t.Fatalf("no command in the file: %v", err)
 	}
 	bubble.Test(t, func(t *testing.T) {
 		srv := newFakeCellServer()
-		mesh := &meshTransport{handlers: map[string]http.Handler{
-			"10.150.0.2:8080": srv.frontHandler(),
-			"10.150.0.2:8081": srv.edgeHandler(),
-		}}
+		mesh := &meshTransport{handlers: map[string]http.Handler{}}
+		var edges []string
+		for _, word := range command {
+			switch _, host, _ := strings.Cut(word, "http://"); {
+			case strings.HasSuffix(host, ":8080"):
+				mesh.handlers[host] = srv.frontHandler()
+			case strings.HasSuffix(host, ":8081"):
+				mesh.handlers[host] = srv.edgeHandler()
+				edges = append(edges, host)
+			}
+		}
 		opts := defaultCheckOptions()
 		opts.client = &http.Client{Transport: mesh}
 		var out bytes.Buffer
-		err := runWith(context.Background(), command.Args, &out, nil, opts)
-		if ok, _, _ := parseCheckLine(t, out.String()); err != nil || !ok {
-			t.Errorf("err=%v line=%q", err, out.String())
+		if err := runWith(context.Background(), command, &out, nil, opts); err != nil {
+			t.Fatalf("err=%v line=%q", err, out.String())
 		}
-		if mesh.calls["10.150.0.2:8081/health"] != 1 {
-			t.Errorf("the edge was asked for %v", mesh.calls)
+		if ok, _, _ := parseCheckLine(t, out.String()); !ok {
+			t.Errorf("line=%q", out.String())
+		}
+		if len(edges) != 1 || mesh.calls[edges[0]+"/health"] != 1 {
+			t.Errorf("the edges %v were asked for %v", edges, mesh.calls)
 		}
 	})
 }

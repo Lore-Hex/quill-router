@@ -103,6 +103,8 @@ GO_FALSE = frozenset({"0", "f", "F", "false", "FALSE", "False"})
 def parse_exec_argv(exec_start: str) -> tuple[str, dict[str, str | bool], list[str]]:
     """Split an ExecStart command line into (binary, flags, positionals),
     accepting Go flag spellings (-f v, -f=v, --f v, --f=v) in any order."""
+    # systemd reads an escape, a specifier and a variable in ways of its own.
+    assert not set(exec_start) & set("\\%$"), f"not as it stands: {exec_start!r}"
     tokens = shlex.split(exec_start)
     assert tokens, "empty ExecStart"
     binary = tokens[0]
@@ -524,9 +526,10 @@ def _start(host: FakeNodeHost, node: str = "east", *, loadgen: bool = True, fail
     return host.said
 
 
-def test_a_node_of_the_second_region_checks_itself_every_minute(tmp_path: Path) -> None:
+@pytest.mark.parametrize("node", ["east", "east-plain"])
+def test_a_node_of_the_second_region_checks_itself_every_minute(tmp_path: Path, node: str) -> None:
     host = FakeNodeHost(tmp_path)
-    assert _start(host) == []
+    assert _start(host, node) == []
     # The timer runs from now on, and the start waits for no check.
     assert host.units() == ({SERVICE, TIMER}, {SERVICE, TIMER, CHECK}, {SERVICE, TIMER, CHECK})
 
@@ -537,11 +540,12 @@ def test_a_node_of_the_second_region_checks_itself_every_minute(tmp_path: Path) 
     service = check["Service"]
     (command,) = service.pop("ExecStart")
     assert parse_exec_argv(command) == ("/opt/fastpath/loadgen", {
-        "check": True, "front": f"http://{ADDRESS['east']}:8080", "edge": f"http://{ADDRESS['east']}:8081",
+        "check": True, "front": f"http://{ADDRESS[node]}:8080", "edge": f"http://{ADDRESS[node]}:8081",
         "workspace": SYNTHETIC_WORKSPACE}, [])
     # And as the file that the program's own test runs has it (TestCellCheckTakesTheNodesCommand).
-    said = json.loads((ROOT / "fastpath/testdata/cell_check_command_v1.json").read_text(encoding="utf-8"))
-    assert parse_exec_argv(shlex.join(["/opt/fastpath/loadgen", *said["args"]])) == parse_exec_argv(command)
+    words = json.loads((ROOT / "fastpath/testdata/cell_check_command_v1.json").read_text(encoding="utf-8"))
+    ran = shlex.join(["/opt/fastpath/loadgen", *words]).replace(ADDRESS["east"], ADDRESS[node])
+    assert parse_exec_argv(ran) == parse_exec_argv(command)
     # A oneshot, so that no two run at once, which has ended when it exits, so that
     # the timer starts the next. It ends by itself in 45 seconds.
     assert service.pop("Type") == "oneshot"
@@ -663,8 +667,9 @@ def test_a_commands_switch_is_read_as_go_reads_it(word: str, read: bool) -> None
     assert parse_exec_argv(f"loadgen {word}") == ("loadgen", {"check": read}, [])
 
 
-@pytest.mark.parametrize("words", ["-check=yes", "-check=", "-chek", "-chek=true", "-fronts=http://a", "-front", "-front=a -front b"])
-def test_a_command_that_the_program_refuses_is_refused(words: str) -> None:
+@pytest.mark.parametrize("words", [
+    "-check=yes", "-check=", "-chek", "-chek=true", "-fronts=http://a", "-front", "-front=a -front b", "-check=\\t", "-front=%H", "-front=$A"])
+def test_a_command_that_is_not_plainly_the_checks_is_refused(words: str) -> None:
     with pytest.raises(AssertionError):
         parse_exec_argv(f"loadgen {words}")
 
