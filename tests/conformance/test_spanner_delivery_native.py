@@ -88,8 +88,9 @@ def test_delivery_reader_matches_old_index_across_shards_ties_and_limits(
     database, _ = native_emulator_resources
 
     # Fixed historical window with no dependence on real time or other tests.
-    start = dt.datetime(2025, 1, 15, 10, 0, 0, tzinfo=dt.UTC)
-    end = dt.datetime(2025, 1, 15, 11, 0, 0, tzinfo=dt.UTC)
+    # It begins and ends within a second, as the verifier's does.
+    start = dt.datetime(2025, 1, 15, 10, 0, 0, 600007, tzinfo=dt.UTC)
+    end = start + dt.timedelta(hours=1)
     us = dt.timedelta(microseconds=1)
     minute = dt.timedelta(minutes=1)
 

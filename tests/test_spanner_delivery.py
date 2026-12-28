@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -338,7 +339,8 @@ def test_the_readers_shards_are_those_of_the_column() -> None:
     assert {int(number) for number in shards} == {END_SHARDS}
 
 
-START = dt.datetime(2025, 1, 15, 10, 0, tzinfo=dt.UTC)
+# The verifier's hour begins and ends within a second.
+START = dt.datetime(2025, 1, 15, 10, 0, 0, 600007, tzinfo=dt.UTC)
 END = START + dt.timedelta(hours=1)
 
 
@@ -354,9 +356,12 @@ class _Database:
                              "payload": generation_record_body(_generation(name))} for name, shard, ended in rows}
         self.by_index: list[list[str]] = []
         self.by_key: list[list[str]] = []
+        self.snapshots = 0
 
     @contextmanager
     def snapshot(self, *, multi_use: bool = False) -> Iterator[Any]:
+        self.snapshots += 1
+        assert self.snapshots == 1, "a row could change between two snapshots"
         yield _Snapshot(self, multi_use)
 
 
@@ -403,27 +408,29 @@ def _ended(*rows: tuple[str, int, float]) -> list[tuple[str, int, dt.datetime]]:
     return [(name, shard, START + dt.timedelta(minutes=minutes)) for name, shard, minutes in rows]
 
 
-# More rows in one shard than most limits, equal ends within a shard and across shards (there the later
-# shard has the earlier name), a shard for each number, the first instant of the hour, and rows before it,
-# at its end and after it.
+# A microsecond, in minutes.
+INSTANT = 1 / 60_000_000
+# More rows in one shard than most limits (it alone has the newest five), equal ends within a shard and across shards (there the later
+# shard has the earlier name), a shard for each number, the first and the last instant of the hour, and rows
+# just before it, at its end and after it.
 ROWS = _ended(
     *((f"busy-{at}", 0, 55 if at < 4 else 50) for at in range(8)),
     *((f"other-{END_SHARDS - shard:02d}", shard, 50 if shard < 7 else 60 - shard * 3) for shard in range(1, END_SHARDS)),
-    ("first", 5, 0), ("before", 3, -0.01), ("at-the-end", 0, 60), ("after", 9, 61),
+    ("first", 5, 0), ("last", 0, 60 - INSTANT), ("before", 3, -INSTANT), ("at-the-end", 0, 60), ("after", 9, 61),
 )
 
 
-@pytest.mark.parametrize("limit", [1, 3, 4, 5, 9, 14, 23, 24, 25, 1000])
+@pytest.mark.parametrize("limit", [1, 3, 4, 5, 10, 15, 24, 25, 26, 1000])
 def test_the_reader_takes_the_newest_of_the_hour_from_every_shard(limit: int) -> None:
     got = SpannerGenerationSource.from_database(_Database(ROWS)).fetch(start=START, end=END, limit=limit)
 
     hour = sorted((row for row in ROWS if START <= row[2] < END), key=lambda row: (END - row[2], row[0]))
-    assert len(hour) == 24
+    assert len(hour) == 25
     assert [item.id for item in got] == [name for name, _, _ in hour][:limit]
 
 
 def test_only_the_rows_that_it_returns_are_read_whole() -> None:
-    for limit in (1, 5, 24, 1000):
+    for limit in (1, 5, 9, 25, 1000):
         database = _Database(ROWS)
         got = SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=limit)
         assert sorted(name for read in database.by_key for name in read) == sorted(item.id for item in got)
@@ -433,8 +440,10 @@ def test_only_the_rows_that_it_returns_are_read_whole() -> None:
 def test_a_shard_gives_no_more_than_the_limit_and_none_from_outside_the_hour(limit: int) -> None:
     database = _Database(ROWS)
     SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=limit)
-    of_the_hour = [[row for row in ROWS if row[1] == shard and START <= row[2] < END] for shard in range(END_SHARDS)]
-    assert sorted(map(len, database.by_index)) == sorted(min(limit, len(rows)) for rows in of_the_hour)
+    shard_of = {name: shard for name, shard, ended in ROWS if START <= ended < END}
+    read = [name for names in database.by_index for name in names]
+    assert set(read) <= set(shard_of)
+    assert max(Counter(shard_of[name] for name in read).values()) <= limit
 
 
 def test_an_hour_without_a_row_gives_none() -> None:
