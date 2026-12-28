@@ -14,6 +14,7 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -199,8 +200,8 @@ func makeFullRecord(t *testing.T, name string, boot []byte, charge int64) ([]byt
 }
 
 // checkLeaseBooksWhole verifies that every expected request won once with its
-// charge and digest, every pack finished its work, every generation and
-// activity record carries the expected digest, boot binding, and body, every
+// charge and digest, every pack finished its work, every generation record
+// carries the expected digest, boot binding, and body, every
 // staged record was dropped, nothing was quarantined, no holds remain, and the
 // lease and credit rows match the expected numbers.
 func checkLeaseBooksWhole(t *testing.T, ctx context.Context, db *spanner.Client, s *store.Store,
@@ -3660,7 +3661,6 @@ func verifyAbortBooks(t *testing.T, ctx context.Context, db *spanner.Client, s *
 		body    []byte
 	}
 	gotLeaseRecs := map[string]map[string]leaseRecordRow{}
-	totalLeaseRecs := 0
 	if err := db.Single().Query(ctx, spanner.Statement{
 		SQL: "SELECT authorization_id, kind, workspace_id, lease_id, outcome, cost, winner_digest, boot_binding, body FROM tr_lease_record",
 	}).Do(func(row *spanner.Row) error {
@@ -3669,7 +3669,6 @@ func verifyAbortBooks(t *testing.T, ctx context.Context, db *spanner.Client, s *
 		if err := row.Columns(&auth, &kind, &r.ref.Workspace, &r.ref.LeaseID, &r.outcome, &r.cost, &r.digest, &r.boot, &r.body); err != nil {
 			return err
 		}
-		totalLeaseRecs++
 		if gotLeaseRecs[auth] == nil {
 			gotLeaseRecs[auth] = map[string]leaseRecordRow{}
 		}
@@ -3677,9 +3676,6 @@ func verifyAbortBooks(t *testing.T, ctx context.Context, db *spanner.Client, s *
 		return nil
 	}); err != nil {
 		t.Fatalf("%s: read tr_lease_record: %v", exp.label, err)
-	}
-	if totalLeaseRecs != 11 {
-		t.Fatalf("%s: tr_lease_record count = %d, want 11", exp.label, totalLeaseRecs)
 	}
 
 	dLive := sha256.Sum256(exp.fullLive)
@@ -3797,6 +3793,10 @@ func verifyAbortBooks(t *testing.T, ctx context.Context, db *spanner.Client, s *
 		exp.envShortfall.Auth: {ref: exp.refMain, kind: "settle", outcome: "settled", charge: 300, estimate: 100, digest: dShort[:]},
 		exp.envRev1.Auth:      {ref: exp.refRevoke, kind: "refund", outcome: "refunded", charge: 0},
 		exp.envRev2.Auth:      {ref: exp.refRevoke, kind: "refund", outcome: "refunded", charge: 0},
+	}
+	// Each winner's one row is held above, and no other authorization has any.
+	if got, want := slices.Sorted(maps.Keys(gotLeaseRecs)), slices.Sorted(maps.Keys(wantWinners)); !slices.Equal(got, want) {
+		t.Fatalf("%s: tr_lease_record has rows of %v, want %v", exp.label, got, want)
 	}
 	seenWinners := map[string]int{}
 	for _, ref := range []store.LeaseRef{exp.refMain, exp.refRevoke} {

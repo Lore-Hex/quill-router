@@ -28,7 +28,7 @@
 # Each statement is its own schema update, as in the other migrations: the
 # conformance extractor (tests/conformance/spanner_schema_source.py) reads
 # one statement per dispatch. So on a database that has none of them each
-# index is added to a table made by an earlier update: thirty-one updates,
+# index is added to a table made by an earlier update: thirty-three updates,
 # each waited on, and eight of them index builds, which add schema versions
 # Spanner keeps and throttles on, and whose version changes can abort a
 # transaction in flight, which its client retries. On a database whose
@@ -37,9 +37,9 @@
 # default, which writes no row, but tr_lease_record.written_at, whose default
 # Spanner writes to the rows that exist. Reruns apply nothing.
 #
-# A column a table gains later is nullable and has no default, so it needs
-# no backfill, and a database whose table predates it gets it from the same
-# check on its next run: tr_lease_hold.ceiling, a stream's spend ceiling
+# A database whose table predates a column gets it from the same check on
+# its next run. Such a column is nullable and has no default, so it needs no
+# backfill, but for written_at above. One of them is tr_lease_hold.ceiling, a stream's spend ceiling
 # (docs/design/fast-admission-streams.md section 12.4, PR 2), which every
 # auditor and owner of that release reads and writes, so it is applied
 # before any of them is deployed.
@@ -112,7 +112,7 @@ column_has_default() {
 deletion_policy() {
   gcloud spanner databases execute-sql "$DATABASE" \
     --instance="$INSTANCE" "${PROJECT_ARG[@]}" \
-    --sql="SELECT COALESCE(ROW_DELETION_POLICY_EXPRESSION, '') FROM INFORMATION_SCHEMA.TABLES WHERE table_schema='' AND table_name='$1'" \
+    --sql="SELECT COALESCE(ROW_DELETION_POLICY_EXPRESSION, 'none') FROM INFORMATION_SCHEMA.TABLES WHERE table_schema='' AND table_name='$1'" \
     --format='value(rows[0])'
 }
 
@@ -425,11 +425,11 @@ policy="$(deletion_policy tr_lease_record)" || exit $?
 case "$(printf '%s' "$policy" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
   "older_than(written_at,interval30day)")
     log "tr_lease_record: its deletion policy is already set" ;;
-  "")
+  none)
     apply_ddl "ALTER TABLE tr_lease_record ADD ROW DELETION POLICY (OLDER_THAN(written_at, INTERVAL 30 DAY))"
     log "tr_lease_record: deletion policy set" ;;
   *)
-    log "refusing: tr_lease_record has another deletion policy: $policy"
+    log "refusing: tr_lease_record has another deletion policy, or none that could be read: '$policy'"
     exit 1 ;;
 esac
 

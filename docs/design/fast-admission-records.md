@@ -69,6 +69,13 @@ first minutes and then almost never.
    over the old rows. (`tr_lease.granted_at` was added without a default, and given one
    after, so that the leases of before have no time. Here every row is to have one.)
 
+A pack can wait for one settle's late record while its others are done. After 30 days of that
+the others' rows are gone when it ends, and the comparer says `record_missing` of them. It
+would have nothing to compare them with either: their authorizations, reservations and
+generations go 30 days after their end too, and it says `row_missing` for those today. No
+money hangs on it, and `pending_work_overdue` has paged each hour of those 30 days. So nothing
+is built for it.
+
 The payload in `tr_generation_by_terminal_at` is a third thing held twice. It is not part of
 this step: that index goes with the change that is under way
 ([`fast-admission-time-ordered-indexes.md`](fast-admission-time-ordered-indexes.md)).
@@ -249,8 +256,8 @@ and cost what section 5 says.
 
 ## 7. For the operator to decide
 
-1. **Step 1 now?** One table gets an age limit of 30 days, and one duplicate is no longer
-   written. No customer sees either.
+1. **Step 1** was approved on 2026-12-28. One table gets an age limit of 30 days, and one
+   duplicate is no longer written. No customer sees either.
 2. **Step 2 once the database passes 1 TiB?** The large columns of old requests go to
    slower disks of the same database. Nothing is deleted sooner.
 3. **Section 6 comes back** with its own design in late January.

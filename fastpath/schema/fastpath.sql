@@ -516,9 +516,10 @@ CREATE INDEX tr_lease_drain_by_commit ON tr_lease_drain (workspace_id, lease_id,
   STORING (kind, charge, estimate, door_raise, record_digest, money, snapshot_owner_seq, cause),
   INTERLEAVE IN tr_lease;
 
--- The records the pending work writes (§4.9), standing for the generation
--- and activity records and the disposition records. Keyed by authorization,
--- so writing one twice leaves one row; they outlive the lease.
+-- The records the pending work writes (§4.9): a settle's or a reap's
+-- generation record, and any other end's disposition record. An activity
+-- record is one of a release that wrote a settle's twice. Keyed by
+-- authorization, so writing one twice leaves one row; they outlive the lease.
 CREATE TABLE tr_lease_record (
   authorization_id STRING(64) NOT NULL,
   kind STRING(16) NOT NULL,

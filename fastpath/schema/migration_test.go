@@ -19,7 +19,7 @@ var migration = filepath.Join("..", "..", "scripts", "deploy", "migrate_fastpath
 // created names what a statement creates: a table, an index, a column a table
 // gains after it was first applied, a default set on that column, or the
 // table's row deletion policy.
-var created = regexp.MustCompile(`^CREATE (TABLE|(?:UNIQUE )?(?:NULL_FILTERED )?INDEX) (\w+)|^ALTER TABLE (\w+) ADD COLUMN (\w+)|^ALTER TABLE (\w+) ALTER COLUMN (\w+) SET DEFAULT |^ALTER TABLE (\w+) ADD ROW DELETION POLICY \((.+)\)$`)
+var created = regexp.MustCompile(`^CREATE (TABLE|(?:UNIQUE )?(?:NULL_FILTERED )?INDEX) (\w+)|^ALTER TABLE (\w+) ADD COLUMN (\w+)|^ALTER TABLE (\w+) ALTER COLUMN (\w+) SET DEFAULT |(?i)^ALTER TABLE (\w+) ADD ROW DELETION POLICY ?\((.+)\)$`)
 
 // object is what a statement creates, and its kind: "table", "index", "column"
 // (table.column), "default" (table.column.default), or "policy"
@@ -406,8 +406,9 @@ func TestATableMadeBeforeItsColumnGainsIt(t *testing.T) {
 // TestAPolicyIsSetOnceAndNeverReplaced: a table without its row deletion policy
 // is given it, one that has it is left alone however Spanner writes it, and one
 // with another policy stops the run there, so that nobody finds out from the
-// rows that are gone. The policy is read from the database also when the rest
-// of the schema was read at once.
+// rows that are gone. So does a read that ends well and says nothing, which is
+// not a table without one. The policy is read from the database also when the
+// rest of the schema was read at once.
 func TestAPolicyIsSetOnceAndNeverReplaced(t *testing.T) {
 	want, names, kinds := ownStatements(t)
 	at := slices.Index(kinds, "policy")
@@ -419,7 +420,8 @@ func TestAPolicyIsSetOnceAndNeverReplaced(t *testing.T) {
 			ok      bool
 			applied []string
 		}{
-			"": {true, want[at : at+1]},
+			"none": {true, want[at : at+1]},
+			"":     {false, nil},
 			"OLDER_THAN(written_at, INTERVAL 30 DAY)":       {true, nil},
 			"older_than( written_at ,\n interval 30  day )": {true, nil},
 			"OLDER_THAN(written_at, INTERVAL 3 DAY)":        {false, nil},
@@ -427,7 +429,7 @@ func TestAPolicyIsSetOnceAndNeverReplaced(t *testing.T) {
 			"OLDER_THAN(retire_at, INTERVAL 30 DAY)":        {false, nil},
 		} {
 			d := newDatabase(t, slices.Delete(slices.Clone(names), at, at+1)...)
-			if policy != "" {
+			if policy != "none" {
 				d.set(t, "policy/tr_lease_record", policy)
 			}
 			ok, out := migrateWithEnv(t, d, env...)

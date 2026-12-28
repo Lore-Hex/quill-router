@@ -111,8 +111,7 @@ func leaseRecords(t *testing.T, db *spanner.Client, auth string) map[string]stor
 // TestAPacksWorkIsDoneOnceItsFullRecordIsStaged: a commit's pack, a settle
 // and a refund, has its outcomes published by the first sweep, which then
 // waits for the settle's staged record; once it is staged, the next sweep
-// writes the settle's generation and activity records and the refund's
-// disposition record, marks the pack done, and drops the staged record. A
+// writes the settle's generation record and the refund's disposition record, marks the pack done, and drops the staged record. A
 // record staged again stays while its lease is open, and goes at the first
 // drop of retired leases' records once the lease has retired.
 func TestAPacksWorkIsDoneOnceItsFullRecordIsStaged(t *testing.T) {
