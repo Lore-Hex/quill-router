@@ -685,17 +685,23 @@ id or a reply body). Each of the three parts points to a different layer:
 - `stream` (`"ok":false`): the streaming authorize (with open heartbeat
   declared), two heartbeats a second apart echoing the granted deadline, and
   settle on the node's own front door (`-front`).
-  - `authorize_failed` with `authorized="off"`: this node's copy of the switches
-    has the workspace off. Either it is off
+  - `authorize_failed` with `authorized="off"`: a node's copy of the switches has
+    the workspace off. It is this node's, or that of the node that owns the
+    workspace's shard: read both nodes' journals. Either the workspace is off
     (`fastpathctl -database $DB status 8b682b96-d8ef-4631-b0ee-bbf41816f1f8`), or the
     copy is too old to go by, which every workspace then has.
   - `authorize_failed` with `authorized="busy"`: the shard's owner has no lease
     with room, gets no grant, or cannot be reached from this node; the workspace
     lacks credit; or the front door has withdrawn.
-  - `authorize_failed` with `authorized="failed"` or `"error"`: the node's front
-    door did not answer, or admitted without a lease or a time that it ends.
+  - `authorize_failed` with `authorized="failed"`: the owner could not seal the
+    envelope, or this node could not open it: the two nodes' envelope keys differ
+    (`docs/runbooks/fastpath-key-rotation.md`).
+  - `authorize_failed` with `authorized="error"`: the node's front door did not
+    answer, or admitted without a lease or a time that it ends.
   - `heartbeat_failed` (`streamed="refused"` or `"stopped"`): the owner rejected
-    a heartbeat, could not be reached, or accepted one without a deadline to come.
+    a heartbeat, could not be reached, or accepted one without a deadline to come;
+    or the lease or the end of life that the authorize answered is not the
+    envelope's (`terminal="invalid"` on the refund says the same).
   - `terminal_failed`, `wrong_winner`, or `wrong_charge`: the settle failed to
     publish to `us-east4`'s settle log or record topic (check whether the node
     withdrew from Pub/Sub), the owner or peer failed, the hold was already

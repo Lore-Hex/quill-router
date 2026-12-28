@@ -17,6 +17,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/loadgen"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
 
@@ -81,22 +82,30 @@ type edgeReport struct {
 	Status  int    `json:"status,omitempty"`
 }
 
-// checkedGateway is the node's front door, held to what its callers need of an
-// answer (internal/edge asks the same): one that they could not use is an error.
-type checkedGateway struct{ loadgen.Gateway }
+// checkedGateway is the node's front door, asked as a marked request's callers ask
+// it (internal/edge): each call after the authorize states the row that its answer
+// would make, which the front door holds to the envelope. An answer that they could
+// not use is an error.
+type checkedGateway struct {
+	loadgen.Gateway
+	row frontdoor.RowOf
+}
 
 var errUnusable = errors.New("an answer that no caller could use")
 
-func (c checkedGateway) Authorize(ctx context.Context, a frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+func (c *checkedGateway) Authorize(ctx context.Context, a frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+	a.Admission = marks.Admission(a.Request, "", "", "", a.Estimate)
 	got, err := c.Gateway.Authorize(ctx, a)
 	if err == nil && got.Status == frontdoor.Admitted &&
 		(got.Envelope == "" || got.Lease == "" || !got.EndOfLife.After(time.Now())) {
 		err = errUnusable
 	}
+	c.row = frontdoor.RowOf{Admission: a.Admission, Lease: got.Lease, EndOfLife: got.EndOfLife.Truncate(time.Microsecond)}
 	return got, err
 }
 
-func (c checkedGateway) Heartbeat(ctx context.Context, hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+func (c *checkedGateway) Heartbeat(ctx context.Context, hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+	hb.Row = &c.row
 	got, err := c.Gateway.Heartbeat(ctx, hb)
 	if err == nil && got.Status == frontdoor.Accepted && !got.Deadline.After(time.Now()) {
 		err = errUnusable
@@ -104,13 +113,19 @@ func (c checkedGateway) Heartbeat(ctx context.Context, hb frontdoor.HeartbeatOf)
 	return got, err
 }
 
-func (c checkedGateway) Settle(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
+func (c *checkedGateway) Settle(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
+	s.Row = &c.row
 	got, err := c.Gateway.Settle(ctx, s)
 	want := sha256.Sum256(s.Full)
 	if err == nil && got.Status == frontdoor.Won && got.Kind == record.Settle && !bytes.Equal(got.Digest, want[:]) {
 		err = errUnusable
 	}
 	return got, err
+}
+
+func (c *checkedGateway) Refund(ctx context.Context, r frontdoor.RefundOf) (frontdoor.TerminalAnswer, error) {
+	r.Row = &c.row
+	return c.Gateway.Refund(ctx, r)
 }
 
 // checkCell is the second region's check (docs/design/fast-admission-regions.md,
@@ -154,7 +169,7 @@ func checkRequest(ctx context.Context, front, workspace string, stream bool, opt
 	}
 	var logged bytes.Buffer
 	if _, err := loadgen.Run(ctx, loadgen.Config{
-		Gateways: []loadgen.Gateway{checkedGateway{frontdoor.Gateway{Client: opts.client, Base: front}}},
+		Gateways: []loadgen.Gateway{&checkedGateway{Gateway: frontdoor.Gateway{Client: opts.client, Base: front}}},
 		// One generation: the rate's first within the duration.
 		Rate: 1000, Duration: time.Millisecond, MaxInFlight: 1,
 		Workspaces: []string{workspace}, Mix: mix, Seed: opts.seed(), Log: &logged,
@@ -175,8 +190,8 @@ func checkRequest(ctx context.Context, front, workspace string, stream bool, opt
 	}
 	done := g.Terminal
 	if done != nil {
-		// The client refuses a status that it doesn't know.
-		said.Terminal = done.Status
+		said.Terminal = known(done.Status, string(frontdoor.Won), string(frontdoor.Recorded), string(frontdoor.Settled),
+			string(frontdoor.Invalid), string(frontdoor.EndpointMismatch), "lost", "dropped", "cancelled")
 		said.TerminalTries = len(done.Tries)
 		said.Won = known(string(done.Won), string(record.Settle), string(record.Refund), string(record.Reap), string(record.Release))
 	}
@@ -222,7 +237,7 @@ func checkEdge(ctx context.Context, edge string, client *http.Client) edgeReport
 	members, unread := record.DecodeStrictObject(body)
 	status, unsaid := record.DecodeStrictString(members["status"])
 	switch {
-	case err != nil || ctx.Err() != nil:
+	case err != nil || ended(ctx, "") != "":
 		said.Outcome = ended(ctx, "unreachable")
 	case len(body) > most || unread != nil:
 		said.Outcome = "bad_json"
@@ -234,15 +249,17 @@ func checkEdge(ctx context.Context, edge string, client *http.Client) edgeReport
 	return said
 }
 
-// ended is why a part is bad: that the check's time was over, or else what is given.
+// ended is why a part is bad: that the check's time was over, which its context can
+// be late to say, or else what is given.
 func ended(ctx context.Context, why string) string {
+	deadline, timed := ctx.Deadline()
 	switch {
-	case ctx.Err() == nil:
-		return why
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case errors.Is(ctx.Err(), context.Canceled):
+		return "cancelled"
+	case ctx.Err() != nil || timed && !time.Now().Before(deadline):
 		return "timeout"
 	default:
-		return "cancelled"
+		return why
 	}
 }
 

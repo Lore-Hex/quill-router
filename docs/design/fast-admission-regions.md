@@ -315,14 +315,15 @@ while.
   request that does not stream (an authorize and a refund), and `GET
   {edge}/health`, which the edge passes to us-east4's router. Estimates are a
   few micro-credits so a day of checks costs next to nothing. Each answer has to
-  be one that the edge could use: a lease and a time that it ends, a deadline
-  that a heartbeat won, a settle's own digest. The workspace has one shard, so
+  be one that the edge could use: a lease and a time that it ends, which every
+  later call states as a marked request's row does, a deadline that a heartbeat
+  won, a settle's own digest. The workspace has one shard, so
   of two nodes the one that does not own it asks the other. The check does not
   sign requests as a gateway and holds no token: only an attested gateway has a key
   that the edge accepts, and a key made for a test would take that away. What
   the edge itself decides is therefore not checked here; the edge's own answers
-  are first seen on a planned day (step 11), with the same release and the same
-  code that the first region runs. An alert (`TR Fast path: second region cell
+  are first seen once the balancer leads there (steps 10 and 11), with the same
+  release and the same code that the first region runs. An alert (`TR Fast path: second region cell
   check silent`) pages when no node of us-east4 has written a passing line for
   fifteen minutes, while the existing alerts on the whole database and both
   regions' subscriptions watch booking, auditing and closing. The check runs

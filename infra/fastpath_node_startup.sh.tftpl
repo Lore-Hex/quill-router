@@ -533,10 +533,10 @@ systemctl enable --now fastpath
 set +e
 (
   set -e
-  workspace="$(attribute fastpath-cell-check)"
   systemctl disable --now fastpath-check.timer 2>/dev/null || true
   rm -f /etc/systemd/system/fastpath-check.timer /etc/systemd/system/fastpath-check.service
   systemctl daemon-reload
+  workspace="$(attribute fastpath-cell-check)"
   if [ -z "$workspace" ]; then exit 0; fi
   # Explicit hex digits: a range could take upper-case letters by the locale.
   if ! [[ "$workspace" =~ ^[0123456789abcdef]{8}(-[0123456789abcdef]{4}){3}-[0123456789abcdef]{12}$ ]] ||
@@ -576,5 +576,5 @@ CHECK
 )
 if [ $? != 0 ]; then
   echo "fastpath: the cell check is not set up: it needs a workspace's lower-case UUID, the edge and a release with loadgen" |
-    systemd-cat -t fastpath -p warning
+    systemd-cat -t fastpath -p warning || true
 fi

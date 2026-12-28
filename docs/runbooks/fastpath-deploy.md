@@ -3838,7 +3838,7 @@ where the answer is explained, too:
 ```bash
 curl -sG -H "Authorization: Bearer $(gcloud auth print-access-token)" \
   https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
-  --data-urlencode 'filter=metric.type="logging.googleapis.com/user/fastpath_cell_check_ok"' \
+  --data-urlencode 'filter=metric.type="logging.googleapis.com/user/fastpath_cell_check_ok" AND resource.type="gce_instance" AND resource.labels.zone=starts_with("us-east4-")' \
   --data-urlencode "interval.startTime=${APPLY_TIME}" \
   --data-urlencode "interval.endTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --data-urlencode view=HEADERS
@@ -3853,9 +3853,12 @@ sudo systemctl disable --now fastpath-check.timer
 ```
 
 A check that is under way ends by itself within 45 seconds: wait a minute, and read
-no newer line of either kind. A start of the node sets the timer up again, so take
-the node out, or start none, before you look for closed leases. The silence policy
-pages a quarter of an hour later. Snooze it first.
+no newer line of either kind. The nodes themselves go on, since their auditors and
+stager still book and close what the cell has: none is stopped or taken out before
+its leases are closed and its records staged, in the design's order. Start or
+restart none of them meanwhile. A start sets the timer up again; if one happens,
+stop its timer again. The silence policy pages a quarter of an hour later. Snooze
+it first.
 
 The check does not wait until its leases are booked and closed. That is watched
 by the policies that are there already (`infra/fastpath_alerts.tf`): the ones on

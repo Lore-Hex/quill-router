@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -398,6 +399,40 @@ func (stubBoots) Boot(context.Context, string) (edge.Boot, bool, error) {
 // edge.Edge (proxying GET /health with no token or boot signature) using the
 // production 1-second heartbeat spacing on synthetic time.
 func TestCellCheckGoodAgainstRealFrontDoorOwnerAndEdge(t *testing.T) {
+	realCell(t, nil, func(t *testing.T, stdout string, err error, health int) {
+		ok, tookMS, what := parseCheckLine(t, stdout)
+		if err != nil || !ok || what != nil {
+			t.Fatalf("expected ok=true, got err=%v line=%q", err, stdout)
+		}
+		if tookMS < 1000 || tookMS > 1100 {
+			t.Fatalf("took_ms = %d, want the second between two heartbeats and next to nothing else", tookMS)
+		}
+		if health != 1 {
+			t.Fatalf("router /health calls = %d, want 1", health)
+		}
+	})
+}
+
+// A marked request's callers keep the lease and the end of life beside the
+// envelope, and the front door refuses them if they are not the envelope's.
+func TestCellCheckStatesTheRowThatTheAnswerMakes(t *testing.T) {
+	for name, change := range map[string]func(*frontdoor.Authorized){
+		"another lease":       func(a *frontdoor.Authorized) { a.Lease += "x" },
+		"another end of life": func(a *frontdoor.Authorized) { a.EndOfLife = a.EndOfLife.Add(time.Hour) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			realCell(t, change, func(t *testing.T, stdout string, err error, _ int) {
+				ok, _, what := parseCheckLine(t, stdout)
+				if !errors.Is(err, errCheckFailed) || ok || what.Stream.Outcome != "heartbeat_failed" ||
+					what.Refund.Outcome != "terminal_failed" || what.Refund.Terminal != "invalid" || !what.Edge.OK {
+					t.Fatalf("err=%v line=%q", err, stdout)
+				}
+			})
+		})
+	}
+}
+
+func realCell(t *testing.T, change func(*frontdoor.Authorized), judge func(t *testing.T, stdout string, err error, health int)) {
 	bubble.Test(t, func(t *testing.T) {
 		const (
 			frontAddr = "node-front:8080"
@@ -460,6 +495,9 @@ func TestCellCheckGoodAgainstRealFrontDoorOwnerAndEdge(t *testing.T) {
 			t.Fatal(err)
 		}
 		mesh.handlers[frontAddr] = frontdoor.Handler(door, local)
+		if change != nil {
+			mesh.handlers[frontAddr] = changedAuthorize{mesh.handlers[frontAddr], change}
+		}
 
 		var routerHealthCalls int
 		mesh.handlers["router-east:8082"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -498,20 +536,27 @@ func TestCellCheckGoodAgainstRealFrontDoorOwnerAndEdge(t *testing.T) {
 		synctest.Wait()
 
 		stdout, err := runCheckInMesh(context.Background(), mesh, workspace)
-		if err != nil {
-			t.Fatalf("real cell check failed: %v, stdout=%q", err, stdout)
-		}
-		ok, tookMS, what := parseCheckLine(t, stdout)
-		if !ok || what != nil {
-			t.Fatalf("expected ok=true, got ok=%v what=%+v stdout=%q", ok, what, stdout)
-		}
-		if tookMS < 1000 || tookMS > 1100 {
-			t.Fatalf("took_ms = %d, want the second between two heartbeats and next to nothing else", tookMS)
-		}
-		if routerHealthCalls != 1 {
-			t.Fatalf("router /health calls = %d, want 1", routerHealthCalls)
-		}
+		judge(t, stdout, err, routerHealthCalls)
 	})
+}
+
+// changedAuthorize is a front door whose answers to an authorize are changed.
+type changedAuthorize struct {
+	http.Handler
+	change func(*frontdoor.Authorized)
+}
+
+func (c changedAuthorize) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rec := httptest.NewRecorder()
+	c.Handler.ServeHTTP(rec, r)
+	var got frontdoor.Authorized
+	if r.URL.Path == "/v1/authorize" && json.Unmarshal(rec.Body.Bytes(), &got) == nil {
+		c.change(&got)
+		_ = json.NewEncoder(w).Encode(got)
+		return
+	}
+	w.WriteHeader(rec.Code)
+	_, _ = w.Write(rec.Body.Bytes())
 }
 
 // TestCellCheckGoodRequestsAndTiming verifies exact request parameters sent by
@@ -570,6 +615,14 @@ func TestCellCheckGoodRequestsAndTiming(t *testing.T) {
 		}
 		if len(srv.refunds) != 1 {
 			t.Fatalf("refunds = %+v", srv.refunds)
+		}
+		for what, row := range map[string]*frontdoor.RowOf{"hb1": hb1.Row, "hb2": hb2.Row, "settle": srv.settles[0].Row} {
+			if row == nil || row.Unmarked || row.Admission == "" || row.Admission != aStream.Admission || row.Lease != "lease-secret-id" {
+				t.Fatalf("%s states the row %+v", what, row)
+			}
+		}
+		if row := srv.refunds[0].Row; row == nil || row.Unmarked || row.Admission != aRefund.Admission || row.Lease != "lease-secret-id" {
+			t.Fatalf("the refund states the row %+v", row)
 		}
 		if srv.healthHits != 1 {
 			t.Fatalf("edge /health hits = %d, want 1", srv.healthHits)
@@ -691,6 +744,30 @@ func TestCellCheckRetriesSucceedingOnSecondTryAreGood(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The enclave tries a terminal once and then six times more, 15.5 seconds in all.
+func TestCellCheckTakesASettleAtItsLastTry(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		srv := newFakeCellServer()
+		won := srv.settle
+		var at []time.Time
+		srv.settle = func(attempt int, req frontdoor.SettleOf) frontdoor.TerminalAnswer {
+			at = append(at, time.Now())
+			if attempt < 7 {
+				return frontdoor.TerminalAnswer{Status: frontdoor.Failed}
+			}
+			return won(attempt, req)
+		}
+		mesh := &meshTransport{handlers: map[string]http.Handler{"node-front:8080": srv.frontHandler(), "node-edge:8081": srv.edgeHandler()}}
+		stdout, err := runCheckInMesh(context.Background(), mesh, "ws-last-try")
+		if ok, _, _ := parseCheckLine(t, stdout); err != nil || !ok || len(at) != 7 {
+			t.Fatalf("err=%v tries=%d line=%q", err, len(at), stdout)
+		}
+		if took := at[6].Sub(at[0]); took != 15_500*time.Millisecond {
+			t.Fatalf("the last try came after %v", took)
+		}
+	})
 }
 
 // TestCellCheckEachPartBadInTurn tests every failure mode across stream,
@@ -1003,12 +1080,12 @@ func TestCellCheckEachPartBadInTurn(t *testing.T) {
 			setup: func(s *fakeCellServer, _ *meshTransport) {
 				s.settle = func(_ int, req frontdoor.SettleOf) frontdoor.TerminalAnswer {
 					got := wonSettle(req, req.Charge)
-					got.Status, got.Digest = frontdoor.Status(replySecret), nil
+					got = frontdoor.TerminalAnswer{Status: frontdoor.Status(replySecret)}
 					return got
 				}
 			},
 			check: func(t *testing.T, rep *checkReport, _ *fakeCellServer) {
-				if rep.Stream.OK || rep.Stream.Outcome != "terminal_failed" || rep.Stream.Terminal != "lost" || !rep.Refund.OK || !rep.Edge.OK {
+				if rep.Stream.OK || rep.Stream.Outcome != "terminal_failed" || rep.Stream.Terminal != "other" || !rep.Refund.OK || !rep.Edge.OK {
 					t.Fatalf("unexpected report: %+v", rep)
 				}
 			},
@@ -1029,6 +1106,19 @@ func TestCellCheckEachPartBadInTurn(t *testing.T) {
 			},
 		},
 		{
+			name: "refund answered with a status that no one knows",
+			setup: func(s *fakeCellServer, _ *meshTransport) {
+				s.refund = func(int, frontdoor.RefundOf) frontdoor.TerminalAnswer {
+					return frontdoor.TerminalAnswer{Status: frontdoor.Status(replySecret)}
+				}
+			},
+			check: func(t *testing.T, rep *checkReport, _ *fakeCellServer) {
+				if !rep.Stream.OK || rep.Refund.Outcome != "terminal_failed" || rep.Refund.Terminal != "other" || !rep.Edge.OK {
+					t.Fatalf("unexpected report: %+v", rep)
+				}
+			},
+		},
+		{
 			name: "refund lost",
 			setup: func(s *fakeCellServer, _ *meshTransport) {
 				s.refund = func(_ int, _ frontdoor.RefundOf) frontdoor.TerminalAnswer {
@@ -1037,7 +1127,7 @@ func TestCellCheckEachPartBadInTurn(t *testing.T) {
 			},
 			check: func(t *testing.T, rep *checkReport, _ *fakeCellServer) {
 				if !rep.Stream.OK || rep.Refund.OK || rep.Refund.Outcome != "terminal_failed" ||
-					rep.Refund.Terminal != "lost" || rep.Refund.TerminalTries != len(defaultCheckRetryDelays)+1 ||
+					rep.Refund.Terminal != "lost" || rep.Refund.TerminalTries != 7 ||
 					!rep.Edge.OK {
 					t.Fatalf("unexpected report: %+v", rep)
 				}
@@ -1253,7 +1343,8 @@ func (l lateBody) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: req,
 		Body: io.NopCloser(readerFunc(func(p []byte) (int, error) {
-			<-req.Context().Done()
+			until, _ := req.Context().Deadline()
+			<-time.After(time.Until(until))
 			return copy(p, `{"status":"ok"}`), io.EOF
 		}))}, nil
 }
@@ -1378,6 +1469,62 @@ func TestCellCheckDeadlineStopsHungNode(t *testing.T) {
 				t.Fatalf("calls made on cancelled context: authorizes=%d health=%d", len(srv.authorizes), srv.healthHits)
 			}
 		})
+	})
+}
+
+// inMemory is a listener whose connections are pipes.
+type inMemory struct {
+	conns chan net.Conn
+	dials int
+}
+
+func (l *inMemory) dial(context.Context, string, string) (net.Conn, error) {
+	l.dials++
+	near, far := net.Pipe()
+	l.conns <- far
+	return near, nil
+}
+
+func (l *inMemory) Accept() (net.Conn, error) {
+	conn, ok := <-l.conns
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return conn, nil
+}
+func (l *inMemory) Close() error   { return nil }
+func (l *inMemory) Addr() net.Addr { return &net.TCPAddr{} }
+
+// A connection that is kept is read while it is idle, and the HTTP client writes
+// what comes on it then into the log. So the check keeps none.
+func TestCellCheckUsesEachConnectionOnce(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		srv := newFakeCellServer()
+		listener := &inMemory{conns: make(chan net.Conn)}
+		mux := http.NewServeMux()
+		mux.Handle("/v1/", srv.frontHandler())
+		mux.Handle("/", srv.edgeHandler())
+		server := &http.Server{Handler: mux}
+		served := make(chan error)
+		go func() { served <- server.Serve(listener) }()
+
+		opts := defaultCheckOptions()
+		transport := opts.client.Transport.(*http.Transport)
+		transport.DialContext = listener.dial
+		var out bytes.Buffer
+		err := runWith(context.Background(), []string{"-check", "-front", "http://node:8080", "-edge", "http://node:8081",
+			"-workspace", "ws-pipes"}, &out, nil, opts)
+		if ok, _, _ := parseCheckLine(t, out.String()); err != nil || !ok {
+			t.Errorf("err=%v line=%q", err, out.String())
+		}
+		// Two authorizes, two heartbeats, a settle, a refund and /health.
+		if listener.dials != 7 {
+			t.Errorf("%d connections, want 7", listener.dials)
+		}
+		close(listener.conns)
+		<-served
+		transport.CloseIdleConnections()
+		_ = server.Close()
 	})
 }
 

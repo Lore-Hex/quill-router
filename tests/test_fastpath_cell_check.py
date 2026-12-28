@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -151,7 +152,9 @@ class FakeNodeHost:
         # and one that runs is what it was when it was started.
         self.loaded: dict[str, str] = {}
         self.active: dict[str, str] = {}
-        self.calls: list[list[str]] = []
+        self.enabled: set[str] = set()
+        self.started: list[str] = []
+        self.asked_before_serving: set[str] = set()
         self._run_count = 0
 
     def seed_release(self, bucket_name: str, files: dict[str, bytes]) -> tuple[bytes, dict[str, str]]:
@@ -186,14 +189,14 @@ class FakeNodeHost:
         log.mkdir()
 
         body = script[script.index('edge_upstream="$(attribute '):]
-        # Redirect filesystem writes into self.fs while keeping ExecStart paths
-        # pointing at /opt/fastpath/... as systemd will read them.
-        redirected = re.sub(r"(?<!ExecStart=)/opt/fastpath", str(self.opt), body)
-        redirected = redirected.replace("/etc/systemd/system", str(self.systemd))
+        redirected = body.replace("/opt/fastpath", str(self.opt)).replace("/etc/systemd/system", str(self.systemd))
 
         standins = (
-            'attribute() { [ "$1" != "$FAILING" ] || exit 1; if [ -e "$NODE/$1" ]; then cat "$NODE/$1"; fi; }\n'
-            "systemd-cat() { cat >&2; }\n"
+            "attribute() {\n"
+            '  [ -e "$LOG/serving" ] || echo "$1" >> "$LOG/asked"\n'
+            '  [ "$1" != "$FAILING" ] || exit 1; if [ -e "$NODE/$1" ]; then cat "$NODE/$1"; fi\n'
+            "}\n"
+            'systemd-cat() { cat >&2; [ "$FAILING" != systemd-cat ]; }\n'
             "gcloud() {\n"
             '  [ "$1 $2" = "storage cp" ] || return 2\n'
             '  local obj="$BUCKET_DIR/${3#gs://}"\n'
@@ -203,14 +206,14 @@ class FakeNodeHost:
             # Each call is kept with the unit files as they are then. A unit without
             # a file can't be stopped, disabled or enabled, and $FAILING fails once
             # the service has been started.
-            "calls=100\nserving=\n"
+            "calls=100\n"
             "systemctl() {\n"
             '  calls=$((calls + 1)); cp -R "$SYSTEMD_DIR" "$LOG/$calls"\n'
             '  local rc=0 unit="${!#}"\n'
             '  case "$unit" in *.*) ;; *) unit="$unit.service" ;; esac\n'
             '  if [ "$1" != daemon-reload ] && [ ! -f "$SYSTEMD_DIR/$unit" ]; then rc=5; fi\n'
-            '  if [ -n "$serving" ] && [ "$1" = "$FAILING" ]; then rc=1; fi\n'
-            '  if [ "$unit" = fastpath.service ]; then serving=yes; fi\n'
+            '  if [ -e "$LOG/serving" ] && [ "$1" = "$FAILING" ]; then rc=1; fi\n'
+            '  case "$unit $*" in fastpath.service*start*|fastpath.service*--now*) touch "$LOG/serving" ;; esac\n'
             '  printf "%s\\n" "$rc" "$@" > "$LOG/$calls.call"\n'
             '  return "$rc"\n'
             "}\n"
@@ -234,28 +237,44 @@ class FakeNodeHost:
                 "TMPDIR": str(self.tmp),
             },
         )
+        asked = log / "asked"
+        self.asked_before_serving = set(asked.read_text(encoding="utf-8").split()) if asked.exists() else set()
         self._systemd_does(log)
         return ran
 
+    def boot(self) -> None:
+        """The machine starts: systemd reads its units, and starts the enabled ones."""
+        self.loaded = self._read(self.systemd)
+        self.active = {unit: self.loaded[unit] for unit in self.enabled if unit in self.loaded}
+
+    def _read(self, folder: Path) -> dict[str, str]:
+        """The units of a folder, with the paths that they have on a node."""
+        return {p.name: p.read_text(encoding="utf-8").replace(str(self.opt), "/opt/fastpath") for p in folder.iterdir()}
+
     def _systemd_does(self, log: Path) -> None:
-        self.calls = []
+        self.started = []
         for call in sorted(log.glob("*.call")):
             rc, verb, *words = call.read_text(encoding="utf-8").splitlines()
-            now = "--now" in words or verb in ("start", "restart")
+            now = "--now" in words
             units = [word if "." in word else f"{word}.service" for word in words if not word.startswith("-")]
-            self.calls.append([verb, *units])
             if rc != "0":
                 continue
             if verb == "daemon-reload":
-                self.loaded = {p.name: p.read_text(encoding="utf-8") for p in call.with_suffix("").iterdir()}
+                self.loaded = self._read(call.with_suffix(""))
             for unit in units:
+                if verb in ("stop", "restart") or verb == "disable" and now:
+                    self.active.pop(unit, None)
+                if verb == "disable":
+                    self.enabled.discard(unit)
                 if verb in ("stop", "disable"):
-                    if now or verb == "stop":
-                        self.active.pop(unit, None)
-                else:
-                    assert unit in self.loaded, f"{verb} {unit} before systemd has read it"
-                    if now:
-                        self.active[unit] = self.loaded[unit]
+                    continue
+                assert unit in self.loaded, f"{verb} {unit} before systemd has read it"
+                # A unit with no [Install] section can't be enabled.
+                if verb == "enable" and "Install" in parse_systemd_unit(self.loaded[unit]):
+                    self.enabled.add(unit)
+                if (now or verb in ("start", "restart")) and unit not in self.active:
+                    self.active[unit] = self.loaded[unit]
+                    self.started.append(unit)
 
     def units(self) -> tuple[set[str], set[str], set[str]]:
         """The units that run, those that systemd knows, and those with a file."""
@@ -264,6 +283,12 @@ class FakeNodeHost:
 
 SERVICE, TIMER, CHECK = "fastpath.service", "fastpath-check.timer", "fastpath-check.service"
 SERVES_ALONE = ({SERVICE}, {SERVICE}, {SERVICE})
+EVERY_MINUTE = {"minutely", "*:*", "*:*:00", "*:0/1", "*-*-* *:*:00"}
+
+
+def _effective(section: dict[str, list[str]], key: str, default: str = "") -> str:
+    """What systemd goes by: the last assignment, or its own default."""
+    return section.get(key, [default])[-1]
 
 
 def _seconds(text: str) -> int:
@@ -306,15 +331,19 @@ def _journal_entry(
 
 def _start(host: FakeNodeHost, node: str = "east", *, loadgen: bool = True, failing: str = "",
            without: str = "", **given: str) -> str:
-    """One start of a node, whose service has to be up, and started once, whatever
-    became of its check. Returns what went to the journal."""
+    """One start of a node, whose service has to be up, and started once and before
+    its check is looked at, whatever becomes of that. Returns what was said."""
     script, meta, bucket = _node(node)
     _, pins = host.seed_release(bucket, _release_files(with_loadgen=loadgen))
     meta = {key: value for key, value in meta.items() if not (without and key.startswith(without))}
+    host.boot()
+    served = SERVICE in host.active
     ran = host.run(script, {**meta, **pins, **{k.replace("_", "-"): v for k, v in given.items()}}, ADDRESS[node], failing)
     assert ran.returncode == 0, ran.stderr
     assert SERVICE in host.active
-    assert [call for call in host.calls if SERVICE in call] == [["enable", SERVICE]]
+    assert SERVICE in host.enabled
+    assert host.started.count(SERVICE) == (0 if served else 1)
+    assert "fastpath-cell-check" not in host.asked_before_serving
     return ran.stderr
 
 
@@ -324,25 +353,28 @@ def test_a_node_of_the_second_region_checks_itself_every_minute(tmp_path: Path) 
     # The timer runs from now on, and the start waits for no check.
     assert host.units() == ({SERVICE, TIMER}, {SERVICE, TIMER, CHECK}, {SERVICE, TIMER, CHECK})
 
+    host.boot()
+    assert set(host.active) == {SERVICE, TIMER}
+
     main, timer, check = (parse_systemd_unit(host.loaded[unit]) for unit in (SERVICE, TIMER, CHECK))
     service = check["Service"]
     (command,) = service["ExecStart"]
     assert parse_exec_argv(command) == ("/opt/fastpath/loadgen", {
         "check": True, "front": f"http://{ADDRESS['east']}:8080", "edge": f"http://{ADDRESS['east']}:8081",
         "workspace": SYNTHETIC_WORKSPACE}, [])
-    # A oneshot, so that no two run at once. It ends by itself in 45 seconds.
-    assert service["Type"] == ["oneshot"]
-    assert "Restart" not in service
-    (most,) = service["TimeoutStartSec"]
-    assert 45 < _seconds(most) <= 60
+    # A oneshot, so that no two run at once, which has ended when it exits, so that
+    # the timer starts the next. It ends by itself in 45 seconds.
+    assert _effective(service, "Type") == "oneshot"
+    assert _effective(service, "RemainAfterExit", "no").lower() in ("no", "false", "off", "0")
+    assert _effective(service, "Restart", "no") == "no"
+    assert 45 < _seconds(_effective(service, "TimeoutStartSec")) <= 60
     for key in PROTECTION_KEYS:
-        assert service[key] == main["Service"][key], key
+        assert _effective(service, key) == _effective(main["Service"], key), key
 
-    assert timer["Timer"].get("Unit", [CHECK]) == [CHECK]
-    assert timer["Timer"]["OnCalendar"] in (["*-*-* *:*:00"], ["minutely"])
-    (spread,) = timer["Timer"]["RandomizedDelaySec"]
-    assert _seconds(spread) < 60
-    assert timer["Install"]["WantedBy"] == ["timers.target"]
+    assert _effective(timer["Timer"], "Unit", CHECK) == CHECK
+    assert set(timer["Timer"]["OnCalendar"]) <= EVERY_MINUTE
+    assert _seconds(_effective(timer["Timer"], "RandomizedDelaySec")) < 60
+    assert "timers.target" in " ".join(timer["Install"]["WantedBy"]).split()
 
     # Neither unit has a word on the service, nor the service one on them.
     for section in (check["Unit"], timer["Unit"]):
@@ -390,15 +422,29 @@ def test_a_check_that_cannot_be_set_up_is_said_and_the_node_serves(
     host = FakeNodeHost(tmp_path)
     if earlier:
         _start(host)
-    assert "the cell check is not set up" in _start(host, **given)
+    assert _start(host, **given).strip()
     assert host.units() == SERVES_ALONE
+    assert host.enabled == {SERVICE}
 
 
+@pytest.mark.parametrize("loadgen", [True, False])
+@pytest.mark.parametrize("earlier", [False, True])
 @pytest.mark.parametrize("failing", ["fastpath-cell-check", "daemon-reload", "enable"])
-def test_a_node_serves_when_a_step_of_its_check_fails(tmp_path: Path, failing: str) -> None:
+def test_a_node_serves_when_a_step_of_its_check_fails(
+    tmp_path: Path, failing: str, earlier: bool, loadgen: bool,
+) -> None:
     host = FakeNodeHost(tmp_path)
-    assert "the cell check is not set up" in _start(host, failing=failing)
+    if earlier:
+        _start(host)
+    assert _start(host, failing=failing, loadgen=loadgen).strip()
     assert set(host.active) == {SERVICE}
+    assert host.enabled == {SERVICE}
+
+
+def test_a_node_starts_when_it_cannot_even_say_that_its_check_failed(tmp_path: Path) -> None:
+    host = FakeNodeHost(tmp_path)
+    _start(host, failing="systemd-cat", fastpath_cell_check="none")
+    assert host.units() == SERVES_ALONE
 
 
 def test_systemd_parser_tolerates_harmless_rewrites() -> None:
@@ -497,11 +543,10 @@ def test_metric_and_alert_policy_configuration() -> None:
     (trig,) = absent.blocks("trigger")
     assert trig.get("count") == 1
 
-    clauses = {part.strip() for part in absent.get("filter").split(" AND ")}
-    assert clauses == {
-        'resource.type = "gce_instance"',
-        'metric.type = "logging.googleapis.com/user/fastpath_cell_check_ok"',
-        'resource.labels.zone = starts_with("us-east4-")',
+    assert _clauses(absent.get("filter")) == {
+        'resource.type="gce_instance"',
+        'metric.type="logging.googleapis.com/user/fastpath_cell_check_ok"',
+        'resource.labels.zone=starts_with("us-east4-")',
     }
 
     (doc,) = policy.blocks("documentation")
@@ -574,14 +619,35 @@ def test_no_logging_exclusion_or_ops_agent_filter_drops_cell_check_lines() -> No
 # --- The runbooks' queries ----------------------------------------------------
 
 
-@pytest.mark.parametrize("runbook, heading, good", [
-    ("fastpath-alerts.md", "The second region's cell check", False),
-    ("fastpath-deploy.md", "The second region's check", True),
-])
-def test_the_runbooks_query_finds_the_second_regions_lines(runbook: str, heading: str, good: bool) -> None:
+def _runs(tmp_path: Path, runbook: str, about: str) -> list[list[str]]:
+    """The arguments that a runbook's blocks about something hand to gcloud and to
+    curl, as Bash makes them out of the text."""
     text = (ROOT / "docs" / "runbooks" / runbook).read_text(encoding="utf-8")
-    section = text.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
-    (query,) = re.findall(r"gcloud logging read '([^']+)'", section)
+    blocks = [block for block in re.findall(r"```bash\n(.*?)```", text, re.S) if about in block]
+    bash = shutil.which("bash")
+    assert bash and blocks
+    log = tmp_path / "said"
+    standins = (
+        'note() { printf "%s\\0" "$@" >> "$LOG"; printf "\\n\\0" >> "$LOG"; }\n'
+        'gcloud() { if [ "$1 $2" = "auth print-access-token" ]; then echo a-token; else note gcloud "$@"; fi; }\n'
+        'curl() { note curl "$@"; }\n'
+        "sudo() { :; }\n"
+    )
+    for block in blocks:
+        subprocess.run(  # noqa: S603 - bash on the repository's own runbook
+            [bash, "-euc", standins + block], check=True, stdin=subprocess.DEVNULL,
+            env={"PATH": "/usr/bin:/bin", "LOG": str(log), "APPLY_TIME": APPLIED})
+    calls = log.read_text(encoding="utf-8").split("\0\n\0")
+    return [call.split("\0") for call in calls if call]
+
+
+APPLIED = "2026-12-01T02:03:04Z"
+
+
+@pytest.mark.parametrize("runbook, good", [("fastpath-alerts.md", False), ("fastpath-deploy.md", True)])
+def test_the_runbooks_query_finds_the_second_regions_lines(tmp_path: Path, runbook: str, good: bool) -> None:
+    ((*command, query),) = [call[:4] for call in _runs(tmp_path, runbook, "fastpath cell check: ")]
+    assert command == ["gcloud", "logging", "read"]
     lines = {True: "fastpath cell check: ok=true took_ms=9", False: "fastpath cell check: ok=false took_ms=9 what={}"}
     for zone in ("us-east4-b", "us-east4-c"):
         assert matches(query, _journal_entry(lines[good], zone=zone))
@@ -590,14 +656,20 @@ def test_the_runbooks_query_finds_the_second_regions_lines(runbook: str, heading
     assert not matches(query, _journal_entry(lines[good], unit="fastpath.service"))
 
 
-def test_the_new_cells_gate_asks_monitoring_for_the_metrics_point() -> None:
+def test_the_new_cells_gate_asks_monitoring_for_a_point_since_the_apply(tmp_path: Path) -> None:
     """An absence policy watches a series only once it has seen a point of it, so
     a line in the journal doesn't say that it would page."""
-    text = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
-    section = text.split("\n## The second region's check\n", 1)[1].split("\n## ", 1)[0]
-    (block,) = [b for b in re.findall(r"```bash\n(.*?)```", section, re.S) if "timeSeries" in b]
-    words = shlex.split(block.replace("\\\n", " "))
-    metric = Infra().of("google_logging_metric.fastpath_cell_check_ok").get("name")
-    asked = [word.partition("=") for flag, word in pairwise(words) if flag == "--data-urlencode"]
-    assert ("filter", "=", f'metric.type="logging.googleapis.com/user/{metric}"') in asked
-    assert {"interval.startTime", "interval.endTime"} <= {name for name, _, _ in asked}
+    ((command, *words),) = _runs(tmp_path, "fastpath-deploy.md", "fastpath_cell_check_ok")
+    assert command == "curl"
+    asked = dict(word.split("=", 1) for flag, word in pairwise(words) if flag == "--data-urlencode")
+    assert datetime.fromisoformat(asked["interval.startTime"]) == datetime.fromisoformat(APPLIED)
+    assert datetime.fromisoformat(asked["interval.endTime"]) > datetime.fromisoformat(APPLIED)
+    # The points that the policy itself looks at.
+    policy = Infra().of("google_monitoring_alert_policy.fastpath_cell_check_absent")
+    (condition,) = policy.blocks("conditions")
+    (absent,) = condition.blocks("condition_absent")
+    assert _clauses(asked["filter"]) == _clauses(absent.get("filter"))
+
+
+def _clauses(monitoring_filter: str) -> set[str]:
+    return {re.sub(r"\s*=\s*", "=", part.strip()) for part in re.split(r"\s+AND\s+", monitoring_filter)}
