@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1447,34 +1448,34 @@ func TestCellCheckTakesNoAnswerAsItsTimeEnds(t *testing.T) {
 // with its later tries, 28 for any other call.
 func TestCellCheckGivesEachCallItsOwnTime(t *testing.T) {
 	for path, want := range map[string]struct {
-		took int64
-		ok   bool
+		own time.Duration
+		ok  bool
 	}{
-		"/v1/authorize": {28_000, false},
-		"/v1/heartbeat": {5_000, false},
-		// The next try is good, a second after the stream's start.
-		"/v1/settle": {29_000, true},
-		"/v1/refund": {29_000, true},
+		"/v1/authorize": {28 * time.Second, false},
+		"/v1/heartbeat": {5 * time.Second, false},
+		// The next try is good.
+		"/v1/settle": {28 * time.Second, true},
+		"/v1/refund": {28 * time.Second, true},
 	} {
 		bubble.Test(t, func(t *testing.T) {
 			srv := newFakeCellServer()
-			front, hung := srv.frontHandler(), false
+			front, hung := srv.frontHandler(), time.Duration(0)
 			mesh := &meshTransport{handlers: map[string]http.Handler{
 				"node-edge:8081": srv.edgeHandler(),
 				"node-front:8080": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.URL.Path == path && !hung {
-						hung = true
+					if r.URL.Path == path && hung == 0 {
+						since := time.Now()
 						<-r.Context().Done()
+						hung = time.Since(since)
 						return
 					}
 					front.ServeHTTP(w, r)
 				}),
 			}}
 			stdout, _ := runCheckInMesh(context.Background(), mesh, "ws-hung")
-			ok, took, rep := parseCheckLine(t, stdout)
-			// Next to nothing else takes time.
-			if ok != want.ok || took < want.took || took > want.took+100 || !ok && (rep.Stream.OK || !rep.Refund.OK || !rep.Edge.OK) {
-				t.Errorf("%s hung: %q", path, stdout)
+			ok, _, rep := parseCheckLine(t, stdout)
+			if ok != want.ok || hung != want.own || !ok && (rep.Stream.OK || !rep.Refund.OK || !rep.Edge.OK) {
+				t.Errorf("%s hung for %v: %q", path, hung, stdout)
 			}
 		})
 	}
@@ -1483,11 +1484,12 @@ func TestCellCheckGivesEachCallItsOwnTime(t *testing.T) {
 // The edge refuses an accepted heartbeat whose hold is not the one it asked with.
 func TestCellCheckTakesNoHeartbeatWithoutItsHold(t *testing.T) {
 	type hold = frontdoor.HeartbeatHold
-	for name, tc := range map[string]struct {
+	type hearts struct {
 		seq    int64
 		change func(*hold)
 		good   bool
-	}{
+	}
+	cases := map[string]hearts{
 		"the first":              {1, func(*hold) {}, true},
 		"the second":             {2, func(*hold) {}, true},
 		"the first, said twice":  {1, func(h *hold) { h.Before = 1 }, true},
@@ -1499,11 +1501,19 @@ func TestCellCheckTakesNoHeartbeatWithoutItsHold(t *testing.T) {
 		"a later one still":      {2, func(h *hold) { h.Before = 3 }, false},
 		"none before the second": {2, func(h *hold) { h.Before = 0 }, false},
 		"no counts":              {2, func(h *hold) { h.Counts = nil }, false},
-		"other input":            {2, func(h *hold) { h.Counts.InputTokens++ }, false},
-		"other output":           {2, func(h *hold) { h.Counts.OutputTokens-- }, false},
 		"no endpoint":            {2, func(h *hold) { h.Endpoint = "" }, false},
 		"another endpoint":       {2, func(h *hold) { h.Endpoint += "2" }, false},
-	} {
+	}
+	// Each of the counts, at the open heartbeat, which has none, and later.
+	for field := range reflect.TypeFor[record.Counts]().NumField() {
+		for seq := range int64(2) {
+			cases[fmt.Sprintf("another count %d of %d", field, seq+1)] = hearts{seq + 1, func(h *hold) {
+				count := reflect.ValueOf(h.Counts).Elem().Field(field)
+				count.SetInt(count.Int() + 1)
+			}, false}
+		}
+	}
+	for name, tc := range cases {
 		gateway := &checkedGateway{Gateway: slowGateway{hold: func(h *hold) *hold {
 			if tc.change == nil {
 				return nil
@@ -1511,7 +1521,7 @@ func TestCellCheckTakesNoHeartbeatWithoutItsHold(t *testing.T) {
 			tc.change(h)
 			return h
 		}}}
-		_, err := gateway.Heartbeat(context.Background(), frontdoor.HeartbeatOf{GatewaySeq: tc.seq, Usage: 10})
+		_, err := gateway.Heartbeat(context.Background(), frontdoor.HeartbeatOf{GatewaySeq: tc.seq, Usage: 10 * (tc.seq - 1)})
 		if tc.good && err != nil || !tc.good && !errors.Is(err, errUnusable) {
 			t.Errorf("%s: %v", name, err)
 		}

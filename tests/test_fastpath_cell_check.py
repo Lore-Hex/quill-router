@@ -132,8 +132,8 @@ def parse_exec_argv(exec_start: str) -> tuple[str, dict[str, str | bool], list[s
 
 
 class FakeNodeHost:
-    """Runs the rendered startup script from attribute parsing through unit
-    installation inside an isolated root directory using real bash."""
+    """Runs the rendered startup script, all of it, inside an isolated root
+    directory using real bash."""
 
     def __init__(self, tmp: Path) -> None:
         self.tmp = tmp
@@ -179,18 +179,29 @@ class FakeNodeHost:
         self._run_count += 1
         meta_dir = self.tmp / f"meta_{self._run_count}"
         meta_dir.mkdir()
-        for key, value in metadata.items():
+        for key, value in {**metadata, "ip": address}.items():
             (meta_dir / key).write_text(value, encoding="utf-8")
         log = self.tmp / f"systemctl_{self._run_count}"
         log.mkdir()
 
-        body = script[script.index('edge_upstream="$(attribute '):]
-        redirected = body.replace("/opt/fastpath", str(self.opt)).replace("/etc/systemd/system", str(self.systemd))
+        redirected = (
+            script.replace("/opt/fastpath", str(self.opt))
+            .replace("/etc/systemd/system", str(self.systemd))
+            .replace("/etc/google-cloud-ops-agent", str(self.fs / "etc" / "google-cloud-ops-agent"))
+        )
 
         standins = (
-            "attribute() {\n"
-            '  [ -e "$LOG/serving" ] || echo "$1" >> "$LOG/asked"\n'
-            '  [ "$1" != "$FAILING" ] || exit 1; if [ -e "$NODE/$1" ]; then cat "$NODE/$1"; fi\n'
+            # The metadata server, which the script asks for a body and a status (-w),
+            # or for a body alone. No wait takes time.
+            "sleep() { :; }\n"
+            "curl() {\n"
+            '  local url="${!#}" name code=404 body=""; name="${url##*/}"\n'
+            '  case "$url" in http://metadata.google.internal/computeMetadata/v1/instance/*) ;; *) return 6 ;; esac\n'
+            '  [ -e "$LOG/serving" ] || echo "$name" >> "$LOG/asked"\n'
+            '  if [ -e "$NODE/$name" ]; then code=200; body="$(cat "$NODE/$name")"; fi\n'
+            '  if [ "$name" = "$FAILING" ]; then code=500; body=""; fi\n'
+            '  case " $* " in *" -w "*) printf "%s\\n%s" "$body" "$code"; return 0 ;; esac\n'
+            '  [ "$code" = 200 ] || return 22; printf "%s" "$body"\n'
             "}\n"
             "systemd-cat() {\n"
             '  local text; text="$(cat)"\n'
@@ -208,6 +219,8 @@ class FakeNodeHost:
             # the service has been started.
             "calls=100\n"
             "systemctl() {\n"
+            # The Ops Agent runs, and goes on running.
+            '  case "$*" in *google-cloud-ops-agent*) if [ "$1" = show ]; then echo 0; fi; return 0 ;; esac\n'
             '  calls=$((calls + 1)); cp -R "$SYSTEMD_DIR" "$LOG/$calls"\n'
             '  local rc=0 verb="" now="" waits=yes serves="" word\n'
             '  for word in "$@"; do\n'
@@ -227,13 +240,11 @@ class FakeNodeHost:
             '  printf "%s\\n" "$rc" "$@" > "$LOG/$calls.call"\n'
             '  return "$rc"\n'
             "}\n"
-            f'address="{address}:8080"\n'
-            'release="$(attribute fastpath-release)"\n'
         )
         bash = shutil.which("bash")
         assert bash
         ran = subprocess.run(  # noqa: S603 - bash on the repository's own script
-            [bash, "-c", "set -euo pipefail\n" + standins + redirected],
+            [bash, "-c", standins + redirected],
             capture_output=True,
             text=True,
             check=False,
@@ -248,6 +259,7 @@ class FakeNodeHost:
             },
         )
         asked = log / "asked"
+        assert not re.search(r"command not found|No such file", ran.stderr), ran.stderr
         self.asked_before_serving = set(asked.read_text(encoding="utf-8").split()) if asked.exists() else set()
         said = log / "said"
         self.said = [_priority(line) for line in said.read_text(encoding="utf-8").splitlines()] if said.exists() else []
@@ -319,11 +331,11 @@ def _warns(said: list[str]) -> bool:
 
 def _seconds(text: str) -> float:
     """A time span of systemd.time(7) in seconds."""
-    units = {"us": 1e-6, "ms": 1e-3, "": 1, "s": 1, "sec": 1, "second": 1, "seconds": 1, "m": 60, "min": 60, "minute": 60, "minutes": 60,
+    units = {"us": 1e-6, "usec": 1e-6, "ms": 1e-3, "msec": 1e-3, "": 1, "s": 1, "sec": 1, "second": 1, "seconds": 1, "m": 60, "min": 60, "minute": 60, "minutes": 60,
              "h": 3600, "hr": 3600, "hour": 3600, "hours": 3600}
-    parts = re.findall(r"(\d+)\s*([a-z]*)", text)
-    assert parts and not re.sub(r"(\d+)\s*([a-z]*)", "", text).strip(), text
-    return sum(int(number) * units[unit] for number, unit in parts)
+    parts = re.findall(r"(\d+(?:\.\d+)?)\s*([a-z]*)", text)
+    assert parts and not re.sub(r"(\d+(?:\.\d+)?)\s*([a-z]*)", "", text).strip(), text
+    return sum(float(number) * units[unit] for number, unit in parts)
 
 
 def _flag(text: str) -> bool:
@@ -727,7 +739,9 @@ def _runs(tmp_path: Path, runbook: str, about: str) -> list[list[str]]:
         "print(now.strftime(form[1:].replace('%F', '%Y-%m-%d').replace('%T', '%H:%M:%S')))\n", encoding="utf-8")
     standins = (
         'note() { printf "%s\\0" "$@" >> "$LOG"; printf "\\n\\0" >> "$LOG"; }\n'
-        'gcloud() { if [ "$*" = "auth print-access-token" ]; then echo a-token; else note gcloud "$@"; fi; }\n'
+        'gcloud() { case "${1-} ${2-}|${*:3}|$#" in\n'
+        '  "auth print-access-token||2"|"auth print-access-token|--quiet|3"|"auth print-access-token|-q|3") echo a-token ;;\n'
+        '  auth*) return 2 ;; *) note gcloud "$@" ;; esac; }\n'
         'curl() { note curl "$@"; }\n'
         'date() { "$PYTHON" -I "$DATE" "$@"; }\n'
     )
@@ -759,7 +773,8 @@ def test_the_runbooks_query_finds_the_second_regions_lines(tmp_path: Path, runbo
     logging, read, query = asked.rest
     assert (command, logging, read, asked.project) == ("gcloud", "logging", "read", ["quill-cloud-proxy"])
     # What the line says is shown, unless whole entries are.
-    assert not asked.format or asked.format[-1] in {"json", "yaml"} or "jsonPayload.MESSAGE" in asked.format[-1]
+    shown = re.compile(r"""(?<![\w.])jsonPayload(\.(["']?)MESSAGE\2)?(?![\w."'])""")
+    assert not asked.format or asked.format[-1] in {"json", "yaml"} or shown.search(asked.format[-1])
     lines = {True: "fastpath cell check: ok=true took_ms=9", False: "fastpath cell check: ok=false took_ms=9 what={}"}
     for zone in ("us-east4-b", "us-east4-c"):
         assert matches(query, _journal_entry(lines[good], zone=zone))
@@ -776,11 +791,11 @@ def test_the_new_cells_gate_asks_monitoring_for_a_point_since_the_apply(tmp_path
     # A GET, whose data are its query: without -G, curl posts them.
     assert command == "curl" and call.get
     assert [*call.url, *call.rest] == ["https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries"]
-    ((name, credentials),) = [header.split(":", 1) for header in call.header]
-    assert (name.lower(), credentials.split()) == ("authorization", ["Bearer", "a-token"])
+    (header,) = call.header
+    assert re.fullmatch(r"(?i:authorization):[ \t]*Bearer a-token[ \t]*", header)
     asked = [word.split("=", 1) for word in call.data_urlencode]
     read: dict[str, Callable[[str], Any]] = {
-        "filter": _clauses, "interval.startTime": datetime.fromisoformat, "interval.endTime": datetime.fromisoformat,
+        "filter": _clauses, "interval.startTime": _instant, "interval.endTime": _instant,
     }
     # The points that the policy itself looks at.
     policy = Infra().of("google_monitoring_alert_policy.fastpath_cell_check_absent")
@@ -788,10 +803,16 @@ def test_the_new_cells_gate_asks_monitoring_for_a_point_since_the_apply(tmp_path
     (absent,) = condition.blocks("condition_absent")
     assert sorted((name, read.get(name, str)(value)) for name, value in asked) == [
         ("filter", _clauses(absent.get("filter"))),
-        ("interval.endTime", datetime.fromisoformat(NOW)),
-        ("interval.startTime", datetime.fromisoformat(APPLIED)),
+        ("interval.endTime", _instant(NOW)),
+        ("interval.startTime", _instant(APPLIED)),
         ("view", "HEADERS"),
     ]
+
+
+def _instant(text: str) -> datetime:
+    """A time as Monitoring takes it (RFC 3339)."""
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", text), text
+    return datetime.fromisoformat(text)
 
 
 def _clauses(monitoring_filter: str) -> set[str]:
