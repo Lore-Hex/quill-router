@@ -38,9 +38,15 @@ principal. Fraud notifications latch without claiming. Only evidence of fraud
 sets the write-once trust latch (`trust_tiers.adverse_event_latches`, shared by
 every backend): chargebacks, PayPal/Adyen capture reversals, Adyen fraud
 notifications and Stripe refunds given as `fraudulent` (at any status, including
-a pending or failed refund, since the fraud call is the evidence). Courtesy refunds,
-cancellations, failed captures, reversed refunds, Stripe inquiries and Adyen's
-notification of chargeback recover principal without latching. Decision 76 explicitly
+a pending or failed refund, since the fraud call is the evidence). Every
+observation of a known payment is asked, not only one that moves the lifecycle:
+a stale or repeated observation moves no money but is evidence all the same, so
+the latch does not depend on delivery order. Courtesy refunds, cancellations,
+failed captures and reversed refunds recover principal without latching. Stripe
+inquiries and Adyen's notification of chargeback claim nothing and do not latch.
+The recovery pause belongs to the workspace and the claim to one payment, so an
+event on a payment that owes nothing never lifts the pause while another
+payment's claim is unpaid. Decision 76 explicitly
 classifies Adyen `REFUNDED_REVERSED` as a full-principal claim; `REFUND_FAILED`
 removes the refund claim. Every payment preserves
 `recovery_target = recovered_micro + unrecovered_micro`.
@@ -50,10 +56,16 @@ collide. PayPal/Adyen inbox keys additionally hash each lifecycle observation;
 the payload retains the canonical adverse identity. This prevents a pending
 observation from swallowing completion before the payment arrives. PostgreSQL
 inbox draining uses the payment transaction's connection, including historical
-fact insertion; no separate commit can escape rollback. Stripe/x402 identities
-and handling remain unchanged.
+fact insertion; no separate commit can escape rollback. Stripe/x402 keep the
+first observation under the adverse ID and the first one that is evidence of
+fraud under `<adverse ID>:fraud`, so an inquiry that arrives before the payment
+cannot swallow the chargeback that follows it.
 
 ## Historical and rolling-deploy reconciliation
+
+A row beyond its horizon is first written as the provider reports it and only
+then retired as `terminal_by_horizon`, so a chargeback first seen at that point
+keeps its claim and its latch.
 
 The packaged entry point is available in the existing production image:
 
