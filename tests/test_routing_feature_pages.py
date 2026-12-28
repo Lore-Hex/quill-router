@@ -77,7 +77,7 @@ def test_feature_pages_are_in_sitemap_and_linked_for_people_and_agents(client: T
 TOTAL_LIMIT = (
     "An ordinary key can also go past its total limit: the servers that admit requests do not see all of each "
     "other's requests in flight, so requests that run at the same time can together cost more than the key had "
-    "left, and a few more can still be admitted after that. A request refused for the total limit gets 402."
+    "left, and further requests can still be admitted after that. A model request refused for the total limit gets 402."
 )
 
 
@@ -86,9 +86,12 @@ TOTAL_LIMIT = (
 ])
 def test_the_docs_say_that_a_total_limit_can_be_passed(client: TestClient, page: str, heading: str) -> None:
     soup = BeautifulSoup(client.get(page).text, "html.parser")
-    [section] = [h.find_parent("section") for h in soup.find_all("h2") if heading in h.get_text()]
+    [section] = [h.find_parent("section") for h in soup.find_all("h2") if heading in " ".join(h.get_text().split())]
     assert section is not None
-    assert TOTAL_LIMIT in " ".join(section.get_text().split())
+    # Its paragraphs in turn, a space between two of them and none added
+    # around a word in code.
+    paragraphs = " ".join(p.get_text() for p in section.find_all(["p", "li"]))
+    assert TOTAL_LIMIT in " ".join(paragraphs.split())
 
 
 def test_feature_docs_keep_guarantees_scoped(client: TestClient) -> None:

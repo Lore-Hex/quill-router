@@ -583,6 +583,13 @@ does not touch, and all but one came within ten minutes of a new revision of
 the routers, when the two sides stand on two catalogs. The rows, the drift
 and the overflow counts were zero.
 
+After that span, at 09:06 UTC the same day, the shadow classed some refusals
+for credit as admits. They were no fault of a cap check: the workspace had
+been marked in debt for about ten seconds, less than the 15 s that the facts
+may be old, and the mark was gone when the shadow read the rows. It counts
+such a case as `funding_lag` once a release holds the mark to the edge's own
+facts there too ([e2-decide](fast-admission-e2-decide.md) §11).
+
 **What the gate cannot see.** Under `shadow` Python holds every request, so
 the rows carry everything in flight and no request goes unseen. The gate
 therefore observes nothing of §4.5's overshoot, neither a burst nor what
@@ -683,7 +690,8 @@ in [`fastpath-deploy.md`](../runbooks/fastpath-deploy.md).
 - **Every refusal.** The edge never answers a 402 for a cap.
 - **Every other gate's passes**, `owner.busy`, `budget.spent`, a cold cache
   and the rest.
-- **All settlement.** The edge books nothing on a key.
+- **Settlement**, but for a marked settle that wins, which the cell's auditor
+  books. The edge books nothing on a key.
 - **Python's own pilot**, which leases no capped key.
 - **BYOK**, as for every key.
 

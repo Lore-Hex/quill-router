@@ -880,7 +880,7 @@ The gate was met on 2026-12-28 (design §6), and the setting is `enforce` from
 |---|---|
 | `key.key_cap` | goes on for keys that only Python admits (each chat page's key), for strict keys, and for a cap or windows the edge does not read exactly |
 | `key_cap.near` | the row of the key with the least room has room for fewer than ten of the request's holds |
-| `key_cap.busy` | it has room for ten, but not with what this node answered on the key in the last five minutes on top, be it one request |
+| `key_cap.busy` | it has room for ten, but not with what this node counts on the key on top, be it one request: its answers of the last five minutes (up to half a minute more), and the requests it is admitting now |
 | `key_cap.untracked` | for five minutes after the node's own process started, whenever the setting moved; later only for a key that finds the node's table of 16,384 keys full |
 
 `edge_would_admit_python_refused` stays silent. Read a few capped keys that
@@ -891,7 +891,8 @@ key's rows; with one row it fits on none.
 ## The way back, fastest first
 
 As §9 and decision 17 give it. Each step leaves the ones after it
-untouched, and what the edge admitted settles through Python as before.
+untouched, and what the edge admitted ends as before: the cell's auditor
+books a marked settle that wins, Python the rest.
 
 1. **One workspace**, seen by a node within 10 s when its reads succeed,
    or by the time the copy it holds is 15 s old (step 1's bound):
