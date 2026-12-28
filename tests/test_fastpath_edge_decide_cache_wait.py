@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.terraform_eval import Infra
 from tests.test_fastpath_p1 import NODE_CACHE_WAIT, _command_flags, _source_at
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -190,24 +191,21 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
     # flag the unit passes"). 23 is the first of the two that take theirs, and is
     # alone until it has served.
     assert waits == {f"tr-fastpath-{number}": "100ms" for number in (21, 22, 23)}
-    # Each is where the one whose place it took was, and of its size, so the
-    # two are in two zones as the two before them were.
-    placed = dict(re.findall(
-        r'^\s*"(tr-fastpath-\d+)"\s*=\s*\{\s*(zone\s*=\s*"[^"]*",\s*machine_type\s*=\s*"[^"]*"),', tf, re.M))
-    assert placed == {
-        "tr-fastpath-21": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
-        "tr-fastpath-22": 'zone = "us-central1-b", machine_type = "e2-standard-4"',
-        "tr-fastpath-23": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
+    # What the configuration comes to: where each is and of what size, under its
+    # entry's name, which is what the runbook's commands look a machine up by.
+    nodes = Infra().of("google_compute_instance.fastpath_node")
+    assert {name: (node.get("name"), node.get("zone"), node.get("machine_type")) for name, node in nodes.items()} == {
+        name: (name, zone, "e2-standard-4")
+        for name, zone in (("tr-fastpath-21", "us-central1-a"), ("tr-fastpath-22", "us-central1-b"), ("tr-fastpath-23", "us-central1-c"))
     }
-    # And the instance is made where its entry says, and of that size: nothing
-    # between the map and the machine chooses another for one of them.
-    node = tf[tf.index('resource "google_compute_instance" "fastpath_node"'):]
-    node = node[: node.index("\nresource ")]
-    assert re.findall(r"^\s*zone\s*=\s*(.+)$", node, re.M) == ["each.value.zone"]
-    assert re.findall(r"^\s*machine_type\s*=\s*(.+)$", node, re.M) == ["each.value.machine_type"]
-    # And it has its entry's name, which is what the runbook's commands look a
-    # machine up by.
-    assert re.findall(r"^  name\s*=\s*(.+)$", node, re.M) == ["each.key"]
+
+
+def test_no_two_nodes_are_in_one_zone() -> None:
+    """The control plane tries two nodes a call. With two of three in one zone, the
+    loss of that zone took both tries of a third of the calls, though the last node
+    still served."""
+    zones = [node.get("zone") for node in Infra().of("google_compute_instance.fastpath_node").values()]
+    assert sorted(set(zones)) == sorted(zones)
 
 
 def test_a_nodes_own_wait_needs_the_decide_path() -> None:

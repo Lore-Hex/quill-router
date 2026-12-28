@@ -21,6 +21,10 @@ infrastructure apply again (workflow dispatch) and check the backend's
 health reports it; until then the balancer sends the enclave's calls to
 the other node only.
 
+While the new node and the old ones serve together, the hourly gates are given
+all of them: `NODES=tr-fastpath-21,tr-fastpath-22,tr-fastpath-23`, for example.
+Without it they take the pair of before, and refuse a journal with a third node.
+
 1. Start the new node, at an address of its own, and check that the fleet
    can use it:
 
