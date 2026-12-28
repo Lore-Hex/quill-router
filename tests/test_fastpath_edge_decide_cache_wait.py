@@ -293,8 +293,8 @@ def test_the_script_that_reads_the_wait_reaches_the_fleet_on_new_nodes() -> None
         assert f"$(attribute {attribute})" in script, attribute
     tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
     assert "ignore_changes = [metadata_startup_script]" in tf
-    nodes = re.findall(r'^\s*"tr-fastpath-(\d+)"\s*=\s*{ zone = "us-central1-[ab]"', tf, re.M)
-    assert nodes and all(int(node) >= 17 for node in nodes), nodes
+    nodes = Infra().of("google_compute_instance.fastpath_node")
+    assert nodes and all(int(name.removeprefix("tr-fastpath-")) >= 17 for name in nodes), list(nodes)
 
 
 def test_the_runbook_names_the_switch_and_its_counts() -> None:
