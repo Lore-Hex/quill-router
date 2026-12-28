@@ -1347,8 +1347,9 @@ outage delays the records of marked streams in every covered workspace:
     only refunds and releases writes its `disposition` rows and finishes
     without `stager`). For `settle` and `reap` winners, pending work
     publishes each winner's `outcome` message to `records`, writes the staged
-    body into `tr_lease_record` as the current `generation` and `activity`
-    stand-in rows (`fastpath/internal/store/records.go`), marks the pack done
+    body into `tr_lease_record` as the current `generation` stand-in row
+    (`fastpath/internal/store/records.go`; a node release up to `42d333d6d`
+    writes the same body as an `activity` row too), marks the pack done
     and drops the staged rows.
   - `records-archive` copies every message on the `records` topic (both
     `record` and `outcome`) to Avro files in Cloud Storage; lag on
@@ -1477,8 +1478,8 @@ their own; see the one-hour section above and `pending_work_overdue` in
       `TR_FASTPATH_FULL_RECORD`) for the record comparer alone. Losing that winning full record
       from `stager` with no surviving matching copy does not lose production
       generation records or key usage, but holds up that winner: its outcome
-      record and its `tr_lease_record` `generation` and `activity` stand-in
-      rows (`fastpath/internal/store/records.go`) are not written, and its
+      record and its `tr_lease_record` stand-in
+      (`fastpath/internal/store/records.go`) are not written, and its
       pack is not done, so its lease cannot retire. On a node with
       `-write-settles` the pack's other winners are written as each one's
       record is staged (`Pending.Do` in `fastpath/internal/auditor/pending.go`),
