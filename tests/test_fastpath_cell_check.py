@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import shlex
 import shutil
@@ -95,6 +96,10 @@ def parse_systemd_unit(text: str) -> dict[str, dict[str, list[str]]]:
     return sections
 
 
+GO_TRUE = frozenset({"1", "t", "T", "true", "TRUE", "True"})
+GO_FALSE = frozenset({"0", "f", "F", "false", "FALSE", "False"})
+
+
 def parse_exec_argv(exec_start: str) -> tuple[str, dict[str, str | bool], list[str]]:
     """Split an ExecStart command line into (binary, flags, positionals),
     accepting Go flag spellings (-f v, -f=v, --f v, --f=v) in any order."""
@@ -120,9 +125,11 @@ def parse_exec_argv(exec_start: str) -> tuple[str, dict[str, str | bool], list[s
             name, val = body.split("=", 1)
             assert name not in flags, f"duplicate flag {name!r}"
             if name in bool_flags:
-                assert val in ("true", "false"), f"bad bool value {val!r}"
-                flags[name] = val == "true"
+                # As Go's strconv.ParseBool reads one.
+                assert val in GO_TRUE | GO_FALSE, f"bad bool value {val!r}"
+                flags[name] = val in GO_TRUE
             else:
+                assert name in value_flags, f"unexpected flag {tok!r} in ExecStart"
                 flags[name] = val
         elif body in bool_flags:
             assert body not in flags, f"duplicate flag {body!r}"
@@ -532,6 +539,9 @@ def test_a_node_of_the_second_region_checks_itself_every_minute(tmp_path: Path) 
     assert parse_exec_argv(command) == ("/opt/fastpath/loadgen", {
         "check": True, "front": f"http://{ADDRESS['east']}:8080", "edge": f"http://{ADDRESS['east']}:8081",
         "workspace": SYNTHETIC_WORKSPACE}, [])
+    # And as the file that the program's own test runs has it (TestCellCheckTakesTheNodesCommand).
+    said = json.loads((ROOT / "fastpath/testdata/cell_check_command_v1.json").read_text(encoding="utf-8"))
+    assert parse_exec_argv(shlex.join(["/opt/fastpath/loadgen", *said["args"]])) == parse_exec_argv(command)
     # A oneshot, so that no two run at once, which has ended when it exits, so that
     # the timer starts the next. It ends by itself in 45 seconds.
     assert service.pop("Type") == "oneshot"
@@ -646,6 +656,17 @@ def test_systemd_parser_tolerates_harmless_rewrites() -> None:
         "edge": "http://10.150.0.2:8081",
         "workspace": SYNTHETIC_WORKSPACE,
     }
+
+
+@pytest.mark.parametrize(("word", "read"), [("-check=1", True), ("--check=T", True), ("-check=false", False)])
+def test_a_commands_switch_is_read_as_go_reads_it(word: str, read: bool) -> None:
+    assert parse_exec_argv(f"loadgen {word}") == ("loadgen", {"check": read}, [])
+
+
+@pytest.mark.parametrize("words", ["-check=yes", "-check=", "-chek", "-chek=true", "-fronts=http://a", "-front", "-front=a -front b"])
+def test_a_command_that_the_program_refuses_is_refused(words: str) -> None:
+    with pytest.raises(AssertionError):
+        parse_exec_argv(f"loadgen {words}")
 
 
 # --- Terraform evaluation via tests/terraform_eval.py ------------------------

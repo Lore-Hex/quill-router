@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"reflect"
 	"slices"
 	"strconv"
@@ -1683,6 +1684,36 @@ func TestCellCheckUsesEachConnectionOnce(t *testing.T) {
 		<-served
 		transport.CloseIdleConnections()
 		_ = server.Close()
+	})
+}
+
+// TestCellCheckTakesTheNodesCommand runs the command that a node's unit has, as the
+// file that the unit is held to has it (tests/test_fastpath_cell_check.py).
+func TestCellCheckTakesTheNodesCommand(t *testing.T) {
+	said, err := os.ReadFile("../../testdata/cell_check_command_v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var command struct{ Args []string }
+	if err := json.Unmarshal(said, &command); err != nil || len(command.Args) == 0 {
+		t.Fatalf("no command in the file: %v", err)
+	}
+	bubble.Test(t, func(t *testing.T) {
+		srv := newFakeCellServer()
+		mesh := &meshTransport{handlers: map[string]http.Handler{
+			"10.150.0.2:8080": srv.frontHandler(),
+			"10.150.0.2:8081": srv.edgeHandler(),
+		}}
+		opts := defaultCheckOptions()
+		opts.client = &http.Client{Transport: mesh}
+		var out bytes.Buffer
+		err := runWith(context.Background(), command.Args, &out, nil, opts)
+		if ok, _, _ := parseCheckLine(t, out.String()); err != nil || !ok {
+			t.Errorf("err=%v line=%q", err, out.String())
+		}
+		if mesh.calls["10.150.0.2:8081/health"] != 1 {
+			t.Errorf("the edge was asked for %v", mesh.calls)
+		}
 	})
 }
 

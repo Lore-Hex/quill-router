@@ -1,0 +1,12 @@
+{
+  "about": "What a node of the second region runs each minute, after the program's name. cmd/loadgen reads it with its own flags, and the unit that infra/fastpath_node_startup.sh.tftpl writes is held to it, so a pinned release that has this file takes the unit's command.",
+  "args": [
+    "-check",
+    "-front",
+    "http://10.150.0.2:8080",
+    "-edge",
+    "http://10.150.0.2:8081",
+    "-workspace",
+    "8b682b96-d8ef-4631-b0ee-bbf41816f1f8"
+  ]
+}
