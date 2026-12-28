@@ -2,7 +2,7 @@
   "provider": "nvidia-nim",
   "source": "https://integrate.api.nvidia.com/v1/models",
   "pricing_source": "https://docs.api.nvidia.com/nim/docs/run-anywhere",
-  "generated_at": "2026-12-28T15:45:45Z",
+  "generated_at": "2026-12-28T16:45:59Z",
   "model_count": 137,
   "models": [
     {
@@ -1215,8 +1215,7 @@
       ],
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "routable": true,
-      "canary_failures": 1
+      "routable": true
     },
     {
       "id": "nvidia/nemotron-3-super-120b-a12b",
@@ -2511,8 +2510,8 @@
       "upstream_id": "qwen/qwen4-35b-a3b",
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "routable": true,
-      "canary_failures": 1
+      "canary_failures": 2,
+      "routable": true
     },
     {
       "display_name": "nvidia/nemotron-3.5-decision-8b",

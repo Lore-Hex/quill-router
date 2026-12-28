@@ -1278,33 +1278,64 @@ func TestASortStopsWhenAsked(t *testing.T) {
 // lease's lock between batches and lets the lease go at once; the pass then
 // releases no more.
 func TestAHandOffInterruptsTheReleasePass(t *testing.T) {
+	endsWithinAMinute(t)
 	f, _ := releaseFixture(t)
 	f.lease.mu.Lock()
 	f.lease.allocation = 1 << 40
 	f.lease.mu.Unlock()
-	const holds = 50_000
+	const holds = 2560
+	if releaseBatch > holds/10 {
+		t.Fatalf("a hand-off waits for %d holds at a time to be released", releaseBatch)
+	}
 	for range holds {
 		if _, err := f.lease.Admit(Admission{Estimate: 1, Stream: true, Boot: boot, OpenHeartbeat: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	refunded := f.admit(t, 1, false)
 	f.clock.advance(70 * time.Second)
+	ended, cancel := context.WithDeadline(context.Background(), time.Time{}) // its time is up already
+	defer cancel()
+	// The lease's flusher and shortfall writer take its lock too. While one
+	// ahead of the hand-off is woken and does not run, the pass can take the
+	// lock again and again (giveWay). So both are at rest before the pass: the
+	// flusher waits for the refund's acknowledgement, which does not come, and
+	// the writer for a shortfall.
+	f.log.hold()
+	_, _ = f.lease.Refund(ended, refunded)
+	waitFor(t, "the rest of the flusher and the shortfall writer", func() bool {
+		return blockedCount("waiter.Wait", "select") > 0 && blockedCount("(*Lease).writeShortfalls", "select") > 0
+	})
 	releasing := make(chan struct{})
-	var once sync.Once
+	var releases atomic.Int64
+	var over atomic.Bool
 	f.log.mu.Lock()
-	f.log.onPublish = func(data []byte) {
-		if bytes.Contains(data, []byte(`"kind":"release"`)) {
-			once.Do(func() { close(releasing) })
+	f.log.onPublish = func(data []byte) { // Runs under the lease's lock.
+		if !bytes.Contains(data, []byte(`"kind":"release"`)) {
+			return
+		}
+		n := releases.Add(1)
+		if n == 1 {
+			close(releasing)
+		}
+		if n%releaseBatch == 1 {
+			// A hand-off blocked in Handoff itself waits for the pass to end:
+			// the pass goes on, releases every hold, and the test fails.
+			giveWay(over.Load, "(*Lease).handoff", "(*Owner).release", "(*Owner).Handoff")
 		}
 	}
 	f.log.mu.Unlock()
 	passed := make(chan error, 1)
 	go func() { passed <- f.owner.Reap(context.Background()) }()
 	<-releasing
-	ctx, cancel := context.WithDeadline(context.Background(), time.Time{}) // its time is up already
-	defer cancel()
-	if err := f.owner.Handoff(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	err := f.owner.Handoff(ended)
+	before := int(releases.Load()) // a batch begun after the lease was let go holds on until over
+	over.Store(true)
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("a hand-off whose time ran out: %v", err)
+	}
+	if _, ok := f.owner.Lease("lease-1"); ok {
+		t.Fatal("the hand-off kept the lease")
 	}
 	if err := <-passed; err != nil {
 		t.Fatal(err)
@@ -1315,8 +1346,11 @@ func TestAHandOffInterruptsTheReleasePass(t *testing.T) {
 			released++
 		}
 	}
-	if released == 0 || released >= holds {
-		t.Fatalf("%d of %d holds released", released, holds)
+	if released == 0 || released >= holds || released%releaseBatch != 0 {
+		t.Fatalf("%d of %d holds released, in batches of %d", released, holds, releaseBatch)
+	}
+	if released != before {
+		t.Fatalf("%d holds released, %d of them before the hand-off returned", released, before)
 	}
 }
 

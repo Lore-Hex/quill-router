@@ -93,7 +93,36 @@
     // page was most recently moved to the front of the table.
     const panelRows = panels.map(panel => ({
         panel, rows: Array.from(panel.querySelectorAll('[data-lb-row]')),
+        ranks: new Map(),
     }));
+    // Compute across the entire panel, independent of search, page and sort
+    // direction. Use the server's latency tie-break for the default metric.
+    const metricRanks = (rows, metric) => {
+        const ranks = new Map();
+        if (['rank', 'ttft', 'name'].includes(metric)) {
+            for (const row of rows)
+                if (row.dataset.rank)
+                    ranks.set(row, row.dataset.rank);
+            return ranks;
+        }
+        const eligible = rows.filter(row => {
+            if (!row.dataset[metric])
+                return false;
+            if (metric === 'throughput')
+                return Number(row.dataset.throughputSamples) >= 3;
+            if (metric === 'percentile')
+                return true;
+            return row.dataset.qualified === 'yes';
+        });
+        eligible.sort(compare(metric, defaultOrder(metric)));
+        let rank = 0;
+        eligible.forEach((row, index) => {
+            if (!index || row.dataset[metric] !== eligible[index - 1].dataset[metric])
+                rank = index + 1;
+            ranks.set(row, String(rank));
+        });
+        return ranks;
+    };
     const previous = root.querySelector('[data-lb-prev]');
     const next = root.querySelector('[data-lb-next]');
     const count = root.querySelector('[data-lb-count]');
@@ -125,27 +154,44 @@
         reverse.title = order === 'asc' ? 'Sort descending' : 'Sort ascending';
         reverse.setAttribute('aria-label', reverse.title);
         const terms = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
-        for (const { panel, rows } of panelRows) {
+        for (const { panel, rows, ranks } of panelRows) {
             panel.hidden = panel.dataset.lbPanel !== view;
             panel.setAttribute('role', 'tabpanel');
             if (panel.hidden)
                 continue;
+            const metric = sort.value;
+            if (!ranks.has(metric))
+                ranks.set(metric, metricRanks(rows, metric));
+            const positions = ranks.get(metric);
             const matches = rows.filter(row => {
                 row.hidden = true;
                 return terms.every(term => row.dataset.search.toLowerCase().includes(term))
                     && (!provider.value || row.dataset.provider === provider.value)
-                    && (evidence.value !== 'qualified' || row.dataset.qualified === 'yes')
-                    && (evidence.value !== 'warming' || row.dataset.qualified === 'no')
+                    && (evidence.value !== 'qualified' || positions.has(row))
+                    && (evidence.value !== 'warming' || !positions.has(row))
                     && (evidence.value !== 'config' || Number(row.dataset.config) > 0);
             });
-            matches.sort(compare(sort.value, order));
+            const byMetric = compare(metric, order);
+            matches.sort((a, b) => {
+                if (metric === 'throughput' || metric === 'percentile') {
+                    const group = Number(positions.has(b)) - Number(positions.has(a));
+                    if (group)
+                        return group;
+                }
+                return byMetric(a, b);
+            });
             page = Math.min(page, Math.max(0, Math.ceil(matches.length / pageSize) - 1));
             const start = page * pageSize;
             const tbody = panel.querySelector('tbody');
             const visible = matches.slice(start, start + pageSize);
             tbody.prepend(...visible);
-            for (const row of visible)
+            for (const row of visible) {
+                const rank = positions.get(row);
+                row.cells[0].textContent = rank || '—';
+                row.cells[0].title = metric === 'name' ? 'Latency rank' : sort.selectedOptions[0].text;
+                row.querySelector('[data-lb-limited]').hidden = !!rank;
                 row.hidden = false;
+            }
             count.value = matches.length ? `${start + 1}-${Math.min(start + pageSize, matches.length)} of ${matches.length} ${view}` : `0 ${view}`;
             panel.querySelector('[data-lb-empty]').hidden = matches.length > 0 || rows.length === 0;
             previous.disabled = page === 0;
