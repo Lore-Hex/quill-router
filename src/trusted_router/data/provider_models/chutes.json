@@ -478,10 +478,7 @@
       "output_token_price_per_m": 12000000,
       "cached_input_token_price_per_m": 174110,
       "routable": false,
-      "unserved_hold_count": 2,
-      "unserved_prior_routable": true,
-      "routable_reason": "provider-route-unserved",
-      "unserved_held_at": "2026-12-28T02:46:57Z"
+      "routable_reason": "provider-route-unavailable"
     },
     {
       "display_name": "Nemotron-3-Nano-Omni-30B",

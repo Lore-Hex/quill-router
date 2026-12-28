@@ -116,6 +116,12 @@ CHUTES_UNAVAILABLE_MODEL_IDS = frozenset({
     # probe since its timed hold lifted, while Chutes still lists it as
     # running (QUILL-ROUTER-PJ, -P2). No other host serves it.
     "dealignai/glm-5.3-flash-uncensored",
+    # December 28, 2026: Chutes has switched this deployment off (its public
+    # /chutes/ID says disabled, with no instances) and still lists the model
+    # with a price, so each timed hold lifted onto a route that answers 404
+    # (QUILL-ROUTER-R7). Other hosts serve it. Lift once that page says it is
+    # enabled with an active instance and a paid canary passes.
+    "moonshotai/kimi-k3",
 })
 NEXTBIT_UNAVAILABLE_MODEL_IDS = frozenset({
     NEXTBIT_UNSLOPNEMO_MODEL_ID,

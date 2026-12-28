@@ -510,6 +510,7 @@ def test_committed_chutes_catalog_excludes_holds_for_credits_and_byok() -> None:
     ("deepseek/deepseek-v4-flash-0731", "deepseek-ai/DeepSeek-V4-Flash-0731-TEE"),
     ("moonshotai/kimi-k2.6", KIMI),
     ("dealignai/glm-5.3-flash-uncensored", "dealignai/GLM-5.3-Flash-UNCENSORED-TEE"),
+    ("moonshotai/kimi-k3", "moonshotai/Kimi-K3-TEE"),
 ])
 def test_unavailable_tee_routes_stay_held_even_if_relisted(
     model_id: str, native_id: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
