@@ -1359,6 +1359,18 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
     }
 
 
+def provider_has_trusted_route(provider: Provider) -> bool:
+    if provider.slug not in TRUSTED_PROVIDER_SLUGS or not provider_confidential_inference(provider, prepaid=True):
+        return False
+    if provider.slug == "maple":
+        return any(
+            endpoint.provider == provider.slug and endpoint.catalog_is_current()
+            and endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_TRUSTED)
+            for endpoint in MODEL_ENDPOINTS.values()
+        )
+    return True
+
+
 def provider_to_openrouter_shape(provider: Provider) -> dict[str, object]:
     routing_status = "active" if provider_is_routable(provider) else "blocked"
     return {
@@ -1387,9 +1399,7 @@ def provider_to_openrouter_shape(provider: Provider) -> dict[str, object]:
         "provider_policy": provider.provider_policy,
         "retention_notice": provider_retention_notice(provider.slug),
         "retention_requires_model_review": provider.slug in {"openai", "google-vertex", "azure"},
-        "trusted_provider": (
-            provider.slug in TRUSTED_PROVIDER_SLUGS and provider_confidential_inference(provider, prepaid=True)
-        ),
+        "trusted_provider": provider_has_trusted_route(provider),
         "provider_policy_url": provider.provider_policy_url,
         "provider_headquarters_country": provider.provider_headquarters_country,
         "provider_us_based": provider.provider_headquarters_country == PROVIDER_JURISDICTION_US,

@@ -21,11 +21,23 @@ i02 deployment, not the inference host. It does not alias stock DeepSeek.
 Maple now redirects this upstream name to another checkpoint. Keep the old
 tariff for history, but do not dispatch it or alias it to the new weights.
 
-### Current tier: Confidential
+### Trusted operator scope (reviewed December 28, 2026)
 
-The managed 1214 route has separate qualification in its supported GCP
-regions. Neither a stale catalog entry nor a health-hold expiry can revive
-the retired route. This retirement does not change the Trusted operator set.
+Only the three managed text routes in [gateway #1310](https://github.com/Lore-Hex/quill-cloud-proxy/pull/1310)
+qualify on their existing GCP gateways: stock 1214 (i03), uncensored 1214
+(i04) and Inkling 2 Small Uncensored (i02). Each must still independently
+qualify for Confidential. No Ergo, retired 1017, BYOK or future identities.
+
+This renews [the operator review](https://github.com/Lore-Hex/quill-cloud-proxy/pull/1308)
+for that subset. The front runs on AWS Nitro under [AWS facility controls](https://aws.amazon.com/trust-center/data-center/our-controls/).
+The front verifies the dedicated workers, whose physical custody remains
+with their hosting operators. We rely on Maple's production signing
+authority and the attested front to enforce the worker choice. We have
+not independently audited the facilities or received per-request GPU proofs.
+The [provider page](https://trustedrouter.com/providers/maple) showed
+99.98% aggregate uptime at review, with all three routes active. Prior
+pin drift and upstream retirements are reasons to keep the exact-identity,
+attestation, availability and no-downgrade gates, including on fallback.
 
 The public [Maple provider page](https://trustedrouter.com/providers/maple#maple-api)
 and [model page](https://trustedrouter.com/models/benthecarman/deepseek-v4.1-flash-1214-uncensored#maple-api)

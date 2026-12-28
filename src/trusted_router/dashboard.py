@@ -51,7 +51,6 @@ from trusted_router.catalog import (
     PRIVACY_TIER_TRUSTED,
     PRIVACY_TIER_ZERO_RETENTION,
     PROVIDERS,
-    TRUSTED_PROVIDER_SLUGS,
     VARIABLE_PRICE_META_MODEL_IDS,
     Model,
     ModelEndpoint,
@@ -78,6 +77,7 @@ from trusted_router.catalog import (
     orchestration_primitive,
     orchestration_role,
     provider_confidential_inference,
+    provider_has_trusted_route,
     provider_is_routable,
     providers_for_display,
     published_context_length,
@@ -1796,7 +1796,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Which providers serve DeepSeek through TrustedRouter?",
              "A specific model ID can be served by any provider on its model page. For private "
              "work, choose trustedrouter/trusted: it runs only on Trusted-tier confidential "
-             "endpoints from Tinfoil and Privatemode, prefers DeepSeek V4.1 Flash, and fails "
+             "endpoints from Tinfoil, Privatemode and Maple, prefers DeepSeek V4.1 Flash, and fails "
              "instead of falling back to a less private provider. The trustedrouter/zdr and "
              "trustedrouter/e2e pools also restrict providers. All three choose the model too."),
         ),
@@ -8549,7 +8549,7 @@ def _provider_view(provider: Provider) -> dict[str, object]:
         "provider_e2ee_label": _policy_label(provider.provider_e2ee),
         "verified_route_model": verified_route_model,
         "confidential_inference_verified": confidential_verified or verified_route_model is not None,
-        "trusted_provider": confidential_verified and provider.slug in TRUSTED_PROVIDER_SLUGS,
+        "trusted_provider": provider_has_trusted_route(provider),
         "confidential_inference_label": (
             f"Verified on one managed {route_kind} route" if verified_route_model
             else "Verified" if confidential_verified else "Not verified"
@@ -8681,7 +8681,7 @@ def _provider_privacy_tier(provider: Provider) -> str:
     if provider.slug == "trustedrouter":
         return "TR gateway"
     if provider_confidential_inference(provider, prepaid=True):
-        if provider.slug in TRUSTED_PROVIDER_SLUGS:
+        if provider_has_trusted_route(provider):
             return "Trusted"
         return "Verified"
     if provider.provider_zero_data_retention:
