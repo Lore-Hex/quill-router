@@ -103,10 +103,11 @@ EPOCH = real_dt.datetime(1970, 1, 1, tzinfo=real_dt.UTC)
 TTL = real_dt.timedelta(seconds=7_200)
 
 # §5: the columns Go's two inserts name. Every other stored column of either
-# table is NULL on a row Go writes (a column a Spanner insert does not name);
-# Spanner computes the reservation's open_shard and open_expires_at itself.
-# `settled` is among them: G9 names settled=false explicitly rather than
-# relying on a column default. pricing_snapshot and heartbeat_seq hold a
+# table is NULL on a row Go writes (a column a Spanner insert does not name),
+# but the reservation's `settled`, which takes its default, false
+# (RESERVATION_DEFAULTS). Spanner computes the reservation's open_shard and
+# open_expires_at itself. The authorization's `settled` is among those named: G9
+# writes false and relies on no default. pricing_snapshot and heartbeat_seq hold a
 # value only on a stream's row (docs/design/fast-admission-streams.md
 # section 8.4), NULL on any other; gateway_request_id only when the body
 # sends the enclave's request-log id. With the lease's id goes lease_mark, NULL

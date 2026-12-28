@@ -127,6 +127,12 @@ def _assert_indexes_match(
         else:
             assert _ts_key(got_exp) == _ts_key(want_expiry), (rid, got_exp, want_expiry)
 
+    # Each open row's own expiry is what was written: one without any, and one that has
+    # the latest time there is, are two cases, though the new index has one time for both.
+    held = {rid: exp for _, exp, rid in old_rows if rid in our_ids}
+    assert {rid: None if exp is None else _ts_key(exp) for rid, exp in held.items()} == {
+        rid: None if want is None else _ts_key(want) for rid, (_, want) in expected_open.items()
+    }
     assert our_ids.intersection(old_null) and our_ids.intersection(rid for _, rid in old_dated)
 
 
