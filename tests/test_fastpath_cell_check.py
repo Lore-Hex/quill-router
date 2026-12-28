@@ -26,7 +26,7 @@ import pytest
 
 from tests.patience import HANG
 from tests.terraform_eval import Infra
-from tests.test_fastpath_p1 import _flag_takes_a_word, _source_at
+from tests.test_fastpath_p1 import _source_at
 from tests.test_fastpath_region_nodes import ADDRESS, NODE, _fleet
 from tests.test_logging_sampling import (
     EXCLUSIONS,
@@ -97,18 +97,14 @@ def parse_systemd_unit(text: str) -> dict[str, dict[str, list[str]]]:
     return sections
 
 
-def parse_exec_argv(
-    exec_start: str, takes_a_word: dict[str, bool] | None = None,
-) -> tuple[str, dict[str, str | bool], list[str]]:
+def parse_exec_argv(exec_start: str) -> tuple[str, dict[str, str | bool], list[str]]:
     """Split an ExecStart command line into (binary, flags, positionals),
-    accepting Go flag spellings (-f v, -f=v, --f v, --f=v) in any order. The flags
-    are the check's, or those that a release's command declares."""
+    accepting Go flag spellings (-f v, -f=v, --f v, --f=v) in any order."""
     tokens = shlex.split(exec_start)
     assert tokens, "empty ExecStart"
     binary = tokens[0]
-    declared = takes_a_word or {"check": False, "front": True, "edge": True, "workspace": True}
-    bool_flags = {name for name, value in declared.items() if not value}
-    value_flags = declared.keys() - bool_flags
+    bool_flags = {"check"}
+    value_flags = {"front", "edge", "workspace"}
     flags: dict[str, str | bool] = {}
     positionals: list[str] = []
     idx = 1
@@ -534,15 +530,18 @@ COMMAND_OF_EAST = ("/opt/fastpath/loadgen", {
 
 @pytest.mark.xdist_group("fastpath-pinned-source")
 def test_the_pinned_release_reads_the_checks_command_while_the_second_region_has_a_node(tmp_path: Path) -> None:
-    """Each check of a node there runs the load generator that is pinned. While the region
-    has none, a release from before the check may be pinned, as on the way back."""
+    """Each check of a node there runs the load generator that is pinned. The file of
+    that release has the command that its own tests ran with its flags
+    (TestCellCheckTakesTheNodesCommand), and it is published only when they passed. While
+    the region has no node, a release from before the file may be pinned, as on the way
+    back."""
     infra = Infra()
     if any(_is_second(node) for node in infra.of(NODE).values()):
         host = FakeNodeHost(tmp_path)
         assert _start(host) == []
         (command,) = _goes_by(CHECK, host.loaded[CHECK])["Service"]["ExecStart"]
-        declared = _flag_takes_a_word(_source_at(infra.local("fastpath_release"), "fastpath/cmd/loadgen/main.go"))
-        assert parse_exec_argv(command, declared) == COMMAND_OF_EAST
+        ran = json.loads(_source_at(infra.local("fastpath_release"), "fastpath/testdata/cell_check_command_v1.json"))
+        assert parse_exec_argv(command) == parse_exec_argv(shlex.join(["/opt/fastpath/loadgen", *ran])) == COMMAND_OF_EAST
 
 
 def test_a_node_of_the_second_region_checks_itself_every_minute(tmp_path: Path) -> None:
@@ -684,7 +683,7 @@ def _is_second(node: Any) -> bool:
 def test_the_second_regions_nodes_alone_have_the_check() -> None:
     for infra in (Infra(), _fleet()):
         for name, node in infra.of(NODE).items():
-            assert ("fastpath-cell-check" in node.get("metadata")) is _is_second(node), name
+            assert node.get("metadata").get("fastpath-cell-check") == (SYNTHETIC_WORKSPACE if _is_second(node) else None), name
     assert _node("east")[1]["fastpath-cell-check"] == SYNTHETIC_WORKSPACE
 
     # The workspace that the enabler keeps enabled.
@@ -714,6 +713,8 @@ def test_metric_and_alert_policy_configuration() -> None:
     # Metric: counter delta INT64 labelled by nothing extra.
     assert metric.get("project") == infra.local("gcp_project_id")
     assert metric.get("name") == "fastpath_cell_check_ok"
+    # One that is disabled counts nothing, and says nothing of that.
+    assert "disabled" not in metric.body.given or metric.get("disabled") is False
     assert "label_extractors" not in metric.body.given
     assert "value_extractor" not in metric.body.given
     (desc,) = metric.blocks("metric_descriptor")

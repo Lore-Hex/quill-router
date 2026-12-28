@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from ipaddress import ip_network
 from pathlib import Path
 
 import pytest
@@ -105,6 +106,11 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     assert not re.search(r"10\.128\.\d+\.\d+", runbook)
     (front,) = [c for c in commands if c.startswith("FRONT=")]
     assert "FROM tr_fastpath_member WHERE state = 'serving' AND 'frontdoor' IN UNNEST(roles)" in front
+    # Of the region whose subscriptions the watch reads, and of no other.
+    (begins,) = re.findall(r" AND STARTS_WITH\(address, '([0-9.]+)'\)", front)
+    for addresses, there in (("10.128.0.0/20", True), ("10.150.0.0/20", False)):
+        network = ip_network(addresses)
+        assert [str(network[at]).startswith(begins) for at in (2, -2)] == [there, there], addresses
     # Before the first run, in this order: the override that puts the
     # workspace at the tier, and the role the watch's Monitoring reads
     # need, both before the watch's command; before the rate rises, each

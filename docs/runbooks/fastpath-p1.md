@@ -134,10 +134,12 @@ provisioner printed, and `FRONT`
 the serving front doors, read from the fleet's members (a node keeps its
 IP only until it is replaced, as the apply of 2026-10-13 01:38Z replaced
 both; the node's own identity reads Spanner and cannot list instances).
+They are us-central1's alone, whose addresses begin with `10.128.`: the watch below
+reads that region's subscriptions, and would not see what a node of us-east4 does.
 Stop if `echo "$FRONT"` shows nothing: the read failed:
 
 ```bash
-FRONT=$(gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --sql="SELECT address FROM tr_fastpath_member WHERE state = 'serving' AND 'frontdoor' IN UNNEST(roles) ORDER BY address" | tail -n +2 | sed 's#^#http://#' | paste -sd, -)
+FRONT=$(gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --sql="SELECT address FROM tr_fastpath_member WHERE state = 'serving' AND 'frontdoor' IN UNNEST(roles) AND STARTS_WITH(address, '10.128.') ORDER BY address" | tail -n +2 | sed 's#^#http://#' | paste -sd, -)
 ```
 
 0. **The floor.** The generator's latencies include the hop from this
@@ -254,3 +256,10 @@ change to the fixture, reviewed.
 workspace's open leases with the switch, and
 `/opt/fastpath/fastpathctl -database $DB status $WS` exits 0 once nothing
 of the fast path is left of it (W2). The workspace's credit stays its own.
+
+**While us-east4 has a node, its check uses this workspace each minute** ("The second
+region's check" in `fastpath-deploy.md`). A `disable`, and a trip of the watch, leave a
+hold that the enabler keeps, so the check fails from then on, and its silence pages.
+Before a run, snooze `TR Fast path: second region cell check silent`. After it,
+`enable $WS` again, read a passing line of the check on each node there, and end the
+snooze. If the workspace was off, the week that the region is on trial begins again.

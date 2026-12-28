@@ -696,8 +696,10 @@ id or a reply body). Each of the three parts points to a different layer:
     with room, gets no grant, or cannot be reached from this node; the workspace
     lacks credit; or the front door has withdrawn.
   - `authorize_failed` with `authorized="failed"`: the owner could not seal the
-    envelope, or this node could not open it: its envelope key is not the owner's, or
-    it cannot read its own (`docs/runbooks/fastpath-key-rotation.md`).
+    envelope, or what it sealed did not pass this node's look at it. The node's journal
+    says which. A node that cannot read its envelope key does not start. Where the
+    owner is another node, its key may be one that this node does not take
+    (`docs/runbooks/fastpath-key-rotation.md`).
   - `authorize_failed` with `authorized="error"`: the node's front door did not
     answer in time, or not with a 200 and a reply that can be read, or it admitted
     without an envelope, a lease or an end of life to come.

@@ -2471,11 +2471,11 @@ do all else as above, and read a new passing line of its minute check instead ("
 second region's check") before going on. It is marked and stopped like the others:
 its own check gives it leases.
 
-**While `us-east4` has a node, the pinned release takes the flags of that check**
-(`tests/test_fastpath_region_nodes.py` holds it). To go back to a release from
-before `-check` (`f04ded16c` is the first that is pinned with it), give up that cell
-first, in the order of section 7 of `docs/design/fast-admission-regions.md`: its
-nodes are gone before the pin changes.
+**While `us-east4` has a node, the pinned release takes the command of that check**:
+its `fastpath/testdata/cell_check_command_v1.json` is the unit's
+(`tests/test_fastpath_cell_check.py` holds it). To go back to a release without that
+file, give up that cell first, in the order of section 7 of
+`docs/design/fast-admission-regions.md`: its nodes are gone before the pin changes.
 
 ## A flag the unit passes
 
