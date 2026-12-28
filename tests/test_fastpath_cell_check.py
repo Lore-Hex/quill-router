@@ -132,6 +132,63 @@ def parse_exec_argv(exec_start: str) -> tuple[str, dict[str, str | bool], list[s
     return binary, flags, positionals
 
 
+# curl, as far as the startup script goes: the metadata server under each of its
+# names, which answers only a request that has its header. Each path that is asked
+# for is kept until the service serves, and options are read as curl reads them.
+CURL = r"""
+import getopt, os, pathlib, re, sys
+from urllib.parse import urlsplit
+
+node, log, failing = pathlib.Path(os.environ["NODE"]), pathlib.Path(os.environ["LOG"]), os.environ["FAILING"]
+
+
+def unknown(what):
+    with (log / "unknown").open("a") as said:
+        print("curl:", what, file=said)
+    sys.exit(2)
+
+
+try:
+    options, urls = getopt.gnu_getopt(sys.argv[1:], "sSfH:m:w:", [
+        "silent", "show-error", "fail", "header=", "max-time=", "connect-timeout=", "retry=", "retry-delay=",
+        "write-out=", "url="])
+    for name, value in options:
+        if name in ("-m", "--max-time", "--connect-timeout", "--retry", "--retry-delay"):
+            float(value)
+except (getopt.GetoptError, ValueError) as what:
+    unknown(what)
+given = [name for name, _ in options]
+urls += [value for name, value in options if name == "--url"]
+headers = [value.partition(":") for name, value in options if name in ("-H", "--header")]
+after = ([""] + [value for name, value in options if name in ("-w", "--write-out")])[-1]
+ended = 0
+for url in urls:
+    at = urlsplit(url)
+    if at.scheme != "http" or at.netloc not in ("metadata.google.internal", "metadata", "169.254.169.254"):
+        ended = 6
+        continue
+    asked = at.path.removeprefix("/computeMetadata/v1/instance/")
+    name = {"network-interfaces/0/ip": "ip"}.get(asked, asked.removeprefix("attributes/"))
+    if not (log / "serving").exists():
+        with (log / "asked").open("a") as said:
+            print(name, file=said)
+    code, body = 404, "an error page"
+    if not any(field.strip().lower() == "metadata-flavor" and value.strip() == "Google" for field, _, value in headers):
+        code = 403
+    elif name == failing:
+        code = 500
+    elif asked in ("network-interfaces/0/ip", "attributes/" + name) and (node / name).is_file():
+        code, body = 200, (node / name).read_text()
+    failed = code != 200 and ("-f" in given or "--fail" in given)
+    text = re.sub(r"%\{(?:http_code|response_code)\}", str(code), after)
+    if "%{" in text:
+        unknown("--write-out " + after)
+    sys.stdout.write(("" if failed else body) + text.replace("\\n", "\n"))
+    ended = 22 if failed else 0
+sys.exit(ended)
+"""
+
+
 class FakeNodeHost:
     """Runs the rendered startup script, all of it, inside an isolated root
     directory using real bash."""
@@ -184,6 +241,8 @@ class FakeNodeHost:
             (meta_dir / key).write_text(value, encoding="utf-8")
         log = self.tmp / f"systemctl_{self._run_count}"
         log.mkdir()
+        curl = self.tmp / "curl.py"
+        curl.write_text(CURL, encoding="utf-8")
 
         redirected = (
             script.replace("/opt/fastpath", str(self.opt))
@@ -192,31 +251,9 @@ class FakeNodeHost:
         )
 
         standins = (
-            # The metadata server, asked with curl's own options in any order: a body,
-            # and what is to be written after it. No wait takes time.
+            # No wait takes time, and curl reaches the metadata server alone.
             "sleep() { :; }\n"
-            "curl() {\n"
-            '  local url="" name code=404 body="an error page" after="" fail="" status="%{http_code}" same="%{response_code}"\n'
-            "  while [ $# -gt 0 ]; do\n"
-            '    case "$1" in\n'
-            '      -w|--write-out) after="$2"; shift ;;\n'
-            "      -H|--header|-m|--max-time|--connect-timeout|--retry|--retry-delay) shift ;;\n"
-            '      --url) url="$2"; shift ;;\n'
-            "      -f|--fail|-sf|-fs|-sSf|-fsS|-Ssf|-Sfs|-fSs|-sfS) fail=yes ;;\n"
-            "      -s|-S|-sS|-Ss|--silent|--show-error) ;;\n"
-            '      -*) echo "curl $1" >> "$LOG/unknown"; return 2 ;;\n'
-            '      *) url="$1" ;;\n'
-            "    esac; shift\n"
-            "  done\n"
-            '  name="${url##*/}"\n'
-            '  case "$url" in http://metadata.google.internal/computeMetadata/v1/instance/*) ;; *) return 6 ;; esac\n'
-            '  [ -e "$LOG/serving" ] || echo "$name" >> "$LOG/asked"\n'
-            '  if [ -e "$NODE/$name" ]; then code=200; body="$(cat "$NODE/$name")"; fi\n'
-            '  if [ "$name" = "$FAILING" ]; then code=500; body="an error page"; fi\n'
-            '  if [ "$code" != 200 ] && [ -n "$fail" ]; then body=""; fi\n'
-            '  after="${after//$status/$code}"; printf "%s%b" "$body" "${after//$same/$code}"\n'
-            '  [ "$code" = 200 ] || [ -z "$fail" ] || return 22\n'
-            "}\n"
+            'curl() { "$PYTHON" -I "$CURL" "$@"; }\n'
             "systemd-cat() {\n"
             '  local text; text="$(cat)"\n'
             '  if [ -e "$LOG/serving" ] && [[ "$text" == *[![:space:]]* ]]; then printf "%s\\n" "$*" >> "$LOG/said"; fi\n'
@@ -233,24 +270,26 @@ class FakeNodeHost:
             # the service has been started.
             "calls=100\n"
             "systemctl() {\n"
-            # The Ops Agent runs, and goes on running. What else a call names it is asked for.
-            '  local rc=0 verb="" now="" waits=yes serves="" word agent="" words=()\n'
-            '  for word in "$@"; do case "$word" in google-cloud-ops-agent*) agent=yes ;; *) words+=("$word") ;; esac; done\n'
-            '  if [ -n "$agent" ]; then\n'
-            '    case "${words[*]}" in\n'
-            '      show*) echo 0; return 0 ;;\n'
-            '      restart|"is-active --quiet"|is-active) return 0 ;;\n'
+            '  local rc=0 verb="" now="" waits=yes serves="" agent="" takes="" word words=() units=()\n'
+            '  for word in "$@"; do\n'
+            '    case "$takes$word" in\n'
+            '      google-cloud-ops-agent*) agent=yes; continue ;;\n'
+            "      -p|--property) takes=yes ;;\n"
+            '      yes*) takes="" ;;\n'
+            "      --now) now=yes ;;\n"
+            '      --no-block) waits="" ;;\n'
+            "      -*) ;;\n"
+            '      *) if [ -z "$verb" ]; then verb="$word"; else units+=("$word"); fi ;;\n'
             "    esac\n"
+            '    words+=("$word")\n'
+            "  done\n"
+            # The Ops Agent runs, and goes on running. What a call names beside it is asked for.
+            '  if [ -n "$agent" ] && [ "${#units[@]}" = 0 ]; then\n'
+            '    case "$verb" in show) echo 0; return 0 ;; restart|is-active) return 0 ;; esac\n'
             "  fi\n"
             '  set -- "${words[@]}"\n'
             '  calls=$((calls + 1)); cp -R "$SYSTEMD_DIR" "$LOG/$calls"\n'
-            '  for word in "$@"; do\n'
-            '    case "$word" in\n'
-            '      --now) now=yes; continue ;;\n'
-            '      --no-block) waits=""; continue ;;\n'
-            "      -*) continue ;;\n"
-            "    esac\n"
-            '    if [ -z "$verb" ]; then verb="$word"; continue; fi\n'
+            '  for word in ${units[@]+"${units[@]}"}; do\n'
             '    case "$word" in *.*) ;; *) word="$word.service" ;; esac\n'
             '    [ -e "$LOG/serving" ] || echo "$word" >> "$LOG/asked"\n'
             '    if [ ! -f "$SYSTEMD_DIR/$word" ]; then rc=5; fi\n'
@@ -276,6 +315,8 @@ class FakeNodeHost:
                 "LOG": str(log),
                 "FAILING": failing,
                 "SYSTEMD_DIR": str(self.systemd),
+                "PYTHON": sys.executable,
+                "CURL": str(curl),
                 "TMPDIR": str(self.tmp),
             },
         )
@@ -664,8 +705,10 @@ def test_metric_and_alert_policy_configuration() -> None:
     assert cond.blocks("condition_matched_log") == []
     (absent,) = cond.blocks("condition_absent")
     (agg,) = absent.blocks("aggregations")
-    # A quarter of an hour with the time that a point stays in the window.
-    assert _duration(absent.get("duration")) + _duration(agg.get("alignment_period")) == 900
+    # A quarter of an hour with the time that a point stays in the window, each
+    # as Monitoring takes it: whole minutes, two of them at the least, and one.
+    silent, window = _duration(absent.get("duration")), _duration(agg.get("alignment_period"))
+    assert silent + window == 900 and silent >= 120 and silent % 60 == 0 and window >= 60
     assert agg.get("per_series_aligner") == "ALIGN_SUM"
     assert agg.get("cross_series_reducer") == "REDUCE_SUM"
     assert "group_by_fields" not in agg.body.given
@@ -798,15 +841,25 @@ def _arguments(words: list[str], flags: str = "", options: str = "") -> argparse
     return parser.parse_intermixed_args(words)
 
 
+def _shows_the_line(form: str) -> bool:
+    """Whether a gcloud --format prints what an entry says: whole entries, or a
+    column for its payload or the payload's MESSAGE. Nothing is said of a column
+    that is made into something else on its way, but for its label."""
+    parts = re.fullmatch(r"([\w-]+)(?:\[[^\]]*\])?(?:\((.*)\))?", form, re.S)
+    assert parts, form
+    if parts[2] is None:
+        return parts[1] in {"json", "yaml", "flattened", "text"}
+    column = r"""\s*(["']?)jsonPayload\1(\.(["']?)MESSAGE\3)?(:label=[\w"']*)?\s*"""
+    return any(re.fullmatch(column, one) for one in parts[2].split(","))
+
+
 @pytest.mark.parametrize("runbook, good", [("fastpath-alerts.md", False), ("fastpath-deploy.md", True)])
 def test_the_runbooks_query_finds_the_second_regions_lines(tmp_path: Path, runbook: str, good: bool) -> None:
     ((command, *words),) = _runs(tmp_path, runbook, "fastpath cell check: ")
     asked = _arguments(words, options="--project --freshness --limit --format --order")
     logging, read, query = asked.rest
     assert (command, logging, read, asked.project) == ("gcloud", "logging", "read", ["quill-cloud-proxy"])
-    # What the line says is shown, unless whole entries are.
-    shown = re.compile(r"""(?<![\w."'-])(["']?)jsonPayload\1(\.(["']?)MESSAGE\3)?(?![\w."'\[-])""")
-    assert not asked.format or asked.format[-1] in {"json", "yaml"} or shown.search(asked.format[-1])
+    assert not asked.format or _shows_the_line(asked.format[-1]), asked.format
     lines = {True: "fastpath cell check: ok=true took_ms=9", False: "fastpath cell check: ok=false took_ms=9 what={}"}
     for zone in ("us-east4-b", "us-east4-c"):
         assert matches(query, _journal_entry(lines[good], zone=zone))
