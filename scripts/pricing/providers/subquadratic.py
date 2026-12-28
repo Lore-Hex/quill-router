@@ -48,7 +48,7 @@ RETIRED_IDS = frozenset({
     "subq-1p2-medium",
 })
 
-# 50% off launch sale runs until 2026-12-27 23:59 PST (UTC-8) = 2026-12-28T07:59:00Z.
+# 50% off launch sale runs until 2027-01-03 17:00 PST (UTC-8) = 2027-01-04T01:00:00Z.
 SALE_ENDS_AT = SUBQ_SALE_ENDS_AT
 
 _SAVANT_SALE = (50_000, 5_000, 250_000)

@@ -119,7 +119,7 @@ def test_rolling_row_ceilings_page_only_when_refresh_stops_renewing_them(monkeyp
     assert f"{provider} models" in events[0][0] and " expired; " in events[0][0]
 
 
-SALE_END = datetime(2026, 12, 28, 7, 59, tzinfo=UTC)
+SALE_END = datetime(2027, 1, 4, 1, 0, tzinfo=UTC)
 SALE_PROVIDER = "subquadratic"
 HOUR = timedelta(hours=1)
 SECOND = timedelta(seconds=1)
@@ -166,16 +166,16 @@ def test_a_sale_that_ends_by_itself_is_reported_only_if_its_routes_stay_off_sale
     price_lists(SALE_PROVIDER, now - HOUR)
     assert route_health.report_catalog_freshness(endpoints=routes, now=now) == [SALE_PROVIDER]
     ((message, _),) = alerts
-    assert " expired; deadline=2026-12-28T07:59:00+00:00." in message
+    assert " expired; deadline=2027-01-04T01:00:00+00:00." in message
 
 
 @pytest.mark.parametrize(
     ("now", "reported"),
     [
-        (SALE_END - 20 * HOUR, "/1 expire within 48 hours; deadline=2026-12-28T17:59:00+00:00."),
-        (SALE_END + 11 * HOUR, "/1 expired; deadline=2026-12-28T17:59:00+00:00."),
+        (SALE_END - 20 * HOUR, "/1 expire within 48 hours; deadline=2027-01-04T11:00:00+00:00."),
+        (SALE_END + 11 * HOUR, "/1 expired; deadline=2027-01-04T11:00:00+00:00."),
         # Its own models are still off sale, so nothing brought their next price.
-        (SALE_END + 12 * HOUR, f"/0, {SALE_PROVIDER}/1 expired; deadline=2026-12-28T07:59:00+00:00."),
+        (SALE_END + 12 * HOUR, f"/0, {SALE_PROVIDER}/1 expired; deadline=2027-01-04T01:00:00+00:00."),
     ],
     ids=["before it", "after both", "after its grace"],
 )
