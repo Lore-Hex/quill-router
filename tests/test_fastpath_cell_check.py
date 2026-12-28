@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import shlex
 import shutil
@@ -58,8 +59,11 @@ def parse_systemd_unit(text: str) -> dict[str, dict[str, list[str]]]:
 
     Follows systemd.syntax(7) comment lines (# or ;) and trailing-backslash
     line continuations so harmless rewrites (line wrapping, key order) produce
-    the same parsed structure.
+    the same parsed structure. It refuses what systemd and Python may read each in
+    a way of its own: any character but plain ones, and a section's name that does
+    not stand alone on its line.
     """
+    assert re.fullmatch(r"[ -~\n]*", text), f"not in plain characters: {text!a}"
     sections: dict[str, dict[str, list[str]]] = {}
     current: dict[str, list[str]] | None = None
     lines = text.splitlines()
@@ -84,8 +88,8 @@ def parse_systemd_unit(text: str) -> dict[str, dict[str, list[str]]]:
                 break
         line = buf.strip()
         if line.startswith("[") and line.endswith("]"):
-            name = line[1:-1].strip()
-            assert name, f"empty section header: {line!r}"
+            name = raw[1:-1]
+            assert re.fullmatch(r"\[[A-Za-z]+\]", raw), f"no section's name: {raw!r}"
             current = sections.setdefault(name, {})
             continue
         assert current is not None, f"assignment outside section: {line!r}"
@@ -95,9 +99,15 @@ def parse_systemd_unit(text: str) -> dict[str, dict[str, list[str]]]:
     return sections
 
 
+GO_TRUE = frozenset({"1", "t", "T", "true", "TRUE", "True"})
+GO_FALSE = frozenset({"0", "f", "F", "false", "FALSE", "False"})
+
+
 def parse_exec_argv(exec_start: str) -> tuple[str, dict[str, str | bool], list[str]]:
     """Split an ExecStart command line into (binary, flags, positionals),
     accepting Go flag spellings (-f v, -f=v, --f v, --f=v) in any order."""
+    # systemd reads an escape, a specifier and a variable in ways of its own.
+    assert not set(exec_start) & set("\\%$"), f"not as it stands: {exec_start!r}"
     tokens = shlex.split(exec_start)
     assert tokens, "empty ExecStart"
     binary = tokens[0]
@@ -120,9 +130,11 @@ def parse_exec_argv(exec_start: str) -> tuple[str, dict[str, str | bool], list[s
             name, val = body.split("=", 1)
             assert name not in flags, f"duplicate flag {name!r}"
             if name in bool_flags:
-                assert val in ("true", "false"), f"bad bool value {val!r}"
-                flags[name] = val == "true"
+                # As Go's strconv.ParseBool reads one.
+                assert val in GO_TRUE | GO_FALSE, f"bad bool value {val!r}"
+                flags[name] = val in GO_TRUE
             else:
+                assert name in value_flags, f"unexpected flag {tok!r} in ExecStart"
                 flags[name] = val
         elif body in bool_flags:
             assert body not in flags, f"duplicate flag {body!r}"
@@ -517,21 +529,29 @@ def _start(host: FakeNodeHost, node: str = "east", *, loadgen: bool = True, fail
     return host.said
 
 
-def test_a_node_of_the_second_region_checks_itself_every_minute(tmp_path: Path) -> None:
+@pytest.mark.parametrize("node", ["east", "east-plain"])
+def test_a_node_of_the_second_region_checks_itself_every_minute(tmp_path: Path, node: str) -> None:
     host = FakeNodeHost(tmp_path)
-    assert _start(host) == []
+    assert _start(host, node) == []
     # The timer runs from now on, and the start waits for no check.
     assert host.units() == ({SERVICE, TIMER}, {SERVICE, TIMER, CHECK}, {SERVICE, TIMER, CHECK})
+    at_first = dict(host.loaded)
 
     host.boot()
     assert set(host.active) == {SERVICE, TIMER}
+    assert host.loaded == at_first
 
+    assert len(parse_systemd_unit(host.loaded[CHECK])["Service"]["ExecStart"]) == 1
     check, timer = (_goes_by(unit, host.loaded[unit]) for unit in (CHECK, TIMER))
     service = check["Service"]
     (command,) = service.pop("ExecStart")
     assert parse_exec_argv(command) == ("/opt/fastpath/loadgen", {
-        "check": True, "front": f"http://{ADDRESS['east']}:8080", "edge": f"http://{ADDRESS['east']}:8081",
+        "check": True, "front": f"http://{ADDRESS[node]}:8080", "edge": f"http://{ADDRESS[node]}:8081",
         "workspace": SYNTHETIC_WORKSPACE}, [])
+    # And as the file that the program's own test runs has it (TestCellCheckTakesTheNodesCommand).
+    words = json.loads((ROOT / "fastpath/testdata/cell_check_command_v1.json").read_text(encoding="utf-8"))
+    ran = shlex.join(["/opt/fastpath/loadgen", *words]).replace(ADDRESS["east"], ADDRESS[node])
+    assert parse_exec_argv(ran) == parse_exec_argv(command)
     # A oneshot, so that no two run at once, which has ended when it exits, so that
     # the timer starts the next. It ends by itself in 45 seconds.
     assert service.pop("Type") == "oneshot"
@@ -646,6 +666,24 @@ def test_systemd_parser_tolerates_harmless_rewrites() -> None:
         "edge": "http://10.150.0.2:8081",
         "workspace": SYNTHETIC_WORKSPACE,
     }
+
+
+@pytest.mark.parametrize(("word", "read"), [("-check=1", True), ("--check=T", True), ("-check=false", False)])
+def test_a_commands_switch_is_read_as_go_reads_it(word: str, read: bool) -> None:
+    assert parse_exec_argv(f"loadgen {word}") == ("loadgen", {"check": read}, [])
+
+
+@pytest.mark.parametrize("words", [
+    "-check=yes", "-check=", "-chek", "-chek=true", "-fronts=http://a", "-front", "-front=a -front b", "-check=\\t", "-front=%H", "-front=$A"])
+def test_a_command_that_is_not_plainly_the_checks_is_refused(words: str) -> None:
+    with pytest.raises(AssertionError):
+        parse_exec_argv(f"loadgen {words}")
+
+
+@pytest.mark.parametrize("text", ["[Service ]\nType=oneshot\n", " [Service]\n", "[]\n", "[Service]\nType=oneshot\u00a0\n", "[Service]\nType=\toneshot\n"])
+def test_a_unit_that_systemd_may_read_otherwise_is_refused(text: str) -> None:
+    with pytest.raises(AssertionError):
+        parse_systemd_unit(text)
 
 
 # --- Terraform evaluation via tests/terraform_eval.py ------------------------
