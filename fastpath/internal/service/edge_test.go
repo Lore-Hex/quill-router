@@ -796,7 +796,8 @@ func TestTheDecideShadowRunsOnlyWithItsFlag(t *testing.T) {
 // capped key's rows (docs/design/fast-admission-e2-soft-caps.md section
 // 4.3), each with its flag and neither without. With no reader the decide
 // path passes every capped key as key_cap.unread and the shadow checks
-// none, both silently, so the wiring is held here. It needs no Spanner: the
+// none, which a test that only looks for an answer does not see, so the wiring
+// is held here. It needs no Spanner: the
 // store is only handed on.
 func TestTheDecidePathAndItsShadowReadCapsFromTheStore(t *testing.T) {
 	s := &store.Store{}
