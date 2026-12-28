@@ -99,6 +99,7 @@ and 4 seconds, then the run stops before the send. A send is never repeated.
 
 A run starts on no further member after two minutes, and the next one goes on
 from there: the task is stopped after 270 seconds, and a send must not be cut off.
+New accounts are enrolled after the sends. They are not due before a later run.
 
 An alert policy, "Welcome worker is failing or stopped", emails the
 "TrustedRouter security alerts" channel after three failed runs in 30 minutes,

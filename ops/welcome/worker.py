@@ -303,8 +303,8 @@ def verify_reply_route(db, now):
 def tick(
     db, reader, ses, run, batch, now, reply_check=has_reply, *, checkpoint=None, until=math.inf
 ):
-    """Enroll and send. No member's turn begins once time.monotonic() has reached `until`."""
-    discover(db, reader, ses, run, now)
+    """Send what is due, then enroll. No member's turn begins once time.monotonic() has
+    reached `until`; enrolling comes last, so that it takes no time from the turns."""
     # No unbounded history walk. Keep the identifiers only while the account is active.
     with db:
         db.execute(
@@ -395,6 +395,7 @@ def tick(
         )
         if count >= 8:
             break
+    discover(db, reader, ses, run, now)
     return count
 
 

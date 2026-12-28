@@ -416,7 +416,10 @@ class Wire:
         self.name = model.name
 
     def answer(self, request, **_kw):
-        self.asked.append(self.name)
+        name = self.name
+        if name == "PutConfigurationSetSendingOptions":
+            name = {True: "open", False: "close"}[json.loads(request.body)["SendingEnabled"]]
+        self.asked.append(name)
         status, body = 200, {"SendingOptions": {"SendingEnabled": False}, "MessageId": "mid"}
         if len(self.asked) in self.throttled:
             status, body = 429, {"__type": "TooManyRequestsException"}
@@ -427,17 +430,17 @@ class Wire:
         return AWSResponse(request.url, status, headers, raw)
 
 
-SWITCH, SEND, LOOK = "PutConfigurationSetSendingOptions", "SendEmail", "GetConfigurationSet"
+SEND, LOOK = "SendEmail", "GetConfigurationSet"
 
 
 @pytest.mark.parametrize(
     ("throttled", "asked_for", "status"),
     [
-        ((), [SWITCH, SEND, SWITCH, LOOK], "accepted"),
-        ((1,), [SWITCH, SWITCH, LOOK], "pending"),
-        ((2,), [SWITCH, SEND, SWITCH, LOOK], "pending"),
-        ((3,), [SWITCH, SEND, SWITCH], "pending"),
-        ((4,), [SWITCH, SEND, SWITCH, LOOK], "pending"),
+        ((), ["open", SEND, "close", LOOK], "accepted"),
+        ((1,), ["open", "close", LOOK], "pending"),
+        ((2,), ["open", SEND, "close", LOOK], "pending"),
+        ((3,), ["open", SEND, "close"], "pending"),
+        ((4,), ["open", SEND, "close", LOOK], "pending"),
     ],
 )
 def test_a_throttled_send_is_not_sent_again(ctx, clock, throttled, asked_for, status):
@@ -472,7 +475,17 @@ def test_the_real_client_asks_a_throttled_lookup_four_times(clock, name):
     assert clock.events == [1, 2, 4]
 
 
-B = replace(A, uid="second", workspace="second", address="second@sample.invalidmail", signup=T + 1)
+def person(name, signup=T):
+    return replace(A, uid=name, workspace=name, address=f"{name}@sample.invalidmail", signup=signup)
+
+
+def slow_reader(reader, clock, people, seconds):
+    def accounts(keys):
+        clock.now += seconds
+        return [a for a in people if a.workspace in keys]
+
+    reader.accounts = accounts
+    reader.recent = lambda lo, hi: [a.workspace for a in people if lo <= a.signup < hi]
 
 
 @pytest.mark.parametrize(
@@ -482,45 +495,51 @@ B = replace(A, uid="second", workspace="second", address="second@sample.invalidm
         (119, 0, 2),
         (120, 0, 0),
         (121, 0, 0),
-        # Two lookups a member: the second one's turn begins at 119, 120 and 121.
-        (99, 10, 2),
-        (100, 10, 1),
-        (101, 10, 1),
-        # A turn that has begun is carried through.
-        (119, 60, 1),
+        # One read of all accounts, then a read and two lookups a turn: the second turn
+        # begins at 119, 120 and 121.
+        (79, 10, 2),
+        (80, 10, 1),
+        (81, 10, 1),
+        # A turn that has begun is carried through, wherever the time runs out in it.
+        (119, 1, 0),
+        (118, 1, 1),
+        (117, 1, 1),
+        (116, 1, 1),
     ],
 )
 def test_no_turn_begins_after_the_deadline(ctx, clock, start, seconds, sent):
     db, reader, ses, batch = ctx
-    enroll(db, B, T)
+    second = person("second", T + 1)
+    enroll(db, second, T)
     db.execute("UPDATE members SET arm='treatment'")
-    reader.accounts = lambda ws: [a for a in (A, B) if a.workspace in ws]
+    slow_reader(reader, clock, [A, second], seconds)
     follow(ses, clock, seconds=seconds)
     clock.now = start
     assert tick(db, reader, ses, RUN, batch, T + 2 * HOUR, until=120) == sent == len(ses.sent)
     looked_up = [event[1] for event in clock.events if event[0] == "get_contact"]
-    assert looked_up == [A.address, B.address][:sent]
+    assert looked_up == [A.address, second.address][:sent]
     # Who had no turn has it in the next run, five minutes later.
     assert tick(db, reader, ses, RUN, batch, T + 2 * HOUR + 300) == 2 - sent
 
 
-def test_enrolling_that_takes_long_leaves_the_emails_to_the_next_run(ctx, clock):
+def test_enrolling_takes_no_time_from_the_emails(ctx, clock):
     db, reader, ses, batch = ctx
-    db.execute("INSERT INTO run VALUES(1,?,?,'',1)", (T, T))
+    db.execute("INSERT INTO run VALUES(1,?,?,'',1)", (T, T + 1))
     db.execute("INSERT INTO rollout VALUES(1,?)", (T,))
-    reader.recent = lambda lo, hi: [B.workspace]
-    reader.accounts = lambda ws: [a for a in (A, B) if a.workspace in ws]
-    follow(ses, clock, seconds=60)
+    new = [person(f"new{i}", T + 1 + i) for i in range(5)]
+    slow_reader(reader, clock, [A, *new], 0)
+    follow(ses, clock, seconds=100)
     run = db.execute("SELECT * FROM run").fetchone()
-    assert tick(db, reader, ses, run, batch, T + 1200, until=120) == 0
-    assert clock.events == asked("get_suppressed_destination", 0, B.address) + asked(
-        "get_contact", 0, B.address
-    )
+    assert tick(db, reader, ses, run, batch, T + 1200, until=120) == 1
+    # The email first, and then every new account, however long that takes.
+    assert [event for event in clock.events if event[0] == "get_contact"] == [
+        ("get_contact", a.address) for a in [A, *new]
+    ]
     assert db.execute("SELECT cursor FROM run").fetchone()[0] == T + 600
-    assert db.execute("SELECT count(*) FROM members").fetchone()[0] == 2
-    reader.recent = lambda lo, hi: []
+    assert db.execute("SELECT count(*) FROM members").fetchone()[0] == 6
+    # The new ones' emails are due in the next run.
     run = db.execute("SELECT * FROM run").fetchone()
-    assert tick(db, reader, ses, run, batch, T + 1500) == 2
+    assert tick(db, reader, ses, run, batch, T + 1500) == 5
 
 
 def test_metrics_dedup_and_preview_separation(ctx):
