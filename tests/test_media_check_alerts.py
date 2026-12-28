@@ -2,23 +2,28 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ALERT = (ROOT / "infra" / "media_check_alerts.tf").read_text(encoding="utf-8")
 
 
-def test_the_alert_names_both_deployed_jobs() -> None:
-    refresh = (ROOT / "scripts" / "deploy" / "synthetic_image_refresh.sh").read_text(encoding="utf-8")
-    deployed = set(re.findall(r'"us-central1:(trusted-router-(?:image|video)-generation-us-central1):worker"', refresh))
-    watched = set(re.findall(r'resource\.labels\.job_name=\\"([^"\\]+)\\"', ALERT))
-    assert len(deployed) == 2
-    assert watched == deployed
+def deployed_job(kind: str) -> str:
+    """The name that scripts/deploy/synthetic.sh gives the job of this kind."""
+    script = (ROOT / "scripts" / "deploy" / "synthetic.sh").read_text(encoding="utf-8")
+    [region] = re.findall(rf'^{kind}_region="([a-z0-9-]+)"$', script, re.MULTILINE)
+    [name] = re.findall(rf'^{kind}_job_name="([a-z-]+)\$\{{{kind}_region\}}"$', script, re.MULTILINE)
+    return f"{name}{region}"
 
 
-def test_the_video_job_alerts_on_a_crash_and_not_on_a_failed_video() -> None:
-    image, video = ALERT[ALERT.index("media_check_failed_filter") :].split("trusted-router-video-generation", 1)
-    assert "/Jobs.RunJob" in image and "severity>=ERROR" in image
-    assert "Traceback (most recent call last)" in video.split("resource \"google_monitoring", 1)[0]
-    assert "/Jobs.RunJob" not in video.split("resource \"google_monitoring", 1)[0]
+def test_the_alert_matches_every_failed_run_of_both_deployed_jobs() -> None:
+    alert = (ROOT / "infra" / "media_check_alerts.tf").read_text(encoding="utf-8")
+    [terms] = re.findall(r'media_check_failed_filter = join\(" AND ", \[\n(.*?)\n  \]\)', alert, re.DOTALL)
+    assert [json.loads(line.strip().removesuffix(",")) for line in terms.splitlines()] == [
+        'resource.type="cloud_run_job"',
+        f'resource.labels.job_name=("{deployed_job("image")}" OR "{deployed_job("video")}")',
+        'protoPayload.methodName="/Jobs.RunJob"',
+        "severity>=ERROR",
+    ]
+    assert alert.count("filter = local.media_check_failed_filter") == 1
