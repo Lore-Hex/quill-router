@@ -1506,11 +1506,13 @@ func TestCellCheckTakesNoHeartbeatWithoutItsHold(t *testing.T) {
 	}
 	// Each of the counts, at the open heartbeat, which has none, and later.
 	for field := range reflect.TypeFor[record.Counts]().NumField() {
-		for seq := range int64(2) {
-			cases[fmt.Sprintf("another count %d of %d", field, seq+1)] = hearts{seq + 1, func(h *hold) {
-				count := reflect.ValueOf(h.Counts).Elem().Field(field)
-				count.SetInt(count.Int() + 1)
-			}, false}
+		for _, seq := range []int64{1, 2} {
+			for _, by := range []int64{-1, 1} {
+				cases[fmt.Sprintf("another count %d by %d of %d", field, by, seq)] = hearts{seq, func(h *hold) {
+					count := reflect.ValueOf(h.Counts).Elem().Field(field)
+					count.SetInt(count.Int() + by)
+				}, false}
+			}
 		}
 	}
 	for name, tc := range cases {

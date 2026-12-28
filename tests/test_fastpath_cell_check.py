@@ -13,6 +13,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -191,17 +192,30 @@ class FakeNodeHost:
         )
 
         standins = (
-            # The metadata server, which the script asks for a body and a status (-w),
-            # or for a body alone. No wait takes time.
+            # The metadata server, asked with curl's own options in any order: a body,
+            # and what is to be written after it. No wait takes time.
             "sleep() { :; }\n"
             "curl() {\n"
-            '  local url="${!#}" name code=404 body=""; name="${url##*/}"\n'
+            '  local url="" name code=404 body="an error page" after="" fail="" status="%{http_code}" same="%{response_code}"\n'
+            "  while [ $# -gt 0 ]; do\n"
+            '    case "$1" in\n'
+            '      -w|--write-out) after="$2"; shift ;;\n'
+            "      -H|--header|-m|--max-time|--connect-timeout|--retry|--retry-delay) shift ;;\n"
+            '      --url) url="$2"; shift ;;\n'
+            "      -f|--fail|-sf|-fs|-sSf|-fsS|-Ssf|-Sfs|-fSs|-sfS) fail=yes ;;\n"
+            "      -s|-S|-sS|-Ss|--silent|--show-error) ;;\n"
+            '      -*) echo "curl $1" >> "$LOG/unknown"; return 2 ;;\n'
+            '      *) url="$1" ;;\n'
+            "    esac; shift\n"
+            "  done\n"
+            '  name="${url##*/}"\n'
             '  case "$url" in http://metadata.google.internal/computeMetadata/v1/instance/*) ;; *) return 6 ;; esac\n'
             '  [ -e "$LOG/serving" ] || echo "$name" >> "$LOG/asked"\n'
             '  if [ -e "$NODE/$name" ]; then code=200; body="$(cat "$NODE/$name")"; fi\n'
-            '  if [ "$name" = "$FAILING" ]; then code=500; body=""; fi\n'
-            '  case " $* " in *" -w "*) printf "%s\\n%s" "$body" "$code"; return 0 ;; esac\n'
-            '  [ "$code" = 200 ] || return 22; printf "%s" "$body"\n'
+            '  if [ "$name" = "$FAILING" ]; then code=500; body="an error page"; fi\n'
+            '  if [ "$code" != 200 ] && [ -n "$fail" ]; then body=""; fi\n'
+            '  after="${after//$status/$code}"; printf "%s%b" "$body" "${after//$same/$code}"\n'
+            '  [ "$code" = 200 ] || [ -z "$fail" ] || return 22\n'
             "}\n"
             "systemd-cat() {\n"
             '  local text; text="$(cat)"\n'
@@ -219,10 +233,17 @@ class FakeNodeHost:
             # the service has been started.
             "calls=100\n"
             "systemctl() {\n"
-            # The Ops Agent runs, and goes on running.
-            '  case "$*" in *google-cloud-ops-agent*) if [ "$1" = show ]; then echo 0; fi; return 0 ;; esac\n'
+            # The Ops Agent runs, and goes on running. What else a call names it is asked for.
+            '  local rc=0 verb="" now="" waits=yes serves="" word agent="" words=()\n'
+            '  for word in "$@"; do case "$word" in google-cloud-ops-agent*) agent=yes ;; *) words+=("$word") ;; esac; done\n'
+            '  if [ -n "$agent" ]; then\n'
+            '    case "${words[*]}" in\n'
+            '      show*) echo 0; return 0 ;;\n'
+            '      restart|"is-active --quiet"|is-active) return 0 ;;\n'
+            "    esac\n"
+            "  fi\n"
+            '  set -- "${words[@]}"\n'
             '  calls=$((calls + 1)); cp -R "$SYSTEMD_DIR" "$LOG/$calls"\n'
-            '  local rc=0 verb="" now="" waits=yes serves="" word\n'
             '  for word in "$@"; do\n'
             '    case "$word" in\n'
             '      --now) now=yes; continue ;;\n'
@@ -260,6 +281,8 @@ class FakeNodeHost:
         )
         asked = log / "asked"
         assert not re.search(r"command not found|No such file", ran.stderr), ran.stderr
+        unknown = log / "unknown"
+        assert not unknown.exists(), unknown.read_text(encoding="utf-8")
         self.asked_before_serving = set(asked.read_text(encoding="utf-8").split()) if asked.exists() else set()
         said = log / "said"
         self.said = [_priority(line) for line in said.read_text(encoding="utf-8").splitlines()] if said.exists() else []
@@ -331,11 +354,18 @@ def _warns(said: list[str]) -> bool:
 
 def _seconds(text: str) -> float:
     """A time span of systemd.time(7) in seconds."""
-    units = {"us": 1e-6, "usec": 1e-6, "ms": 1e-3, "msec": 1e-3, "": 1, "s": 1, "sec": 1, "second": 1, "seconds": 1, "m": 60, "min": 60, "minute": 60, "minutes": 60,
+    units = {"us": 1e-6, "\u00b5s": 1e-6, "\u03bcs": 1e-6, "usec": 1e-6, "ms": 1e-3, "msec": 1e-3, "": 1, "s": 1, "sec": 1, "second": 1, "seconds": 1, "m": 60, "min": 60, "minute": 60, "minutes": 60,
              "h": 3600, "hr": 3600, "hour": 3600, "hours": 3600}
-    parts = re.findall(r"(\d+(?:\.\d+)?)\s*([a-z]*)", text)
-    assert parts and not re.sub(r"(\d+(?:\.\d+)?)\s*([a-z]*)", "", text).strip(), text
+    span = r"(\d+(?:\.\d+)?)\s*([a-z\u00b5\u03bc]*)"
+    parts = re.findall(span, text)
+    assert parts and not re.sub(span, "", text).strip(), text
     return sum(float(number) * units[unit] for number, unit in parts)
+
+
+def _duration(text: str) -> Fraction:
+    """A duration as Monitoring takes it, in seconds."""
+    assert re.fullmatch(r"\d+(\.\d{1,9})?s", text), text
+    return Fraction(text[:-1])
 
 
 def _flag(text: str) -> bool:
@@ -627,7 +657,7 @@ def test_metric_and_alert_policy_configuration() -> None:
     assert policy.get("display_name").startswith("TR Fast path:")
     # No data is the fault itself, so that an incident must not close for want of it.
     (strategy,) = policy.blocks("alert_strategy")
-    assert _seconds(strategy.get("auto_close")) == 7 * 24 * 3600
+    assert _duration(strategy.get("auto_close")) == 7 * 24 * 3600
 
     (cond,) = policy.blocks("conditions")
     assert cond.blocks("condition_threshold") == []
@@ -635,7 +665,7 @@ def test_metric_and_alert_policy_configuration() -> None:
     (absent,) = cond.blocks("condition_absent")
     (agg,) = absent.blocks("aggregations")
     # A quarter of an hour with the time that a point stays in the window.
-    assert _seconds(absent.get("duration")) + _seconds(agg.get("alignment_period")) == 900
+    assert _duration(absent.get("duration")) + _duration(agg.get("alignment_period")) == 900
     assert agg.get("per_series_aligner") == "ALIGN_SUM"
     assert agg.get("cross_series_reducer") == "REDUCE_SUM"
     assert "group_by_fields" not in agg.body.given
@@ -739,9 +769,11 @@ def _runs(tmp_path: Path, runbook: str, about: str) -> list[list[str]]:
         "print(now.strftime(form[1:].replace('%F', '%Y-%m-%d').replace('%T', '%H:%M:%S')))\n", encoding="utf-8")
     standins = (
         'note() { printf "%s\\0" "$@" >> "$LOG"; printf "\\n\\0" >> "$LOG"; }\n'
-        'gcloud() { case "${1-} ${2-}|${*:3}|$#" in\n'
-        '  "auth print-access-token||2"|"auth print-access-token|--quiet|3"|"auth print-access-token|-q|3") echo a-token ;;\n'
-        '  auth*) return 2 ;; *) note gcloud "$@" ;; esac; }\n'
+        # A token is asked for in two words, with gcloud's --quiet wherever it stands.
+        "gcloud() {\n"
+        '  local word words=(); for word in "$@"; do case "$word" in -q|--quiet) ;; *) words+=("$word") ;; esac; done\n'
+        '  case "${#words[@]}|${words[*]}" in "2|auth print-access-token") echo a-token ;;\n'
+        '  *"|auth"*) return 2 ;; *) note gcloud "$@" ;; esac; }\n'
         'curl() { note curl "$@"; }\n'
         'date() { "$PYTHON" -I "$DATE" "$@"; }\n'
     )
@@ -773,7 +805,7 @@ def test_the_runbooks_query_finds_the_second_regions_lines(tmp_path: Path, runbo
     logging, read, query = asked.rest
     assert (command, logging, read, asked.project) == ("gcloud", "logging", "read", ["quill-cloud-proxy"])
     # What the line says is shown, unless whole entries are.
-    shown = re.compile(r"""(?<![\w.])jsonPayload(\.(["']?)MESSAGE\2)?(?![\w."'])""")
+    shown = re.compile(r"""(?<![\w."'-])(["']?)jsonPayload\1(\.(["']?)MESSAGE\3)?(?![\w."'\[-])""")
     assert not asked.format or asked.format[-1] in {"json", "yaml"} or shown.search(asked.format[-1])
     lines = {True: "fastpath cell check: ok=true took_ms=9", False: "fastpath cell check: ok=false took_ms=9 what={}"}
     for zone in ("us-east4-b", "us-east4-c"):
@@ -809,10 +841,12 @@ def test_the_new_cells_gate_asks_monitoring_for_a_point_since_the_apply(tmp_path
     ]
 
 
-def _instant(text: str) -> datetime:
-    """A time as Monitoring takes it (RFC 3339)."""
-    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", text), text
-    return datetime.fromisoformat(text)
+def _instant(text: str) -> tuple[datetime, Fraction]:
+    """A time as Monitoring takes it (RFC 3339, to the nanosecond): its second, and
+    the part of one."""
+    form = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d{1,9})?(Z|[+-][01]\d:[0-5]\d|[+-]2[0-3]:[0-5]\d)", text)
+    assert form, text
+    return datetime.fromisoformat(form[1] + form[3]), Fraction(f"0{form[2] or ''}")
 
 
 def _clauses(monitoring_filter: str) -> set[str]:
