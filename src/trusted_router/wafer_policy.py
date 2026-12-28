@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
-WAFER_MANIFEST_PATH = (
-    Path(__file__).resolve().parent / "data" / "provider_models" / "wafer.json"
-)
+from trusted_router import refreshed_data
+
+WAFER_MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "wafer.json"
 
 
 @lru_cache(maxsize=1)

@@ -67,10 +67,10 @@ recovery key. Never put passwords, seeds or macaroons in instance metadata.
 
 ## Inbound liquidity
 
-Greg opens a channel **from his node to ours**, funded on his side, with no push
+The Lightning partner opens a channel **from their node to ours**, funded on their side, with no push
 amount. That remote balance is our receiving capacity, not money donated to us.
 Provide the real `identity_pubkey@node.lightningrouter.ai:9735` from `getinfo`.
-Agree capacity with Greg; do not confuse channel opening with paying a BTC
+Agree capacity with the partner; do not confuse channel opening with paying a BTC
 address or Lightning invoice. Wait for the channel's confirmations and verify
 it is active with usable remote balance before accepting customer deposits.
 

@@ -1,10 +1,51 @@
 """Approved v2 routes, real download contract and source-backed evidence."""
 import unittest
 
-from nyte_v2 import index_panel, render_nyte
+from nyte_v2 import TICKER_SETS, index_panel, index_ticker, render_nyte
 
 
 class NyteV2Tests(unittest.TestCase):
+    def test_nyte_share_titles_use_the_short_name(self):
+        import tempfile
+        from pathlib import Path
+
+        from build import build
+        from nyte_v2 import PAGES
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build(root)
+            for name, entry in PAGES.items():
+                if entry.get("builder") == "anchor":
+                    continue
+                with self.subTest(page=name):
+                    path = "new-york/index.html" if name == "home" else entry["route"].lstrip("/")
+                    page = (root / path).read_text()
+                    self.assertNotRegex(page, r'<title>[^<]*New York Token Exchange')
+                    self.assertNotRegex(page, r'property="og:title" content="[^"]*New York Token Exchange')
+                    if name != "maple":  # Maple shares its own attestation headline.
+                        self.assertRegex(page, r'property="og:title" content="[^"]*NY Token Exchange')
+
+    def test_confidential_marketing_copy(self):
+        for name in ("home", "api", "cowork", "not-found"):
+            with self.subTest(page=name):
+                page = render_nyte(name)
+                self.assertNotIn("sensitive work", page.lower())
+                self.assertIn("The confidential API for frontier AI", page)
+                self.assertIn("A desktop agent for confidential work", page)
+
+    def test_retired_geography_page_is_not_built(self):
+        import tempfile
+        from pathlib import Path
+
+        from build import build
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            build(output)
+            self.assertFalse(any(output.rglob("*proofofgeography*")))
+            self.assertNotIn("proofofgeography", (output / "new-york/sitemap.xml").read_text())
+
     def test_evidence_script_is_scoped_to_nyte_release(self):
         import tempfile
         from pathlib import Path
@@ -25,7 +66,7 @@ class NyteV2Tests(unittest.TestCase):
     def test_navigation_and_ctas(self):
         for name in ('home', 'api', 'sup', 'providers', 'cowork'):
             page = render_nyte(name)
-            self.assertEqual(page.count('>Confidential API</span>'), 1)
+            self.assertEqual(page.count('>TrustedRouter</span>'), 1)
             self.assertNotIn('Plan a pilot', page)
             self.assertNotIn('data-go=', page)
             self.assertNotIn('/confidential-api', page)
@@ -45,12 +86,48 @@ class NyteV2Tests(unittest.TestCase):
 
         page = render_nyte('api')
         lede = re.search(r'<p class="lede">(.*?)</p>', page).group(1)
-        full_copy = ('For prompts that carry client material, regulated records or your own '
-                     'source code. Every request runs on verified confidential hardware, '
+        full_copy = ('TrustedRouter’s confidential API is for prompts that carry client material, '
+                     'regulated records or your own source code. Every request to it runs on verified confidential hardware, '
                      'encrypted end to end, and is never stored.')
         self.assertEqual(re.sub(r'<[^>]+>', '', lede), full_copy)
         self.assertEqual(re.sub(r'<[^>]+>', '', page).count(full_copy), 1)
         self.assertEqual(lede.count('<span class="d">'), 1)
+
+    def test_home_ticker_uses_published_snapshot(self):
+        import runpy
+        from datetime import date
+        from pathlib import Path
+
+        data = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'src/trusted_router/content/token_index.py'))
+        ticker = index_ticker()
+        day = date.fromisoformat(data["AS_OF_ISO"])
+        # The date is the snapshot's, never the build day.
+        self.assertIn(f'As of <time datetime="{data["AS_OF_ISO"]}">{day:%b} {day.day}</time>', ticker)
+        first = ticker.split('<div class="n-ticker-set">', 1)[1].split('</div>', 1)[0]
+        for code, quote in data['QUOTES'].items():
+            change = quote["change_7d"]
+            # Same figures and signs as /index; a move within +/-0.05 reads "0.0%".
+            label = f'{change:+.1f}%' if abs(change) > 0.05 else '0.0%'
+            self.assertIn(f'<span class="n-ticker-name">{quote["label"]}</span>', first)
+            self.assertIn(f'${quote["value"]:,}', first)
+            self.assertIn(label + (' 7D' if code == 'ALL' else '') + '</span>', first)
+        # One set for screen readers; the copies that keep the loop gap-free are hidden from them.
+        self.assertEqual(ticker.count('class="n-ticker-set"'), TICKER_SETS)
+        self.assertEqual(ticker.count('class="n-ticker-set" aria-hidden="true"'), TICKER_SETS - 1)
+        self.assertIn(f'--sets:{TICKER_SETS}', ticker)
+
+    def test_ticker_is_on_new_york_home_only(self):
+        from nyte_v2 import nyte_markets
+
+        home = render_nyte('home')
+        self.assertEqual(home.count('class="n-ticker"'), 1)
+        self.assertLess(home.index('class="n-ticker"'), home.index('class="hero-home v3-hero"'))
+        self.assertNotIn('{{index_ticker}}', home)
+        for page in ('api', 'buy', 'sup', 'pool'):
+            self.assertNotIn('class="n-ticker"', render_nyte(page))
+        for market in nyte_markets():
+            if market["slug"] != "new-york":
+                self.assertNotIn('class="n-ticker"', render_nyte(market=market))
 
     def test_api_key_links_use_console_route(self):
         page = render_nyte('api')
@@ -73,7 +150,12 @@ class NyteV2Tests(unittest.TestCase):
         self.assertNotIn('Illustrative', panel)
         self.assertEqual(panel.count('class="idx-change '), 5)
         for quote in data['QUOTES'].values():
-            self.assertIn(f'{quote["change_7d"]:+.1f}% 7d', panel)
+            change = quote["change_7d"]
+            # A move within +/-0.05 renders unsigned, as "0.0%", with class "flat".
+            label = f'{change:+.1f}%' if abs(change) > 0.05 else '0.0%'
+            self.assertIn(f'{label} 7d', panel)
+            if abs(change) <= 0.05:
+                self.assertIn('idx-change flat', panel)
         self.assertIn('idx-change up', panel)
         self.assertIn('idx-change down', panel)
         page = render_nyte('sup')
@@ -87,6 +169,16 @@ class NyteV2Tests(unittest.TestCase):
         self.assertEqual(page.count('Credentials are shared only through the secure onboarding channel.'), 1)
         self.assertNotIn('supplier-art', page)
         self.assertNotIn('vsteps', page)
+
+    def test_supplier_page_matches_the_marketplace_requirements(self):
+        # trustedrouter.com/providers/marketplace is the source of truth for onboarding.
+        page = render_nyte('sup')
+        steps = page.split('Three steps to', 1)[1].split('</section>', 1)[0]
+        self.assertIn('https://trustedrouter.com/providers/marketplace', steps)
+        for requirement in ('at least one model on confidential compute', 'written approval',
+                            'One pull request', 'two independent AI reviews'):
+            self.assertIn(requirement, steps)
+        self.assertNotIn('A working model endpoint.', page)
 
     def test_supplier_stack_panel(self):
         page = render_nyte('sup')
@@ -108,7 +200,7 @@ class NyteV2Tests(unittest.TestCase):
         self.assertNotIn('>Verified<', page)
         self.assertIn('Published release', page)
         self.assertIn('Browse Tinfoil model routes', page)
-        self.assertIn('api.confidential.nytokenexchange.com/v1', page)
+        self.assertIn('api.confidential.trustedrouter.com/v1', page)
 
     def test_quickstart_requires_confidential_routing(self):
         import ast
@@ -124,8 +216,8 @@ class NyteV2Tests(unittest.TestCase):
         request = next(node for node in calls if isinstance(node.func, ast.Attribute) and node.func.attr == 'create')
         client_args = {item.arg: item.value for item in client.keywords}
         request_args = {item.arg: item.value for item in request.keywords}
-        self.assertEqual(ast.literal_eval(client_args['base_url']), 'https://api.confidential.nytokenexchange.com/v1')
-        self.assertEqual(ast.literal_eval(request_args['model']), 'nyte/auto')
+        self.assertEqual(ast.literal_eval(client_args['base_url']), 'https://api.confidential.trustedrouter.com/v1')
+        self.assertEqual(ast.literal_eval(request_args['model']), 'trustedrouter/auto')
         self.assertEqual(ast.literal_eval(request_args['extra_body']), {'provider': {'min_privacy': 'confidential'}})
         self.assertNotIn('NYTE address activation is in progress.', page)
 
@@ -133,10 +225,10 @@ class NyteV2Tests(unittest.TestCase):
         page = render_nyte()
         self.assertNotIn('600+', page)
         self.assertNotIn('90+', page)
-        self.assertIn('data-catalog-models', page)
+        # The home page no longer shows model and provider counts, so none can be typed in by hand.
+        self.assertNotIn('data-catalog-models', page)
+        self.assertNotIn('data-catalog-providers', page)
         self.assertNotIn('catalog-source', page)
-        self.assertIn('data-catalog-models>—', page)
-        self.assertIn('data-catalog-providers>—', page)
         self.assertNotIn('Operated by Lore Hex Corp, a Delaware corporation.', page)
         self.assertNotIn('footer-product-links', page)
         for label in ('Media kit', 'Privacy', 'Terms', 'Exchange overview'):
@@ -207,7 +299,7 @@ class NavigationRegistryTests(unittest.TestCase):
             columns = re.findall(r'<div class="footer-col"[^>]*><h2>([^<]+)</h2>(.*?)</div>', footer, re.S)
             self.assertEqual([label for label, _ in columns], list(FOOTER_GROUPS.values()) + ["Trust"])
             for (_, links), group in zip(columns[:len(FOOTER_GROUPS)], FOOTER_GROUPS, strict=True):
-                hrefs = [h.split('?', 1)[0] for h in re.findall(r'<a href="([^"]+)"', links)]
+                hrefs = [h.split('?', 1)[0] for h in re.findall(r'<a (?:data-cta="[^"]+" )?href="([^"]+)"', links)]
                 self.assertEqual(hrefs[:len(routes(group))], routes(group))
             self.assertEqual(footer.count('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>'), 1)
             self.assertNotIn('letsencrypt.ai', footer)
@@ -221,7 +313,7 @@ class NavigationRegistryTests(unittest.TestCase):
             self.assertIn('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>', column["Trust"])
             self.assertNotIn('footer-related', footer)
             credit = re.search(r'<p class="footer-credit">(.*?)</p>', footer, re.S).group(1)
-            self.assertIn('Powered by <a href="https://trustedrouter.com/?', credit)
+            self.assertIn('Powered by <a data-cta="footer_trustedrouter" href="https://trustedrouter.com/?', credit)
             self.assertLess(footer.index('class="footer-credit"'), footer.index('class="footer-links"'))
 
     def test_added_page_gets_automatic_date_without_changing_test_lists(self):
@@ -332,6 +424,7 @@ class NavigationRegistryTests(unittest.TestCase):
 
         for market in nyte_markets():
             page = render_nyte(market=market)
+            self.assertIn(f'<meta property="og:title" content="{market["name"]}:', page)
             self.assertIn(f'<link rel="canonical" href="https://{market.get("canonical_domain", market["domain"])}/">', page)
             self.assertIn(f'<span class="brand-place">{market.get("logo_place", market["region"])}</span>', page)
             self.assertIn(f'<span>{market["name"]}</span></div><p class="footer-credit">', page)
@@ -343,8 +436,10 @@ class NavigationRegistryTests(unittest.TestCase):
             self.assertNotIn('class="tag us"', page)
             self.assertNotIn('New York', page.split('class="market-links"')[0])
             self.assertNotIn('by NYTE', page)
+            # The home page has no teams section, so a city's workload cards are not shown.
             for card in market["workloads"]:
-                self.assertIn(f'<h3>{card["title"]}</h3>', page)
+                self.assertNotIn(f'<h3>{card["title"]}</h3>', page)
+            self.assertNotIn('{{', page)
 
     def test_new_york_pages_link_no_other_market(self):
         from nyte_v2 import PAGES, load_markets, nyte_markets

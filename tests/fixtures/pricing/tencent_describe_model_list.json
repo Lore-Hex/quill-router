@@ -1,0 +1,1356 @@
+{
+ "_comment": "Shape: TencentCloud tokenhub 2026-03-22 DescribeModelList (tencentcloud-sdk-python models.py and the tccli example). Prices: the last known-good committed Tencent manifest (2026-11-19 documentation refresh). Not a captured response.",
+ "Response": {
+  "ModelSet": [
+   {
+    "ModelId": "deepseek-v4-pro-0813",
+    "ModelName": "deepseek-v4-pro-0813",
+    "DisplayName": "DeepSeek-V4-Pro 0813 正式版",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.66",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "1.32",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "1.98",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "3.96",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.022",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "0.044",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "384k"
+    }
+   },
+   {
+    "ModelId": "deepseek-v4.1-flash",
+    "ModelName": "deepseek-v4.1-flash",
+    "DisplayName": "DeepSeek-V4.1-Flash",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.15",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "0.3",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "0.6",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "1.2",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.003",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "0.006",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "384k"
+    }
+   },
+   {
+    "ModelId": "minimax-m3",
+    "ModelName": "minimax-m3",
+    "DisplayName": "MiniMax-M3",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Tiered",
+      "Name": "Input length (0, 512k]",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.3",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "1.2",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.06",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     },
+     {
+      "Type": "Tiered",
+      "Name": "Input length 512k+",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.6",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "2.4",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.12",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "976k"
+    }
+   },
+   {
+    "ModelId": "kimi-k2.7-code",
+    "ModelName": "kimi-k2.7-code",
+    "DisplayName": "Kimi K2.7 Code",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.95",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "4",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.19",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "256k",
+     "MaxOutputToken": "256k"
+    }
+   },
+   {
+    "ModelId": "kimi-k2.7-code-highspeed",
+    "ModelName": "kimi-k2.7-code-highspeed",
+    "DisplayName": "Kimi K2.7 Code HighSpeed",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "1.9",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "8",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.38",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "256k",
+     "MaxOutputToken": "256k"
+    }
+   },
+   {
+    "ModelId": "kimi-k2.8-preview",
+    "ModelName": "kimi-k2.8-preview",
+    "DisplayName": "Kimi K2.8 Preview",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "1",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "4",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.25",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "1M"
+    }
+   },
+   {
+    "ModelId": "step-5-preview",
+    "ModelName": "step-5-preview",
+    "DisplayName": "Step 5 Preview",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "1",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "2.7",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.05",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "64k"
+    }
+   },
+   {
+    "ModelId": "hy3",
+    "ModelName": "hy3",
+    "DisplayName": "Hy3",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.132",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "0.528",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.033",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "256k",
+     "MaxOutputToken": "128k"
+    }
+   },
+   {
+    "ModelId": "hy4",
+    "ModelName": "hy4",
+    "DisplayName": "Hy4",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.834",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "2.501",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.042",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "64k"
+    }
+   },
+   {
+    "ModelId": "mimo-v2.6-flash",
+    "ModelName": "mimo-v2.6-flash",
+    "DisplayName": "MiMo-V2.6-Flash",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.14",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "0.28",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.0028",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "128k"
+    }
+   },
+   {
+    "ModelId": "mimo-v2.6-pro",
+    "ModelName": "mimo-v2.6-pro",
+    "DisplayName": "MiMo-V2.6-Pro",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.435",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "0.87",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.0036",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "128k"
+    }
+   },
+   {
+    "ModelId": "glm-5.2",
+    "ModelName": "glm-5.2",
+    "DisplayName": "GLM-5.2",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "1.4",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "4.4",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.26",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "128k"
+    }
+   },
+   {
+    "ModelId": "glm-5.3",
+    "ModelName": "glm-5.3",
+    "DisplayName": "GLM-5.3",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "1.4",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "4.4",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.26",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "128k"
+    }
+   },
+   {
+    "ModelId": "glm-5.3-flash",
+    "ModelName": "glm-5.3-flash",
+    "DisplayName": "GLM-5.3-Flash",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.15",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "0.5",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.03",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "128k"
+    }
+   },
+   {
+    "ModelId": "glm-5.3-flashx",
+    "ModelName": "glm-5.3-flashx",
+    "DisplayName": "GLM-5.3-FlashX",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.37",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "1.25",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.075",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "128k"
+    }
+   },
+   {
+    "ModelId": "minimax-m3.1-flash",
+    "ModelName": "minimax-m3.1-flash",
+    "DisplayName": "MiniMax-M3.1-Flash",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "Reference": "",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.15",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "0.6",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Cache",
+        "DisplayName": "Cache Hit",
+        "Price": "0.015",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "1M",
+     "MaxOutputToken": "512k"
+    }
+   },
+   {
+    "ModelId": "hy-domestic-only",
+    "ModelName": "hy-domestic-only",
+    "DisplayName": "HY Domestic",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.1",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "0.2",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {
+     "ContextLength": "128k",
+     "MaxOutputToken": "32k"
+    }
+   },
+   {
+    "ModelId": "glm-5.3-vendor",
+    "ModelName": "GLM-5.3 (Vendor Direct)",
+    "DisplayName": "GLM-5.3 (Vendor Direct)",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "1",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "4",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {}
+   },
+   {
+    "ModelId": "hy-thinking-extra",
+    "ModelName": "hy-thinking-extra",
+    "DisplayName": "HY Thinking",
+    "ModelType": "Text",
+    "Status": "online",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "0.1",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "0.2",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Thinking",
+        "DisplayName": "Thinking",
+        "Price": "0.5",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {}
+   },
+   {
+    "ModelId": "kimi-k3",
+    "ModelName": "kimi-k3",
+    "DisplayName": "Kimi K3",
+    "ModelType": "Text",
+    "Status": "offline",
+    "ModelAccessInfo": {
+     "ModelSiteRegions": [
+      {
+       "Site": "domestic",
+       "Regions": [
+        "ap-singapore"
+       ]
+      },
+      {
+       "Site": "international",
+       "Regions": [
+        "ap-singapore"
+       ]
+      }
+     ]
+    },
+    "ModelChargingInfo": [
+     {
+      "Type": "Uniform",
+      "Name": "",
+      "Scenario": "",
+      "ChargeUnit": "TOKEN",
+      "ChargingItems": [
+       {
+        "PriceName": "Input",
+        "DisplayName": "Input",
+        "Price": "3",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       },
+       {
+        "PriceName": "Output",
+        "DisplayName": "Output",
+        "Price": "15",
+        "PriceUnit": "USD/million tokens",
+        "PeakPrice": "",
+        "Specification": "",
+        "Usage": "",
+        "ReferencePrice": ""
+       }
+      ]
+     }
+    ],
+    "ModelSpec": {}
+   }
+  ],
+  "TotalCount": 20,
+  "RequestId": "00000000-0000-0000-0000-000000000000"
+ }
+}

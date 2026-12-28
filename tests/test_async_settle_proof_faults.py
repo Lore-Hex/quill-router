@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from tests.fakes.spanner import _FakeSnapshot, _FakeTransaction
+from tests.patience import HANG
 from tests.test_async_settle_handler import _drain_async, call, env, prepare, row_for
 from tests.test_settle_outbox_drain import _typed_credit
 from trusted_router import async_settle_ticket
@@ -304,14 +305,14 @@ def test_concurrent_sibling_refund_full_money(env, monkeypatch):
                 wait = len(arrived) < 2
                 arrived.append(tx)
             if wait:
-                barrier.wait(timeout=1)
+                barrier.wait(timeout=HANG)
         return original(db, tx)
     with monkeypatch.context() as fault:
         fault.setattr(FakeSpannerDatabase, '_try_commit', overlap)
         with ThreadPoolExecutor(max_workers=2) as pool:
             charge = pool.submit(call, env, body, synchronous=True)
             release = pool.submit(call, env, refund, synchronous=True)
-            results = (charge.result(timeout=30), release.result(timeout=30))
+            results = (charge.result(timeout=HANG), release.result(timeout=HANG))
     assert [r.status_code for r in results] == [200, 200]
     reservation = env[1].reservations[auth.credit_reservation_id]
     assert reservation['settled'] and reservation['actual_micro'] in (0, 2)

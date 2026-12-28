@@ -1,0 +1,87 @@
+{% extends "console/_layout.html" %}
+{% block head_extra %}
+<link rel="stylesheet" href="/static/gift-cards.css?v={{ static_version }}">
+{% endblock %}
+{% block scripts %}<script defer src="/static/gift-cards.js?v={{ static_version }}"></script>{% endblock %}
+{% block body %}
+<div class="gift-console">
+{% if not available %}
+  <p class="notice">Gift cards are currently unavailable. <a href="/console/credits">Back to credits</a></p>
+{% elif not owner %}
+  <p class="notice">Switch to a workspace you own to buy or redeem a gift card.</p>
+{% else %}
+  {% if checkout_error == "payment_method" %}
+    <p class="notice bad" role="alert">We couldn't verify a saved card or Stripe Link for this workspace. <a href="/console/credits">Check your payment method</a>.</p>
+  {% elif checkout_error == "limit" %}
+    <p class="notice bad" role="alert">Daily gift checkout limit reached. Try again after 00:00 UTC.</p>
+  {% elif checkout_error == "checkout" %}
+    <p class="notice bad" role="alert">Checkout was unavailable or the price expired. Check your purchases before trying again.</p>
+  {% endif %}
+  <section id="redeem">
+    <h2>Redeem a code</h2>
+    <form method="post" action="/console/gift-cards/redeem" data-gift-action="redeem" autocomplete="off">
+      <input type="hidden" name="workspace" value="{{ workspace.id }}">
+      <p>Add the full amount to the existing credit balance of <strong>{{ workspace.name }}</strong>. This cannot be undone.</p>
+      <div class="gift-row">
+        <input type="text" name="gift_code" aria-label="Gift card code" placeholder="TR-25-..." required maxlength="180" autocomplete="off" autocapitalize="none" spellcheck="false">
+        <button type="submit" class="btn primary">Redeem</button>
+      </div>
+      <p role="status"></p>
+    </form>
+    <a href="/console/credits">View balance</a>
+  </section>
+  <section>
+    <h2>Buy a gift card</h2>
+    {% if not sales %}
+      <p>New purchases are paused. Existing cards can still be redeemed.</p>
+    {% elif not verified or not ready %}
+      <p>Purchases require <a href="/console/account/verification#identity">Level 4 identity verification</a> and a <a href="/console/credits">saved card or Stripe Link payment method</a>.</p>
+    {% else %}
+      <p>Your friend gets the full gift amount. The total includes the card processing fee.</p>
+      <form action="/console/gift-cards/checkout" method="post">
+        <input type="hidden" name="workspace" value="{{ workspace.id }}">
+        <div class="gift-grid" role="radiogroup" aria-label="Gift card amount">
+        {% for item in products %}
+          <label class="gift-value">
+            <input type="radio" name="selection" value="{{ item.face_usd }}.{{ item.order }}"{% if selected == item.face_usd %} checked{% endif %}>
+            <strong>${{ item.face_usd }}</strong>
+            <span>${{ "%.2f"|format(item.total_cents / 100) }} total</span>
+          </label>
+        {% endfor %}
+        </div>
+        <button class="btn primary" type="submit">Continue to Stripe</button>
+      </form>
+    {% endif %}
+  </section>
+  <section id="purchases">
+    <h2>Your purchases</h2>
+    {% if returned %}<p>Only confirmed payments appear here. If a purchase is missing, <a href="/console/gift-cards#purchases">refresh</a> before buying again.</p>{% endif %}
+    {% if history_error %}
+      <p role="alert">Purchases are temporarily unavailable. <a href="/console/gift-cards#purchases">Refresh purchases</a>.</p>
+    {% elif purchases %}
+      <p>Send the code privately. The first person to redeem it receives the credits.</p>
+      {% for card, claimed in purchases %}
+        <form method="post" action="/console/gift-cards/reveal" data-gift-action="reveal">
+          <input type="hidden" name="workspace" value="{{ workspace.id }}">
+          <input type="hidden" name="intent" value="{{ card.intent }}">
+          <div class="gift-row">
+            <strong>${{ card.dollars }} gift card{% if card.reference == receipt %} <span>Payment confirmed</span>{% endif %}</strong>
+            <span>{{ card.created.strftime('%b %d, %Y at %H:%M UTC') }}</span>
+            {% if claimed %}<span>Redeemed</span>{% else %}
+              <button class="btn" type="submit">Show code</button>
+              <button class="btn" type="button" aria-describedby="gift-status-{{ loop.index }}" data-copy-secret="gift-code-{{ loop.index }}" hidden>Copy</button>
+            {% endif %}
+          </div>
+          <code id="gift-code-{{ loop.index }}" hidden></code>
+          <p id="gift-status-{{ loop.index }}" role="status"></p>
+        </form>
+      {% endfor %}
+    {% else %}<p>No gift cards in these payments.</p>{% endif %}
+    <div class="gift-row">
+      {% if older %}<a href="/console/gift-cards#purchases">Most recent</a>{% endif %}
+      {% if cursor %}<a href="/console/gift-cards?after={{ cursor|urlencode }}#purchases">Older payments</a>{% endif %}
+    </div>
+  </section>
+{% endif %}
+</div>
+{% endblock %}

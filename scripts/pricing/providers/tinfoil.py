@@ -17,29 +17,31 @@ from __future__ import annotations
 import json
 import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import (
     ModelPrice,
     ProviderPricingResult,
-    fetch_json,
     validate,
 )
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
+)
+from scripts.pricing.catalog_pages import lists_endpoint
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
+from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD, VOXTRAL_ID, token_prices
+from trusted_router import refreshed_data
+from trusted_router.provider_contracts import (
+    DEEPSEEK_FLASH_1214,
+    TINFOIL_DECISIONS,
+    TINFOIL_FLASH_1214_NATIVE,
+)
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "tinfoil"
 URL = "https://inference.tinfoil.sh/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "tinfoil.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "tinfoil.json"
 
 EXPECTED_MODELS = [
     "deepseek/deepseek-v4-flash",
@@ -56,6 +58,7 @@ EXPECTED_MODELS = [
 # model in their TEE attestation pipeline, but the underlying weights
 # match the upstream model.
 _NATIVE_TO_OR_ID = {
+    "inkling-2-small": "thinkingmachines/inkling-2-small",
     "kimi-k2-6": "moonshotai/kimi-k2.6",
     "kimi-k2-7-code": "moonshotai/kimi-k2.7-code",
     # Kimi K3 launched on Tinfoil's public API on 2026-08-20. Keeping the
@@ -72,6 +75,7 @@ _NATIVE_TO_OR_ID = {
     "glm-5-3-flash": "z-ai/glm-5.3-flash",
     "deepseek-v4-flash": "deepseek/deepseek-v4-flash",
     "deepseek-v4-1-flash": "deepseek/deepseek-v4.1-flash",
+    TINFOIL_FLASH_1214_NATIVE: DEEPSEEK_FLASH_1214,
     "deepseek-v4-pro": "deepseek/deepseek-v4-pro",
     "gemma4-31b": "google/gemma-4-31b-it",
     "qwen3-vl-30b": "qwen/qwen3-vl-30b-a3b-instruct",
@@ -84,8 +88,17 @@ _NATIVE_TO_OR_ID = {
     "voxtral-tts": "mistralai/voxtral-4b-tts-2603",
     "voxtral-mini-4b-realtime": "mistralai/voxtral-mini-4b-realtime-2602",
     "nomic-embed-text": "nomic-ai/nomic-embed-text",
+    # Qwen3-Embedding-0.6B in Tinfoil's attested enclave. It gets its own ID,
+    # not qwen/qwen3-embedding-0.6b: that ID routes to non-confidential hosts
+    # whose serving stack is not verifiably the same, and embedding routing
+    # falls back across every host of one ID unless a request sets a privacy
+    # floor, so a single index could silently mix vectors from both.
+    "qwen-embed-text": "qwen/qwen3-embedding-0.6b-tinfoil",
+    **{mid.removeprefix("tinfoil/"): mid for mid in TINFOIL_DECISIONS},
 }
 UPSTREAM_ID_MAP = {or_id: native_id for native_id, or_id in _NATIVE_TO_OR_ID.items()}
+# Tinfoil's own name for this model matches the non-confidential route's.
+_DISPLAY_NAMES = {"qwen-embed-text": "Qwen3 Embedding 0.6B (Tinfoil)"}
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
 
 # Tinfoil upgraded this stable native ID in place. Publish the dated model
@@ -214,6 +227,26 @@ def _microdollars_per_million(raw: object) -> int | None:
     return int((value * Decimal(1_000_000)).to_integral_value(ROUND_HALF_UP))
 
 
+def _decision_price(row: dict[str, Any], model_id: str) -> ModelPrice | None:
+    pricing = row.get("pricing")
+    if (row.get("id") != model_id.removeprefix("tinfoil/")
+            or row.get("hugging_face_id") != TINFOIL_DECISIONS[model_id]
+            or row.get("type") != "decision" or row.get("multimodal") is not False
+            or row.get("endpoints") != ["/v1/decisions"] or row.get("context_window") != 32_768
+            or not isinstance(pricing, dict)
+            or set(pricing) != {"inputTokenPricePer1M", "outputTokenPricePer1M", "requestPrice"}):
+        return None
+    try:
+        if any(Decimal(str(pricing[k])) != 0 for k in ("outputTokenPricePer1M", "requestPrice")):
+            return None
+        rate = Decimal(str(pricing["inputTokenPricePer1M"])) * 1_000_000
+        if not rate.is_finite() or rate <= 0 or rate != rate.to_integral_value():
+            return None
+    except InvalidOperation:
+        return None
+    return ModelPrice(int(rate), 0)
+
+
 def _chat_manifest_row(
     source: dict[str, Any],
     *,
@@ -247,7 +280,7 @@ def _chat_manifest_row(
     row: dict[str, Any] = {
         "id": model_id,
         "upstream_id": upstream_id,
-        "display_name": str(source.get("name") or upstream_id),
+        "display_name": _DISPLAY_NAMES.get(upstream_id) or str(source.get("name") or upstream_id),
         "title": model_id,
         "model_type": "embedding" if embedding else "chat",
         "features": features,
@@ -270,8 +303,10 @@ def fetch() -> ProviderPricingResult:
     rows = payload.get("data") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         raise RuntimeError("tinfoil: /v1/models returned unexpected shape")
+    voxtral_count = sum(isinstance(row, dict) and row.get("id") == VOXTRAL_ID for row in rows)
     prices: dict[str, ModelPrice] = {}
     discovered: dict[str, dict[str, Any]] = {}
+    seen_decisions: set[str] = set()
     notes: list[str] = []
     for row in rows:
         if not isinstance(row, dict):
@@ -283,6 +318,33 @@ def fetch() -> ProviderPricingResult:
         if or_id is None:
             notes.append(f"unmapped native id: {native_id}")
             continue
+        if or_id == DEEPSEEK_FLASH_1214 and (
+            native_id != TINFOIL_FLASH_1214_NATIVE
+            or row.get("hugging_face_id") != "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+        ):
+            notes.append("held Tinfoil Flash 1214: unconfirmed checkpoint")
+            continue
+        if or_id in TINFOIL_DECISIONS:
+            # Never republish a different checkpoint under an attested alias.
+            if provider_model_retired(SLUG, or_id, native_id):
+                continue
+            decision_price = _decision_price(row, or_id)
+            duplicate = or_id in seen_decisions
+            seen_decisions.add(or_id)
+            if decision_price is None or duplicate:
+                prices.pop(or_id, None)
+                discovered.pop(or_id, None)
+                notes.append(f"held {or_id}: decision contract or tariff changed")
+                continue
+            prices[or_id] = decision_price
+            discovered[or_id] = {
+                "id": or_id, "upstream_id": native_id, "hugging_face_id": TINFOIL_DECISIONS[or_id],
+                "display_name": str(row.get("name") or native_id),
+                "model_type": "decision", "context_length": 32_768,
+                "input_modalities": ["text"], "output_modalities": ["decision"],
+                "endpoints": ["decide"], "features": [], "status": 1,
+            }
+            continue
         remember_upstream_id(UPSTREAM_ID_MAP, or_id, native_id)
         if provider_model_retired(SLUG, or_id, native_id):
             continue
@@ -291,36 +353,34 @@ def fetch() -> ProviderPricingResult:
             model_id=or_id,
             upstream_id=native_id,
         )
-        pricing = row.get("pricing") or {}
-        if not isinstance(pricing, dict):
-            continue
-        # A token-only tariff cannot represent a per-request charge. Keep
-        # unsupported protocols visible to discovery without advertising a
-        # working route or leaking zero token prices into the price index.
-        request_micro = _microdollars_per_million(pricing.get("requestPrice", 0))
-        if (
-            native_id == "voxtral-small-24b" and row.get("type") == "audio"
-            and "/v1/chat/completions" in row.get("endpoints", [])
-            and request_micro == 0 and pricing.get("requestPrice") == 0
-        ):
-            input_micro = _microdollars_per_million(pricing.get("inputTokenPricePer1M"))
-            output_micro = _microdollars_per_million(pricing.get("outputTokenPricePer1M"))
-            if input_micro is None or output_micro is None or input_micro <= 0 or output_micro <= 0:
-                raise ValueError("Invalid Tinfoil audio token tariff")
-            prices[or_id] = ModelPrice(input_micro, output_micro)
+        if native_id == VOXTRAL_ID:
             discovered[or_id] = {
                 "id": or_id, "upstream_id": native_id,
                 "display_name": str(row.get("name") or native_id),
                 "model_type": "audio", "input_modalities": ["audio"],
                 "output_modalities": ["transcription"], "endpoints": ["audio/transcriptions"],
-                "routable": True, "billing_unit": "tokens",
-                "input_token_price_per_m": input_micro, "output_token_price_per_m": output_micro,
+                "billing_unit": "tokens",
             }
+            try:
+                if voxtral_count != 1:
+                    raise ValueError("Duplicate Tinfoil audio model")
+                tariff = token_prices(row)
+            except ValueError as exc:
+                discovered[or_id].update(routable=False, routable_reason=VOXTRAL_HOLD)
+                notes.append(f"held {native_id}: {exc}")
+            else:
+                prices[or_id] = ModelPrice(tariff["input"], tariff["output"])
+                discovered[or_id].update(routable=True, input_token_price_per_m=tariff["input"],
+                                         output_token_price_per_m=tariff["output"])
             continue
+        pricing = row.get("pricing") or {}
+        if not isinstance(pricing, dict):
+            continue
+        request_micro = _microdollars_per_million(pricing.get("requestPrice", 0))
         if (
             native_id == "whisper-large-v3-turbo"
             and row.get("type") == "audio"
-            and row.get("endpoints") == ["/v1/audio/transcriptions"]
+            and lists_endpoint(row, "/v1/audio/transcriptions")
             and request_micro is not None and request_micro > 0
             and pricing.get("inputTokenPricePer1M") == 0
             and pricing.get("outputTokenPricePer1M") == 0
@@ -337,7 +397,7 @@ def fetch() -> ProviderPricingResult:
         if (
             native_id in {"qwen3-tts", "voxtral-tts"}
             and row.get("type") == "tts"
-            and row.get("endpoints") == ["/v1/audio/speech"]
+            and lists_endpoint(row, "/v1/audio/speech")
             and request_micro is not None and request_micro > 0
             and pricing.get("inputTokenPricePer1M") == 0
             and pricing.get("outputTokenPricePer1M") == 0
@@ -427,6 +487,25 @@ def fetch() -> ProviderPricingResult:
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
+    holds = {} if _DEEPSEEK_1017_ID in _DISCOVERED_MANIFEST_ROWS else {
+        _DEEPSEEK_1017_ID: "upstream-revision-unconfirmed",
+    }
+    if DEEPSEEK_FLASH_1214 not in _DISCOVERED_MANIFEST_ROWS:
+        holds[DEEPSEEK_FLASH_1214] = "upstream-revision-unconfirmed"
+    # A mass-prune guard may keep previously healthy rows, but it must not
+    # reactivate an explicit media route with an unbillable tariff.
+    voxtral = _NATIVE_TO_OR_ID[VOXTRAL_ID]
+    invalid_tariff = _DISCOVERED_MANIFEST_ROWS.get(voxtral, {}).get("routable_reason") == VOXTRAL_HOLD
+    if invalid_tariff and MANIFEST_PATH.exists():
+        old_rows = json.loads(MANIFEST_PATH.read_text())["models"]
+        if any(isinstance(r, dict) and r.get("id") == voxtral and r.get("routable") is not False
+               for r in old_rows):
+            holds[voxtral] = VOXTRAL_HOLD
+    disabled = {voxtral} if invalid_tariff else set()
+    for model_id in TINFOIL_DECISIONS:
+        if model_id not in result.prices:
+            holds[model_id] = "decision-contract-changed"
+            disabled.add(model_id)
     return write_discovered_chat_manifest(
         result,
         manifest_path=MANIFEST_PATH,
@@ -434,6 +513,6 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         source_url=URL,
         # Do not let tombstone grace periods keep a dated route callable after
         # its stable upstream ID stops identifying the promised revision.
-        operator_hold_reasons={_DEEPSEEK_1017_ID: "upstream-revision-unconfirmed"}
-        if _DEEPSEEK_1017_ID not in _DISCOVERED_MANIFEST_ROWS else None,
+        operator_hold_reasons=holds,
+        confirmed_disabled_ids=disabled,
     )

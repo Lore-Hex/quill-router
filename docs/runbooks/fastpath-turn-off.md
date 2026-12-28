@@ -182,12 +182,17 @@ fastpathctl -database projects/P/instances/I/databases/D status WORKSPACE
 
 It reads the workspace's switch, leases, donors, credit rows, pending packs
 and staged records, by the workspace's keys and read only, and prints them.
-It exits 0 once the workspace is off, no lease of it is open or draining,
-its leases' donors hold nothing, no pack's work is pending and no staged
-record is left; it exits 3, and says why, until then. Run it until it exits
-0. Done stays done: no lease is granted for a workspace off, and nothing is
-staged for a lease once it has retired. Any other exit means the check did
-not finish, and says why.
+It exits 0 once the workspace is off, no lease of it is open or draining, no
+closed lease is not yet retired, its leases' donors hold nothing, no pack's
+work is pending and no staged record is left; it exits 3, and says why,
+until then. When closed leases are not yet retired, it also prints
+`kept_leases` and adds a `why_not` line naming each lease kept by an open
+authorization row (`closed lease LEASE is kept by open row AUTH`). It checks
+for open rows only among the first 100 closed leases not yet retired, in
+lease id order, so a kept lease past those 100 is not named until earlier
+ones retire. Run it until it exits 0. Done stays done: no lease is granted for
+a workspace off, and nothing is staged for a lease once it has retired. Any
+other exit means the check did not finish, and says why.
 
 ## 4. Only then stop nodes
 
@@ -207,8 +212,8 @@ to the route.
 
 ## A lease that does not end
 
-A lease stopped at a gap, or one whose settle log cannot be read, does not
-drain by itself. The alerts (W7) name it. It is recovered from the settle
-log's archive (design §4.8), work item W2b, which comes before any stage that
-grants leases (P1). Until it is in, such a lease is left running, the nodes
-with it, and escalated.
+A lease stopped at a gap does not close by itself. The alerts name it. A person
+refills it from the settle log's archive (`fastpath-alerts.md`, "Refilling a
+lease that stopped at a gap"). Until then it stays reserved, and the nodes keep
+running. An `unreadable_record` alert is another matter: its lease can close
+without that record, and `fastpath-alerts.md`, "The kinds", says what to do.

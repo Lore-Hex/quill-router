@@ -1,18 +1,18 @@
 from __future__ import annotations
 
-import contextlib
 import json
 import sys
 import types
-from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpcore
 import httpx
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.patience import HANG, HOLD
 from trusted_router.config import Settings
 from trusted_router.stage_d_policy import (
     PolicyWatermark,
@@ -371,14 +371,37 @@ def test_sequence_below_durable_watermark_is_rejected() -> None:
     assert watermark.highest == 852
 
 
-# Each release URL's fetch deadline and the refresh's join, shrunk so a
-# hang shows within a second or two. Only ever around the hang itself: a
-# healthy fetch (a priming refresh, a positive control) runs on the
-# production deadlines, because on a loaded CI runner a healthy local fetch
-# has outlived even SHORT_REFRESH_TIMEOUT (run 42185972310: TimeoutError on
-# the priming refresh, its fetch ending later in WriteTimeout).
-SHORT_FETCH_TIMEOUT = 0.3
-SHORT_REFRESH_TIMEOUT = 1.5
+class ManualClock:
+    """A served resolver's monotonic clock, which its fetch deadlines run on,
+    moved only by the test. A healthy fetch cannot pass its deadline however
+    long the runner stalls the process: on real time, run 49390712274 failed
+    a priming refresh with WriteTimeout (a deadline found already passed
+    before the request was written) while dozens of that shard's tests ran
+    2 to 7 s slower than on its retry, and run 42185972310 failed one on a
+    shortened deadline. A hang ends where the test says (expire_each_drip)."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def expire_each_drip(host: Any, clock: ManualClock) -> list[float]:
+    """Each time ``host`` starts to hang a fetch, move ``clock`` to that
+    fetch's deadline, so the fetch fails there: ordered by the hang itself,
+    not by how fast the runner is. Returns the readings at which the drips
+    began."""
+    import trusted_router.stage_d_policy as stage_d_policy
+
+    began: list[float] = []
+
+    def expire() -> None:
+        began.append(clock.now)
+        clock.now += stage_d_policy._FETCH_TIMEOUT_SECONDS
+
+    host.on_drip = expire
+    return began
 
 
 @pytest.fixture
@@ -403,23 +426,34 @@ def release_host(hosts: Any) -> Any:
     return hosts()
 
 
-@contextlib.contextmanager
-def short_timeouts(*, fetch: bool = True) -> Iterator[float]:
-    """Within it, the refresh's join and, with ``fetch``, each release URL's
-    fetch deadline are shrunk; it yields the refresh timeout. Leave
-    ``fetch`` off when the hang is past the fetches (a verification), so the
-    healthy fetches before it keep the production deadline."""
-    import trusted_router.stage_d_policy as stage_d_policy
+class EventJoin:
+    """A served resolver's join of a refresh's network part, ended by an
+    event, not by real time. It records every join's timeout. A join waits
+    for the thread as Thread.join does, unless ``runs_out_at`` is set: then
+    it returns once that event is set (and clears it), as if the timeout ran
+    out at that moment, however slow the runner. On real time (a join shrunk
+    to 1.5 s, checked against 5 s) a runner stall like run 49390712274's
+    could fail a refresh that gave up correctly."""
 
-    with pytest.MonkeyPatch.context() as patch:
-        if fetch:
-            patch.setattr(stage_d_policy, "_FETCH_TIMEOUT_SECONDS", SHORT_FETCH_TIMEOUT)
-        patch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", SHORT_REFRESH_TIMEOUT)
-        yield SHORT_REFRESH_TIMEOUT
+    def __init__(self) -> None:
+        self.timeouts: list[float] = []
+        self.runs_out_at: Any = None
+
+    def __call__(self, thread: Any, timeout: float) -> None:
+        self.timeouts.append(timeout)
+        runs_out_at, self.runs_out_at = self.runs_out_at, None
+        if runs_out_at is None:
+            thread.join(timeout)
+        else:
+            # Bounded only so the thread of a failed test does not wait forever.
+            runs_out_at.wait(60)
 
 
 class BlockingVerifier(FakeVerifier):
-    """Verifies once ``gate`` is open: a Sigstore TUF refresh that hangs."""
+    """Verifies once ``gate`` is open: a Sigstore TUF refresh that hangs.
+    While the gate is closed only its own wait (HOLD) ends a verification, so
+    a refresh that waited for one could return no sooner: hang detection
+    around such a refresh is shorter than that (20 s)."""
 
     def __init__(self) -> None:
         import threading
@@ -433,11 +467,13 @@ class BlockingVerifier(FakeVerifier):
         super().verify(document, bundle, **kwargs)
         if not self.gate.is_set():
             self.waiting.set()
-        self.gate.wait(30)
+        self.gate.wait(HOLD)
 
 
 def _served_resolver(urls: list[str], watermark: PolicyWatermark,
-                     verifier: FakeVerifier | None = None) -> StageDPolicyResolver:
+                     verifier: FakeVerifier | None = None,
+                     clock: ManualClock | None = None,
+                     join: EventJoin | None = None) -> StageDPolicyResolver:
     from tests.fakes.release_host import plain_http_client_factory
 
     return StageDPolicyResolver(
@@ -445,8 +481,10 @@ def _served_resolver(urls: list[str], watermark: PolicyWatermark,
         watermark,
         verifier=verifier or FakeVerifier(),
         release_urls=urls,
+        monotonic=ManualClock() if clock is None else clock,
         wall_clock=lambda: datetime(2026, 9, 3, 22, tzinfo=UTC),
         client_factory=plain_http_client_factory,
+        join=EventJoin() if join is None else join,
     )
 
 
@@ -471,52 +509,111 @@ def _network_thread(resolver: StageDPolicyResolver) -> Any:
     return thread
 
 
+@pytest.mark.parametrize(("counted", "late", "asked", "error"), [
+    # Two stops, of which the suite's clock counts 0.25 s each: it goes on.
+    ([0.25, 0.25], False, [5.0, 4.75, 4.5], None),
+    # One stop, then no answer in the rest of its limit either.
+    ([0.25, 4.75], False, [5.0, 4.75], "ReadTimeout"),
+    # The fetch's deadline passed during the stop.
+    ([0.25], True, [5.0], "ReadTimeout"),
+    # No stop.
+    ([5.0], False, [5.0], "ReadTimeout"),
+])
+def test_a_read_goes_on_for_what_a_stop_of_the_process_took_of_its_limit(
+    release_host: Any, counted: list[float], late: bool, asked: list[float], error: str | None,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The served tests' sockets have production's real limit, 5 s, and a busy
+    runner can stop the process for longer. A read that timed out goes on for
+    what is left of that limit on the suite's clock. With nothing left there,
+    or past the fetch's deadline, it ends as in production."""
+    import logging
+
+    from httpcore._backends.sync import SyncStream
+
+    import trusted_router.stage_d_policy as stage_d_policy
+    from tests.fakes import release_host as fake
+
+    caplog.set_level(logging.WARNING, logger="trusted_router.stage_d_policy")
+    monkeypatch.setattr(stage_d_policy, "_FETCH_TIMEOUT_SECONDS", 5.0)
+    suite_clock, fetch_clock = ManualClock(), ManualClock()
+    limits, read = [], SyncStream.read
+
+    def scripted(stream: Any, max_bytes: int, timeout: Any = None) -> bytes:
+        limits.append(timeout)
+        if len(limits) > len(counted):
+            return read(stream, max_bytes, timeout)
+        suite_clock.now += counted[len(limits) - 1]
+        fetch_clock.now += 5.0 if late else 0.0
+        raise httpcore.ReadTimeout("timed out")
+
+    monkeypatch.setattr(SyncStream, "read", scripted)
+    monkeypatch.setattr(fake, "time", types.SimpleNamespace(monotonic=suite_clock))
+    resolver = _served_resolver([release_host.release_url], FakeWatermark(), clock=fetch_clock)
+    assert resolver.refresh() is (error is None)
+    assert limits[:len(counted) + 1] == asked
+    assert [record.getMessage() for record in caplog.records] == (
+        [] if error is None else [f"stage_d.policy_refresh_failed error_class={error}"])
+
+
 HANGS = ["header-drip", "deflate-forever"]
 
 
 @pytest.mark.parametrize("mode", HANGS)
 def test_a_release_host_that_never_finishes_fails_the_refresh_within_its_timeout(
-    release_host: Any, mode: str,
+    release_host: Any, mode: str, caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Through the real httpx client, neither a header drip nor endless empty
     deflate blocks trips any httpx timeout. The refresh still fails within
     its timeout, keeps the verified policy and releases _refresh_lock, so
-    kick's worker queued behind it finishes too."""
-    import threading
-    import time
+    kick's worker queued behind it finishes too.
 
+    On a ManualClock: the priming refresh and the positive control cannot
+    pass their fetch deadlines however slow the runner, and each hung
+    fetch's deadline passes when the host starts to hang it. The refresh's
+    join keeps its production timeout, so a refresh fails on its fetch
+    deadline (ReadTimeout) or not at all within the bounds below."""
+    import logging
+    import threading
+
+    caplog.set_level(logging.WARNING, logger="trusted_router.stage_d_policy")
     watermark = FakeWatermark()
-    resolver = _served_resolver([release_host.release_url], watermark)
+    clock = ManualClock()
+    resolver = _served_resolver([release_host.release_url], watermark, clock=clock)
     assert resolver.refresh_now() is True
     verified = resolver.current_policy()
     release_host.mode = mode
     release_host.document = _policy_document(1201)
+    drips = expire_each_drip(release_host, clock)
     try:
-        with short_timeouts() as refresh_timeout:
-            started = time.monotonic()
-            refreshing: list[bool] = []
-            publisher = threading.Thread(
-                target=lambda: refreshing.append(resolver.refresh_now()), daemon=True)
-            publisher.start()
-            resolver.kick()
-            kick_worker = resolver._worker
-            assert kick_worker is not None
-            publisher.join(5)
-            kick_worker.join(5)
-            assert not publisher.is_alive() and not kick_worker.is_alive(), "a refresh hung"
-            assert refreshing == [False]
-            # Two refreshes, one after the other, each bounded by its timeout,
-            # with slack for a stalled runner: a hang fails the joins above.
-            assert time.monotonic() - started < 2 * refresh_timeout + 3
+        refreshing: list[bool] = []
+        publisher = threading.Thread(
+            target=lambda: refreshing.append(resolver.refresh_now()), daemon=True)
+        publisher.start()
+        resolver.kick()
+        kick_worker = resolver._worker
+        assert kick_worker is not None
+        # Hang detection only, far past the milliseconds each refresh takes
+        # once its drip begins.
+        publisher.join(60)
+        kick_worker.join(60)
+        assert not publisher.is_alive() and not kick_worker.is_alive(), "a refresh hung"
+        assert refreshing == [False]
+        # One after the other, each fetched the document, hung, and failed
+        # at its own fetch deadline: not at the join (TimeoutError), and not
+        # skipped behind an abandoned fetch (PreviousFetchRunning).
+        assert (len(drips), release_host.requests) == (2, 4)
+        assert [record.getMessage() for record in caplog.records] == [
+            "stage_d.policy_refresh_failed error_class=ReadTimeout"] * 2
         assert resolver.current_policy() is verified and watermark.highest == 1200
-        assert resolver._refresh_lock.acquire(timeout=1)
+        assert resolver._refresh_lock.acquire(timeout=HANG)
         resolver._refresh_lock.release()
     finally:
         release_host.end_drips()
     # Positive control: once the host stops, the next refresh accepts the new policy.
     release_host.mode = "ok"
     network = _network_thread(resolver)
-    network.join(10)
+    network.join(HANG)
     assert not network.is_alive()
     assert resolver.refresh() is True
     assert resolver.current_policy().sequence == 1201  # type: ignore[union-attr]
@@ -530,31 +627,32 @@ def test_a_primary_that_never_finishes_falls_back_within_one_refresh(
     and the fallback serves the policy in the same refresh, so a primary
     that never finishes cannot keep a healthy fallback out.
 
-    On the production deadlines, not short_timeouts: the fallback's healthy
-    fetches get exactly one fetch deadline, so a deadline short enough to
-    make the hang quick is too short for a healthy fetch on a loaded runner.
-    This also proves REFRESH_TIMEOUT_SECONDS has room for a hung primary and
-    a fallback."""
-    import time
-
+    On a ManualClock: the primary's deadline passes when it starts to hang,
+    so the fallback's fetches run after it, on a deadline of their own (one
+    shared with the primary would already have passed)."""
     import trusted_router.stage_d_policy as stage_d_policy
 
+    # Room in the refresh's join for the primary's whole fetch deadline and
+    # the fallback's.
+    assert stage_d_policy.REFRESH_TIMEOUT_SECONDS >= 2 * stage_d_policy._FETCH_TIMEOUT_SECONDS
     primary, fallback = hosts(1200), hosts(1201)
     primary.mode = mode
     watermark = FakeWatermark()
-    resolver = _served_resolver([primary.release_url, fallback.release_url], watermark)
+    clock = ManualClock()
+    drips = expire_each_drip(primary, clock)
+    resolver = _served_resolver([primary.release_url, fallback.release_url], watermark,
+                                clock=clock)
     try:
-        started = time.monotonic()
         # True only if the network part returned within the refresh's join.
         assert _within(stage_d_policy.REFRESH_TIMEOUT_SECONDS + 5, resolver.refresh) is True
-        # The primary was held for its whole fetch deadline, not refused.
-        assert time.monotonic() - started >= stage_d_policy._FETCH_TIMEOUT_SECONDS
+        # The primary was reached and held until its fetch deadline, not refused.
+        assert len(drips) == 1
         assert resolver.current_policy().sequence == 1201  # type: ignore[union-attr]
         assert (primary.requests, fallback.requests, watermark.highest) == (1, 2, 1201)
     finally:
         primary.end_drips()
     network = _network_thread(resolver)
-    network.join(10)
+    network.join(HANG)
     assert not network.is_alive()
 
 
@@ -589,23 +687,30 @@ def test_a_primary_below_the_watermark_falls_back_to_a_newer_release(
 def test_a_verification_that_hangs_fails_the_refresh_and_its_late_result_is_discarded(
     release_host: Any,
 ) -> None:
+    import trusted_router.stage_d_policy as stage_d_policy
+
     watermark = FakeWatermark()
     verifier = BlockingVerifier()
-    resolver = _served_resolver([release_host.release_url], watermark, verifier)
+    join = EventJoin()
+    resolver = _served_resolver([release_host.release_url], watermark, verifier, join=join)
     assert resolver.refresh() is True
     verified = resolver.current_policy()
     release_host.document = _policy_document(1201)
     verifier.gate.clear()
     try:
-        with short_timeouts(fetch=False):
-            assert _within(5, resolver.refresh) is False
+        # The refresh's timeout runs out once the verification hangs.
+        join.runs_out_at = verifier.waiting
+        assert _within(20, resolver.refresh) is False
+        # It gave up at its timeout, the verification still hanging.
+        assert verifier.waiting.is_set() and _network_thread(resolver).is_alive()
+        assert join.timeouts == [stage_d_policy.REFRESH_TIMEOUT_SECONDS] * 2
         assert resolver.current_policy() is verified and watermark.highest == 1200
     finally:
         verifier.gate.set()
     # The abandoned verification completes with a valid newer policy: it
     # changes nothing, neither the policy nor the watermark.
     network = _network_thread(resolver)
-    network.join(10)
+    network.join(HANG)
     assert not network.is_alive() and len(verifier.calls) == 2
     assert resolver.current_policy() is verified and watermark.highest == 1200
     # Positive control: the next refresh accepts it.
@@ -620,35 +725,43 @@ def test_no_second_fetch_starts_while_an_abandoned_one_runs(
     """A hang the fetch deadlines do not cover costs one thread, not one per
     refresh, and is logged once, then once more when it ends."""
     import logging
-    import time
 
     import trusted_router.stage_d_policy as stage_d_policy
 
     caplog.set_level(logging.INFO, logger="trusted_router.stage_d_policy")
     verifier = BlockingVerifier()
-    resolver = _served_resolver([release_host.release_url], FakeWatermark(), verifier)
+    join = EventJoin()
+    resolver = _served_resolver([release_host.release_url], FakeWatermark(), verifier,
+                                join=join)
     verifier.gate.clear()
     try:
-        with short_timeouts(fetch=False):
-            assert _within(5, resolver.refresh) is False
+        # The refresh's timeout runs out once its fetches are done and it is
+        # stuck in the verification.
+        join.runs_out_at = verifier.waiting
+        assert _within(20, resolver.refresh) is False
+        assert verifier.waiting.is_set()
+        assert join.timeouts == [stage_d_policy.REFRESH_TIMEOUT_SECONDS]
         abandoned = _network_thread(resolver)
         assert abandoned.is_alive()
-        # Its fetches are done and it is stuck in the verification.
-        assert verifier.waiting.wait(10)
         requests, verifications = release_host.requests, len(verifier.calls)
-        # Back on the production refresh timeout, so a refresh that joined
-        # the abandoned thread would take all of it.
-        refresh_timeout = stage_d_policy.REFRESH_TIMEOUT_SECONDS
-        for _ in range(3):
-            started = time.monotonic()
-            assert _within(refresh_timeout, resolver.refresh) is False
-            # Failed at once: no join, no fetch, no verification, no thread.
-            assert time.monotonic() - started < refresh_timeout / 2
-            assert _network_thread(resolver) is abandoned and abandoned.is_alive()
+        # Failed at once, read from the order of events, not a stopwatch:
+        # with the refresh timeout longer than the test may run (pytest's is
+        # 600 s), a refresh that waited on the abandoned thread could return
+        # only once that thread ends, which takes the gate opening below or
+        # BlockingVerifier's own wait (HOLD) running out.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 3600.0)
+            for _ in range(3):
+                # Hang detection: short of the verifier's HOLD, far past the
+                # moment a skip takes.
+                assert _within(20, resolver.refresh) is False
+                # No join, no fetch, no verification, no thread.
+                assert _network_thread(resolver) is abandoned and abandoned.is_alive()
         assert (release_host.requests, len(verifier.calls)) == (requests, verifications)
+        assert len(join.timeouts) == 1
     finally:
         verifier.gate.set()
-    abandoned.join(10)
+    abandoned.join(HANG)
     assert not abandoned.is_alive()
     messages = [record.getMessage() for record in caplog.records]
     assert messages.count("stage_d.policy_refresh_failed error_class=PreviousFetchRunning") == 1
@@ -658,5 +771,5 @@ def test_no_second_fetch_starts_while_an_abandoned_one_runs(
     assert release_host.requests == requests + 2
     latest = _network_thread(resolver)
     assert latest is not abandoned
-    latest.join(10)
+    latest.join(HANG)
     assert not latest.is_alive()

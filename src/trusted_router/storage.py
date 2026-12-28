@@ -6,9 +6,10 @@ import datetime as dt
 import hmac
 import threading
 import uuid
-from typing import Any, cast
+from collections.abc import Callable
+from typing import Any, Literal, cast
 
-from trusted_router import credit_transfer, phone_verification
+from trusted_router import credit_transfer, phone_verification, pool_budget
 from trusted_router.analytics_sink import AnalyticsSink, NullAnalyticsSink
 from trusted_router.creator_identity import local_creator_username, validate_creator_username
 from trusted_router.credit_transfer import (
@@ -23,8 +24,14 @@ from trusted_router.custom_model_billing import (
 from trusted_router.custom_model_markup_billing import (
     custom_model_markup_authorization_id_from_payout_event_id,
 )
+from trusted_router.design_billing import MODEL as DESIGN_MODEL
+from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GatewayBoot
-from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
+from trusted_router.money import (
+    DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
+    check_auto_refill_settings,
+    require_remembered_refusal_id,
+)
 from trusted_router.operational_analytics_freshness import (
     BACKEND_MEMORY,
     REASON_NOT_CONFIGURED,
@@ -36,6 +43,13 @@ from trusted_router.receipt_keys import (
     receipt_key_entity_id,
     receipt_key_kid_collides,
     with_receipt_attestation_sha256,
+)
+from trusted_router.refill_claim import (
+    RefillClaim,
+    decide_claim,
+    lift_decline_stop,
+    record_result,
+    refill_now,
 )
 from trusted_router.routable_payouts import (
     ROUTABLE_PAID_STATUSES,
@@ -49,11 +63,17 @@ from trusted_router.storage_auth_sessions import InMemoryAuthSessions
 from trusted_router.storage_broadcast import InMemoryBroadcastDestinations
 from trusted_router.storage_byok import InMemoryByok
 from trusted_router.storage_custom_models import InMemoryCustomModels
+from trusted_router.storage_design_jobs import memory_design_jobs
 from trusted_router.storage_email_blocks import InMemoryEmailBlocks
 from trusted_router.storage_errors import StoreConflict
-from trusted_router.storage_gcp_codec import email_domain
+from trusted_router.storage_gcp_codec import (
+    email_domain,
+    starter_session_holder,
+    starter_session_needs_write,
+)
 from trusted_router.storage_generations import InMemoryGenerations
 from trusted_router.storage_group_buy import InMemoryBedrockGroupBuy
+from trusted_router.storage_key_usage import freeze_chat_browser_keys
 from trusted_router.storage_keys import InMemoryApiKeys
 from trusted_router.storage_legacy_trust import trust_program_armed
 from trusted_router.storage_models import (
@@ -61,6 +81,7 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_ATTACHED,
     EMAIL_ATTACH_MISSING_USER,
     EMAIL_ATTACH_TAKEN,
+    MANAGER_ROLES,
     AcquisitionAttribution,
     ActivationReminderTask,
     AdverseTrustEvent,
@@ -103,6 +124,9 @@ from trusted_router.storage_models import (
     SocialRewardEnrollment,
     SyntheticProbeSample,
     SyntheticRollup,
+    TopupFailureEmailClaim,
+    TopupFailureEmailUser,
+    TopupFailureNotice,
     TrustEvent,
     TrustInboxRow,
     TrustOverride,
@@ -113,17 +137,35 @@ from trusted_router.storage_models import (
     WalletChallenge,
     Workspace,
     _is_expired,
+    apply_topup_failure_email_claim,
+    apply_topup_failure_email_release,
+    apply_topup_failure_notice,
+    apply_topup_session_expired,
+    can_claim_topup_failure_notice,
     federated_api_key_from_record,
     federated_workspace_from_record,
+    format_topup_failure_timestamp,
     iso_now,
+    merge_gateway_boot,
     normalize_provider_access_role,
     normalize_provider_access_slug,
+    owner_workspace_record,
     refreshed_shadow,
+    topup_failure_recipient_eligible,
 )
 from trusted_router.storage_oauth_apps import InMemoryOAuthApps
 from trusted_router.storage_oauth_codes import InMemoryOAuthCodes
+from trusted_router.storage_pool_book_marks import (
+    POOL_ROUNDS_PAUSE_ID,
+    check_pool_book_id,
+    parse_pool_book_mark,
+    parse_pool_rounds_pause,
+    pool_book_mark_body,
+    pool_rounds_pause_body,
+)
 from trusted_router.storage_rate_limits import InMemoryRateLimits
 from trusted_router.storage_synthetic import InMemorySyntheticChecks
+from trusted_router.storage_user_access import USER_ACCESS_EVENT, apply_user_block
 from trusted_router.storage_user_models import InMemoryUserProvidedModels
 from trusted_router.storage_verification_tokens import InMemoryVerificationTokens
 from trusted_router.storage_video_jobs import InMemoryVideoJobs
@@ -180,6 +222,7 @@ class InMemoryStore:
         )
         self.social_reward_enrollments: dict[str, SocialRewardEnrollment] = {}
         self.users: dict[str, User] = {}
+        self.user_access_events: dict[str, dict[str, Any]] = {}
         self._company_affiliation_documents: dict[str, dict[str, Any]] = {}
         self._company_affiliation_directory: Any = None
         self.user_ids_by_email: dict[str, str] = {}
@@ -190,9 +233,13 @@ class InMemoryStore:
         self.members: dict[tuple[str, str], Member] = {}
         self.credits: dict[str, CreditAccount] = {}
         self.credit_money: dict[str, CreditMoney] = {}
+        self.topup_failure_notices: dict[str, TopupFailureNotice] = {}
+        self.topup_failure_email_users: dict[str, TopupFailureEmailUser] = {}
+        self.refill_claims: dict[str, RefillClaim] = {}
+        self.refill_trigger_keys: set[str] = set()
         self.stripe_events: set[str] = set()
-        self.lightning_keys: dict[str, str] = {}
-        self.lightning_payments: dict[str, dict[str, Any]] = {}
+        self.refused_debit_events: set[str] = set()
+        self._pool_holds: dict[str, dict[str, Any]] = {}
         self.trust_events: dict[tuple[str, str], TrustEvent] = {}
         self.trust_inbox: dict[tuple[str, str], TrustInboxRow] = {}
         self.trust_inbox_resolutions: dict[str, dict[str, Any]] = {}
@@ -209,11 +256,14 @@ class InMemoryStore:
         self.resale_entities: dict[tuple[str, str], dict[str, Any]] = {}
         self.reserved_notifications: dict[str, dict[str, Any]] = {}
         self.webhook_events: set[tuple[str, str]] = set()
+        self.managed_key_promotions: set[tuple[str, str]] = set()
         self.retirement_notices: dict[str, dict[str, str]] = {}
         self.earnings_money: dict[str, tuple[int, int]] = {}
         self.user_transfer_daily: dict[tuple[str, str], int] = {}
         #: Starter-credit grants per email domain (see signup_gate).
         self.signup_credit_domains: dict[str, int] = {}
+        #: Client sessions claimed by never-funded workspaces (starter_session_gate).
+        self.starter_sessions: dict[str, dict[str, Any]] = {}
         self.credit_movements: dict[tuple[str, str], CreditMovement] = {}
         self.routable_payout_profiles: dict[str, RoutablePayoutProfile] = {}
         self.routable_payout_profile_users_by_company: dict[str, str] = {}
@@ -232,6 +282,8 @@ class InMemoryStore:
         self.client_event_ids: set[str] = set()
         self.receipt_keys: dict[str, ReceiptKey] = {}
         self.gateway_boots: dict[str, GatewayBoot] = {}
+        self.pool_book_marks: dict[str, Any] = {}
+        self.pool_rounds_pause: dict[str, Any] = {}
         #: Federated settlement claims, keyed (source_plane, authorization_id).
         #: Insert-once: the recorded terms are the verdict for every replay.
         self.federated_settlement_claims: dict[tuple[str, str], dict[str, Any]] = {}
@@ -258,6 +310,7 @@ class InMemoryStore:
         self.user_model_store = InMemoryUserProvidedModels(lock=self._lock)
         self.broadcast_store = InMemoryBroadcastDestinations(lock=self._lock)
         self.video_job_store = InMemoryVideoJobs(lock=self._lock)
+        self.design_jobs = memory_design_jobs()
         self.auth_session_store = InMemoryAuthSessions(lock=self._lock)
         self.oauth_code_store = InMemoryOAuthCodes(lock=self._lock)
         self.oauth_app_store = InMemoryOAuthApps(lock=self._lock)
@@ -281,14 +334,17 @@ class InMemoryStore:
             self.members.clear()
             self.credits.clear()
             self.credit_money.clear()
+            self.topup_failure_notices.clear()
+            self.topup_failure_email_users.clear()
             self.stripe_events.clear()
-            self.lightning_keys.clear()
-            self.lightning_payments.clear()
+            self.refused_debit_events.clear()
+            self._pool_holds.clear()
             self.trust_events.clear()
             self.trust_inbox.clear()
             self.owner_workspaces.clear()
             self.trust_overrides.clear()
             self.trust_abuse_audits.clear()
+            self.user_access_events.clear()
             self.trust_demotion_remainders.clear()
             self.trust_backfills.clear()
             self.credit_trust_shards.clear()
@@ -298,11 +354,13 @@ class InMemoryStore:
             self.reserved_notifications.clear()
             self.resale_entities.clear()
             self.webhook_events.clear()
+            self.managed_key_promotions.clear()
             self.retirement_notices.clear()
             self.earnings_money.clear()
             self.credit_movements.clear()
             self.user_transfer_daily.clear()
             self.signup_credit_domains.clear()
+            self.starter_sessions.clear()
             self.routable_payout_profiles.clear()
             self.routable_payout_profile_users_by_company.clear()
             self.earnings_cashouts.clear()
@@ -316,6 +374,8 @@ class InMemoryStore:
             self.client_event_ids.clear()
             self.receipt_keys.clear()
             self.gateway_boots.clear()
+            self.pool_book_marks.clear()
+            self.pool_rounds_pause.clear()
             self.api_keys.reset()
             self.acquisition_store.reset()
             self.bedrock_group_buy_store.reset()
@@ -326,6 +386,7 @@ class InMemoryStore:
             self.user_model_store.reset()
             self.broadcast_store.reset()
             self.video_job_store.reset()
+            self.design_jobs = memory_design_jobs()
             self.auth_session_store.reset()
             self.oauth_code_store.reset()
             self.oauth_app_store.reset()
@@ -418,26 +479,9 @@ class InMemoryStore:
     def observe_gateway_boot(self, record: GatewayBoot) -> GatewayBoot:
         with self._lock:
             existing = self.gateway_boots.get(record.kid)
-            if existing is not None and (
-                existing.jwk != record.jwk
-                or existing.image_digest != record.image_digest
-                or existing.attestation_kind != record.attestation_kind
-            ):
-                raise ValueError("spend-lease boot kid collision")
-            if existing is not None:
-                record = dataclasses.replace(
-                    existing,
-                    approved=existing.approved or record.approved,
-                    verified=existing.verified or record.verified,
-                    image_digest=(record.image_digest or existing.image_digest),
-                    # Replaced, never merged: a declaration can be withdrawn.
-                    declares_usage_heartbeat=record.declares_usage_heartbeat,
-                    declares_stream_open_heartbeat=record.declares_stream_open_heartbeat,
-                    declares_idempotency_key_source=record.declares_idempotency_key_source,
-                    declares_settle_outbox=record.declares_settle_outbox,
-                )
-            self.gateway_boots[record.kid] = record
-            return record
+            merged = merge_gateway_boot(existing, record)
+            self.gateway_boots[record.kid] = merged
+            return merged
 
     def get_gateway_boot(self, kid: str) -> GatewayBoot | None:
         with self._lock:
@@ -480,9 +524,10 @@ class InMemoryStore:
         credit_domain_limit: int | None = None,
     ) -> User:
         if social_rewards_issuer is not None and (
-            not social_rewards_issuer.strip() or trial_credit_microdollars != 150_000
+            not social_rewards_issuer.strip()
+            or not 0 < (trial_credit_microdollars or 0) <= DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
         ):
-            raise ValueError("social rewards enrollment requires the 150000 signup grant")
+            raise ValueError("social rewards enrollment requires an eligible ordinary signup grant")
         with self._lock:
             normalized_email = _normalize_email(email or user_id)
             existing_id = self.user_ids_by_email.get(normalized_email)
@@ -542,6 +587,18 @@ class InMemoryStore:
                     if grant_user_id == user_id
                 ),
                 key=lambda grant: grant.provider,
+            )
+
+    def list_provider_access_for_provider(self, provider: str) -> list[ProviderAccessGrant]:
+        normalized_provider = normalize_provider_access_slug(provider)
+        with self._lock:
+            return sorted(
+                (
+                    grant
+                    for grant in self.provider_access_grants.values()
+                    if grant.provider == normalized_provider
+                ),
+                key=lambda grant: grant.user_id,
             )
 
     def revoke_provider_access(self, user_id: str, provider: str) -> bool:
@@ -862,6 +919,10 @@ class InMemoryStore:
                 return None
             return workspace
 
+    def get_workspace_for_owner_check(self, workspace_id: str) -> Workspace | None:
+        with self._lock:
+            return owner_workspace_record(self.workspaces.get(workspace_id))
+
     def update_workspace(
         self,
         workspace_id: str,
@@ -870,6 +931,7 @@ class InMemoryStore:
         deleted: bool | None = None,
         billing_paused: bool | None = None,
         billing_pause_reason: str | None = None,
+        origin_policy: str | None = None,
     ) -> Workspace | None:
         with self._lock:
             workspace = self.workspaces.get(workspace_id)
@@ -877,6 +939,8 @@ class InMemoryStore:
                 return None
             if name is not None:
                 workspace.name = name
+            if origin_policy is not None:
+                workspace.origin_policy = origin_policy
             if deleted is not None:
                 inventory_key = (workspace.owner_user_id, workspace.id)
                 if workspace.deleted and not deleted:
@@ -1175,20 +1239,29 @@ class InMemoryStore:
         self, workspace_id: str, emails: list[str], role: str = "member"
     ) -> list[Member]:
         with self._lock:
-            members: list[Member] = []
-            for email in emails:
-                user = self.ensure_user(email)
-                member = Member(workspace_id=workspace_id, user_id=user.id, role=role)
-                self.members[(workspace_id, user.id)] = member
-                members.append(member)
-            return members
+            users = [self.ensure_user(email) for email in emails]
+            resolved: dict[str, Member] = {}
+            for user_id in dict.fromkeys(user.id for user in users):
+                existing = self.members.get((workspace_id, user_id))
+                if existing is not None and existing.role in MANAGER_ROLES:
+                    resolved[user_id] = existing  # an add never rewrites a manager (MANAGER_ROLES)
+                    continue
+                member = Member(workspace_id=workspace_id, user_id=user_id, role=role)
+                self.members[(workspace_id, user_id)] = member
+                resolved[user_id] = member
+            return [resolved[user.id] for user in users]
 
     def remove_members(self, workspace_id: str, user_ids: list[str]) -> None:
+        removed: list[str] = []
         with self._lock:
             for identifier in user_ids:
                 user_id = self._resolve_user_identifier(identifier)
                 if user_id is not None:
                     self.members.pop((workspace_id, user_id), None)
+                    removed.append(user_id)
+        # An id and an email naming one user freeze that user's keys once.
+        for user_id in dict.fromkeys(removed):
+            freeze_chat_browser_keys(self, workspace_id, user_id)
 
     def list_members(self, workspace_id: str) -> list[Member]:
         with self._lock:
@@ -1210,6 +1283,24 @@ class InMemoryStore:
     def close_user_account(self, user_id: str) -> User | None:
         from trusted_router.storage_account_closure import close_memory
         return close_memory(self, user_id)
+
+    def set_user_blocked(
+        self, user_id: str, *, blocked: bool, operator_identity: str, reason: str
+    ) -> bool:
+        def write(kind: str, key: str, value: Any) -> None:
+            if kind == USER_ACCESS_EVENT:
+                self.user_access_events[key] = value
+            else:
+                self.users[key] = value
+
+        with self._lock:
+            return apply_user_block(
+                self.users.get(user_id),
+                blocked=blocked,
+                operator_identity=operator_identity,
+                reason=reason,
+                write=write,
+            )
 
     def find_user_by_email(self, email: str) -> User | None:
         with self._lock:
@@ -1254,14 +1345,6 @@ class InMemoryStore:
             user.username = normalized
             self.user_ids_by_username[normalized] = user_id
             return user
-
-    def ensure_lightning_key(self, raw_key: str) -> ApiKey:
-        from trusted_router.storage_lightning import memory_key
-        return memory_key(self, raw_key)
-
-    def bind_lightning_payment(self, workspace_id: str, payment_hash: str, amount_microdollars: int) -> None:
-        from trusted_router.storage_lightning import memory_bind
-        memory_bind(self, workspace_id, payment_hash, amount_microdollars)
 
     def create_wallet_user(self, address: str) -> User:
         """Create a fresh user keyed only by wallet address. email and
@@ -1488,6 +1571,14 @@ class InMemoryStore:
             user.github_account_created_at = account_created_at
             return user
 
+    def set_user_paypal_payer_match(self, user_id: str, matches: bool) -> User | None:
+        with self._lock:
+            user = self.users.get(user_id)
+            if user is None:
+                return None
+            user.paypal_payer_email_matches = matches
+            return user
+
     def clear_user_phone(self, user_id: str) -> User | None:
         with self._lock:
             user = self.users.get(user_id)
@@ -1521,6 +1612,7 @@ class InMemoryStore:
         limit_monthly_microdollars: int | None = None,
         budget_alert_only: bool = False,
         budget_strict: bool = False,
+        python_admission_only: bool = False,
         tags: dict[str, str] | None = None,
         scopes: list[str] | None = None,
         app_id: str = "",
@@ -1540,6 +1632,7 @@ class InMemoryStore:
             limit_monthly_microdollars=limit_monthly_microdollars,
             budget_alert_only=budget_alert_only,
             budget_strict=budget_strict,
+            python_admission_only=python_admission_only,
             tags=tags,
             scopes=scopes,
             app_id=app_id,
@@ -1556,15 +1649,20 @@ class InMemoryStore:
     ) -> dict[str, Any] | None:
         """InMemory twin of the Spanner typed point-read: lifetime counters are
         already live on the ApiKey; windows come from the lazy snapshot."""
+        from trusted_router.spend_windows import utcnow, window_floors
+
         key = self.api_keys.get_by_hash(key_hash)
         if key is None:
             return None
-        return {
-            "usage": key.usage_microdollars,
-            "byok_usage": key.byok_usage_microdollars,
-            "reserved": key.reserved_microdollars,
-            "windows": self.api_keys.window_usage_snapshot(key_hash),
-        }
+        with self.api_keys._lock:  # no usage is booked after this reading of the clock
+            now = utcnow()
+            return {
+                "usage": key.usage_microdollars,
+                "byok_usage": key.byok_usage_microdollars,
+                "reserved": key.reserved_microdollars,
+                "windows": self.api_keys.window_usage_snapshot(key_hash, now=now),
+                "window_starts": window_floors(now),
+            }
 
     def upsert_federated_api_key(self, record: dict[str, Any]) -> ApiKey:
         """Persist a key record resolved from the home plane.
@@ -1624,7 +1722,12 @@ class InMemoryStore:
             workspace = self.workspaces.get(api_key.workspace_id)
             if workspace is not None and workspace.deleted:
                 workspace = None
-            return ApiKeyAuthContext(api_key=api_key, workspace=workspace)
+            creator = self.users.get(api_key.creator_user_id or "")
+            return ApiKeyAuthContext(
+                api_key=api_key,
+                workspace=workspace,
+                creator_disabled=creator is not None and creator.disabled,
+            )
 
     def list_keys(self, workspace_id: str) -> list[ApiKey]:
         return self.api_keys.list_for_workspace(workspace_id)
@@ -1643,6 +1746,31 @@ class InMemoryStore:
 
     def delete_keys(self, workspace_id: str, key_hashes: list[str]) -> dict[str, bool]:
         return self.api_keys.delete_many(workspace_id, key_hashes)
+
+    def record_chat_browser_key(
+        self, workspace_id: str, user_id: str, key_hash: str, *, expires_at: str | None = None,
+    ) -> None:
+        self.api_keys.record_chat_browser_key(workspace_id, user_id, key_hash, expires_at=expires_at)
+
+    def chat_browser_key_hashes(self, workspace_id: str, user_id: str) -> list[str]:
+        return self.api_keys.chat_browser_key_hashes(workspace_id, user_id)
+
+    def list_chat_browser_keys(
+        self, workspace_id: str, user_id: str, *, key_hashes: list[str] | None = None,
+    ) -> list[ApiKeyUsageSnapshot]:
+        return self.api_keys.list_chat_browser_keys(workspace_id, user_id, key_hashes=key_hashes)
+
+    def forget_chat_browser_keys(
+        self, workspace_id: str, user_id: str, key_hashes: list[str],
+    ) -> None:
+        self.api_keys.forget_chat_browser_keys(workspace_id, user_id, key_hashes)
+
+    def forget_expired_chat_browser_keys(
+        self, workspace_id: str, user_id: str, *, expired_before: str,
+    ) -> None:
+        self.api_keys.forget_expired_chat_browser_keys(
+            workspace_id, user_id, expired_before=expired_before,
+        )
 
     def delete_key(self, key_hash: str) -> bool:
         return self.api_keys.delete(key_hash)
@@ -2043,6 +2171,9 @@ class InMemoryStore:
             lease_owner=lease_owner,
         )
 
+    def design_purchases(self) -> DesignJobs:
+        return self.design_jobs
+
     def prepare_video_job(self, job: VideoJob) -> tuple[VideoJob, bool]:
         return self.video_job_store.prepare(job)
 
@@ -2079,11 +2210,13 @@ class InMemoryStore:
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = frozenset(),
     ) -> list[VideoJob]:
         return self.video_job_store.claim_due(
             lease_owner=lease_owner,
             limit=limit,
             lease_seconds=lease_seconds,
+            excluded_models=excluded_models,
         )
 
     def update_video_job(
@@ -2165,6 +2298,10 @@ class InMemoryStore:
             money = self.credit_money.setdefault(workspace_id, CreditMoney())
             money.total_usage_microdollars += cost
             return "applied"
+
+    def credit_event_recorded(self, event_id: str) -> bool:
+        with self._lock:
+            return event_id in self.stripe_events
 
     def credit_workspace_once(
         self, workspace_id: str, amount_microdollars: int, event_id: str,
@@ -2474,7 +2611,7 @@ class InMemoryStore:
                 alert_unrecovered_principal,
             )
 
-            alert_unrecovered_principal(resolved)
+            alert_unrecovered_principal(resolved, self)
         return resolved
 
     def list_stale_trust_inbox(
@@ -2498,6 +2635,37 @@ class InMemoryStore:
             raise ValueError("amount_must_be_positive")
         return amount
 
+    def _pool_counters(self, key: ApiKey | None) -> list[pool_budget.Counter]:
+        if key is None:
+            return []
+        windows = self.api_keys.window_usage.get(key.hash, {})
+        return [pool_budget.Counter(
+            0, key.limit_microdollars, key.usage_microdollars, key.byok_usage_microdollars,
+            key.reserved_microdollars, key.include_byok_in_limit,
+            {w: (windows[w][0], windows[w][1]) if w in windows else (None, 0)
+             for w in pool_budget.WINDOWS},
+        )]
+
+    def _save_pool_counter(self, key: ApiKey, row: pool_budget.Counter) -> None:
+        key.usage_microdollars = row.usage
+        self.api_keys.window_usage[key.hash] = {
+            w: [start, used] for w, (start, used) in row.windows.items() if start is not None
+        }
+
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None:
+        with self._lock:
+            budget = pool_budget.pending(self._pool_holds.get(event_id), workspace_id, key_hash, held, actual)
+            if budget is None:
+                return
+            key = self.api_keys.keys.get(key_hash)
+            if key is not None and pool_budget.settle_shards(key, budget, held, actual):
+                rows = self._pool_counters(key)
+                if pool_budget.settle(rows, budget, held, actual):
+                    self._save_pool_counter(key, rows[0])
+            budget["actual"] = actual
+
     def debit_workspace_guarded(
         self,
         workspace_id: str,
@@ -2507,11 +2675,17 @@ class InMemoryStore:
         kind: str,
         custom_model_id: str | None = None,
         authorization_id: str | None = None,
+        remember_refusal: bool = False,
+        pool_key_hash: str | None = None,
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
+        if pool_key_hash is not None:
+            pool_budget.require_pool_hold(kind, remember_refusal, pool_key_hash)
+        if remember_refusal:
+            require_remembered_refusal_id(event_id, kind)
         with self._lock:
             if event_id in self.stripe_events:
-                return "duplicate"
+                return "refused" if event_id in self.refused_debit_events else "duplicate"
             money = self.credit_money.get(workspace_id)
             available = (
                 -1
@@ -2521,7 +2695,23 @@ class InMemoryStore:
                 - money.reserved_microdollars
             )
             if money is None or available < amount:
+                if remember_refusal:
+                    self.stripe_events.add(event_id)
+                    self.refused_debit_events.add(event_id)
+                    return "refused"
                 return "insufficient"
+            if pool_key_hash is not None:
+                key = self.api_keys.keys.get(pool_key_hash)
+                needed = pool_budget.counters_needed(key, workspace_id, pool_key_hash)
+                rows = self._pool_counters(key) if needed else []
+                budget = pool_budget.reserve(key, rows, workspace_id, pool_key_hash, amount, pool_budget.clock())
+                if budget is None or key is None:
+                    self.stripe_events.add(event_id)
+                    self.refused_debit_events.add(event_id)
+                    return "refused"
+                if budget["parts"]:
+                    self._save_pool_counter(key, rows[0])
+                self._pool_holds[event_id] = {"workspace_id": workspace_id, "pool_budget": budget}
             money.total_credits_microdollars -= amount
             self.stripe_events.add(event_id)
             self.credit_movements[(workspace_id, event_id)] = CreditMovement(
@@ -2850,6 +3040,8 @@ class InMemoryStore:
             existing = self.earnings_cashouts.get(key)
             if existing is None:
                 return None
+            if increment_attempts and not existing.can_submit_payable():
+                return existing
             payable_id = routable_payable_id or existing.routable_payable_id
             if payable_id:
                 owner = self.earnings_cashouts_by_routable_payable.get(payable_id)
@@ -2917,6 +3109,8 @@ class InMemoryStore:
                 return "not_found", None
             if existing.balance_status == "released":
                 return "duplicate", existing
+            if state == "rejected" and routable_status is None and not existing.can_release_rejected_create():
+                return "unconfirmed", existing
             earned, transferred = self.earnings_money.get(user_id, (0, 0))
             if transferred < existing.amount_microdollars:
                 raise StoreConflict("cash-out reservation exceeds transferred earnings")
@@ -3045,13 +3239,22 @@ class InMemoryStore:
         threshold_microdollars: int,
         amount_microdollars: int,
     ) -> CreditAccount | None:
-        """Update auto-refill thresholds. Caller validates ranges; we just
-        store. Disabling clears the schedule but keeps the saved Stripe
-        customer/payment-method so re-enabling doesn't require re-onboarding."""
+        """Update auto-refill thresholds. Caller validates ranges; the store
+        refuses only a threshold at or above the amount (money.py). Disabling
+        clears the schedule but keeps the saved Stripe customer/payment-method
+        so re-enabling doesn't require re-onboarding."""
+        check_auto_refill_settings(
+            enabled=enabled,
+            threshold_microdollars=threshold_microdollars,
+            amount_microdollars=amount_microdollars,
+        )
         with self._lock:
             account = self.credits.get(workspace_id)
             if account is None:
                 return None
+            if enabled and not account.auto_refill_enabled:
+                # Turning auto-refill back on is the owner asking to try the card again.
+                lift_decline_stop(account, end_wait=True)
             account.auto_refill_enabled = enabled
             account.auto_refill_threshold_microdollars = max(0, threshold_microdollars)
             account.auto_refill_amount_microdollars = max(0, amount_microdollars)
@@ -3063,6 +3266,7 @@ class InMemoryStore:
         *,
         customer_id: str,
         payment_method_id: str | None = None,
+        reset_declines: Literal["", "keep_wait", "now"] = "",
     ) -> CreditAccount | None:
         """Record the Stripe customer + default off-session payment method
         captured during a Checkout session. Lets future auto-refills charge
@@ -3073,6 +3277,9 @@ class InMemoryStore:
                 return None
             account.stripe_customer_id = customer_id
             if payment_method_id is not None:
+                if reset_declines and payment_method_id != account.stripe_payment_method_id:
+                    # The owner saved a different card: try automatic charges again.
+                    lift_decline_stop(account, end_wait=reset_declines == "now")
                 account.stripe_payment_method_id = payment_method_id
             return account
 
@@ -3087,19 +3294,174 @@ class InMemoryStore:
             account.last_auto_refill_status = "disabled:payment_method_removed"
             return account
 
+    def claim_auto_refill(
+        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+    ) -> tuple[str, str | None]:
+        ws = expected.workspace_id
+        with self._lock:
+            account = self.credits.get(ws)
+            balance = self.credit_money_snapshot(ws)
+            if not account or balance is None:
+                return "no_account", None
+            reason, claim = decide_claim(
+                account, expected, balance, self.refill_claims.get(ws), candidate=candidate,
+                used=candidate in self.refill_trigger_keys, payload_hash=payload_hash,
+                now=refill_now(),
+            )
+            if claim:
+                self.refill_claims[ws] = claim
+                self.refill_trigger_keys.add(claim.key)
+                account.last_auto_refill_at = claim.dispatched_at
+                account.last_auto_refill_status = "pending"
+            return reason, claim.key if claim else None
+
     def record_auto_refill_outcome(
         self,
         workspace_id: str,
         *,
         status: str,
+        attempt_key: str | None = None,
     ) -> CreditAccount | None:
         with self._lock:
             account = self.credits.get(workspace_id)
             if account is None:
                 return None
-            account.last_auto_refill_at = iso_now()
-            account.last_auto_refill_status = status
+            changed, claim = record_result(
+                account, self.refill_claims.get(workspace_id), key=attempt_key,
+                status=status, stamp=iso_now(),
+            )
+            if changed and claim:
+                self.refill_claims[workspace_id] = claim
             return account
+
+    def record_topup_failure(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str | None,
+        failure_event_created: int,
+        failure_event_id: str | None,
+        credit_amount_microdollars: int | None,
+        credits_at_failure_microdollars: int,
+        reason: str,
+        initiating_user_id: str | None,
+        initiating_user_invalid: bool = False,
+        failed_at: str | None = None,
+    ) -> TopupFailureNotice | None:
+        stamp = failed_at or format_topup_failure_timestamp(failure_event_created)
+        with self._lock:
+            updated = apply_topup_failure_notice(
+                self.topup_failure_notices.get(workspace_id),
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                failure_event_created=failure_event_created,
+                failure_event_id=failure_event_id,
+                credit_amount_microdollars=credit_amount_microdollars,
+                credits_at_failure_microdollars=credits_at_failure_microdollars,
+                reason=reason,
+                initiating_user_id=initiating_user_id,
+                initiating_user_invalid=initiating_user_invalid,
+                failed_at=stamp,
+            )
+            if updated is None:
+                return None
+            self.topup_failure_notices[workspace_id] = updated
+            return _clone_topup_failure_notice(updated)
+
+    def record_topup_session_expired(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str,
+        now: dt.datetime,
+        current_credits_microdollars: int,
+    ) -> bool:
+        with self._lock:
+            notice, changed, should_enqueue = apply_topup_session_expired(
+                self.topup_failure_notices.get(workspace_id),
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                now=now,
+                current_credits_microdollars=current_credits_microdollars,
+            )
+            if changed:
+                self.topup_failure_notices[workspace_id] = notice
+            return should_enqueue
+
+    def get_topup_failure_notice(self, workspace_id: str) -> TopupFailureNotice | None:
+        with self._lock:
+            notice = self.topup_failure_notices.get(workspace_id)
+            return _clone_topup_failure_notice(notice) if notice is not None else None
+
+    def claim_topup_failure_email(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        now: dt.datetime,
+        *,
+        expected_failure_event_id: str | None,
+        expected_recipient_email: str,
+    ) -> TopupFailureEmailClaim | None:
+        with self._lock:
+            notice = self.topup_failure_notices.get(workspace_id)
+            if not can_claim_topup_failure_notice(
+                notice,
+                payment_intent_id=payment_intent_id,
+                expected_failure_event_id=expected_failure_event_id,
+                user_id=user_id,
+                now=now,
+            ):
+                return None
+            workspace = self.workspaces.get(workspace_id)
+            if workspace is None or workspace.deleted:
+                return None
+            if not self.user_can_manage(user_id, workspace_id):
+                return None
+            user = self.users.get(user_id)
+            if not topup_failure_recipient_eligible(user, expected_recipient_email):
+                return None
+            snapshot = self.credit_money_snapshot(workspace_id)
+            if snapshot is None:
+                return None
+            claimed = apply_topup_failure_email_claim(
+                notice,
+                self.topup_failure_email_users.get(user_id),
+                user_id,
+                payment_intent_id,
+                now,
+                snapshot[0],
+                expected_failure_event_id=expected_failure_event_id,
+            )
+            if claimed is None:
+                return None
+            updated_notice, updated_user, claim = claimed
+            self.topup_failure_notices[workspace_id] = updated_notice
+            self.topup_failure_email_users[user_id] = updated_user
+            return claim
+
+    def release_topup_failure_email_claim(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        *,
+        claim_token: str,
+        previous_last_sent_at: str | None,
+    ) -> None:
+        with self._lock:
+            updated_notice, updated_user = apply_topup_failure_email_release(
+                self.topup_failure_notices.get(workspace_id),
+                self.topup_failure_email_users.get(user_id),
+                workspace_id=workspace_id,
+                payment_intent_id=payment_intent_id,
+                claim_token=claim_token,
+                previous_last_sent_at=previous_last_sent_at,
+            )
+            if updated_notice is not None:
+                self.topup_failure_notices[workspace_id] = updated_notice
+            if updated_user is not None:
+                self.topup_failure_email_users[user_id] = updated_user
 
     def reserve(
         self,
@@ -3361,6 +3723,7 @@ class InMemoryStore:
         app_id: str = "",
         app_markup_basis_points: int = 0,
         receipt_fee_basis_points: int = 0,
+        rampart_fee_basis_points: int = 0,
         app_owner_user_id: str = "",
         custom_model_id: str | None = None,
         custom_model_revision: int | None = None,
@@ -3412,7 +3775,7 @@ class InMemoryStore:
                         if idempotency_key is not None:
                             self._paused_authorizations.add(terminal_key)
                     raise BillingPausedError()
-            return self.api_keys.create_gateway_authorization(
+            authorization = self.api_keys.create_gateway_authorization(
                 workspace_id=workspace_id,
                 key_hash=key_hash,
                 model_id=model_id,
@@ -3433,6 +3796,7 @@ class InMemoryStore:
                 app_id=app_id,
                 app_markup_basis_points=app_markup_basis_points,
                 receipt_fee_basis_points=receipt_fee_basis_points,
+                rampart_fee_basis_points=rampart_fee_basis_points,
                 app_owner_user_id=app_owner_user_id,
                 custom_model_id=custom_model_id,
                 custom_model_revision=custom_model_revision,
@@ -3457,6 +3821,9 @@ class InMemoryStore:
                 gateway_request_id=gateway_request_id,
                 created_at=created_at,
             )
+            if model_id == DESIGN_MODEL and not authorization.settled:
+                self.design_jobs.reserve(authorization)
+            return authorization
 
     def get_gateway_authorization(self, authorization_id: str) -> GatewayAuthorization | None:
         return self.api_keys.get_gateway_authorization(authorization_id)
@@ -3511,8 +3878,9 @@ class InMemoryStore:
             if authorization is None or authorization.settled:
                 return False
 
+            external = authorization.rampart_external_usage(success, actual_usage_type, generation)
             if authorization.credit_reservation_id is not None:
-                if success and actual_usage_type == UsageType.CREDITS:
+                if success and (actual_usage_type == UsageType.CREDITS or external is not None):
                     self.api_keys.settle(authorization.credit_reservation_id, actual_microdollars)
                 else:
                     self.api_keys.refund(authorization.credit_reservation_id)
@@ -3545,6 +3913,9 @@ class InMemoryStore:
     # Generations + activity + benchmarks delegate to storage_generations.
     def add_generation(self, generation: Generation) -> None:
         self.generation_store.add(generation)
+
+    def record_prepaid_generation(self, generation: Generation) -> bool:
+        return self.generation_store.record_prepaid(generation)
 
     def record_client_events_batch(self, payload: dict[str, Any]) -> None:
         event_id = f"{payload['tenant_id']}:{payload['batch_id']}"
@@ -3583,6 +3954,17 @@ class InMemoryStore:
             cutoff=cutoff,
             per_route_limit=per_route_limit,
             limit=limit,
+        )
+
+    def provider_account_refusal_samples(
+        self,
+        *,
+        cutoff: str,
+        per_route_limit: int,
+        limit: int,
+    ) -> list[ProviderBenchmarkSample]:
+        return self.generation_store.account_refusal_samples(
+            cutoff=cutoff, per_route_limit=per_route_limit, limit=limit,
         )
 
     def record_synthetic_probe_sample(self, sample: SyntheticProbeSample) -> None:
@@ -3713,6 +4095,40 @@ class InMemoryStore:
             tag_value=tag_value,
         )
 
+    def activity_tag_summary(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        group_by: str | None = None,
+        tag_key: str | None = None,
+        tag_value: str | None = None,
+    ) -> dict[str, Any]:
+        return self.generation_store.activity_tag_summary(
+            workspace_id,
+            start_at=start_at,
+            group_by=group_by,
+            tag_key=tag_key,
+            tag_value=tag_value,
+        )
+
+    def activity_tag_events(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        tag_key: str,
+        tag_value: str | None = None,
+        limit: int = 50,
+    ) -> Any:
+        return self.generation_store.activity_tag_events(
+            workspace_id,
+            start_at=start_at,
+            tag_key=tag_key,
+            tag_value=tag_value,
+            limit=limit,
+        )
+
     def usage_series(
         self,
         workspace_id: str,
@@ -3760,6 +4176,50 @@ class InMemoryStore:
             now=now,
         )
 
+    def put_ephemeral_marker(
+        self,
+        *,
+        namespace: str,
+        subject: str,
+        value: str,
+        ttl_seconds: int,
+        now: dt.datetime | None = None,
+    ) -> None:
+        self.rate_limit_store.put_marker(
+            namespace=namespace, subject=subject, value=value, ttl_seconds=ttl_seconds, now=now,
+        )
+
+    def get_ephemeral_marker(
+        self, *, namespace: str, subject: str, now: dt.datetime | None = None,
+    ) -> str | None:
+        return self.rate_limit_store.get_marker(namespace=namespace, subject=subject, now=now)
+
+    def get_pool_book_mark(self, book_id: str) -> int | None:
+        validated_id = check_pool_book_id(book_id)
+        with self._lock:
+            if validated_id not in self.pool_book_marks:
+                return None
+            body = self.pool_book_marks[validated_id]
+        return parse_pool_book_mark(body)
+
+    def put_pool_book_mark(self, book_id: str, mark: int) -> None:
+        validated_id = check_pool_book_id(book_id)
+        body = pool_book_mark_body(mark)
+        with self._lock:
+            self.pool_book_marks[validated_id] = body
+
+    def get_pool_rounds_paused(self) -> bool:
+        with self._lock:
+            if POOL_ROUNDS_PAUSE_ID not in self.pool_rounds_pause:
+                return False
+            body = self.pool_rounds_pause[POOL_ROUNDS_PAUSE_ID]
+        return parse_pool_rounds_pause(body)
+
+    def put_pool_rounds_paused(self, paused: bool) -> None:
+        body = pool_rounds_pause_body(paused)
+        with self._lock:
+            self.pool_rounds_pause[POOL_ROUNDS_PAUSE_ID] = body
+
     # ── Wallet challenges + verification tokens ────────────────────────
     # These delegate to composed feature stores. See
     # storage_wallet_challenges.py and storage_verification_tokens.py.
@@ -3778,8 +4238,10 @@ class InMemoryStore:
             raw_nonce=raw_nonce,
         )
 
-    def consume_wallet_challenge(self, raw_nonce: str) -> WalletChallenge | None:
-        return self.wallet_challenges.consume(raw_nonce)
+    def consume_wallet_challenge(
+        self, raw_nonce: str, *, accepts: Callable[[WalletChallenge], bool] | None = None,
+    ) -> WalletChallenge | None:
+        return self.wallet_challenges.consume(raw_nonce, accepts=accepts)
 
     def create_verification_token(
         self,
@@ -3816,6 +4278,7 @@ class InMemoryStore:
         spawn_cloud: str | None = None,
         client_app_id: str = "",
         scopes: list[str] | None = None,
+        raw_code: str | None = None,
     ) -> tuple[str, OAuthAuthorizationCode]:
         return self.oauth_code_store.create(
             workspace_id=workspace_id,
@@ -3833,6 +4296,7 @@ class InMemoryStore:
             spawn_cloud=spawn_cloud,
             client_app_id=client_app_id,
             scopes=scopes,
+            raw_code=raw_code,
         )
 
     def consume_oauth_authorization_code(self, raw_code: str) -> OAuthAuthorizationCode | None:
@@ -3918,6 +4382,16 @@ class InMemoryStore:
     def record_sns_message_once(self, message_id: str) -> bool:
         return self.email_blocks.record_message_once(message_id)
 
+    def claim_starter_session(
+        self, session_key: str, workspace_id: str, *, now: int, window_seconds: int, record: bool = True,
+    ) -> str | None:
+        with self._lock:
+            claim = self.starter_sessions.get(session_key)
+            holder = starter_session_holder(claim, workspace_id, now=now, window_seconds=window_seconds)
+            if record and holder is None and starter_session_needs_write(claim, workspace_id, now=now, window_seconds=window_seconds):
+                self.starter_sessions[session_key] = {"workspace_id": workspace_id, "at": now}
+            return holder
+
     def claim_retirement_notices(
         self, workspace_id: str, retirement_ids: list[str], *, occurred_at: str,
     ) -> list[str]:
@@ -3966,6 +4440,14 @@ class InMemoryStore:
             if row.get("owner") == owner:
                 row.update(sent=sent, lease_until=0)
 
+    def managed_key_promoted(self, provider: str, generation: str) -> bool:
+        with self._lock:
+            return (provider, generation) in self.managed_key_promotions
+
+    def record_managed_key_promotion(self, provider: str, generation: str) -> None:
+        with self._lock:
+            self.managed_key_promotions.add((provider, generation))
+
     def record_webhook_event_once(self, source: str, event_id: str) -> bool:
         with self._lock:
             key = (source, event_id)
@@ -3973,6 +4455,10 @@ class InMemoryStore:
                 return False
             self.webhook_events.add(key)
             return True
+
+    def webhook_event_recorded(self, source: str, event_id: str) -> bool:
+        with self._lock:
+            return (source, event_id) in self.webhook_events
 
 
 #: Analytics mirror. No-op until the app factory installs a real one, so
@@ -4193,6 +4679,15 @@ def create_store(settings: Any, *, initialize_schema: bool = True) -> Store:
             ),
         )
     raise ValueError(f"unsupported storage backend: {backend}")
+
+
+def _clone_topup_failure_notice(notice: TopupFailureNotice) -> TopupFailureNotice:
+    return dataclasses.replace(
+        notice,
+        expired_payment_intent_ids=list(notice.expired_payment_intent_ids),
+        emailed_payment_intent_ids=list(notice.emailed_payment_intent_ids),
+        emailed_payment_intent_tokens=dict(notice.emailed_payment_intent_tokens),
+    )
 
 
 def _parse_iso_timestamp(value: str) -> dt.datetime:

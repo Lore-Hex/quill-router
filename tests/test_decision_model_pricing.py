@@ -301,6 +301,50 @@ def test_typesafe_multi_model_table_refuses_ambiguity(label: str, old: str, new:
         typesafe.parse(TYPESAFE_PAGE_2026_11.replace(old, new))
 
 
+TYPESAFE_PAGE_2026_12 = (
+    Path(__file__).parent / "fixtures/pricing/typesafe_models_2026-12-26.md"
+).read_text()
+_JEV_1_16_INTRODUCTORY = (
+    r"The introductory rate for `jev-1.16.0` is \$0.021 per million input tokens. The standard rate of \$0.042 per "
+    "million input tokens applies automatically starting January 1, 2027 at 00:00 UTC."
+)
+
+
+def test_typesafe_reads_past_the_introductory_rate_of_a_model_it_does_not_call() -> None:
+    # Held from 2026-12-16: the row is now "Standard price (per Btok / per
+    # Mtok)", and a note gives Jev 1.16's lower rate until the year's end.
+    # jev-latest still names Jev 1.14, whose rate has not moved.
+    assert TYPESAFE_PAGE_2026_12.count(_JEV_1_16_INTRODUCTORY) == 1
+    assert "| `jev-latest` | `jev-1.14.0` |" in TYPESAFE_PAGE_2026_12
+    assert _only_price(typesafe.parse(TYPESAFE_PAGE_2026_12)) == (42_000, 0)
+    # And once the note is gone.
+    assert _only_price(typesafe.parse(TYPESAFE_PAGE_2026_12.replace(_JEV_1_16_INTRODUCTORY, ""))) == (42_000, 0)
+
+
+@pytest.mark.parametrize(
+    ("label", "old", "new"),
+    [
+        ("the called model has the introductory rate", "| `jev-latest` | `jev-1.14.0` |", "| `jev-latest` | `jev-1.16.0` |"),
+        ("the note is of the called model", "rate for `jev-1.16.0` is", "rate for `jev-1.14.0` is"),
+        ("the note is of a model without a price", "rate for `jev-1.16.0` is", "rate for `jev-1.17.0` is"),
+        ("its standard rate is not the table's", r"standard rate of \$0.042", r"standard rate of \$0.084"),
+        ("the table's rate is not the note's", r"| \$42 / \$0.042 | \$42 / \$0.042 | \$42 / \$0.042 |",
+         r"| \$84 / \$0.084 | \$42 / \$0.042 | \$42 / \$0.042 |"),
+        ("it is dearer than the standard", r"is \$0.021 per million input", r"is \$0.421 per million input"),
+        ("it is of another unit", r"is \$0.021 per million input tokens", r"is \$0.021 per thousand input tokens"),
+        ("it goes on for something else", "starting January 1, 2027 at 00:00 UTC.", "once a quota is used."),
+        ("a second amount follows", "at 00:00 UTC.", r"at 00:00 UTC. Each request also costs \$0.01."),
+        ("the row is renamed again", "| Standard price (per Btok / per Mtok) |", "| List price (per Btok / per Mtok) |"),
+        ("the row has both names", "| Context length | 64k", r"| Price (per Btok / per Mtok) | \$1 / \$0.001 | \$1 / \$0.001 | \$1 / \$0.001 |"
+         "\n| Context length | 64k"),
+    ],
+)
+def test_typesafe_refuses_an_introductory_rate_that_could_be_ours(label: str, old: str, new: str) -> None:
+    assert old in TYPESAFE_PAGE_2026_12, label
+    with pytest.raises(RuntimeError, match="typesafe:"):
+        typesafe.parse(TYPESAFE_PAGE_2026_12.replace(old, new))
+
+
 def test_the_scraper_checks_the_alias_the_catalog_actually_calls() -> None:
     # If the catalog ever pins a version instead of `jev-latest`, the page check
     # has to follow, or it verifies the price of an id nobody sends.
@@ -319,6 +363,7 @@ def test_typesafe_refuses_a_non_text_page() -> None:
         typesafe.parse(None)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("module", [typesafe])
 def test_each_manifest_is_a_decision_row_the_catalog_will_read(module: Any) -> None:
     raw = json.loads(Path(module.MANIFEST_PATH).read_text(encoding="utf-8"))

@@ -43,9 +43,30 @@
 # (a guard removed must break the invariant named for it), its survivors, its
 # variant configurations, that its guard table matches the spec, and that the
 # code and tests it names exist. A spec with no entry there fails.
+#
+# `--shard K/N` (CI) runs the configurations and mutants that shards.py places
+# in shard K, so N shards run each of them once. The jar's digest, a missing or
+# vacuous .cfg and the manifest are checked by every shard. `--self-test` (CI,
+# beside the shards) runs only the tests of the two runners themselves, which
+# no shard repeats. Without either the script runs everything.
 set -euo pipefail
 
 cd "$(dirname "$0")"
+
+shard=1
+shards=1
+parts=whole
+if [[ "${1:-}" == --self-test && $# -eq 1 ]]; then
+  parts=self-test
+elif [[ "${1:-}" == --shard && "${2:-}" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ && $# -eq 2 ]] \
+    && (( BASH_REMATCH[1] <= BASH_REMATCH[2] )); then
+  shard="${BASH_REMATCH[1]}"
+  shards="${BASH_REMATCH[2]}"
+  parts=shard
+elif (( $# > 0 )); then
+  echo "usage: $0 [--shard K/N | --self-test], 1 <= K <= N" >&2
+  exit 2
+fi
 JAR="${TLA_TOOLS_JAR:-tla2tools.jar}"
 # TLC_WORKERS lowers the worker count on a machine that is doing other work.
 WORKERS="${TLC_WORKERS:-auto}"
@@ -67,6 +88,18 @@ else
   echo "$JAR: sha256 $digest (TLA_TOOLS_JAR, not the pinned jar)"
 fi
 
+self_test() {
+  local status=0
+  python3 check_mutants.py --self-test || status=1
+  # The sweep is not repeated in CI, but the script that runs it is tested.
+  python3 guard_sweep.py --self-test || status=1
+  return "$status"
+}
+if [[ "$parts" == self-test ]]; then
+  self_test
+  exit
+fi
+
 shopt -s nullglob
 specs=(*.tla)
 if (( ${#specs[@]} == 0 )); then
@@ -75,6 +108,7 @@ if (( ${#specs[@]} == 0 )); then
 fi
 
 failed=0
+plan="$(python3 shards.py "$shard/$shards")"
 for spec in "${specs[@]}"; do
   name="${spec%.tla}"
   if [[ ! -f "${name}.cfg" ]]; then
@@ -96,6 +130,11 @@ for spec in "${specs[@]}"; do
       continue
     fi
 
+    case "$(awk -v name="${cfg%.cfg}" '$1 == name { print $2 }' <<<"$plan")" in
+      mine) ;;
+      other) continue ;;
+      *) echo "error: shards.py places $cfg in no shard" >&2; failed=1; continue ;;
+    esac
     echo "=== TLC: ${cfg%.cfg} ==="
     log="$(mktemp)"
     # Write the log first and grep the FILE. Piping straight into `grep -q` makes
@@ -118,8 +157,9 @@ for spec in "${specs[@]}"; do
   done
 done
 
-python3 check_mutants.py || failed=1
-# The sweep is not repeated here, but the script that runs it is tested.
-python3 guard_sweep.py --self-test || failed=1
+python3 check_mutants.py --shard "$shard/$shards" || failed=1
+if [[ "$parts" == whole ]]; then
+  self_test || failed=1
+fi
 
 exit "$failed"

@@ -14,6 +14,8 @@ from trusted_router.types import ErrorType
 from trusted_router.url_validation import parse_url
 
 _ALLOWED_SCHEMES = ("http", "https")
+# Azure routes this otherwise global address to its host platform.
+_AZURE_PLATFORM_IP = ipaddress.ip_address("168.63.129.16")
 # A lookup that has not answered in this long is treated as a bad host. This
 # bounds how long an attacker-chosen nameserver can hold a worker thread.
 RESOLVE_TIMEOUT_SECONDS = 5.0
@@ -33,7 +35,8 @@ def is_safe_public_ip(ip_str: str) -> bool:
     # explicit predicates below miss. Keep them anyway: they are the
     # documented rule, and the enclave's Go guard enumerates the same ranges.
     return ip.is_global and not (
-        ip.is_loopback
+        ip == _AZURE_PLATFORM_IP
+        or ip.is_loopback
         or ip.is_private
         or ip.is_link_local
         or ip.is_multicast

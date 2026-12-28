@@ -13,6 +13,7 @@ import pytest
 
 from scripts import check_price_coverage
 from scripts.check_price_coverage import audit
+from tests.provider_holds import committed_row, why_dark
 from trusted_router.provider_manifest_policy import (
     EXPIRED_PROVIDER_MANIFEST,
     _provider_manifest_row_price_is_valid,
@@ -80,9 +81,11 @@ _NEW_AUTOMATIC_FEED_MODELS = {
     "deepseek/deepseek-v4-flash",
     "deepseek/deepseek-v4-flash-0731",
     "mistralai/mistral-small-2603",
+    "perceptron/perceptron-mk1.5",
     "perplexity/sonar",
     "z-ai/glm-5.2",
     "sakana-ai/fugu-ultra-v1.1",
+    "general-reasoning/relic-y2k-20b-chat",
     "sakana-ai/sakana-namazu-v1.0",
     "dealignai/deepseek-v4.1-flash-1017-uncensored-fp8",
     "decisionmodelsio/s1-fast",
@@ -96,10 +99,66 @@ _NEW_AUTOMATIC_FEED_ALIASES = {
     "grok-4.6",
     "mistral-small-2603",
 }
-_NEW_AUTOMATIC_FEED_ROWS = _NEW_AUTOMATIC_FEED_MODELS | _NEW_AUTOMATIC_FEED_ALIASES
+_NEW_AUTOMATIC_FEED_ROWS = _NEW_AUTOMATIC_FEED_MODELS | _NEW_AUTOMATIC_FEED_ALIASES | {"lyber/hy4-abliterated"}
 
 
 def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict:
+    extra_feeds = {
+        "https://api.atlascloud.ai/v1/models": "anthropic/claude-haiku-4.5-20251001",
+        "https://llm.chutes.ai/v1/models": "deepseek-ai/DeepSeek-V3.2-TEE",
+        "https://api.deepinfra.com/v1/openai/models": "anthropic/claude-fable-5",
+        "https://inference.do-ai.run/v1/models": "minimax-m2.5",
+        "https://api.jina.ai/v1/models": "jina-clip-v1",
+        "https://api.morphllm.com/v1/models": "morph-ergo",
+        "https://integrate.api.nvidia.com/v1/models": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "https://api.stepfun.ai/v1/models": "step-3.5-flash",
+        "https://inference.tinfoil.sh/v1/models": "gemma4-31b",
+        "https://api.inceptron.io/v1/models": "moonshotai/Kimi-K2.6",
+    }
+    if url in extra_feeds:
+        return {"data": [{"id": extra_feeds[url]}]}
+    if url == "https://api.perceptron.inc/v1/models":
+        assert _env_names == ("PERCEPTRON_INC_API_KEY",)
+        return {"data": [{"id": "perceptron-mk1.5"}]}
+    if url == "https://inference.hetzner.com/v1/models":
+        assert _env_names == ("HETZNER_API_KEY",)
+        return {"data": [{"id": "Qwen/Qwen4-35B-A3B"}]}
+    if url == "https://api.lithosai.cloud/v1/models":
+        assert _env_names == ("LITHOS_API_KEY",)
+        return {"data": [{"id": "zai-org/GLM-5.3"}]}
+    if url == "https://api.river.ai/v1/models":
+        assert _env_names == ("RIVER_API_KEY",)
+        return {"data": [{"id": "GLM-5.3"}]}
+    if url == "https://api.subq.ai/v1/models":
+        assert _env_names == ("SUBQ_API_KEY",)
+        return {"data": [
+            {"id": "subq-savant-1.4"},
+            {"id": "subq-savant-latest"},
+            {"id": "subq-snap-1.1"},
+            {"id": "subq-snap-1.3"},
+        ]}
+    if url == "https://api.doubleword.ai/v1/models?include=pricing":
+        assert _env_names == ("DOUBLEWORD_API_KEY",)
+        return {"data": [{"id": "moonshotai/Kimi-K3.1-Pro"}, {"id": "batch/only", "tariffs": [
+            {"api_key_purpose": "batch", "is_active": True}]}]}
+    if url == "https://api.liquid.ai/openai/v1/models":
+        assert _env_names == ("LIQUID_API_KEY",)
+        return {"data": [{"id": "lfm3-1.7b"}]}
+    if url == "https://us.api.particle.ai/v1/models":
+        assert _env_names == ("PARTICLE_API_KEY",)
+        return {"data": [{"id": "deepseek-ai/deepseek-v41-flash-1017", "is_ready": True},
+                         {"id": "tier/only", "service_tier": "flex", "is_ready": True}]}
+    if url == "https://api.primalabs.ai/v1/models":
+        assert _env_names == ("PRIMA_LABS_API_KEY",)
+        return {"data": [{"id": "primalabs-ai/Ergo"}]}
+    if url == "https://api.gr.inc/v1/models":
+        assert _env_names == ()
+        return {"data": [{"id": "relic-y2k-20b-chat", "object": "model", "owned_by": "chaty2k"}]}
+    if url == "https://api.lyber.ai/v1/models":
+        assert _env_names == ("LYBER_API_KEY",)
+        return {"data": [{"id": "hy4-abliterated", "object": "model", "owned_by": "lyber",
+                          "lyber": {"ready": True, "modified_weights": True,
+                                    "hf_repo": "lyber-ai/hy4-uncensored"}}]}
     if "api.abliteration.ai" in url:
         return {"data": [{"id": "abliterated-model"}]}
     if "bedrock-mantle.us-east-1.api.aws" in url:
@@ -123,6 +182,9 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://inference.negbeta.com/v1/models":
         assert _env_names == ("NEGBETA_API_KEY",)
         return {"data": [{"id": "qwen/qwen3.8-27b"}, {"id": "deepseek/deepseek-v4.1-flash-1017"}]}
+    if url == check_price_coverage.onton.URL:
+        assert _env_names == ("ONTON_API_KEY",)
+        return {"data": [{"id": "onton/ontology"}]}
     if "inference.coralbricks.ai" in url:
         return {"data": [{"id": "deepseek-v4.1-flash-fast"}]}
     if "api.inference.boundless.network" in url or "zro.moonmath.ai" in url:
@@ -133,6 +195,8 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
         return {"data": [{"model_group": "glm5.2", "mode": "chat"}]}
     if "api.openai.com" in url:
         return {"data": [{"id": "gpt-5.6-sol"}, {"id": "gpt-6-astra"}]}
+    if url == "https://api.siliconflow.com/v1/models":
+        return {"data": [{"id": "deepseek-ai/DeepSeek-R1"}, {"id": "Kev-4B"}]}
     if "api.x.ai" in url:
         return {"models": [{"id": "grok-4.6"}]}
     if "api.deepseek.com" in url:
@@ -953,6 +1017,19 @@ def test_reviewed_unpriced_glm_tier_is_exempt_only_at_its_provider() -> None:
     assert required("z-ai/glm-6-fast", "parasail")
 
 
+def test_a_glm_release_with_no_api_price_is_exempt_only_at_its_own_maker() -> None:
+    required = check_price_coverage._is_required_provider_glm_model_id
+    # Z.AI sells GLM-5.4 inside its Coding Plan only; its Model API has no
+    # per-token price yet.
+    assert not required("z-ai/glm-5.4", "zai")
+    # A host that lists GLM-5.4 has to publish a price for it.
+    assert required("z-ai/glm-5.4", "fireworks")
+    assert required("z-ai/glm-5.4")
+    # Z.AI's next releases still block until they are priced or reviewed.
+    assert required("z-ai/glm-5.4-flash", "zai")
+    assert required("z-ai/glm-5.5", "zai")
+
+
 @pytest.mark.parametrize(
     ("live_id", "blocks"),
     [("zai-org/GLM-5.3-Flash-fast", False), ("zai-org/GLM-6-fast", True)],
@@ -993,6 +1070,9 @@ def test_direct_provider_discovery_uses_route_canonical_ids() -> None:
     }
 
     assert normalizers["upstage"]("solar-pro4") == "upstage/solar-pro4"
+    assert normalizers["upstage"]("solar-decide-flash") == "upstage/solar-decide-flash"
+    assert normalizers["siliconflow"]("Kev-4B") == "jaredpalmer/kev-4b"
+    assert normalizers["siliconflow"]("jaredpalmer/kev-4b") is None
     assert normalizers["sail-research"]("zai-org/GLM-5.2-FP8") == "z-ai/glm-5.2"
     assert normalizers["reka"]("reka-edge-2603") == "reka/reka-edge-2603"
     assert normalizers["nextbit"]("deepseek:v4-flash-0731") == ("deepseek/deepseek-v4-flash-0731")
@@ -1083,8 +1163,34 @@ def test_model_discovery_reports_match_when_docs_models_are_published(
 
     assert warnings == []
     assert "zai: model discovery matched catalog (2 docs model(s)) ✓" in info
+    assert any(item.startswith("siliconflow: model discovery matched catalog") for item in info)
     assert any(item.startswith("minimax: model discovery matched catalog") for item in info)
     assert any(item.startswith("negbeta: model discovery matched catalog") for item in info)
+    assert any(item.startswith("general-reasoning: model discovery matched catalog") for item in info)
+    assert any(item.startswith("onton: model discovery matched catalog") for item in info)
+    assert any(item.startswith("perceptron-inc: model discovery matched catalog") for item in info)
+    assert any(item.startswith("lyber: model discovery matched catalog") for item in info)
+    assert any(item.startswith("doubleword: model discovery matched catalog (1 ") for item in info)
+
+
+def test_lyber_audit_flags_new_eligible_checkpoint_but_not_offline_or_restricted() -> None:
+    def fetch(url, env_names):
+        payload = _known_provider_model_payload(url, env_names)
+        if url == "https://api.lyber.ai/v1/models":
+            base = payload["data"][0]
+            payload["data"].extend([
+                {**base, "id": "future-abliterated"},
+                {**base, "id": "offline-abliterated", "lyber": {**base["lyber"], "ready": False}},
+                {**base, "id": "other-abliterated", "lyber": {**base["lyber"], "hf_repo": "org/Kimi"}},
+            ])
+        return payload
+
+    warnings, _ = check_price_coverage._model_discovery_audit(
+        fetch_text=lambda _: "GLM-5.2", fetch_json=fetch, published_model_ids=set(),
+    )
+    lyber_warnings = " ".join(w for w in warnings if w.startswith("lyber:"))
+    assert "required unpublished model(s) lyber/future-abliterated" in lyber_warnings
+    assert "offline-abliterated" not in lyber_warnings and "other-abliterated" not in lyber_warnings
 
 
 def test_provider_model_discovery_warns_on_unpublished_manifest_model() -> None:
@@ -1254,6 +1360,21 @@ def test_provider_glm_discovery_warns_on_unpublished_route(monkeypatch, tmp_path
         "novita: live GLM current model API lists unpublished model(s) z-ai/glm-5.2" in warning
         for warning in warnings
     )
+
+
+@pytest.mark.parametrize("published, gap", [
+    ("z-ai/glm-5-3-flash-uncensored", False),
+    ("z-ai/glm-5.3-flash", True),
+])
+def test_venice_uncensored_glm_requires_its_own_callable_route(monkeypatch, published, gap):
+    monkeypatch.setattr(check_price_coverage, "_GLM_DISCOVERABLE_PROVIDER_APIS", (("venice", "fixture:venice", ()),))
+    monkeypatch.setattr(check_price_coverage, "_manifest_provider_model_ids", lambda slug: {published} if slug == "venice" else set())
+    warnings, _ = check_price_coverage._model_discovery_audit(
+        fetch_text=lambda _url: "",
+        fetch_json=lambda url, _env: {"data": [{"id": "glm-5-3-flash-uncensored"}]} if url == "fixture:venice" else {"data": []},
+        published_model_ids={"z-ai/glm-5.3-flash-uncensored"},
+    )
+    assert any(w.startswith("venice: live GLM current model API lists unpublished") for w in warnings) is gap
 
 
 def test_provider_glm_discovery_warns_when_live_catalog_is_empty(
@@ -1554,6 +1675,8 @@ def test_wandb_flash_manifest_is_classified_priced_and_routable() -> None:
         check_price_coverage._manifest_provider_model_state("wandb")
     )
     model_id = "z-ai/glm-5.3-flash"
+    if why_dark(committed_row("wandb", model_id) or {}):
+        return  # taken down by the refresh: test_wandb_serves_glm_5_3_flash reports it
     assert model_id not in classified
     assert model_id in routable
     assert model_id not in unresolved

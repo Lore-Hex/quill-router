@@ -9,47 +9,20 @@ import pytest
 from scripts.pricing import refresh
 from scripts.pricing.providers import venice
 from tests.lifecycle_clock import catalog_predates
+from tests.provider_holds import assert_still_served
 from trusted_router import catalog, provider_lifecycle
-from trusted_router.catalog_data import ModelEndpoint
 
 _CUTOFF = datetime(2026, 9, 15, tzinfo=UTC)
 _OLD = "deepseek/deepseek-v4-flash"
 _NEW = "deepseek/deepseek-v4-1-flash"
 
 
-def test_venice_retirement_boundary_and_scope() -> None:
+def test_venice_retirement_spares_newer_deepseek_and_glm() -> None:
+    # The cutoff itself, scope and the refresh and catalog paths are checked
+    # for every retirement in tests/test_provider_retirements_generic.py.
     retired = provider_lifecycle.provider_model_retired
-    assert not retired("venice", _OLD, at=_CUTOFF - timedelta(microseconds=1))
-    assert retired("venice", _OLD, at=_CUTOFF)
-    assert retired("venice", "another-id", "deepseek-v4-flash", at=_CUTOFF)
-    assert not retired("novita", _OLD, "deepseek-v4-flash", at=_CUTOFF)
     for model in (_NEW, _OLD + "-0731", _OLD + "-0731-fast", "z-ai/glm-5.3-flash"):
         assert not retired("venice", model, model.split("/", 1)[1], at=_CUTOFF)
-
-
-def test_venice_runtime_cutoff_never_substitutes_new_weights(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    old_endpoints = [
-        ModelEndpoint(
-            id=f"{_OLD}@{provider}/prepaid", model_id=_OLD, provider=provider,
-            upstream_id="deepseek-v4-flash", usage_type="Credits",
-        ) for provider in ("venice", "novita")
-    ]
-    replacement = ModelEndpoint(
-        id=f"{_NEW}@venice/prepaid", model_id=_NEW, provider="venice",
-        upstream_id="deepseek-v4-1-flash", usage_type="Credits",
-    )
-    monkeypatch.setattr(
-        catalog, "MODEL_ENDPOINTS", {e.id: e for e in [*old_endpoints, replacement]},
-    )
-    monkeypatch.setattr(
-        provider_lifecycle, "_utc_now", lambda: _CUTOFF - timedelta(microseconds=1),
-    )
-    assert catalog.endpoints_for_model(_OLD) == old_endpoints
-    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: _CUTOFF)
-    assert catalog.endpoints_for_model(_OLD) == [old_endpoints[1]]
-    assert catalog.endpoints_for_model(_NEW) == [replacement]
 
 
 @pytest.mark.parametrize("after_cutoff", [False, True])
@@ -114,6 +87,26 @@ def test_venice_discovery_respects_retirement_and_preserves_replacement(
     assert _OLD not in refresh._index_provider_prices({"venice": result})
 
 
+@pytest.mark.parametrize(("native", "public_ids"), [
+    ("qwen-4-35b-a3b", ("qwen/qwen4-35b-a3b", "qwen/qwen-4-35b-a3b")),
+    ("venice-uncensored-role-play", ("dphnai/24b-3.2-rp-k2-final",)),
+    ("obliteratus-kimi-k3-1-pro", ("obliteratus/kimi-k3.1-pro-obliterated",)),
+    ("olafangensan-glm-4.7-flash-heretic", ("olafangensan/glm-4.7-flash-heretic",)),
+])
+def test_venice_refresh_preserves_public_ids_and_prices(monkeypatch, native, public_ids) -> None:
+    monkeypatch.setenv("VENICE_API_KEY", "test-only")
+    monkeypatch.setattr(venice, "UPSTREAM_ID_MAP", dict(venice.UPSTREAM_ID_MAP))
+    monkeypatch.setattr(venice, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(venice, "fetch_json", lambda *a, **kw: {"data": [{
+        "id": native, "model_spec": {"pricing": {"input": {"usd": "0.04"}, "output": {"usd": "0.30"}}}
+    }]})
+    result = venice.fetch()
+    for public_id in public_ids:
+        assert venice._DISCOVERED_MANIFEST_ROWS[public_id]["upstream_id"] == native
+        assert (result.prices[public_id].prompt_micro_per_m, result.prices[public_id].completion_micro_per_m) == (
+            40_000, 300_000)
+
+
 def test_venice_committed_catalog_records_migration() -> None:
     rows = {row["id"]: row for row in json.loads(venice.MANIFEST_PATH.read_text())["models"]}
     assert rows[_OLD]["retirement_at"] == "2026-09-15T00:00:00Z"
@@ -135,4 +128,4 @@ def test_venice_committed_catalog_records_migration() -> None:
 def test_venice_serves_the_v4_1_flash_replacement() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert f"{_NEW}@venice/prepaid" in catalog.MODEL_ENDPOINTS
+    assert_still_served(f"{_NEW}@venice/prepaid")

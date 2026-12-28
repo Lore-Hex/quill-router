@@ -1,0 +1,6 @@
+[
+  {"raw":null,"expected":{}},
+  {"raw":{"only":" Venice ","order":["Chutes","Venice"],"ignore":[],"allow_fallbacks":false},"expected":{"only":["venice"],"order":["chutes","venice"],"ignore":[],"allow_fallbacks":false}},
+  {"raw":{"order":"google, Vertex_AI","zdr":false,"min_privacy":"Confidential","usage":"BYOK","sort":{"by":"price","partition":"none"}},"top":true,"expected":{"order":["google","vertex-ai"],"zdr":false,"min_privacy":"confidential","usage":"byok","sort":{"by":"price","partition":"none"},"top_level_allow_fallbacks":true}},
+  {"raw":{"only":["venice","not-a-catalog-provider"],"ignore":"https://secret.invalid","sort":{"strategy":"user content","private":"secret"},"max_price":{"prompt":"do not log"},"metadata":"secret","unknown_secret_key":"secret"},"top":false,"expected":{"only":"unrecorded","ignore":"unrecorded","sort":{"strategy":"unrecorded"},"other_filters_present":["max_price"],"top_level_allow_fallbacks":false}}
+]

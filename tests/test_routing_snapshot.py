@@ -25,7 +25,19 @@ import pytest
 from fastapi import HTTPException
 from pydantic import BaseModel
 
-from trusted_router import catalog_data, catalog_registry, provider_ranking, routing
+from tests.gateway_origin_contract import (
+    CREDENTIAL_REGIONS,
+    MODEL_REGIONS,
+    PROVIDER_REGIONS,
+    requires_explicit_origin,
+)
+from trusted_router import (
+    catalog_data,
+    catalog_registry,
+    provider_ranking,
+    routing,
+    routing_snapshot,
+)
 from trusted_router.billing_snapshot import raw_prices_valid
 from trusted_router.catalog import effective_endpoint
 from trusted_router.catalog_privacy import (
@@ -42,6 +54,10 @@ from trusted_router.pricing import (
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
     BEDROCK_GATEWAY_REGIONS,
+    CREDENTIAL_GATEWAY_REGIONS,
+    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
+    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
+    GEMINI_1K_IMAGES,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     provider_model_available_from_gateway_region,
 )
@@ -140,6 +156,22 @@ def test_the_snapshot_lists_the_catalog_in_catalog_order(live) -> None:
     assert [m.id for m in snapshot.models] == [m.id for m in inputs.models]
     assert len(snapshot.endpoints) > 1_000 and len(snapshot.models) > 300
     assert [p.slug for p in snapshot.providers] == sorted(catalog_data.PROVIDERS)
+
+
+@pytest.mark.live_catalog
+def test_live_inputs_exclude_rerank_and_compiler_also_filters_it(live, settings) -> None:
+    snapshot, inputs = live
+    rerank_models = tuple(model for model in catalog_registry.MODELS.values() if model.supports_rerank)
+    assert rerank_models
+    rerank_ids = {model.id for model in rerank_models}
+    rerank_endpoints = tuple(endpoint for endpoint in catalog_registry.MODEL_ENDPOINTS.values()
+                             if endpoint.model_id in rerank_ids)
+    assert rerank_endpoints
+    assert not any(model.supports_rerank for model in inputs.models)
+    assert not any(endpoint.model_id in rerank_ids for endpoint in inputs.endpoints)
+    unfiltered = replace(inputs, models=(*inputs.models, *rerank_models),
+                         endpoints=(*inputs.endpoints, *rerank_endpoints))
+    assert canonical_snapshot_bytes(_compile(settings, unfiltered)) == canonical_snapshot_bytes(snapshot)
 
 
 def test_every_epoch_price_is_the_effective_endpoint_price_at_that_instant(live) -> None:
@@ -329,6 +361,7 @@ def privacy_parameter_catalog(live, settings, monkeypatch):
     return _compile(settings, inputs), model, endpoints
 
 
+@pytest.mark.live_catalog
 def test_privacy_and_parameter_filters_are_what_routing_filters(privacy_parameter_catalog) -> None:
     """Every live chat model's routes, under every min_privacy tier and the
     parameter lists, kept or refused by the snapshot's tables exactly as
@@ -419,6 +452,15 @@ def test_min_privacy_and_require_parameters_spellings_are_what_routing_parses(li
             assert mine == python, body
 
 
+def test_explicit_gateway_contract_before_first_price_refresh() -> None:
+    # The live snapshot can't exercise a registered route until it has a price.
+    # Check both membership and exact regions on the PR enabling the adapter.
+    assert EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER == PROVIDER_REGIONS
+    assert CREDENTIAL_GATEWAY_REGIONS == CREDENTIAL_REGIONS
+    assert EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL == MODEL_REGIONS
+
+
+@pytest.mark.live_catalog
 def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> None:
     snapshot, inputs = live
     raw = {e.id: e for e in inputs.endpoints}
@@ -429,22 +471,13 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
     for entry in snapshot.endpoints:
         endpoint = raw[entry.id]
         rule = entry.gateway_regions
-        assert rule.requires_explicit_origin == (
-            endpoint.provider in {"amazon-bedrock", "maple"}
-            or (endpoint.provider, endpoint.model_id) in {
-                ("cloudflare-workers-ai", "cloudflare/clairic"),
-                ("regolo", "cloudflare/clef-flash"),
-                ("baseten", "decision-models/baseten-elephant-9b-latest"),
-                ("baseten", "decision-models/baseten-mammoth-27b-latest"),
-                ("baseten", "decision-models/baseten-joey-2b-latest"),
-                ("near-ai", "z-ai/glm-5.3-flash"),
-            }
-        )
+        assert rule.requires_explicit_origin == requires_explicit_origin(endpoint.provider, endpoint.model_id, endpoint.usage_type)
+        scope = CREDENTIAL_REGIONS.get((endpoint.provider, endpoint.usage_type))
         for region in sorted(regions):
             available = (rule.only is None or region in rule.only) and region not in rule.deny
-            assert available == provider_model_available_from_gateway_region(
+            assert available == ((scope is None or region in scope) and provider_model_available_from_gateway_region(
                 endpoint.provider, endpoint.model_id, region,
-            ), (entry.id, region)
+            )), (entry.id, region)
 
 
 def _gateway_region(settings: Any, rule: Any, body_region: str | None) -> str:
@@ -464,15 +497,20 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
 
     # The rule this test models, as authorize writes it today: the gateway
     # chooses the region, and the candidate pipeline checks the request's own.
+    # The stored routes of a batch item that comes back from another region are
+    # checked by the same rule.
     source = inspect.getsource(gateway._authorize_gateway_sync_impl)
     assert "region = choose_region(settings, body.region or None)" in source
-    assert "body_region=body.region," in source
+    assert "\n        body_region=body.region,\n" in source
+    assert "functools.partial(available_from_gateway, body_region=body.region, region=region)" in source
     pipeline = inspect.getsource(authorize_candidates.resolve_candidates)
-    assert " ".join('''request.body_region or (
-        "" if candidate_endpoint.provider in {"amazon-bedrock", "maple"}
-        or (candidate_endpoint.provider, candidate_endpoint.model_id)
-        in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL else region
-    )'''.split()) in " ".join(pipeline.split())
+    assert "if available_from_gateway(candidate_endpoint, body_region=request.body_region, region=region)" in pipeline
+    helper = inspect.getsource(authorize_candidates.available_from_gateway)
+    assert " ".join('''body_region or (
+        "" if endpoint.provider in {"amazon-bedrock", "maple"}
+        or explicit_gateway_regions(endpoint.provider, endpoint.model_id) is not None
+        else region
+    )'''.split()) in " ".join(helper.split())
     us_only = Settings(environment="test", regions="us-central1,us-east4",
                        primary_region="us-central1")
     settings = snapshot_settings_from(us_only)
@@ -494,22 +532,14 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
         rule = entry.gateway_regions
         for body_region in (None, "", "europe-west4", "us-east4", "unknown-region"):
             checked = _gateway_region(settings, rule, body_region)
-            explicit_origin = endpoint.provider in {"amazon-bedrock", "maple"} or (
-                endpoint.provider, endpoint.model_id
-            ) in {
-                ("cloudflare-workers-ai", "cloudflare/clairic"),
-                ("regolo", "cloudflare/clef-flash"),
-                ("baseten", "decision-models/baseten-elephant-9b-latest"),
-                ("baseten", "decision-models/baseten-mammoth-27b-latest"),
-                ("baseten", "decision-models/baseten-joey-2b-latest"),
-                ("near-ai", "z-ai/glm-5.3-flash"),
-            }
+            explicit_origin = requires_explicit_origin(endpoint.provider, endpoint.model_id, endpoint.usage_type)
             python = body_region or ("" if explicit_origin else choose_region(us_only, body_region or None))
             assert checked == python
             available = (rule.only is None or checked in rule.only) and checked not in rule.deny
-            assert available == provider_model_available_from_gateway_region(
+            scope = CREDENTIAL_REGIONS.get((endpoint.provider, endpoint.usage_type))
+            assert available == ((scope is None or body_region in scope) and provider_model_available_from_gateway_region(
                 endpoint.provider, endpoint.model_id, python,
-            ), (entry.id, body_region)
+            )), (entry.id, body_region)
 
 
 def test_endpoint_routing_and_response_fields(live) -> None:
@@ -711,6 +741,29 @@ def _requested(snapshot: RoutingSnapshotV3, raws: list[str]) -> Any:
     return (ids, overrides) if ids else 400
 
 
+def test_sponsored_pricing_is_resolved_by_the_control_plane(live) -> None:
+    snapshot, _inputs = live
+    model = "stealth/eliza-quark"
+    entry = next(row for row in snapshot.requested_models if row.id == model)
+    assert entry.expands_to == (model,)
+    assert not entry.private_proxy and entry.refused_status is None
+    assert _requested(snapshot, [model]) == ([model], {})
+
+
+def test_a_model_of_one_image_is_resolved_by_the_control_plane(live, settings, monkeypatch) -> None:
+    snapshot, inputs = live
+    listed = {row.id: row for row in snapshot.requested_models}
+    on_sale = {model.id for model in inputs.models}
+    assert set(GEMINI_1K_IMAGES) & on_sale <= listed.keys()
+    # Whichever they are, and only while they are models.
+    plain = min(on_sale - listed.keys())
+    monkeypatch.setattr(routing_snapshot, "GEMINI_1K_IMAGES", (plain, "nobody/no-such-model"))
+    requested = {row.id: row for row in routing_snapshot.live_requested_models(settings)}
+    assert requested.keys() - listed.keys() == {plain}
+    entry = requested[plain]
+    assert entry.expands_to == (plain,) and entry.refused_status is None and not entry.private_proxy
+
+
 def test_each_requested_model_means_what_routing_says(live, settings) -> None:
     snapshot, _inputs = live
     from trusted_router.catalog_energy import renewable_provider_slugs
@@ -906,13 +959,13 @@ def test_a_catalog_imported_after_a_retirement_cannot_compile_before_it() -> Non
 
 
 def test_size_and_compile_time_bounds(settings, catalog_clock) -> None:
-    start = time.monotonic()
+    start = time.process_time()
     snapshot = _compile(settings, CatalogInputs.live(settings))
-    elapsed = time.monotonic() - start
+    spent = time.process_time() - start
     body = canonical_snapshot_bytes(snapshot)
     # Today about 3 MB and 1-2 s; the bounds catch a runaway, not a slow host.
     assert len(body) < 8 * 1024 * 1024
-    assert elapsed < 120
+    assert spent < 120
 
 
 # Every field the snapshot may carry. A new field fails here until it is added,

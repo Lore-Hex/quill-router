@@ -405,7 +405,7 @@ def test_a_zero_scan_is_not_reportable_as_zero_v1() -> None:
     assert "zero evidence" in result.detail
 
     with pytest.raises(ValueError, match="does not attest zero v1"):
-        attestation_for(result, backend="postgres", operator="you@lorehex.co")
+        attestation_for(result, backend="postgres", operator="release-operator")
 
 
 def test_a_populated_scan_cannot_substitute_for_an_unwitnessed_census() -> None:
@@ -555,7 +555,7 @@ def test_a_v1_envelope_under_a_renamed_body_field_is_not_an_empty_deployment() -
     assert "2 rows in the table carry the v1 algorithm literal" in result.detail
 
     with pytest.raises(ValueError, match="does not attest zero v1"):
-        attestation_for(result, backend="postgres", operator="you@lorehex.co")
+        attestation_for(result, backend="postgres", operator="release-operator")
 
 
 def test_a_renamed_entity_kind_is_not_an_empty_deployment() -> None:
@@ -616,7 +616,7 @@ def test_a_row_that_only_mentions_the_v1_literal_blocks_the_cloud() -> None:
     assert "free text that merely mentions the literal" in result.detail
 
     with pytest.raises(ValueError, match="does not attest zero v1"):
-        attestation_for(result, backend="postgres", operator="you@lorehex.co")
+        attestation_for(result, backend="postgres", operator="release-operator")
 
 
 def test_a_wrong_but_populated_database_still_passes_and_says_which_one_it_read() -> None:
@@ -676,7 +676,7 @@ def _passing_attestation(cloud: str, **overrides: Any) -> Attestation:
         "census_v1_literal_rows": 0,
         "census_positive_control_rows": 7,
         "census_source": SOURCE,
-        "operator": "you@lorehex.co",
+        "operator": "release-operator",
         "note": "",
     }
     base.update(overrides)
@@ -943,7 +943,7 @@ def test_the_script_exits_loudly_on_a_zero_scan(
             str(ledger_path),
             "--record",
             "--operator",
-            "you@lorehex.co",
+            "release-operator",
         ]
     )
 
@@ -970,7 +970,7 @@ def test_the_script_records_a_pass_and_then_reports_what_is_still_missing(
             str(ledger_path),
             "--record",
             "--operator",
-            "you@lorehex.co",
+            "release-operator",
             "--note",
             "post-backfill re-audit",
         ]

@@ -13,8 +13,13 @@ MAX_KEY_LIMIT_DOLLARS = Decimal("9223372036854.775807")
 
 # Starter credit granted exactly once with a newly created email/social OAuth account.
 # Wallet-only accounts start at zero. Keep this integer-only so signup never
-# introduces float rounding into the credit ledger.
-DEFAULT_SIGNUP_CREDIT_MICRODOLLARS = 30 * MICRODOLLARS_PER_CENT
+# introduces float rounding into the credit ledger. Settings'
+# signup_trial_credit_microdollars defaults to this; no deploy overrides it.
+DEFAULT_SIGNUP_CREDIT_MICRODOLLARS = 3 * MICRODOLLARS_PER_CENT
+# The most this grant has ever been. Balances granted before a cut keep their
+# amount, so code asking "is this only free credit?" compares with this one.
+# Raise it with the grant; never lower it.
+MAX_SIGNUP_CREDIT_EVER_MICRODOLLARS = 30 * MICRODOLLARS_PER_CENT
 
 # Checkout credit ceiling; Stripe also caps the total INCLUDING processing fees.
 MAX_CHECKOUT_DOLLARS = 10_000
@@ -26,6 +31,58 @@ MIN_PAYPAL_CHECKOUT_MICRODOLLARS = MIN_PAYPAL_CHECKOUT_DOLLARS * MICRODOLLARS_PE
 
 VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS = 25 * MICRODOLLARS_PER_DOLLAR
 VERIFF_ATTEMPT_FEE_MICRODOLLARS = 5 * MICRODOLLARS_PER_DOLLAR
+
+
+class AutoRefillSettingsError(ValueError):
+    """An auto-refill configuration that would charge the saved card badly."""
+
+
+def check_auto_refill_settings(
+    *,
+    enabled: bool,
+    threshold_microdollars: int,
+    amount_microdollars: int,
+) -> None:
+    """Refuse an enabled auto-refill whose threshold is not below its amount.
+
+    Auto-refill charges whenever a settle leaves the balance below the
+    threshold. A refill no larger than the threshold lifts the balance only a
+    little above it, so a $500 threshold with a $5 amount charges the card
+    again after every $5 of usage, each time with its own processing fee.
+    Disabling is always allowed, whatever the stored numbers, so a workspace
+    saved before this rule can still switch auto-refill off. Every writer of
+    these settings calls this, the console form and each store alike.
+    """
+    if enabled and threshold_microdollars >= amount_microdollars:
+        raise AutoRefillSettingsError(
+            "The auto-refill threshold must be below the refill amount"
+        )
+
+
+# Movement kinds whose guarded debits may remember a refusal
+# (``Store.debit_workspace_guarded(..., remember_refusal=True)``). A remembered
+# refusal is a marker in the once-only namespace that payments, grants and
+# transfers share, and payment reconciliation reads a marker under one of a
+# payment's evidence ids (``stripe_checkout:...``, ``paypal_capture:...``,
+# ``x402:...``, a Stripe event id) as "credited". No payment, grant or
+# transfer forms an id that starts with a kind listed here and a colon. Add a
+# kind only if that holds for it too.
+REMEMBERED_REFUSAL_KINDS: frozenset[str] = frozenset({"auction_hold"})
+
+
+def require_remembered_refusal_id(event_id: str, kind: str) -> None:
+    """Check the kind and event id of a guarded debit that may remember a refusal.
+
+    ``kind`` must be one of ``REMEMBERED_REFUSAL_KINDS`` and ``event_id`` must
+    be ``<kind>:`` followed by at least one character. The kind is judged
+    first. Together the two rules keep remembered refusals inside id families
+    that no payment evidence uses.
+    """
+    if kind not in REMEMBERED_REFUSAL_KINDS:
+        raise ValueError("kind_cannot_remember_refusal")
+    prefix = f"{kind}:"
+    if not event_id.startswith(prefix) or len(event_id) == len(prefix):
+        raise ValueError("event_id_must_start_with_kind")
 
 
 def money_pair(name: str, microdollars: int) -> dict[str, object]:
@@ -112,6 +169,15 @@ def format_money_display(microdollars: int) -> str:
     sign = "-" if cents < 0 else ""
     cents = abs(cents)
     return f"{sign}${cents // 100}.{cents % 100:02d}"
+
+
+# The one public phrase for the signup grant (DEFAULT_SIGNUP_CREDIT_MICRODOLLARS:
+# eligible new email/social signups, first workspace only, Credits routes
+# only). It names the credit without its amount: #435 keeps the grant amount
+# out of public pages (tests/test_public_revenue_pages.py). To state the
+# amount, use STARTER_CREDIT_AMOUNT_OFFER here and relax that test.
+STARTER_CREDIT_AMOUNT_OFFER = f"{format_money_display(DEFAULT_SIGNUP_CREDIT_MICRODOLLARS)} of free starter credit"
+STARTER_CREDIT_OFFER = "free starter credit"
 
 
 def format_money_precise(microdollars: int) -> str:

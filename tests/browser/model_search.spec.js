@@ -31,7 +31,7 @@ for (const width of [1280, 390]) {
 test("model explorer finds the same canonical model across punctuation", async ({ page }) => {
   await page.goto("/models");
   for (const query of ["Qwen 3.8 27B", "Qwen 3-8 27B", "qwen3.8-27b"]) {
-    await page.getByRole("searchbox", { name: "Search models" }).fill(query);
+    await page.locator(".trnav").getByRole("searchbox", { name: "Search models" }).fill(query);
     await expect(page.locator('[data-model-id="qwen/qwen3.8-27b"]')).toBeVisible();
     await expect(page.locator('[data-model-id="qwen/qwen3.6-27b"]')).toBeHidden();
   }

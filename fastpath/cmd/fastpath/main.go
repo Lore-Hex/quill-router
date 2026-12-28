@@ -4,7 +4,7 @@
 //
 //	fastpath -roles admission -address 10.0.0.7:8080 -region us-central1 \
 //	    -database projects/P/instances/I/databases/spike -project P -key key.bin
-//	fastpath -roles auditor -region us-central1 \
+//	fastpath -roles auditor -address auditor-1 -region us-central1 \
 //	    -database projects/P/instances/I/databases/spike -project P
 //
 // With SPANNER_EMULATOR_HOST and PUBSUB_EMULATOR_HOST set, the clients
@@ -17,8 +17,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/signal"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,8 +30,10 @@ import (
 	"cloud.google.com/go/pubsub/v2"
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -55,8 +60,11 @@ func run() error {
 	roles := flag.String("roles", "admission", "the roles to run: admission, auditor, or both, separated by a comma")
 	flag.StringVar(&cfg.Address, "address", "", "an admission node's host and port, as other nodes reach it; an auditor member's own names its row")
 	flag.StringVar(&cfg.Region, "region", "", "the settle log's region")
+	flag.TextVar(&cfg.RegionRange, "region-range", cfg.RegionRange,
+		"the address range of the region's nodes, 10.128.0.0/20 say: the node sees the members in it alone, and does not "+
+			"start unless -address is an IP address in it and a port, an auditor's too "+
+			"(docs/design/fast-admission-regions.md section 5); empty sees every member")
 	database := flag.String("database", "", "the spike's database: projects/P/instances/I/databases/D")
-	project := flag.String("project", "", "the Pub/Sub project")
 	keyPath := flag.String("key", "", "a file with the fleet's envelope key, at least 32 bytes")
 	keySecret := flag.String("key-secret", "",
 		"the fleet's envelope key as a Secret Manager version pinned by its number: projects/P/secrets/S/versions/N")
@@ -64,12 +72,19 @@ func run() error {
 		"keys also accepted when verifying, a rotation's other key, as pinned secret versions, separated by commas; "+
 			"see docs/runbooks/fastpath-key-rotation.md")
 	flag.Int64Var(&cfg.Shards, "shards", cfg.Shards, "every workspace's shard count")
-	topics := flag.String("topics", "settle-log,records", "the settle log's topic and the record topic")
-	subs := flag.String("subscriptions", "auditor,stager", "the auditor's subscriptions to the two topics")
+	project, name := logFlags(flag.CommandLine)
 	flag.DurationVar(&cfg.Store.Window, "window", cfg.Store.Window, "a lease's expiry window")
+	flag.DurationVar(&cfg.SpannerKeepaliveTimeout, "spanner-keepalive-timeout", cfg.SpannerKeepaliveTimeout,
+		"how long a Spanner gRPC connection waits for a keepalive ping reply (also Linux TCP_USER_TIMEOUT) before closing, "+
+			"with Spanner's 120s ping interval; 0 leaves the Spanner client at its defaults")
+	flag.DurationVar(&cfg.SwitchAttempt, "switch-attempt", cfg.SwitchAttempt,
+		"bound on the first try of the fast path's switch read, inside its 1s budget; a timeout is tried once more under the rest; 0 tries once")
 	flag.DurationVar(&cfg.Store.Skew, "skew", cfg.Store.Skew, "the skew allowance for nodes' clocks")
 	flag.DurationVar(&cfg.Store.PublishDeadline, "publish-deadline", cfg.Store.PublishDeadline,
 		"the owner's deadline for a publish")
+	flag.DurationVar(&cfg.SettleHedge, "settle-hedge", cfg.SettleHedge,
+		"how long a settle log publish call may go unanswered before its batch is sent again beside it, "+
+			"within the publish deadline; 0 sends each batch once")
 	flag.DurationVar(&cfg.Store.MaxLife, "max-life", cfg.Store.MaxLife, "a hold's longest life")
 	flag.DurationVar(&cfg.Store.Grace, "grace", cfg.Store.Grace, "the reaper's grace")
 	moneyFlags(flag.CommandLine, &cfg.Store)
@@ -84,6 +99,10 @@ func run() error {
 	flag.DurationVar(&cfg.Owner.StreamReap.AfterHeartbeat, "stream-reap-after-heartbeat",
 		cfg.Owner.StreamReap.AfterHeartbeat,
 		"a stream's hold is reaped no sooner than its last accepted heartbeat plus this (the control plane's renewal)")
+	flag.Var(&cfg.Owner.StarvedLeases, "starved-leases",
+		"what an owner does with a shard's leases when a request none has room for meets a top-up the store refused "+
+			"for the floor or the allowance (docs/design/billing-503-reduction-2026-11.md): off, log (the default, "+
+			"shadow), or close, which stops them admitting so their next checkpoint returns their free room")
 	flag.DurationVar(&cfg.HandOff, "hand-off", cfg.HandOff,
 		"how long a stopping node's owner has to hand its leases off; 0 hands none off")
 	flag.DurationVar(&cfg.ClockOffset, "clock-offset", cfg.ClockOffset,
@@ -94,7 +113,9 @@ func run() error {
 	flag.StringVar(&cfg.Edge.Upstream, "edge-upstream", "", "the control plane's internal surface the edge passes calls to, a URL with no path")
 	edgeTokenSecret := flag.String("edge-token-secret", "",
 		"the internal service token the enclave sends, as a Secret Manager version pinned by its number")
-	flag.DurationVar(&cfg.Edge.BootWait, "edge-boot-wait", 2*time.Second, "how long the edge's boot read may take before its verdict is unread")
+	flag.DurationVar(&cfg.Edge.BootWait, "edge-boot-wait", cfg.Edge.BootWait, "how long the edge's boot read may take before its verdict is unread")
+	flag.DurationVar(&cfg.Edge.BootAttempt, "edge-boot-attempt", cfg.Edge.BootAttempt,
+		"bound on the first try of the edge's boot read, inside -edge-boot-wait; a timeout is tried once more under the rest; 0 tries once")
 	flag.StringVar(&cfg.Edge.SnapshotURL, "edge-snapshot-url", "",
 		"the routing snapshot the edge polls on its upstream, GET /internal/fastpath/routing-snapshot "+
 			"(docs/design/routing-snapshot-v1.md, E2); empty polls none")
@@ -120,9 +141,25 @@ func run() error {
 		"answer the authorizes the edge decides itself: admit through the node's front door, insert the rows and "+
 			"answer (docs/design/fast-admission-e2-decide.md section 1), for the workspaces the decide table names; "+
 			"needs -edge-snapshot-url and -edge-policy-url; every other request still passes to Python")
+	flag.DurationVar(&cfg.Edge.DecideCacheWait, "edge-decide-cache-wait", 0,
+		"how long the decide path waits for the strong read of a key or credit entry its cache holds cold or stale "+
+			"before it passes the request as cache.key (docs/design/fast-admission-e2-decide.md decision 2), at most "+
+			"250ms; needs -edge-decide; 0 waits for none")
 	flag.BoolVar(&cfg.FleetAudit, "fleet-audit", false,
 		"audit every workspace the switch names, an hour a pass, while this node owns the ring key fleet-audit "+
 			"(docs/design/fast-admission-widening.md section 7); needs -roles admission; off audits nothing")
+	flag.BoolVar(&cfg.CompareRecords, "compare-records", cfg.CompareRecords,
+		"compare settled full records with Python's rows, writing nothing, while this node owns the ring key "+
+			"record-compare (docs/design/fast-admission-terminals.md section 8, step 7); a process without "+
+			"-roles admission compares nothing")
+	flag.BoolVar(&cfg.WriteSettles, "write-settles", false,
+		"write the rows of the leased settles whose authorization is marked, with the pending work "+
+			"(docs/design/fast-admission-terminals.md section 8, step 8); needs -roles auditor and the envelope key; "+
+			"off leaves every settle's to Python, and is right only while no open authorization is marked")
+	flag.IntVar(&cfg.Pending.Workers, "pending-workers", auditor.DefaultPendingWorkers,
+		"how many leases' pending work the auditor works at once, 1 to 64")
+	flag.IntVar(&cfg.MaxOutstanding, "max-outstanding", cfg.MaxOutstanding,
+		"how many messages each of the auditor's subscriptions has out at once, 1 to 10000")
 	debugAddress := flag.String("debug-address", service.DebugAddress,
 		"where the goroutine dump is served, GET /debug/goroutines (docs/runbooks/fastpath-alerts.md): a loopback IP address "+
 			"and port only; empty serves none")
@@ -148,14 +185,9 @@ func run() error {
 	if *database == "" || *project == "" {
 		return errors.New("-database and -project")
 	}
-	topicNames, subNames := strings.Split(*topics, ","), strings.Split(*subs, ",")
-	if len(topicNames) != 2 || len(subNames) != 2 {
-		return errors.New("-topics and -subscriptions name two each")
+	if err := name(&cfg); err != nil {
+		return err
 	}
-	cfg.SettleTopic = "projects/" + *project + "/topics/" + topicNames[0]
-	cfg.RecordTopic = "projects/" + *project + "/topics/" + topicNames[1]
-	cfg.SettleSubscription = "projects/" + *project + "/subscriptions/" + subNames[0]
-	cfg.RecordSubscription = "projects/" + *project + "/subscriptions/" + subNames[1]
 	// From here to service.Run the process reads its secrets and makes its
 	// clients, before the service's own watchdogs run: one of those stalled
 	// would leave the node down with no exit for systemd to restart. The
@@ -170,7 +202,7 @@ func run() error {
 			reads++
 		}
 	}
-	unwatch := startWatch(startBudget(reads), os.Exit)
+	unwatch := armStartWatch(startBudget(reads), os.Exit)
 	var err error
 	if cfg.Key, cfg.AcceptKeys, err = keysOf(context.Background(), *keyPath, *keySecret, *acceptSecrets); err != nil {
 		return err
@@ -219,7 +251,7 @@ func run() error {
 	// A failed process exits within service.FailStop, so that systemd
 	// starts it again, though a part of it is wedged.
 	cfg.Exit = os.Exit
-	sp, err := spanner.NewClient(ctx, *database)
+	sp, err := newSpannerClient(ctx, *database, spannerOptions(cfg.SpannerKeepaliveTimeout)...)
 	if err != nil {
 		return err
 	}
@@ -236,6 +268,52 @@ func run() error {
 	err = service.Run(ctx, cfg, service.Clients{Spanner: sp, PubSub: ps})
 	fmt.Fprintf(os.Stderr, "fastpath: stopped after %v\n", time.Since(began).Round(time.Second))
 	return err
+}
+
+// logFlags declares the settle log's project and names on fs. It returns the
+// project, and what gives a configuration the names once fs is parsed.
+func logFlags(fs *flag.FlagSet) (*string, func(cfg *service.Config) error) {
+	project := fs.String("project", "", "the Pub/Sub project")
+	topics := fs.String("topics", "", "the settle log's topic and the record topic; empty is the region's own (settlelog.Names)")
+	subs := fs.String("subscriptions", "",
+		"the auditor's subscriptions to the two topics; empty is the region's own (settlelog.Names)")
+	return project, func(cfg *service.Config) error { return nameLogs(cfg, *project, *topics, *subs) }
+}
+
+// pubsubName is the name of a topic or a subscription, without its project. One
+// that begins with "goog" is Google's own.
+var pubsubName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._~+%-]{2,254}$`)
+
+// nameLogs gives cfg its topics and subscriptions: the region's own, or the
+// two that topics or subs names. A node that is told its region's range has
+// other regions beside it, and opens no log but its own region's: another's
+// auditors book nothing of its leases.
+func nameLogs(cfg *service.Config, project, topics, subs string) error {
+	topicNames, subNames := settlelog.Names(cfg.Region)
+	ownTopics, ownSubs := topicNames, subNames
+	if topics != "" {
+		topicNames = strings.Split(topics, ",")
+	}
+	if subs != "" {
+		subNames = strings.Split(subs, ",")
+	}
+	if len(topicNames) != 2 || len(subNames) != 2 {
+		return errors.New("-topics and -subscriptions name two each")
+	}
+	for _, name := range slices.Concat(topicNames, subNames) {
+		if !pubsubName.MatchString(name) || strings.HasPrefix(name, "goog") {
+			return fmt.Errorf("-topics and -subscriptions: %q is no name that Pub/Sub takes", name)
+		}
+	}
+	if cfg.RegionRange != (netip.Prefix{}) && !(slices.Equal(topicNames, ownTopics) && slices.Equal(subNames, ownSubs)) {
+		return fmt.Errorf("with -region-range the topics and subscriptions are region %s's own: %s and %s",
+			cfg.Region, strings.Join(ownTopics, ","), strings.Join(ownSubs, ","))
+	}
+	cfg.SettleTopic = "projects/" + project + "/topics/" + topicNames[0]
+	cfg.RecordTopic = "projects/" + project + "/topics/" + topicNames[1]
+	cfg.SettleSubscription = "projects/" + project + "/subscriptions/" + subNames[0]
+	cfg.RecordSubscription = "projects/" + project + "/subscriptions/" + subNames[1]
+	return nil
 }
 
 // moneyFlags declares the store's money settings on fs
@@ -266,8 +344,30 @@ func parsed(args []string, cfg service.Config) error {
 	if len(args) != 0 {
 		return fmt.Errorf("arguments %q after the flags: every setting is a flag, and the parser stops at the first", args)
 	}
-	return service.CheckMoney(cfg)
+	if err := service.CheckMoney(cfg); err != nil {
+		return err
+	}
+	if err := service.CheckSpanner(cfg); err != nil {
+		return err
+	}
+	if err := service.CheckRange(cfg); err != nil {
+		return err
+	}
+	if n := cfg.Pending.Workers; n < 1 || n > 64 {
+		return fmt.Errorf("-pending-workers is 1 to 64, not %d", n)
+	}
+	if n := cfg.MaxOutstanding; n < 1 || n > 10000 {
+		return fmt.Errorf("-max-outstanding is 1 to 10000, not %d", n)
+	}
+	return nil
 }
+
+// newSpannerClient and spannerOptions make the node's Spanner client; tests
+// replace them to check the exact options passed to spanner.NewClient.
+var (
+	newSpannerClient = spanner.NewClient
+	spannerOptions   = service.SpannerOptions
+)
 
 // startBudget is how long the start before service.Run may take: each of
 // its secret reads up to its deadline, one after another, and then
@@ -280,6 +380,10 @@ func startBudget(reads int) time.Duration {
 // watchLog is where the watch says why it exits; a test's writer that
 // never returns stands in for a stderr that blocks.
 var watchLog io.Writer = os.Stderr
+
+// armStartWatch is startWatch; a test that ends run before the watch is
+// disarmed replaces it, so that no watch outlives the test.
+var armStartWatch = startWatch
 
 // startWatch exits the process with code 1 unless the stop it returns is
 // called within d. Its line is written at most a second before the exit,

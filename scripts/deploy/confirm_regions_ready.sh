@@ -18,6 +18,7 @@
 #     bash scripts/deploy/confirm_regions_ready.sh [region ...]
 
 set -euo pipefail
+export CLOUDSDK_CORE_LOG_HTTP=false
 
 PROJECT_ID="${PROJECT_ID:-quill-cloud-proxy}"
 SERVICE="${SERVICE:-trusted-router}"
@@ -36,9 +37,12 @@ for region in "$@"; do
     deploy_warn_region_held "$region"
     continue
   fi
-  if ! document="$(gcloud run services describe "$SERVICE" \
-      --region="$region" --project="$PROJECT_ID" --format=json)"; then
+  read_status=0
+  document="$(gcloud run services describe "$SERVICE" \
+      --region="$region" --project="$PROJECT_ID" --format=json 2>/dev/null)" || read_status=$?
+  if [ "$read_status" -ne 0 ]; then
     echo "::error::${region}: could not read the service"
+    echo "ERROR: cannot read service ${SERVICE} in ${region} (exit ${read_status})" >&2
     status=1
     continue
   fi

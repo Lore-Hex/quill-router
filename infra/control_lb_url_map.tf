@@ -62,6 +62,7 @@ import {
 }
 
 resource "google_compute_url_map" "control" {
+  depends_on      = [google_compute_backend_bucket.webfonts, google_storage_bucket_iam_member.webfont_reader]
   name            = "trusted-router-control-map"
   default_service = "projects/${local.gcp_project_id}/global/backendServices/trusted-router-public-backend"
 
@@ -90,7 +91,7 @@ resource "google_compute_url_map" "control" {
     path_rule {
       paths = [
         "/analytics/events", "/notify/texml", "/v1/health", "/v1/ready", "/v1/coverage/openrouter",
-        "/v1/analytics/events", "/v1/embeddings/models", "/images/models", "/images/models/*",
+        "/v1/analytics/events", "/v1/embeddings/models", "/v1/rerank/models", "/images/models", "/images/models/*",
         "/v1/images/models", "/v1/images/models/*", "/v1/models", "/v1/models/count", "/v1/models/picker",
         "/v1/models/*", "/v1/notify/texml", "/v1/endpoints/zdr", "/v1/regions", "/v1/providers",
       ]
@@ -102,11 +103,11 @@ resource "google_compute_url_map" "control" {
     }
     path_rule {
       paths = [
-        "/token-exchange/reservations",
+        "/token-exchange/reservations", "/trust/control-plane.json",
         "/v1", "/v1/*", "/models/user", "/v1/models/user", "/bedrock-group-buy", "/bedrock-group-buy/*",
         "/google_oauth_callback", "/github_oauth_callback", "/console", "/console/*", "/provider", "/provider/*",
         "/mcp", "/chat-proxy", "/chat-proxy/*", "/auth", "/auth/*", "/byok", "/byok/*", "/credits", "/credits/*",
-        "/billing", "/billing/*", "/broadcast", "/broadcast/*", "/custom-models", "/custom-models/*",
+        "/billing", "/billing/*", "/broadcast", "/broadcast/*", "/pool/orders", "/custom-models", "/custom-models/*",
         "/user-models", "/user-models/*", "/earnings", "/earnings/*", "/key", "/keys", "/keys/*", "/activity", "/requests", "/requests/*", "/generation", "/generation/*",
         "/client-events", "/workspaces", "/workspaces/*", "/organization", "/organization/*", "/chat/completions",
         "/messages", "/embeddings", "/responses", "/audio", "/audio/*", "/rerank", "/videos", "/videos/*",
@@ -127,12 +128,14 @@ resource "google_compute_url_map" "control" {
     }
     # Enabled exact terminal paths beat both internal/* and gateway/* surface
     # cutovers. Disabled emits nothing, preserving their existing semantics.
+    # Unversioned /internal/gateway/settle and /internal/gateway/heartbeat each
+    # have their own weighted rule below.
     # Disposition remains regional; see control-terminals-us-central1.md.
     dynamic "path_rule" {
       for_each = local.terminal_c1_route_enabled ? [1] : []
       content {
         paths = [
-          "/internal/gateway/settle", "/internal/gateway/heartbeat", "/internal/gateway/refund",
+          "/internal/gateway/refund",
           "/v1/internal/gateway/settle", "/v1/internal/gateway/heartbeat", "/v1/internal/gateway/refund",
         ]
         service = google_compute_backend_service.control_terminal_c1.id
@@ -175,6 +178,88 @@ resource "google_compute_url_map" "control" {
         }
       }
     }
+
+    # Keep every existing path_rule at its state index; Terraform models these
+    # as a list even though the LB selects the most specific matching path.
+    path_rule {
+      paths   = local.webfont_paths
+      service = local.webfont_link
+    }
+
+    # Unversioned /internal/gateway/settle (docs/design/fast-admission-terminals.md,
+    # section 5.1, step 10): weighted between control_terminal_c1 and the fast-path
+    # edge, never the multi-region backend authorize falls back to, because only
+    # some regions accept async-v1. While terminal_c1_route_enabled is false, no
+    # rule for settles is emitted. Appended after webfonts so every existing
+    # path_rule stays at its state index; Terraform plan shows 0 to add, 1 to
+    # change, 0 to destroy on google_compute_url_map.control (removing
+    # /internal/gateway/settle from rule 4 and adding this rule at index 7).
+    dynamic "path_rule" {
+      for_each = local.terminal_c1_route_enabled ? [1] : []
+      content {
+        paths = ["/internal/gateway/settle"]
+        route_action {
+          # Older-wire settle has a 20 s Spanner budget
+          # (_BILLING_PATH_SPANNER_BUDGET_SECONDS in routes/internal/gateway.py)
+          # plus 2 s rollback cleanup (_ROLLBACK_FLOOR_SECONDS in
+          # storage_gcp_io.py), and the enclave waits 25 s for response headers
+          # (ResponseHeaderTimeout). Keep this explicit so the edge backend's
+          # 8 s default cannot cut a slow settle short even at weight 0.
+          timeout {
+            seconds = 24
+          }
+          weighted_backend_services {
+            backend_service = google_compute_backend_service.control_terminal_c1.id
+            weight          = 100 - local.fastpath_edge_settle_weight
+          }
+          weighted_backend_services {
+            backend_service = google_compute_backend_service.fastpath_edge.id
+            weight          = local.fastpath_edge_settle_weight
+          }
+        }
+      }
+    }
+
+    # Unversioned /internal/gateway/heartbeat (docs/design/fast-admission-terminals.md,
+    # section 5.2, step 13): weighted between control_terminal_c1 and the fast-path
+    # edge, never the multi-region control backend. While terminal_c1_route_enabled
+    # is false, no rule for heartbeats is emitted. Appended after the settle rule so
+    # every existing path_rule stays at its state index; Terraform plan removes
+    # /internal/gateway/heartbeat from rule 4 and adds this rule at index 8.
+    dynamic "path_rule" {
+      for_each = local.terminal_c1_route_enabled ? [1] : []
+      content {
+        paths = ["/internal/gateway/heartbeat"]
+        route_action {
+          # Python's heartbeat handler has a 20 s Spanner budget
+          # (_BILLING_PATH_SPANNER_BUDGET_SECONDS in routes/internal/gateway.py)
+          # plus 2 s rollback cleanup (_ROLLBACK_FLOOR_SECONDS in
+          # storage_gcp_io.py) and a 1.5 s front-door timeout
+          # (fastpath_front_door_timeout_seconds in config.py), totaling 23.5 s.
+          # The gateway's default per-heartbeat context is 5 s (fast-admission-
+          # streams.md section 3.2), while its shared transport waits 25 s for
+          # response headers (ResponseHeaderTimeout) and edge nodes drain for
+          # 25 s (defaultStopping in fastpath/internal/service/service.go).
+          # Today's infra gives neither heartbeat path a dedicated route timeout
+          # (control_terminal_c1 is a serverless NEG backend, where timeout_sec
+          # does not apply and the API default is left unset in
+          # infra/control_terminal_backend.tf); splitting only the unversioned
+          # path the gateway posts to sets 24 s explicitly so the edge backend's
+          # 8 s default cannot cut a slow Python heartbeat short even at weight 0.
+          timeout {
+            seconds = 24
+          }
+          weighted_backend_services {
+            backend_service = google_compute_backend_service.control_terminal_c1.id
+            weight          = 100 - local.fastpath_edge_heartbeat_weight
+          }
+          weighted_backend_services {
+            backend_service = google_compute_backend_service.fastpath_edge.id
+            weight          = local.fastpath_edge_heartbeat_weight
+          }
+        }
+      }
+    }
   }
 
   dynamic "path_matcher" {
@@ -182,6 +267,47 @@ resource "google_compute_url_map" "control" {
     content {
       name            = path_matcher.value.name
       default_service = path_matcher.value.redirect == null ? local.exchange_bucket : null
+
+      # Only NYTE, not the shared bucket or the router. Start with one day,
+      # without subdomains or preload. Leave script and checkout origins
+      # report-only until the market's inline code has been migrated.
+      dynamic "header_action" {
+        for_each = path_matcher.value.slug == "new-york" ? [1] : []
+        content {
+          response_headers_to_add {
+            header_name  = "Strict-Transport-Security"
+            header_value = "max-age=86400"
+            replace      = true
+          }
+          response_headers_to_add {
+            header_name  = "Content-Security-Policy"
+            header_value = "base-uri 'self'; object-src 'none'; frame-ancestors 'none'"
+            replace      = true
+          }
+          response_headers_to_add {
+            header_name  = "Content-Security-Policy-Report-Only"
+            header_value = "default-src 'self'; script-src 'self'; connect-src 'self' https://trustedrouter.com https://api.trustedrouter.com; img-src 'self' data: https:; form-action 'self' https://trustedrouter.com https://checkout.stripe.com"
+            replace      = true
+          }
+        }
+      }
+
+      # Use a matcher-level error policy, not the shared bucket's website fallback.
+      dynamic "default_custom_error_response_policy" {
+        for_each = path_matcher.value.name == "exchange-new-york" && path_matcher.value.redirect == null ? [1] : []
+        content {
+          # The public app's relay of new-york/404.html
+          # (src/trusted_router/routes/token_exchange_not_found.py): Google
+          # takes custom error content from a bucket only if it is publicly
+          # readable, and the sites' bucket is going private.
+          error_service = google_compute_backend_service.token_exchange_not_found.id
+          error_response_rule {
+            match_response_codes   = ["404"]
+            path                   = "/token-exchange/new-york-not-found"
+            override_response_code = 404
+          }
+        }
+      }
 
       dynamic "default_url_redirect" {
         for_each = path_matcher.value.redirect == null ? [] : [path_matcher.value.redirect]
@@ -203,6 +329,14 @@ resource "google_compute_url_map" "control" {
               path_prefix_rewrite = "/${path_matcher.value.slug}/${path_rule.value.file}"
             }
           }
+        }
+      }
+
+      dynamic "path_rule" {
+        for_each = path_matcher.value.name == "exchange-new-york" ? [1] : []
+        content {
+          paths   = local.webfont_paths
+          service = local.webfont_link
         }
       }
     }

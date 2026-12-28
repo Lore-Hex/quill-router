@@ -60,6 +60,11 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
+if __package__:  # imported by the tests, from the repository's root
+    from proofs import shards
+else:  # run here, or imported by guard_sweep.py
+    import shards  # type: ignore[import-not-found,no-redef]
+
 PROOFS = Path(__file__).resolve().parent
 ROOT = PROOFS.parent
 KILLED, SURVIVED, ERROR = "killed", "survived", "error"
@@ -2254,6 +2259,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--self-test", action="store_true", help="only test the runner itself")
     parser.add_argument("--only", help="check one spec's entry")
+    parser.add_argument("--shard", type=shards.shard, metavar="K/N",
+                        help="run the mutants and survivors shards.py places in shard K, and not the runner's self-test")
     args = parser.parse_args(argv)
     # Failures go to stderr, the rest to stdout: keep the two in order in a log.
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
@@ -2261,9 +2268,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {jar()} not found", file=sys.stderr)
         return 1
     print(jar_identity())
-    print("=== mutant runner self-test ===")
-    if not self_test():
-        return 1
+    if args.self_test or args.shard is None:
+        print("=== mutant runner self-test ===")
+        if not self_test():
+            return 1
     if args.self_test:
         return 0
 
@@ -2282,6 +2290,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: --only {args.only}: no such spec in proofs/ and its manifest", file=sys.stderr)
         return 1
     ok = True
+    own, of = args.shard or (1, 1)
+    placed = shards.placement(of)
+    every = 0
+    ours = 0
+
+    def mine(name: str, entries: list[dict]) -> list[dict]:
+        nonlocal every, ours
+        chosen = [entry for entry in entries if placed[f"{name}/{entry['name']}"] == own]
+        every += len(entries)
+        ours += len(chosen)
+        return chosen
+
     for name in sorted(on_disk - manifest.keys()):
         print(f"error: {name}.tla has no entry in proofs/manifest.toml", file=sys.stderr)
         ok = False
@@ -2306,12 +2326,13 @@ def main(argv: list[str] | None = None) -> int:
         for problem in problems:
             print(f"    STATE     {name}: {problem}", file=sys.stderr)
             ok = False
-        for mutant in entry.get("mutants", []):
+        for mutant in mine(name, entry.get("mutants", [])):
             cfg_text = configs.get(mutant.get("cfg", ""))
             ok = cfg_text is not None and check_mutant(name, spec_text, cfg_text, mutant) and ok
-        for survivor in entry.get("survivors", []):
+        for survivor in mine(name, entry.get("survivors", [])):
             cfg_text = configs.get(survivor.get("cfg", ""))
             ok = cfg_text is not None and check_survivor(name, spec_text, cfg_text, survivor) and ok
+    print(f"shard {own}/{of}: checked {ours} of {every} mutants and survivors")
     return 0 if ok else 1
 
 

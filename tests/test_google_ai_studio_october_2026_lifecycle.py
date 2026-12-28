@@ -21,34 +21,23 @@ def test_veo_preview_cutoff_is_midnight_utc() -> None:
 
 
 @pytest.mark.parametrize(("model", "native"), _ROUTES.items())
-def test_ai_studio_veo_preview_routed_before_cutover_retired_after(
-    monkeypatch: pytest.MonkeyPatch, model: str, native: str,
-) -> None:
-    assert catalog.MODELS[model].supports_video
-    retired = provider_lifecycle.provider_model_retired
-    assert not retired("google-ai-studio", model, native, at=_CUTOFF - timedelta(microseconds=1))
-    assert retired("google-ai-studio", model, native, at=_CUTOFF)
-    assert not retired("google-vertex", model, native.replace("-preview", "-001"), at=_CUTOFF)
-    endpoints = {}
-    for slug, upstream in (("google-ai-studio", native), ("other-video-host", native)):
-        endpoint = ModelEndpoint(
-            id=f"{model}@{slug}/prepaid", model_id=model, provider=slug,
-            usage_type="Credits", upstream_id=upstream,
-        )
-        endpoints[endpoint.id] = endpoint
-    monkeypatch.setattr(catalog, "MODEL_ENDPOINTS", endpoints)
-    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: _CUTOFF - timedelta(microseconds=1))
-    assert {row.provider for row in catalog.endpoints_for_model(model)} == {
-        "google-ai-studio", "other-video-host",
-    }
-    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: _CUTOFF)
-    assert [row.provider for row in catalog.endpoints_for_model(model)] == ["other-video-host"]
+def test_ai_studio_veo_preview_retirement_spares_vertex_ga(model: str, native: str) -> None:
+    # The cutoff itself, scope and the refresh and catalog paths are checked
+    # for every retirement in tests/test_provider_retirements_generic.py.
+    assert not provider_lifecycle.provider_model_retired(
+        "google-vertex", model, native.replace("-preview", "-001"), at=_CUTOFF,
+    )
 
 
 def test_video_models_honor_retirements_like_every_other_model() -> None:
     # Video routes were once exempt from the lifecycle filter, so a scheduled
     # retirement published a date but kept routing to the dead upstream.
+    # Every scheduled video retirement is listed here explicitly.
     later = datetime(2030, 1, 1, tzinfo=UTC)
+    scheduled = {("google-ai-studio", model) for model in _ROUTES}
+    # Alibaba Model Studio decommissions its wan2.7-* video family on
+    # 2027-02-28 16:00 UTC (test_alibaba_march_2027_lifecycle.py).
+    scheduled.add(("alibaba", "alibaba/wan-2.7"))
     for endpoint in catalog.MODEL_ENDPOINTS.values():
         model = catalog.MODELS.get(endpoint.model_id)
         if model is None or not model.supports_video:
@@ -56,7 +45,7 @@ def test_video_models_honor_retirements_like_every_other_model() -> None:
         retired = provider_lifecycle.provider_model_retired(
             endpoint.provider, endpoint.model_id, endpoint.upstream_id, at=later,
         )
-        if endpoint.provider == "google-ai-studio" and endpoint.model_id in _ROUTES:
+        if (endpoint.provider, endpoint.model_id) in scheduled:
             assert retired, endpoint.id
         else:
             assert not retired, endpoint.id

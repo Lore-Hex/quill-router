@@ -14,6 +14,7 @@ from trusted_router.acquisition import (
     ATTRIBUTION_COOKIE_NAME,
     decode_attribution_cookie,
 )
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.typed_balance import live_credit_summary
 
 
@@ -33,7 +34,7 @@ def test_creator_quickstart_is_public_and_campaign_attributed(
     )
 
     assert response.status_code == 200
-    assert "Test hundreds of AI models without rewriting your app." in response.text
+    assert f"Test {public_catalog_claim()} without rewriting your app." in response.text
     assert response.text.count("Create my test key") == 3
     assert 'base_url="https://api.trustedrouter.com/v1"' in response.text
     assert "trustedrouter/fast" in response.text

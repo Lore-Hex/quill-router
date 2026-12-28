@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.patience import HANG, HOLD
 from trusted_router.services.federation import (
     BREAKER_THRESHOLD,
     FederationClient,
@@ -49,7 +50,9 @@ class TestResolve:
     def test_resolves_and_returns_record(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             assert request.headers["x-trustedrouter-federation-token"] == "peer-secret"
-            assert request.headers["x-trustedrouter-federation-features"] == "scopes"
+            assert set(request.headers["x-trustedrouter-federation-features"].split(",")) == {
+                "scopes", "openai-safety-v1", "workspace-origin-v1",
+            }
             return httpx.Response(200, json={"data": RECORD})
 
         assert _client(handler).resolve("lh-abc") == RECORD
@@ -135,7 +138,7 @@ class TestSingleFlight:
 
         def handler(_r: httpx.Request) -> httpx.Response:
             calls["n"] += 1
-            gate.wait(timeout=2)
+            gate.wait(timeout=HOLD)
             return httpx.Response(200, json={"data": RECORD})
 
         client = _client(handler)
@@ -144,7 +147,7 @@ class TestSingleFlight:
             t.start()
         gate.set()
         for t in threads:
-            t.join(timeout=5)
+            t.join(timeout=HANG)
 
         assert calls["n"] <= 2, f"expected single-flight, got {calls['n']} calls"
 

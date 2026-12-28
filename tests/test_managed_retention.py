@@ -33,6 +33,12 @@ from trusted_router.routing import chat_route_endpoint_candidates
 
 
 @pytest.mark.parametrize("provider,model,upstream,mode", [
+    ("cohere", "cohere/embed-5-fast", "embed-v5.0-fast", "zero_retention"),
+    ("cohere", "cohere/rerank-5-pro", "rerank-v5.0-pro", "zero_retention"),
+    ("subquadratic", "subquadratic/subq-savant-1.4", "subq-savant-1.4", "no_store"),
+    ("subquadratic", "subquadratic/subq-savant-1.5", "subq-savant-1.5", "no_store"),
+    ("subquadratic", "subquadratic/subq-snap-1.3", "subq-snap-1.3", "no_store"),
+    ("subquadratic", "subquadratic/subq-savant-2.0", "subq-savant-2.0", "unverified"),
     ("openai", "openai/gpt-4.1", "gpt-4.1", "zero_retention"),
     ("openai", "openai/gpt-5.5", "gpt-5.5", "durable_cache"),
     ("openai", "openai/gpt-6.1-sol", "gpt-6.1-sol", "durable_cache"),
@@ -58,8 +64,12 @@ def test_exact_route_retention(provider: str, model: str, upstream: str, mode: s
     assert metadata["mode"] == mode
     assert metadata["strict_zdr_eligible"] is (mode == "zero_retention")
     assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_STANDARD)
-    for requirement in (PRIVACY_TIER_NO_STORE, PRIVACY_TIER_ZERO_RETENTION):
-        assert endpoint_meets_privacy_requirement(endpoint, requirement) is (mode == "zero_retention")
+    assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_NO_STORE) is (
+        mode in {"zero_retention", "no_store"}
+    )
+    assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_ZERO_RETENTION) is (
+        mode == "zero_retention"
+    )
     assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
 
 
@@ -67,6 +77,22 @@ def test_byok_never_inherits_reviewed_managed_account() -> None:
     policy = managed_retention_policy("openai", "openai/gpt-5.5", "gpt-5.5", "BYOK")
     assert policy is not None and not policy.permits_strict_zdr
     assert managed_retention_policy("tinfoil", "model", "model", "Credits") is None
+
+
+def test_cohere_zdr_is_bound_to_the_reviewed_model_and_credential() -> None:
+    managed = MODEL_ENDPOINTS["cohere/embed-v4.0@cohere/prepaid"]
+    byok = MODEL_ENDPOINTS["cohere/embed-v4.0@cohere/byok"]
+    for endpoint, eligible in [(managed, True), (byok, False),
+                               (replace(managed, upstream_id="unreviewed"), False)]:
+        metadata = endpoint_retention_metadata(endpoint)
+        assert metadata is not None
+        assert metadata["mode"] == ("zero_retention" if eligible else "unverified")
+        assert metadata["strict_zdr_eligible"] is eligible
+        assert endpoint_zero_data_retention(endpoint) is eligible
+        assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_ZERO_RETENTION) is eligible
+        assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_NO_STORE) is eligible
+        assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_STANDARD)
+        assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
 
 
 def test_vertex_cache_remediation_does_not_automatically_approve_zdr() -> None:

@@ -36,31 +36,31 @@ PAGES = {
     "home": {
         "route": "/",
         "label": "Home",
-        "title": "New York Token Exchange: enterprise AI from competing providers",
+        "title": "NY Token Exchange: enterprise AI from competing providers",
         "description": "Every major model from competing providers, through one API. Set your privacy and price rules once, and check the proof yourself.",
         "group": None,
         "menu_description": "",
     },
     "api": {
         "route": "/confidential",
-        "label": "Confidential API",
-        "title": "Confidential API · New York Token Exchange",
-        "description": "Frontier AI for sensitive work. Confidential compute, end-to-end encryption and live evidence.",
+        "label": "TrustedRouter",
+        "title": "TrustedRouter Confidential API · NY Token Exchange",
+        "description": "TrustedRouter’s confidential API: frontier AI for confidential work. Confidential compute, end-to-end encryption and live evidence.",
         "group": "buy",
-        "menu_description": "Frontier AI for sensitive work",
+        "menu_description": "The confidential API for frontier AI",
     },
     "cowork": {
         "route": "/trusted-cowork",
         "label": "Trusted Cowork",
-        "title": "Trusted Cowork · New York Token Exchange",
+        "title": "Trusted Cowork · NY Token Exchange",
         "description": "Trusted Cowork by NYTE. A desktop agent for your Mac using only trusted tokens: confidential inference, explicit tool approvals, and no standard-provider fallback.",
         "group": "buy",
-        "menu_description": "A desktop agent for sensitive work",
+        "menu_description": "A desktop agent for confidential work",
     },
     "buy": {
         "route": "/buy",
         "label": "Reserved tokens",
-        "title": "Reserved tokens | New York Token Exchange",
+        "title": "Reserved tokens | NY Token Exchange",
         "description": "Reserve NYTE Index-grade tokens by card for January–December 2027, or discuss models, throughput and facilities on a 15-minute call.",
         "group": "buy",
         "menu_description": "Reserve your next billion tokens",
@@ -68,7 +68,7 @@ PAGES = {
     "sup": {
         "route": "/suppliers",
         "label": "Suppliers",
-        "title": "Suppliers · New York Token Exchange",
+        "title": "Suppliers · NY Token Exchange",
         "description": "Sell your inference to enterprise buyers. List your models and prices once.",
         "group": "sell",
         "menu_description": "Sell your inference to enterprise buyers",
@@ -76,7 +76,7 @@ PAGES = {
     "providers": {
         "route": "/providers",
         "label": "Providers",
-        "title": "For inference providers | New York Token Exchange",
+        "title": "For inference providers | NY Token Exchange",
         "description": "Bring your available inference capacity to the New York Token Exchange. Request the updated private seven-page provider deck and explore joining the exchange.",
         "group": "sell",
         "menu_description": "More demand, same GPUs",
@@ -84,7 +84,7 @@ PAGES = {
     "accelerator": {
         "route": "/neocloud-accelerator",
         "label": "Neocloud accelerator",
-        "title": "Neocloud accelerator | New York Token Exchange",
+        "title": "Neocloud accelerator | NY Token Exchange",
         "description": "Pre-sell reserved tokens from a planned facility to help finance the build. Explore the open-source neocloud stack and demand through NYTE.",
         "group": "sell",
         "menu_description": "Pre-sell tokens, build your neocloud",
@@ -92,17 +92,27 @@ PAGES = {
     "index": {
         "route": "/index",
         "label": "Token Index",
-        "title": "NYTE Token Index | New York Token Exchange",
+        "title": "NYTE Token Index | NY Token Exchange",
         "description": "Compare AI inference prices across four capability grades. List spare GPU capacity under your own brand on the New York Token Exchange.",
         "group": "exchange",
         "menu_description": "Compare inference prices by grade",
         "builder": "index",
         "body": "index-page.html",
     },
+    # Built for brand v3 only (V3_ONLY_PAGES): it has no pre-v3 body to fall back to.
+    "pool": {
+        "route": "/pool",
+        "label": "Pool",
+        "title": "Pool: batch inference at auction | NY Token Exchange",
+        "description": "A batch auction for AI inference. Name a grade, your max price and how long you can wait; each minute’s auction sets one price, never above a matched buyer’s limit.",
+        "group": "exchange",
+        "menu_description": "Batch inference, priced every minute",
+        "body": "nyte-v2/pool-v3.html",
+    },
     "reserved-terms": {
         "route": "/reserved-tokens-terms",
         "label": None,
-        "title": "Reserved tokens terms | New York Token Exchange",
+        "title": "Reserved tokens terms | NY Token Exchange",
         "description": "Terms for prepaid NYTE Index-grade tokens usable during 2027.",
         "group": "exchange",
         "menu_description": "",
@@ -110,7 +120,7 @@ PAGES = {
     "manage": {
         "route": "/manage-reservation",
         "label": None,
-        "title": "Manage my reservation | New York Token Exchange",
+        "title": "Manage my reservation | NY Token Exchange",
         "description": "Manage your NYTE reservations with a private email link.",
         "group": "exchange",
         "menu_description": "",
@@ -118,7 +128,7 @@ PAGES = {
     "badge": {
         "route": "/badge",
         "label": None,
-        "title": "NYTE Verified Secure badge | New York Token Exchange",
+        "title": "NYTE Verified Secure badge | NY Token Exchange",
         "description": "NYTE requires confidential AI routes. Enterprise buyers display the Verified Secure badge to show customers the required privacy standard behind their NYTE-powered AI.",
         "group": "buy",
         "menu_description": "",
@@ -134,6 +144,15 @@ PAGES = {
         "group": "buy",
         "menu_description": "",
     },
+    # Missing-URL routing is configured separately on the New York host matcher.
+    "not-found": {
+        "route": "/404",
+        "label": None,
+        "title": "Page not found | NY Token Exchange",
+        "description": "This page doesn’t exist. Start from the New York Token Exchange home page.",
+        "group": "exchange",
+        "menu_description": "",
+    },
     "media-kit": {
         "route": "/media-kit",
         "label": None,
@@ -144,7 +163,7 @@ PAGES = {
         "route": "/#deck",
         "label": "Buyer deck",
         "group": "exchange",
-        "menu_description": "The October buyer deck",
+        "menu_description": "The December buyer deck",
         "builder": "anchor",
         "body": "nyte-v2/buyer-deck.html",
     },
@@ -155,6 +174,12 @@ PAGES = {
 def buyer_deck_html() -> str:
     """The buyer deck dialog, included once per page."""
     return (SOURCE / "buyer-deck.html").read_text()
+
+
+@cache
+def signup_box_html() -> str:
+    """The sign-up box opened by Start free, Get your API key and the header Sign in, included once per page."""
+    return (SOURCE / "signup-box.html").read_text()
 
 
 @cache
@@ -185,7 +210,7 @@ def page_added(source: str) -> str:
 HEADER_MENUS = {"buy": "Products", "exchange": "Market"}
 FOOTER_GROUPS = {"buy": "Products", "exchange": "Market", "sell": "For providers"}
 # Kit colour for each menu item's bar, by page key; the group's colour otherwise.
-MENU_COLOURS = {"api": "sky", "cowork": "lime", "buy": "yellow", "index": "yellow", "models": "purple", "deck": "sky"}
+MENU_COLOURS = {"api": "sky", "cowork": "lime", "buy": "yellow", "index": "yellow", "pool": "lime", "models": "purple", "deck": "sky"}
 GROUP_COLOURS = {"buy": "lime", "exchange": "purple", "sell": "sky", "trust": "yellow"}
 TR = "https://trustedrouter.com"
 # TrustedRouter pages shown beside NYTE's own, each placed before the page key it names;
@@ -240,20 +265,27 @@ def render_nav() -> str:
             f'<div class="nav-items">{"".join(items)}</div>{foot}</div></div></div>'
         )
     links = "".join(f'<a href="{href}" data-cta="nav_{text.lower()}">{text}</a>' for text, href in HEADER_LINKS)
-    actions = '<div class="nav-actions"><a class="btn btn-primary" href="/confidential#start">Start building</a></div>'
+    actions = '<div class="nav-actions"><a data-cta="api_quick_start" class="btn btn-primary" href="/confidential#start">Start building</a></div>'
     return "".join(groups) + f'<div class="nav-links"><h2 class="nav-heading">Resources</h2>{links}</div>' + actions
+
+
+def footer_slug(text: str) -> str:
+    """A footer link's analytics name from its label: "Trust & attestation" -> "trust"."""
+    return re.sub(r"[^a-z0-9]+", "_", text.lower().split(" & ")[0]).strip("_")
 
 
 def render_footer_links() -> str:
     """Footer columns: every labelled page by group, then TrustedRouter's trust pages."""
     columns = []
     for group, label in FOOTER_GROUPS.items():
-        links = [(e["label"], e["route"]) for e in menu_items(group)] + list(FOOTER_EXTRAS.get(group, ()))
+        links = [(e["label"], e["route"], e["key"]) for e in menu_items(group)]
+        links += [(text, href, footer_slug(text)) for text, href in FOOTER_EXTRAS.get(group, ())]
         columns.append((group, label, links))
-    columns.append(("trust", "Trust", list(FOOTER_TRUST)))
+    columns.append(("trust", "Trust", [(text, href, footer_slug(text)) for text, href in FOOTER_TRUST]))
     return "".join(
         f'<div class="footer-col" style="--group:var(--{GROUP_COLOURS[group]})"><h2>{label}</h2>'
-        + "".join(f'<a href="{html.escape(href, quote=True)}">{html.escape(text, quote=False)}</a>' for text, href in links)
+        + "".join(f'<a data-cta="footer_{slug}" href="{html.escape(href, quote=True)}">{html.escape(text, quote=False)}</a>'
+                  for text, href, slug in links)
         + '</div>'
         for group, label, links in columns
     )
@@ -272,7 +304,7 @@ def index_panel() -> str:
         return f'<span class="idx-change {direction}" aria-label="{label} over seven days">{label} 7d</span>'
 
     grades = (
-        ("AAA", "Frontier", "Frontier research, the hardest reasoning"),
+        ("AAA", "SOTA", "Frontier research, the hardest reasoning"),
         ("A", "Advanced", "Coding agents, complex analysis"),
         ("B", "Professional", "Production assistants, structured work"),
         ("C", "Efficient", "Extraction, summarization, routing"),
@@ -302,7 +334,7 @@ def index_panel_v3() -> str:
         return f'<span class="idx-change {direction}" aria-label="{label} over seven days">{label} 7d</span>'
 
     grades = (
-        ("AAA", "aaa", 4, "Frontier", "Frontier research, the hardest reasoning"),
+        ("AAA", "aaa", 4, "SOTA", "Frontier research, the hardest reasoning"),
         ("A", "a", 3, "Advanced", "Coding agents, complex analysis"),
         ("B", "b", 2, "Professional", "Production assistants, structured work"),
         ("C", "c", 1, "Efficient", "Extraction, summarization, routing"),
@@ -325,6 +357,42 @@ def index_panel_v3() -> str:
     return result + '</div></div>'
 
 
+# The ticker moves one set per cycle; the copies after it fill a window up to about 4,000px wide.
+TICKER_SETS = 4
+
+
+def index_ticker() -> str:
+    """The home page strip under the header: index_panel()'s dated snapshot, the same figures as /index.
+
+    Only the first set is read aloud; the copies that make the loop seamless are hidden from screen readers."""
+    data = runpy.run_path(str(HERE.parents[1] / "src/trusted_router/content/token_index.py"))
+    quotes = data["QUOTES"]
+    day = date.fromisoformat(data["AS_OF_ISO"])
+
+    def movement(code: str, suffix: str) -> str:
+        value = quotes[code]["change_7d"]
+        direction = "up" if value > 0.05 else "down" if value < -0.05 else "flat"
+        label = f"{value:+.1f}%" if abs(value) > 0.05 else "0.0%"
+        spoken = f"{direction} {abs(value):.1f}%" if direction != "flat" else "unchanged"
+        return (f'<span class="dn {direction}" data-change="{code}"><span aria-hidden="true">{label}{suffix}</span>'
+                f'<span class="n-ticker-sr">, {spoken} over seven days</span></span>')
+
+    def name(code: str) -> str:
+        return f'<span class="n-ticker-name">{html.escape(str(quotes[code]["label"]))}</span>'
+
+    # data-price / data-change let ticker.js put in the latest published figures; these stay as the fallback.
+    items = [f'<span>{name("ALL")} <b data-price="ALL">${quotes["ALL"]["value"]:,}</b> / 1B tokens {movement("ALL", " 7D")}</span>']
+    items += [f'<span>{name(code)} <span data-price="{code}">${quotes[code]["value"]:,}</span> {movement(code, "")}</span>' for code in ("AAA", "A", "B", "C")]
+    first = '<div class="n-ticker-set">' + "".join(items) + "</div>"
+    sets = first + first.replace('class="n-ticker-set"', 'class="n-ticker-set" aria-hidden="true"') * (TICKER_SETS - 1)
+    return (
+        '<div class="n-ticker" role="region" aria-label="NYTE Token Index, USD per billion tokens">'
+        '<p class="n-ticker-live"><span class="n-ticker-dot" aria-hidden="true"></span>'
+        f'As of <time datetime="{html.escape(data["AS_OF_ISO"])}">{day:%b} {day.day}</time></p>'
+        f'<div class="n-ticker-clip"><div class="n-ticker-track" style="--sets:{TICKER_SETS}">{sets}</div></div></div>'
+    )
+
+
 def load_markets() -> list[dict]:
     return json.loads((HERE / "markets.json").read_text())
 
@@ -338,10 +406,13 @@ CITIES = json.loads((HERE / "nyte-cities.json").read_text())
 # that keep the old look. NYTE_BRAND_V3_PREVIEW=1 repaints every page in a local build.
 OLD_BRAND_PAGES = set(json.loads((HERE / "nyte-brand-v3.json").read_text())["old_brand_pages"])
 BRAND_V3_PAGES = set(PAGES) - OLD_BRAND_PAGES
+# Pages that exist only in brand v3: with no old look to restore, listing one in
+# nyte-brand-v3.json leaves it on v3.
+V3_ONLY_PAGES = {"pool"}
 
 
 def uses_brand_v3(page: str) -> bool:
-    return os.environ.get("NYTE_BRAND_V3_PREVIEW") == "1" or page in BRAND_V3_PAGES
+    return os.environ.get("NYTE_BRAND_V3_PREVIEW") == "1" or page in BRAND_V3_PAGES or page in V3_ONLY_PAGES
 
 
 def legacy_share_image_used(market: dict) -> bool:
@@ -400,12 +471,12 @@ def host_brand_script(page: str) -> str:
            "b.querySelector('.brand-line').after(by);"
            "document.documentElement.dataset.billedBy='New York Token Exchange (NYTE)';" if names_seller else "")
         + "document.addEventListener('DOMContentLoaded',()=>{const n=c.name" + ("+' · by NYTE'" if names_seller else "") + ";"
-        "document.title=document.title.replace('New York Token Exchange',n);"
+        "document.title=document.title.replace('NY Token Exchange',n);"
         "document.querySelectorAll('[data-exchange-name]').forEach(e=>{e.textContent=n});"
         "const f=document.querySelector('.site-footer .brand>span');if(f&&f.firstChild)f.firstChild.textContent=n;"
         # The data-location FAQ names the visitor's city; an empty place drops it.
         "const q=document.getElementById('place-faq');if(q){if(!c.faq)q.remove();else{q.querySelectorAll('[data-place]').forEach(e=>{e.textContent=c.faq});"
-        "if(!c.us)q.querySelector('[data-us-only]').remove()}}"
+        "if(!c.us)q.querySelector('[data-us-only]')?.remove()}}"
         "document.querySelectorAll('a[href]').forEach(a=>{const u=new URL(a.href);"
         "if(u.pathname==='/manage-reservation'&&u.hostname===location.hostname){a.href='https://nytokenexchange.com/manage-reservation';return}"
         "if(u.hostname==='trustedrouter.com'&&u.searchParams.get('exchange_market')==='new-york'){"
@@ -457,9 +528,16 @@ def render_nyte(
     if page == "accelerator" and not v3_body:
         accelerator_version = hashlib.sha256((SOURCE / "accelerator.css").read_bytes()).hexdigest()[:12]
         extra_head += f'<link rel="stylesheet" href="/assets/nyte-v2/accelerator.css?v={accelerator_version}">'
+    if page == "not-found":
+        not_found_version = hashlib.sha256((SOURCE / "not-found.css").read_bytes()).hexdigest()[:12]
+        extra_head += '<meta name="robots" content="noindex">'
+        late_head += f'<link rel="stylesheet" href="/assets/nyte-v2/not-found.css?v={not_found_version}">'
     if page == "manage":
         manage_version = hashlib.sha256((SOURCE / "manage.js").read_bytes()).hexdigest()[:12]
         extra_head += f'<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex"><script src="/assets/nyte-v2/manage.js?v={manage_version}" defer></script>'
+    if page == "pool":
+        price_version = hashlib.sha256((SOURCE / "pool-prices.js").read_bytes() + (SOURCE / "pool-prices.css").read_bytes()).hexdigest()[:12]
+        extra_head += f'<link rel="stylesheet" href="/assets/nyte-v2/pool-prices.css?v={price_version}"><script src="/assets/nyte-v2/pool-prices.js?v={price_version}" defer></script>'
     if page == "badge":
         badge_version = hashlib.sha256((SOURCE / "badge-v3.js").read_bytes()).hexdigest()[:12]
         extra_head += f'<script src="/assets/nyte-v2/badge-v3.js?v={badge_version}" defer></script>'
@@ -486,7 +564,7 @@ def render_nyte(
             late_head = f'<link rel="stylesheet" href="/assets/nyte-v2/buy-v3.css?v={buy_v3_version}">' + late_head
     # New York's pages list no other markets; city home pages keep their footer rail.
     market_links = MARKET_RAIL.replace("{{links}}", "".join(
-        '<a href="https://' + html.escape(other["domain"], quote=True) + '/"'
+        '<a data-cta="footer_market" href="https://' + html.escape(other["domain"], quote=True) + '/"'
         + (' aria-current="page"' if other["slug"] == market["slug"] else '')
         + '>' + html.escape(other["region"]) + '</a>' for other in load_markets()
         # Forwarded markets 301 to New York, so the rail skips them (a city keeps its own entry).
@@ -497,18 +575,26 @@ def render_nyte(
     if content is None:
         body = f"{V3_BODIES[page]}.html" if v3_body else f"{page}.html"
         content = (SOURCE / body).read_text().replace("{{index_panel}}", index_panel())
+    if page == "not-found":
+        content = content.replace("{{band_ink}}", band_svg("band-ink.svg"))
     if v3_body:
         content = (content.replace("{{band_purple}}", band_svg("band-purple.svg"))
                    .replace("{{band_ink}}", band_svg("band-ink.svg"))
-                   .replace("{{fails_closed}}", illustration_svg("fails-closed.svg"))
                    .replace("{{arrow}}", ARROW_UP_RIGHT)
                    .replace("{{band_sky}}", band_svg("band-sky.svg"))
                    .replace("{{band_lime}}", band_svg("band-lime.svg"))
-                   .replace("{{index_panel_v3}}", index_panel_v3()))
+                   .replace("{{band_yellow}}", band_svg("band-yellow.svg"))
+                   .replace("{{index_panel_v3}}", index_panel_v3())
+                   # City homes never name NYTE, so only New York's home shows the index ticker.
+                   .replace("{{index_ticker}}", "" if city else index_ticker()))
         content = re.sub(r"\{\{illustration:([a-z-]+)\}\}", lambda m: illustration_svg(m[1] + ".svg"), content)
         sheet = V3_SHEETS.get(page, V3_BODIES[page]) + ".css"
         sheet_version = hashlib.sha256((SOURCE / sheet).read_bytes()).hexdigest()[:12]
         home_head = f'<link rel="stylesheet" href="/assets/nyte-v2/{sheet}?v={sheet_version}">'
+        if page == "home" and not city:
+            # Only New York's home has the ticker; ticker.js refreshes it from the daily index file.
+            ticker_version = hashlib.sha256((SOURCE / "ticker.js").read_bytes()).hexdigest()[:12]
+            home_head += f'<script src="/assets/nyte-v2/ticker.js?v={ticker_version}" defer></script>'
     if city:
         content = city_home(content, market, v3=home_v3)
     if page == "accelerator":
@@ -522,9 +608,14 @@ def render_nyte(
         extra_head += '<link rel="icon" href="/assets/nyte-v2/logos/favicon.svg" type="image/svg+xml">'
     # A rebuilt page's own sheet loads after brand-v3.css.
     extra_head += home_head + late_head
+    if market["slug"] == "new-york":
+        fonts_version = hashlib.sha256((SOURCE / "fonts.css").read_bytes()).hexdigest()[:12]
+        # One variable font serves regular text and heading weights.
+        extra_head += '<link rel="preload" href="/static/fonts/pelikan-v1/ABCPelikanVariable.woff2" as="font" type="font/woff2" crossorigin>'
+        extra_head += f'<link rel="stylesheet" href="/assets/nyte-v2/fonts.css?v={fonts_version}">'
     result = (SOURCE / "shell.html").read_text()
     evidence_version = hashlib.sha256((HERE / "live-evidence.js").read_bytes()).hexdigest()[:12]
-    for key, value in dict(domain=market["domain"], market=market["slug"], region=html.escape(market.get("logo_place", market["region"])), brand_class=" brand-one" if market.get("logo_one_line") else "", exchange_name=html.escape(market["name"]), host_brand="" if city or page == "home" else host_brand_script(page), nav=render_nav(), footer_links=render_footer_links(), sign_in=SIGN_IN, buyer_deck=buyer_deck_html(), extra_head=extra_head, image_url=html.escape(image_url, quote=True), title=html.escape(title), description=html.escape(description, quote=True), path=path, page=page, version=version, content=content, markets=market_links, evidence_script='<script src="/assets/nyte-v2/live-evidence.js?v=' + evidence_version + '" defer></script>' if page == "api" else "").items():
+    for key, value in dict(domain=market["domain"], market=market["slug"], region=html.escape(market.get("logo_place", market["region"])), brand_class=" brand-one" if market.get("logo_one_line") else "", exchange_name=html.escape(market["name"]), host_brand="" if city or page == "home" else host_brand_script(page), nav=render_nav(), footer_links=render_footer_links(), sign_in=SIGN_IN, buyer_deck=buyer_deck_html(), signup_box=signup_box_html(), extra_head=extra_head, image_url=html.escape(image_url, quote=True), title=html.escape(title), description=html.escape(description, quote=True), path=path, page=page, version=version, content=content, markets=market_links, evidence_script='<script src="/assets/nyte-v2/live-evidence.js?v=' + evidence_version + '" defer></script>' if page == "api" else "").items():
         result = result.replace("{{" + key + "}}", value)
     # A page may share a shorter line than its search title and description.
     for field in ("title", "description"):
@@ -532,7 +623,7 @@ def render_nyte(
             tag = f'<meta property="og:{field}" content="{html.escape(entry["og_" + field], quote=True)}">'
             result = re.sub(rf'<meta property="og:{field}" content="[^"]*">', lambda _, tag=tag: tag, result, count=1)
     if page in {"providers", "badge"}:
-        result = result.replace('<div class="legal">', '<div class="legal"><a href="https://trustedrouter.com/trust">Trust center</a>')
+        result = result.replace('<div class="legal">', '<div class="legal"><a data-cta="footer_trust_center" href="https://trustedrouter.com/trust">Trust center</a>')
     def tracked(match: re.Match[str]) -> str:
         url = urlsplit(html.unescape(match[1]))
         if url.hostname != "trustedrouter.com":
@@ -552,9 +643,9 @@ MARKET_RAIL = '<div class="geo-scroll footer-markets"><svg class="market-pin" vi
 # Pages with a body rebuilt for brand v3: page key -> body and sheet name in nyte-v2/.
 V3_BODIES = {"home": "home-v3", "api": "api-v3", "cowork": "cowork-v3",
              "sup": "sup-v3", "providers": "providers-v3", "accelerator": "accelerator-v3",
-             "badge": "badge-v3", "maple": "maple-v3"}
+             "badge": "badge-v3", "maple": "maple-v3", "pool": "pool-v3"}
 # Rebuilt pages that share one sheet instead of <body>.css.
-V3_SHEETS = {"sup": "sell-v3", "providers": "sell-v3", "accelerator": "sell-v3"}
+V3_SHEETS = {"sup": "sell-v3", "providers": "sell-v3", "accelerator": "sell-v3", "pool": "api-v3"}
 # Kit icon arrow-up-right, drawn in the text colour.
 ARROW_UP_RIGHT = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 19 L15.5 8.5"/><path d="M8 5 L19 5 L19 16"/></svg>'
 
@@ -577,6 +668,9 @@ def city_home(content: str, market: dict, v3: bool = False) -> str:
     """New York's home page with the city's own workload cards.
 
     The routing example drops New York's US rule: a city name never implies where a route runs."""
+    if "<!-- workloads -->" not in content:
+        # The v3 home page has no workload list; the city's page is New York's.
+        return content.replace('<span class="tag us">US</span>', "")
     start = content.index("<!-- workloads -->")
     end = content.index("<!-- /workloads -->", start) + len("<!-- /workloads -->")
     tags = {"CONFIDENTIAL": "cc", "ZDR": "zdr"}
@@ -605,10 +699,15 @@ def build_nyte(output: Path) -> None:
             raise ValueError(GROUP_GUIDANCE + "\n" + key)
     assets = output / "assets/nyte-v2"
     # HTML asset paths omit the CSS-relative assets/ segment.
-    shutil.copytree(SOURCE / "assets", assets, dirs_exist_ok=True)
+    # Licensed Pelikan files live only in the private CDN origin, never in the
+    # shared public site build (even if someone stages a local preview copy).
+    shutil.copytree(SOURCE / "assets", assets, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("pelikan-v1", "ABCPelikan*.woff2"))
     # NYTE can publish its approved evidence renderer without changing other markets.
     shutil.copyfile(HERE / "live-evidence.js", assets / "live-evidence.js")
-    for name in ("styles.css", "app.js", "fonts.css", "providers.css", "cowork.css", "buy.css", "buy.js", "manage.js", "accelerator.css", "brand-v3.css", "home-v3.css", "api-v3.css", "cowork-v3.css", "buy-v3.css", "sell-v3.css", "badge-v3.css", "badge-v3.js", "maple-v3.css", "maple-v3.js"):
+    for name in ("pool-prices.js", "pool-prices.css"):
+        shutil.copyfile(SOURCE / name, assets / name)
+    for name in ("not-found.css", "styles.css", "app.js", "fonts.css", "legacy-fonts.css", "providers.css", "cowork.css", "buy.css", "buy.js", "manage.js", "accelerator.css", "brand-v3.css", "home-v3.css", "api-v3.css", "cowork-v3.css", "buy-v3.css", "sell-v3.css", "badge-v3.css", "badge-v3.js", "maple-v3.css", "maple-v3.js", "ticker.js"):
         shutil.copyfile(SOURCE / name, assets / name)
     for page, entry in PAGES.items():
         if page == "home" or entry.get("builder"):

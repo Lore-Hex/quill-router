@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ from tests.pinned_manifests import (
     FEATHERLESS_QWEN38_FLASH_NEXT,
     build_manifest_rows,
 )
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS, providers_for_display
 from trusted_router.provider_manifest_policy import (
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
@@ -215,14 +217,14 @@ def test_featherless_lists_deepseek_v41_flash_with_its_limits_and_cache_price() 
 def test_featherless_serves_deepseek_v41_flash() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert "deepseek/deepseek-v4.1-flash@featherless/prepaid" in MODEL_ENDPOINTS
+    assert_still_served("deepseek/deepseek-v4.1-flash@featherless/prepaid")
 
 
 @pytest.mark.provider_health
 def test_featherless_qwen38_flash_next_is_routable() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert "qwen/qwen3.8-flash-next@featherless/prepaid" in MODEL_ENDPOINTS
+    assert_still_served("qwen/qwen3.8-flash-next@featherless/prepaid")
 
 
 def test_featherless_routes_qwen38_flash_next_at_its_native_id(
@@ -246,10 +248,12 @@ def test_featherless_discovers_only_first_party_models(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("TR_FEATHERLESS_DISCOVER", "1")
     manifest = tmp_path / "featherless.json"
     manifest.write_text(json.dumps({"models": []}))
     monkeypatch.setattr(featherless.CATALOG, "manifest_path", manifest)
     listing = {
+        "pagination": {"current_page": 1, "per_page": 1000, "total_items": 3, "total_pages": 1},
         "data": [
             {
                 "id": "Qwen/Qwen3.8-27B",
@@ -298,7 +302,7 @@ def test_featherless_discovers_only_first_party_models(
     assert f"per_page={featherless.DISCOVERY_PAGE_SIZE}" in requested_urls[0]
 
 
-def test_jina_discovers_only_priced_embedding_models(
+def test_jina_discovers_priced_embedding_and_rerank_models(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -342,13 +346,58 @@ def test_jina_discovers_only_priced_embedding_models(
     assert result.prices == {
         "jina-ai/jina-embeddings-v5-text-nano": ModelPrice(20_000, 0),
         "jina-ai/jina-embeddings-v5-text-small": ModelPrice(50_000, 0),
+        "jina-ai/jina-reranker-v3": ModelPrice(20_000, 0),
     }
     jina.write_provider_manifest(result)
     manifest = json.loads(jina.MANIFEST_PATH.read_text(encoding="utf-8"))
-    assert {row["model_type"] for row in manifest["models"]} == {"embedding"}
-    assert {tuple(row["endpoints"]) for row in manifest["models"]} == {("embeddings",)}
+    assert {row["model_type"] for row in manifest["models"]} == {"embedding", "rerank"}
+    assert {tuple(row["endpoints"]) for row in manifest["models"]} == {("embeddings",), ("rerank",)}
+    rerank = next(row for row in manifest["models"] if row["model_type"] == "rerank")
+    assert rerank["input_token_price_per_m"] == 20_000
+    assert rerank["output_token_price_per_m"] == 0
+    assert rerank["upstream_id"] == "jina-reranker-v3"
 
 
+def test_each_unproven_jina_model_must_answer_for_itself(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # Jina lists and prices jina-embedding-b-en-v1, but its API refuses the name.
+    ids = ("jina-embeddings-v5-text-nano", "jina-embeddings-v5-text-small", "jina-embedding-b-en-v1")
+    payload = {"data": [
+        {"id": f"jina-ai/{native}", "output_modalities": ["embeddings"],
+         "pricing": {"prompt": "0.00000005", "completion": "0"}}
+        for native in ids
+    ]}
+    refused = {"jina-embedding-b-en-v1"}
+    asked: list[str] = []
+
+    def post(_url: str, *, json: dict[str, Any], **_kwargs: Any) -> Any:
+        asked.append(json["model"])
+        return SimpleNamespace(status_code=422 if json["model"] in refused else 200)
+
+    monkeypatch.setenv("JINA_API_KEY", "test-jina-key")
+    monkeypatch.setattr(jina, "fetch_json", lambda *_args, **_kwargs: payload)
+    monkeypatch.setattr(jina.httpx, "post", post)
+    monkeypatch.setattr(jina, "MANIFEST_PATH", tmp_path / "jina.json")
+
+    def refresh() -> dict[str, Any]:
+        asked.clear()
+        jina.write_provider_manifest(jina.fetch())
+        rows = json.loads(jina.MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
+        return {row["upstream_id"]: (row["routable"], row.get("routable_reason")) for row in rows}
+
+    works, dark = (True, None), (False, "provider-canary-failed")
+    assert refresh() == {ids[0]: works, ids[1]: works, ids[2]: dark}
+    assert sorted(asked) == sorted(ids)
+    # A model on sale is not asked again; the refused one is, every time.
+    assert refresh() == {ids[0]: works, ids[1]: works, ids[2]: dark}
+    assert asked == [ids[0], ids[2]]
+    # It returns by itself once Jina serves it.
+    refused.clear()
+    assert set(refresh().values()) == {works}
+
+
+@pytest.mark.live_catalog
 def test_blocked_providers_remain_public_but_have_no_routes(client: TestClient) -> None:
     displayed = {provider.slug for provider in providers_for_display()}
     assert {"ovhcloud", "vultr"} <= displayed

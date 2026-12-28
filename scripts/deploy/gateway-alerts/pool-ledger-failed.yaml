@@ -1,0 +1,29 @@
+displayName: "TR Pool: ledger instructions keep failing"
+combiner: OR
+enabled: true
+documentation:
+  mimeType: text/markdown
+  content: |
+    Five or more of the last ten minutes' Pool round runs left at least one
+    ledger instruction failed. A passing error clears by itself, while the same
+    instruction failing run after run keeps that order's later instructions
+    waiting until an operator steps in.
+
+    No money moves twice, because the credit ledger answers each event id once
+    and pending instructions stay queued for the next run.
+
+    Read `order_id` and `outbox_id` on the `auction_ledger.` lines to find the
+    stuck instruction and its reason. Runbook: docs/runbook.md, "Pool (the
+    token auction)", "What to watch".
+conditions:
+  - displayName: "Five or more Pool runs in ten minutes left a ledger instruction failed"
+    conditionPrometheusQueryLanguage:
+      query: |
+        sum(increase(logging_googleapis_com:user_trustedrouter_pool_ledger_failed_run{monitored_resource="cloud_run_revision"}[10m])) > 4.5
+      duration: 0s
+      evaluationInterval: 60s
+alertStrategy:
+  autoClose: 1800s
+  notificationPrompts:
+    - OPENED
+    - CLOSED

@@ -4,6 +4,9 @@ const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 const root = path.resolve(__dirname, "../..");
 
+// Each test answers its own page's requests, so CI's shards may divide them.
+test.describe.configure({ mode: "parallel" });
+
 function keyInvitation() {
   return execFileSync(process.env.TEST_PYTHON || "python3", ["-c", `
 from jinja2 import Environment, FileSystemLoader
@@ -20,8 +23,8 @@ async function rewardsPage(page, options = {}) {
       ["github", "Star TrustedRouter on GitHub"],
       ["x_trustedrouter", "Follow TrustedRouter on X"],
       ["x_founder", "Follow founder @jperla on X"],
-      ["linkedin", "Follow TrustedRouter on LinkedIn"],
-      ["youtube", "Subscribe to TrustedRouter on YouTube"],
+      ["linkedin", "Follow NY Token Exchange on LinkedIn"],
+      ["youtube", "Subscribe to New York Token Exchange on YouTube"],
     ].map(([id, label]) => ({ id, label, url: `https://example.org/${id}`, claimed: false })),
     ...options.state,
   };
@@ -47,7 +50,10 @@ async function rewardsPage(page, options = {}) {
     }
     return route.fulfill({ json: state });
   });
-  await page.route("**/social-rewards-preview", (route) => route.fulfill({
+  const previewPath = options.path || (options.keys ? "/console/api-keys"
+    : options.welcome ? "/console/welcome" : "/console/credits?checkout=success");
+  const previewUrl = new URL(previewPath, "http://127.0.0.1:18083");
+  await page.route((url) => url.origin === previewUrl.origin && url.pathname === previewUrl.pathname, (route) => route.fulfill({
     contentType: "text/html; charset=utf-8",
     body: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <link rel="stylesheet" href="/static/tokens.css"><link rel="stylesheet" href="/static/dashboard.css"><link rel="stylesheet" href="/static/console.css"><link rel="stylesheet" href="/static/key-onboarding.css">
@@ -57,9 +63,23 @@ async function rewardsPage(page, options = {}) {
       ${options.reveal ? '<div data-key-onboarding>One-time API key reveal</div>' : ""}</main>
       ${fs.readFileSync(path.join(root, "src/trusted_router/templates/console/_social_rewards.html"), "utf8").replace(/\{\{.*?\}\}/g, "test")}</body></html>`,
   }));
-  await page.goto("http://127.0.0.1:18083/social-rewards-preview");
+  await page.goto(previewUrl.href);
   return { state, requests };
 }
+
+test("unpaid users see no invitation or popup, even after a successful API call", async ({ page }) => {
+  const { requests, state } = await rewardsPage(page, { state: { eligible: false } });
+  await expect.poll(() => requests.some((r) => r.method === "GET")).toBe(true);
+  await expect(page.locator("[data-rewards-open]:visible")).toHaveCount(0);
+  await expect(page.locator("#social-rewards")).not.toBeVisible();
+  expect(requests.some((r) => r.method === "POST")).toBe(false);
+  state.eligible = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.locator("#social-rewards")).toBeVisible();
+  state.eligible = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.locator("#social-rewards")).not.toBeVisible();
+});
 
 test("server evidence gates automatic offer; key reveal is never interrupted", async ({ page }) => {
   const { requests } = await rewardsPage(page, { reveal: true });
@@ -126,7 +146,7 @@ test("one click opens the destination and grants without attestation", async ({ 
 });
 
 test("failed manual dismissal survives reload, retries, and still permits reopening", async ({ page }) => {
-  const { state, requests } = await rewardsPage(page, { state: { first_call_complete: false } });
+  const { state, requests } = await rewardsPage(page, { path: "/console/credits" });
   const opener = page.getByRole("button", { name: "Social rewards", exact: true });
   await opener.click();
   let failDismissal = true;
@@ -138,8 +158,7 @@ test("failed manual dismissal survives reload, retries, and still permits reopen
   await page.getByRole("button", { name: "Skip for now" }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   expect(state.dismissed).toBe(false);
-  state.first_call_complete = true;
-  await page.reload();
+  await page.goto(new URL("?checkout=success", page.url()).href);
   await expect(opener).toBeVisible();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   expect(requests.some((r) => r.url.endsWith("/shown"))).toBe(false);
@@ -155,11 +174,11 @@ test("manual dismissal suppresses popups when browser storage is blocked", async
   await page.addInitScript(() => {
     Storage.prototype.getItem = Storage.prototype.setItem = () => { throw new Error("blocked"); };
   });
-  const { state, requests } = await rewardsPage(page, { state: { first_call_complete: false } });
+  const { requests } = await rewardsPage(page, { reveal: true });
   await page.getByRole("button", { name: "Social rewards", exact: true }).click();
   await page.route("**/console/social-rewards/dismiss", (route) => route.abort());
   await page.keyboard.press("Escape");
-  state.first_call_complete = true;
+  await page.locator("[data-key-onboarding]").evaluate((node) => node.remove());
   const response = page.waitForResponse((r) => r.url().endsWith("/console/social-rewards"));
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await response;
@@ -178,8 +197,12 @@ test("platform actions have a single appropriate button", async ({ page }) => {
   await expect(page.locator("[data-rewards-list] button")).toHaveCount(5);
   await expect(page.getByRole("checkbox")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Star on GitHub: Star the repository" })).toHaveText("Star");
-  await expect(page.getByRole("button", { name: "Subscribe on YouTube: Subscribe to TrustedRouter" })).toHaveText("Subscribe");
+  await expect(page.getByRole("button", { name: "Follow on LinkedIn: Follow NY Token Exchange" })).toHaveText("Follow");
+  await expect(page.getByRole("button", { name: "Subscribe on YouTube: New York Token Exchange" })).toHaveText("Subscribe");
   await expect(page.locator("[data-rewards-list]")).not.toContainText("I followed");
+  await expect(page.locator("#social-rewards-title")).toHaveText("Earn extra API credit");
+  await expect(page.locator("[data-rewards-list]")).toContainText("API credit");
+  await expect(page.getByRole("dialog")).not.toContainText("free tokens");
 });
 
 test("pending claim cannot repeat and a lost committed response reconciles", async ({ page }) => {
@@ -212,7 +235,7 @@ test("transient failure retries automatically with the same action", async ({ pa
   expect(attempts).toBe(2);
 });
 
-for (const state of [{ eligible: false }, { enabled: false }, { first_call_complete: false }]) {
+for (const state of [{ eligible: false }, { enabled: false }]) {
   test(`ineligible or paused status prevents automatic offer: ${JSON.stringify(state)}`, async ({ page }) => {
     const { requests } = await rewardsPage(page, { state });
     await expect.poll(() => requests.length).toBeGreaterThan(0);
@@ -226,7 +249,8 @@ test("ownership loss clears existing claims and disables the offer", async ({ pa
   await expect(page.getByRole("dialog")).toBeVisible();
   state.eligible = false;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(page.getByText("This account is not eligible for this offer.")).toBeVisible();
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.locator("[data-rewards-open]:visible")).toHaveCount(0);
   await expect(page.locator("[data-rewards-list] button")).toHaveCount(0);
 });
 
@@ -383,11 +407,11 @@ test('API Keys invitation reflects progress, pause, completion, and eligibility'
 
 
 test("hung requests stop within 15 seconds and Retry never opens another tab", async ({ page }) => {
-  test.setTimeout(40000);
   let recover = false;
   let started = false;
   let popups = 0;
   page.on("popup", () => { popups += 1; });
+  await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
   await rewardsPage(page, {
     status: (route, state) => started && !recover ? new Promise(() => {}) : route.fulfill({ json: state }),
     claim: (route, state) => {
@@ -397,13 +421,19 @@ test("hung requests stop within 15 seconds and Retry never opens another tab", a
       return route.fulfill({ json: state });
     },
   });
+  const star = page.getByRole("button", { name: "Star on GitHub: Star the repository" });
+  await expect(star).toBeEnabled();
+  await page.clock.pauseAt(new Date("2026-01-01T01:00:00Z"));
   const popup = page.waitForEvent("popup");
-  await page.getByRole("button", { name: "Star on GitHub: Star the repository" }).click();
+  await star.click();
   await (await popup).close();
-  const began = Date.now();
+  // Two claims and two reads of the receipt hang one after another; only this
+  // test moves the clock.
   await expect(page.getByRole("button", { name: "Adding reward…" })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeEnabled({ timeout: 17000 });
-  expect(Date.now() - began).toBeLessThan(17000);
+  await page.clock.runFor(14_999);
+  await expect(page.getByRole("button", { name: "Adding reward…" })).toBeDisabled();
+  await page.clock.runFor(1);
+  await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
   await expect(page.getByText("We couldn’t confirm your reward yet.")).toBeVisible();
   recover = true;
   await page.getByRole("button", { name: "Retry", exact: true }).click();
@@ -436,3 +466,58 @@ test('four available rewards complete and a later action returns without losing 
   await expect(page.getByText('4 of 5 rewards claimed')).toBeVisible();
   await expect(page.locator('[data-reward-id="youtube"]')).toHaveCount(1);
 });
+
+test("a successful credit purchase opens rewards before the first API call", async ({ page }) => {
+  const { requests } = await rewardsPage(page, { state: { first_call_complete: false } });
+  await expect(page.getByRole("dialog")).toBeVisible();
+  expect(requests.filter((r) => r.url.endsWith("/shown"))).toHaveLength(1);
+  await expect.poll(() => requests.some((r) =>
+    r.body?.event === "social_rewards_opened" && r.body.placement === "credits")).toBe(true);
+});
+
+test("switching tabs during confirmation preserves the once-only offer", async ({ page }) => {
+  let release;
+  const { requests } = await rewardsPage(page, { shown: () => new Promise((resolve) => { release = resolve; }) });
+  await expect.poll(() => Boolean(release)).toBe(true);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+  });
+  const shown = page.waitForResponse((r) => r.url().endsWith("/shown"));
+  release();
+  await shown;
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await page.evaluate(() => {
+    delete document.visibilityState;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(page.getByRole("dialog")).toBeVisible();
+  expect(requests.filter((r) => r.url.endsWith("/shown"))).toHaveLength(1);
+});
+
+for (const checkout of ["success", "processing", "paypal_pending"]) {
+  test(`a delayed first top-up opens rewards on the ${checkout} return`, async ({ page }) => {
+    let reads = 0;
+    const { requests } = await rewardsPage(page, {
+      path: `/console/credits?checkout=${checkout}`,
+      state: { first_call_complete: false },
+      status: (route, state) => route.fulfill({ json: { ...state, eligible: ++reads > 1 } }),
+    });
+    await expect(page.getByRole("dialog")).toBeVisible();
+    expect(reads).toBe(2);
+    expect(requests.filter((r) => r.url.endsWith("/shown"))).toHaveLength(1);
+  });
+}
+
+for (const path of ['/console/welcome', '/console/api-keys', '/console/credits', '/console/credits?checkout=cancel',
+  '/console/credits?checkout=processing', '/console/credits?checkout=paypal_pending']) {
+  test(`an already eligible account gets no automatic popup on ${path}`, async ({ page }) => {
+    const { requests } = await rewardsPage(page, { path });
+    await expect(page.getByRole('button', { name: 'Social rewards', exact: true })).toBeVisible();
+    const refreshed = page.waitForResponse((r) => r.url().endsWith('/console/social-rewards'));
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await refreshed;
+    await expect(page.locator('#social-rewards')).not.toBeVisible();
+    expect(requests.some((r) => r.url.endsWith('/shown'))).toBe(false);
+  });
+}

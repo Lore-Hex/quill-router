@@ -39,7 +39,8 @@ def test_pinned_tencent_spike_keeps_published_endpoints(
     snapshot.write_text(json.dumps(fixture["snapshot"]))
     manifests.mkdir()
     (manifests / "tencent.json").write_text(json.dumps(fixture["manifest"]))
-    shutil.copytree(refresh.PARSERS_DIR, parsers)
+    # Another test's process may be writing its compiled parsers there.
+    shutil.copytree(refresh.PARSERS_DIR, parsers, ignore=shutil.ignore_patterns("__pycache__"))
     monkeypatch.setattr(refresh, "SNAPSHOT_PATH", snapshot)
     monkeypatch.setattr(refresh, "PROVIDER_MANIFEST_DIR", manifests)
     monkeypatch.setattr(refresh, "PARSERS_DIR", parsers)
@@ -279,6 +280,7 @@ def test_a_spiking_provider_keeps_its_published_prices_while_others_refresh(
     out = capsys.readouterr().out
     assert (
         f"{refresh.HELD_FOR_REVIEW_HEADING}\n  {key}:\n    acme/model [{name}::acme/model]\n"
+        "      prompt: 0.000001 → 0.000003 (×3.00 ≥ ×2.0)\n"
         in out
     )
     assert f"::warning title=Provider prices held for review::{key} kept" in out

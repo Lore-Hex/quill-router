@@ -605,3 +605,19 @@ def test_definitive_conflict_after_uncertain_enqueue_is_rejected(env, monkeypatc
     assert env[1].settle_outbox == original
     assert len(calls) == (2 if elapsed_ms == 10 else 1)
     assert one(caplog)['outcome'] == 'rejected'
+
+
+def test_direct_handle_nonaccepted_total_ms_counts_from_started(env, clock, caplog):
+    body, _, _ = prepare(env)
+    env[2].signer = None
+    started = clock()
+    clock.advance(10)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        result = handler.handle(
+            json.dumps(body).encode(), kind='settle', runtime=env[2], settings=env[3], started=started,
+        )
+    assert result.status_code == 200
+    row = one(caplog)
+    assert row['outcome'] == 'sync_required'
+    assert row['total_ms'] == pytest.approx(10.0, abs=.001)

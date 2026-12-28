@@ -15,7 +15,7 @@ Important status:
 - HIPAA certification is not obtained.
 - BAA is draft-only until signed.
 - PHI workloads require route restrictions and subprocessor approval.
-- Default sensitive-workload routing is `trustedrouter/zdr`.
+- Default sensitive-workload routing is `trustedrouter/trusted`.
 - Content export for PHI requires explicit written approval.
 - TrustedRouter never logs or stores prompt/output content, but downstream providers may receive PHI when selected.
 
@@ -33,7 +33,7 @@ Important status:
 
 1. Execute BAA with Lore Hex Corp.
 2. Confirm the customer is a covered entity or business associate and defines permitted use.
-3. Approve the exact route policy. Default to `trustedrouter/zdr`; use `trustedrouter/e2e` or a named provider allowlist only after written customer approval.
+3. Approve the exact route policy. Default to `trustedrouter/trusted`; use `trustedrouter/e2e` or a named provider allowlist only after written customer approval.
 4. Review subprocessors and downstream model providers.
 5. Disable content export unless specifically approved in writing.
 6. Complete HIPAA risk analysis and record residual risks.
@@ -42,7 +42,7 @@ Important status:
 
 ## Route Restriction Meaning
 
-Restricted routing means PHI/ePHI can only be sent to aliases or providers approved in the customer-specific route approval. Broad fallback aliases are not acceptable for PHI unless every possible downstream provider is approved in writing. The default starting point is `trustedrouter/zdr`.
+Restricted routing means PHI/ePHI can only be sent to aliases or providers approved in the customer-specific route approval. Broad fallback aliases are not acceptable for PHI unless every possible downstream provider is approved in writing. The default starting point is `trustedrouter/trusted`.
 
 ## HHS References
 

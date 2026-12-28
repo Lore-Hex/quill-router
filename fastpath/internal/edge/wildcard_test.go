@@ -9,8 +9,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -93,40 +95,45 @@ func TestTheDecideRowTable(t *testing.T) {
 // every row, off ones too, so an off row is an override under the wildcard,
 // and the wildcard decides for a workspace with no row of its own.
 func TestTheDecideCopyKeepsOffRowsAndTheWildcard(t *testing.T) {
-	now := time.Date(2026, 11, 6, 2, 0, 0, 0, time.UTC)
-	r := &fakeDecides{rows: []store.DecideRow{
-		{Workspace: store.DecideWildcard, Cloud: "gcp", Region: "us-central1", Decide: true},
-		{Workspace: "ws_a", Cloud: "gcp", Region: "us-central1", Decide: true},
-		{Workspace: "ws_b", Cloud: "gcp", Region: "us-central1", Decide: false},
-		{Workspace: "ws_b", Cloud: "gcp", Region: "us-east4", Decide: true},
-	}}
-	d := newDecideCopy(r, 10*time.Millisecond, func() time.Time { return now }, func(string, ...any) {})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		d.run(ctx)
-	}()
-	defer func() {
-		cancel()
-		<-done
-	}()
-	waitFor(t, func() bool { return d.reads.Load() >= 1 && d.current.Load() != nil })
-	v := d.view()
-	if len(v.Rows) != 4 {
-		t.Fatalf("the copy holds %d rows, want every one: %+v", len(v.Rows), v.Rows)
-	}
-	for _, w := range []struct{ workspace, region, gate, via string }{
-		{"ws_a", "us-central1", "", store.DecideViaOwn},
-		{"ws_b", "us-central1", PassDecideOff, store.DecideViaOwn},
-		{"ws_c", "us-central1", "", store.DecideViaWildcard},
-		{"ws_b", "us-east4", "", store.DecideViaOwn},
-		{"ws_a", "us-east4", PassDecideOff, store.DecideViaNone},
-	} {
-		if gate, via := v.decides(w.workspace, "gcp", w.region, now); gate != w.gate || via != w.via {
-			t.Errorf("%s in %s: %q via %q, want %q via %q", w.workspace, w.region, gate, via, w.gate, w.via)
+	bubble.Test(t, func(t *testing.T) {
+		now := time.Date(2026, 11, 6, 2, 0, 0, 0, time.UTC)
+		r := &fakeDecides{rows: []store.DecideRow{
+			{Workspace: store.DecideWildcard, Cloud: "gcp", Region: "us-central1", Decide: true},
+			{Workspace: "ws_a", Cloud: "gcp", Region: "us-central1", Decide: true},
+			{Workspace: "ws_b", Cloud: "gcp", Region: "us-central1", Decide: false},
+			{Workspace: "ws_b", Cloud: "gcp", Region: "us-east4", Decide: true},
+		}}
+		d := newDecideCopy(r, 10*time.Millisecond, func() time.Time { return now }, func(string, ...any) {})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			d.run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		synctest.Wait()
+		if d.reads.Load() < 1 || d.current.Load() == nil {
+			t.Fatalf("first read did not finish: reads=%d", d.reads.Load())
 		}
-	}
+		v := d.view()
+		if len(v.Rows) != 4 {
+			t.Fatalf("the copy holds %d rows, want every one: %+v", len(v.Rows), v.Rows)
+		}
+		for _, w := range []struct{ workspace, region, gate, via string }{
+			{"ws_a", "us-central1", "", store.DecideViaOwn},
+			{"ws_b", "us-central1", PassDecideOff, store.DecideViaOwn},
+			{"ws_c", "us-central1", "", store.DecideViaWildcard},
+			{"ws_b", "us-east4", "", store.DecideViaOwn},
+			{"ws_a", "us-east4", PassDecideOff, store.DecideViaNone},
+		} {
+			if gate, via := v.decides(w.workspace, "gcp", w.region, now); gate != w.gate || via != w.via {
+				t.Errorf("%s in %s: %q via %q, want %q via %q", w.workspace, w.region, gate, via, w.gate, w.via)
+			}
+		}
+	})
 }
 
 // TestAWildcardRowReadByTheOldRuleDecidesNobody (section 6.3: Go before the
@@ -216,24 +223,26 @@ func TestTheSwitchCopyIsADecisionGate(t *testing.T) {
 	// Through the decide path: the front door's own copy, asked before any
 	// admit; a workspace it does not enable is passed by name, and the
 	// front door is never asked.
-	h, hc := baseDecide(t)
-	h.admitter.mu.Lock()
-	h.admitter.off = map[string]bool{hc.Facts.Key.WorkspaceID: true}
-	h.admitter.mu.Unlock()
-	if rec := h.send(t, hc); rec.Code != http.StatusTeapot {
-		t.Fatalf("a workspace not enabled was answered: %d", rec.Code)
-	}
-	asked, _, _ := h.admitter.seen()
-	if got := h.edge.DecideCounts(); got.Passed[PassWorkspaceNotEnabled] != 1 || len(asked) != 0 || got.Answered != 0 {
-		t.Fatalf("not enabled: %+v, %d admits", got, len(asked))
-	}
-	// Enabled again, the same request is answered (the positive control).
-	h.admitter.mu.Lock()
-	h.admitter.off = nil
-	h.admitter.mu.Unlock()
-	if rec := h.send(t, hc); rec.Code != http.StatusOK {
-		t.Fatalf("enabled: %d", rec.Code)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h, hc := baseDecide(t)
+		h.admitter.mu.Lock()
+		h.admitter.off = map[string]bool{hc.Facts.Key.WorkspaceID: true}
+		h.admitter.mu.Unlock()
+		if rec := h.send(t, hc); rec.Code != http.StatusTeapot {
+			t.Fatalf("a workspace not enabled was answered: %d", rec.Code)
+		}
+		asked, _, _ := h.admitter.seen()
+		if got := h.edge.DecideCounts(); got.Passed[PassWorkspaceNotEnabled] != 1 || len(asked) != 0 || got.Answered != 0 {
+			t.Fatalf("not enabled: %+v, %d admits", got, len(asked))
+		}
+		// Enabled again, the same request is answered (the positive control).
+		h.admitter.mu.Lock()
+		h.admitter.off = nil
+		h.admitter.mu.Unlock()
+		if rec := h.send(t, hc); rec.Code != http.StatusOK {
+			t.Fatalf("enabled: %d", rec.Code)
+		}
+	})
 }
 
 // TestAllModeCoversEveryWorkspaceButTheExcluded: the policy's all mode in
@@ -299,34 +308,36 @@ func TestAllModeCoversEveryWorkspaceButTheExcluded(t *testing.T) {
 // row own, in the counts and in the period's line; a pass is counted by
 // neither.
 func TestTheDecidePathCountsEachAnswerByItsSource(t *testing.T) {
-	h, c := baseDecide(t)
-	if rec := h.send(t, c); rec.Code != http.StatusOK {
-		t.Fatalf("under its own row: %d", rec.Code)
-	}
-	view := DecideView{Rows: map[DecideKey]bool{{store.DecideWildcard, "gcp", "us-central1"}: true}, ReadAt: c.at(),
-		MaxAge: decideStaleness * DecideEvery}
-	h.edge.decider.decides.current.Store(&view)
-	for range 2 {
+	bubble.Test(t, func(t *testing.T) {
+		h, c := baseDecide(t)
 		if rec := h.send(t, c); rec.Code != http.StatusOK {
-			t.Fatalf("under the wildcard: %d", rec.Code)
+			t.Fatalf("under its own row: %d", rec.Code)
 		}
-	}
-	// An off override under the wildcard: passed, counted by neither.
-	view = DecideView{Rows: map[DecideKey]bool{{store.DecideWildcard, "gcp", "us-central1"}: true,
-		{c.Facts.Key.WorkspaceID, "gcp", "us-central1"}: false}, ReadAt: c.at(), MaxAge: decideStaleness * DecideEvery}
-	h.edge.decider.decides.current.Store(&view)
-	if rec := h.send(t, c); rec.Code != http.StatusTeapot {
-		t.Fatalf("an off override under the wildcard: %d", rec.Code)
-	}
-	got := h.edge.DecideCounts()
-	if !maps.Equal(got.DecidedVia, map[string]int64{store.DecideViaOwn: 1, store.DecideViaWildcard: 2}) ||
-		got.Answered != 3 || got.Passed[PassDecideOff] != 1 {
-		t.Fatalf("the counts: %+v", got)
-	}
-	h.edge.decider.flush()
-	if logs := h.logs.all(); !strings.Contains(logs, `decided_via={"own":1,"wildcard":2}`) {
-		t.Fatalf("the line: %s", logs)
-	}
+		view := DecideView{Rows: map[DecideKey]bool{{store.DecideWildcard, "gcp", "us-central1"}: true}, ReadAt: c.at(),
+			MaxAge: decideStaleness * DecideEvery}
+		h.edge.decider.decides.current.Store(&view)
+		for range 2 {
+			if rec := h.send(t, c); rec.Code != http.StatusOK {
+				t.Fatalf("under the wildcard: %d", rec.Code)
+			}
+		}
+		// An off override under the wildcard: passed, counted by neither.
+		view = DecideView{Rows: map[DecideKey]bool{{store.DecideWildcard, "gcp", "us-central1"}: true,
+			{c.Facts.Key.WorkspaceID, "gcp", "us-central1"}: false}, ReadAt: c.at(), MaxAge: decideStaleness * DecideEvery}
+		h.edge.decider.decides.current.Store(&view)
+		if rec := h.send(t, c); rec.Code != http.StatusTeapot {
+			t.Fatalf("an off override under the wildcard: %d", rec.Code)
+		}
+		got := h.edge.DecideCounts()
+		if !maps.Equal(got.DecidedVia, map[string]int64{store.DecideViaOwn: 1, store.DecideViaWildcard: 2}) ||
+			got.Answered != 3 || got.Passed[PassDecideOff] != 1 {
+			t.Fatalf("the counts: %+v", got)
+		}
+		h.edge.decider.flush()
+		if logs := h.logs.all(); !strings.Contains(logs, `decided_via={"own":1,"wildcard":2}`) {
+			t.Fatalf("the line: %s", logs)
+		}
+	})
 }
 
 // TestDistinctKeysCountsAKeyOnceAndIsBounded: distinct_keys counts the
@@ -337,44 +348,46 @@ func TestTheDecidePathCountsEachAnswerByItsSource(t *testing.T) {
 func TestDistinctKeysCountsAKeyOnceAndIsBounded(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	h := newFullEdge(t, f, c, nil, nil)
-	sh := h.edge.full
-	const key = "4e9c5d738f624dd19d1f443e408c1c87lookuphashfortheshadowtest00000"
-	for _, r := range []fullResult{
-		{class: ClassAgreeFull, key: key}, {class: ClassAgreeFull, key: key}, {class: ClassDifferAny, key: key},
-		{class: ClassStale + ".key", key: "another"}, {class: ClassWouldAdmit + ".403.forbidden", key: "a third"},
-		{class: ClassAgreeFull},
-	} {
-		sh.record("d", r)
-	}
-	if got := h.edge.DecideShadowCounts().DistinctKeys; got != 1 {
-		t.Fatalf("distinct_keys %d, want 1: one key compared three times", got)
-	}
-	sh.record("d", fullResult{class: ClassDifferAny, key: "a second"})
-	if got := h.edge.DecideShadowCounts().DistinctKeys; got != 2 {
-		t.Fatalf("distinct_keys %d, want 2", got)
-	}
-	for i := range maxDistinctKeys + 50 {
-		sh.record("d", fullResult{class: ClassAgreeFull, key: fmt.Sprintf("key-%d", i)})
-	}
-	if got := h.edge.DecideShadowCounts().DistinctKeys; got != maxDistinctKeys {
-		t.Fatalf("distinct_keys %d, want the bound %d", got, maxDistinctKeys)
-	}
-	sh.flush()
-	logs := h.logs.all()
-	// When the set began (the edge's clock at the shadow's start) is beside
-	// it, so a reader can tell a set older than its span.
-	if got := h.edge.DecideShadowCounts().DistinctKeysSince; !got.Equal(c.at()) ||
-		!strings.Contains(logs, fmt.Sprintf(" distinct_keys_since=%d ", c.at().Unix())) {
-		t.Fatalf("distinct_keys_since %v, want the shadow's start %v: %s", got, c.at(), logs)
-	}
-	if !strings.Contains(logs, fmt.Sprintf(" distinct_keys=%d ", maxDistinctKeys)) || strings.Contains(logs, key) ||
-		strings.Contains(logs, "key-1") {
-		t.Fatalf("the line: %s", logs)
-	}
-	// The count is no period's: the next period's line carries it still.
-	sh.flush()
-	if n := strings.Count(h.logs.all(), fmt.Sprintf(" distinct_keys=%d ", maxDistinctKeys)); n != 2 {
-		t.Fatalf("distinct_keys in %d lines, want both", n)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h := newFullEdge(t, f, c, nil, nil)
+		sh := h.edge.full
+		const key = "4e9c5d738f624dd19d1f443e408c1c87lookuphashfortheshadowtest00000"
+		for _, r := range []fullResult{
+			{class: ClassAgreeFull, key: key}, {class: ClassAgreeFull, key: key}, {class: ClassDifferAny, key: key},
+			{class: ClassStale + ".key", key: "another"}, {class: ClassWouldAdmit + ".403.forbidden", key: "a third"},
+			{class: ClassAgreeFull},
+		} {
+			sh.record("d", r)
+		}
+		if got := h.edge.DecideShadowCounts().DistinctKeys; got != 1 {
+			t.Fatalf("distinct_keys %d, want 1: one key compared three times", got)
+		}
+		sh.record("d", fullResult{class: ClassDifferAny, key: "a second"})
+		if got := h.edge.DecideShadowCounts().DistinctKeys; got != 2 {
+			t.Fatalf("distinct_keys %d, want 2", got)
+		}
+		for i := range maxDistinctKeys + 50 {
+			sh.record("d", fullResult{class: ClassAgreeFull, key: fmt.Sprintf("key-%d", i)})
+		}
+		if got := h.edge.DecideShadowCounts().DistinctKeys; got != maxDistinctKeys {
+			t.Fatalf("distinct_keys %d, want the bound %d", got, maxDistinctKeys)
+		}
+		sh.flush()
+		logs := h.logs.all()
+		// When the set began (the edge's clock at the shadow's start) is beside
+		// it, so a reader can tell a set older than its span.
+		if got := h.edge.DecideShadowCounts().DistinctKeysSince; !got.Equal(c.at()) ||
+			!strings.Contains(logs, fmt.Sprintf(" distinct_keys_since=%d ", c.at().Unix())) {
+			t.Fatalf("distinct_keys_since %v, want the shadow's start %v: %s", got, c.at(), logs)
+		}
+		if !strings.Contains(logs, fmt.Sprintf(" distinct_keys=%d ", maxDistinctKeys)) || strings.Contains(logs, key) ||
+			strings.Contains(logs, "key-1") {
+			t.Fatalf("the line: %s", logs)
+		}
+		// The count is no period's: the next period's line carries it still.
+		sh.flush()
+		if n := strings.Count(h.logs.all(), fmt.Sprintf(" distinct_keys=%d ", maxDistinctKeys)); n != 2 {
+			t.Fatalf("distinct_keys in %d lines, want both", n)
+		}
+	})
 }

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from google.api_core.exceptions import DeadlineExceeded, FailedPrecondition
@@ -26,10 +29,39 @@ class ReservationNotOpen(FailedPrecondition):
     """Definitive admission miss, raised inside the transaction before commit."""
 
 
+_ADMIT_ZERO_REAP_SETTLE: ContextVar[bool] = ContextVar("admit_zero_reap_settle", default=False)
+
+
+@contextmanager
+def admit_zero_reap_settle(enabled: bool) -> Iterator[None]:
+    """Allow memory-handoff settles to enqueue a pending intent for a zero-reaped row."""
+    if not enabled:
+        yield
+        return
+    token = _ADMIT_ZERO_REAP_SETTLE.set(True)
+    try:
+        yield
+    finally:
+        _ADMIT_ZERO_REAP_SETTLE.reset(token)
+
+
 def async_reservation_admission_statement(pt: Any, row: SettleOutboxRow) -> DmlStatement:
     return (
         "UPDATE tr_reservation SET terminal_at=NULL "
         "WHERE reservation_id=@rid AND authorization_id=@aid AND settled=false",
+        {"rid": row.reservation_id, "aid": row.authorization_id},
+        {"rid": pt.STRING, "aid": pt.STRING},
+    )
+
+
+def async_zero_reap_admission_statement(pt: Any, row: SettleOutboxRow) -> DmlStatement:
+    """Admit a memory-handoff settle when the reservation is open or zero-reaped with no generation."""
+    return (
+        "UPDATE tr_reservation SET terminal_at=NULL "
+        "WHERE reservation_id=@rid AND authorization_id=@aid "
+        "AND (settled=false OR EXISTS (SELECT 1 FROM tr_gateway_authorization "
+        "WHERE authorization_id=@aid AND settled=true "
+        "AND zero_reap_at IS NOT NULL AND finalized_generation_id IS NULL))",
         {"rid": row.reservation_id, "aid": row.authorization_id},
         {"rid": pt.STRING, "aid": pt.STRING},
     )
@@ -50,7 +82,12 @@ def enqueue(outbox: SpannerSettleOutbox, row: SettleOutboxRow, deadline: float) 
         pt, row, now=now, next_attempt_at=now, resolved=False, async_metadata=True,
     )
     counts = [*intent_insert_counts(statements), (1,)]
-    statements.append(async_reservation_admission_statement(pt, row))
+    admission_builder = (
+        async_zero_reap_admission_statement
+        if _ADMIT_ZERO_REAP_SETTLE.get() and row.intent_kind == "settle"
+        else async_reservation_admission_statement
+    )
+    statements.append(admission_builder(pt, row))
     opened: list[Any] = []
 
     def transaction(tx: Any) -> None:

@@ -433,6 +433,12 @@ def test_every_credit_ingress_pins_the_provider_object_reference_kind() -> None:
             'provider="operator"',
             "external_ref=None",
         ),
+        "sealed batch compensation operator grant": (
+            "scripts/sealed_batch_compensation.py",
+            'source="grant"',
+            'provider="operator"',
+            "external_ref=None",
+        ),
         "system provisioning": (
             "src/trusted_router/synthetic/funding.py",
             'source="provisioning"',

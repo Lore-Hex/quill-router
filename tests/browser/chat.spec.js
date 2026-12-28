@@ -1,5 +1,6 @@
 const { expect, test } = require("@playwright/test");
 const http = require("node:http");
+const { attachLocalChatStream } = require("./local-chat-stream");
 
 const MODEL = "deepseek/deepseek-v4-flash-0731";
 const LONG_NAME = "DeepSeek V4 Flash 0731 High Speed Extended Context Preview";
@@ -25,6 +26,24 @@ async function send(page) {
   await page.getByRole("textbox", { name: "Chat input" }).fill("Hello");
   await page.getByRole("button", { name: "Send message", exact: true }).click();
 }
+
+test("direct stream shows the gateway-selected provider without exposed routing headers", async ({ page, context }) => {
+  await setup(page, context);
+  await page.route("**/v1/chat/completions", (route) => {
+    expect(route.request().url()).toBe("https://api.trustedrouter.com/v1/chat/completions");
+    expect(route.request().headers()["x-openrouter-metadata"]).toBe("enabled");
+    return route.fulfill({ contentType: "text/event-stream", body: sse(
+      { choices: [{ delta: { content: "Hello" } }] },
+      { choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } },
+      { choices: [], openrouter_metadata: { endpoints: { available: [
+        { selected: false, provider: "unused" }, { selected: true, provider: "fixture-gateway", model: MODEL },
+      ] } } },
+    ) });
+  });
+  await page.goto(`/chat?model=${MODEL}`);
+  await send(page);
+  await expect(page.getByText(/via fixture-gateway/)).toBeVisible();
+});
 
 for (const failure of ["error event", "truncated stream"]) {
   test(`chat reports ${failure} without retrying or accepting a partial answer`, async ({ page, context }) => {
@@ -147,11 +166,16 @@ test("signed-out send stays local and preserves the draft", async ({ page, conte
 
 test("failed request restores Send so the next request can run", async ({ page, context }) => {
   await setup(page, context);
-  await page.route("**/v1/chat/completions", (route) => route.fulfill({ status: 503, json: { error: { message: "upstream unavailable" } } }));
+  const destinations = [];
+  await page.route("**/v1/chat/completions", (route) => {
+    destinations.push(route.request().url());
+    return route.fulfill({ status: 503, json: { error: { message: "upstream unavailable" } } });
+  });
   await page.goto(`/chat?model=${MODEL}`);
   await send(page);
   await expect(page.locator(".chat-msg-error")).toBeVisible();
   await expect(page.getByRole("button", { name: "Send message", exact: true })).toBeVisible();
+  expect(destinations).toEqual(["https://api.trustedrouter.com/v1/chat/completions"]);
 });
 
 test("thinking and usage arrive before the stream completes", async ({ page, context }) => {
@@ -164,9 +188,9 @@ test("thinking and usage arrive before the stream completes", async ({ page, con
     finish = () => res.end(sse({ choices: [{ delta: { content: "Hello world" } }] }));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  await page.route("**/v1/chat/completions", (route) => route.continue({ url: `http://127.0.0.1:${server.address().port}/stream` }));
   try {
     await page.goto(`/chat?model=${MODEL}`);
+    await attachLocalChatStream(page, server);
     await send(page);
     await expect(page.locator(".chat-msg-reasoning-body")).toBeVisible();
     await expect(page.locator("[data-chat-usage-cost]")).toHaveText("$0.000025");
@@ -189,4 +213,68 @@ test("retired user-chat is unavailable and ordinary chat has no creator-model li
   await expect(page.locator('a[href*="custom-models"], a[href*="user-models"]')).toHaveCount(0);
   expect(await page.evaluate(() => Object.keys(window.__TR_CHAT__))).not.toContain("lockedModelId");
   await expect(page.locator('[data-action="toggle-model-dropdown"]').first()).toBeVisible();
+});
+
+const ALLOWANCE_USED_UP = "You have used this workspace's $5 chat allowance for the last 24 hours. Try again later, or ask a workspace owner or admin for an API key.";
+
+test("a refused chat key shows the server's reason and chat keeps working", async ({ page, context }) => {
+  await setup(page, context);
+  let issued = 0;
+  await page.route("**/internal/chat/issue-browser-key", (route) => {
+    issued++;
+    return route.fulfill({ status: 429, json: { error: { code: 429, message: ALLOWANCE_USED_UP, type: "http_error" } } });
+  });
+  await page.goto(`/chat?model=${MODEL}`);
+  await send(page);
+  await expect(page.locator(".chat-msg-error")).toContainText("$5 chat allowance for the last 24 hours");
+  await expect(page.getByRole("button", { name: "Send message", exact: true })).toBeVisible();
+  expect(issued).toBe(1);
+});
+
+test("a stale key whose re-issue is refused shows the refusal, not an auth error", async ({ page, context }) => {
+  await setup(page, context);
+  // The first key is rejected (say, superseded on another device); the
+  // client re-issues once, and that re-issue is refused.
+  let completions = 0;
+  await page.route("**/v1/chat/completions", (route) => {
+    completions++;
+    return route.fulfill({ status: 401, json: { error: { code: 401, message: "Invalid API key", type: "invalid_api_key" } } });
+  });
+  let issued = 0;
+  await page.route("**/internal/chat/issue-browser-key", (route) => {
+    issued++;
+    if (issued === 1) return route.fulfill({ json: { data: { raw_key: "sk-tr-first" } } });
+    return route.fulfill({ status: 429, json: { error: { code: 429, message: ALLOWANCE_USED_UP, type: "http_error" } } });
+  });
+  await page.goto(`/chat?model=${MODEL}`);
+  await send(page);
+  await expect(page.locator(".chat-msg-error")).toContainText("$5 chat allowance for the last 24 hours");
+  await expect(page.locator(".chat-msg-error")).not.toContainText("Authentication expired");
+  expect(completions).toBe(1);
+});
+
+test("a chat key at its own spend limit says to ask an owner or admin, not to add a card", async ({ page, context }) => {
+  await setup(page, context);
+  await page.route("**/v1/chat/completions", (route) => route.fulfill({
+    status: 402, json: { error: { code: 402, message: "API key spend limit exceeded", type: "key_limit_exceeded" } },
+  }));
+  await page.goto(`/chat?model=${MODEL}`);
+  await send(page);
+  const error = page.locator(".chat-msg-error");
+  await expect(error).toContainText("This chat key has reached its spending limit");
+  await expect(error).toContainText("ask a workspace owner or admin");
+  await expect(error).not.toContainText("Add a card");
+});
+
+test("a workspace out of credits names who can add them", async ({ page, context }) => {
+  await setup(page, context);
+  await page.route("**/v1/chat/completions", (route) => route.fulfill({
+    status: 402, json: { error: { code: 402, message: "Insufficient credits", type: "insufficient_credits" } },
+  }));
+  await page.goto(`/chat?model=${MODEL}`);
+  await send(page);
+  const error = page.locator(".chat-msg-error");
+  await expect(error).toContainText("out of TrustedRouter credits");
+  await expect(error).toContainText("A workspace owner or admin can add credits");
+  await expect(error).not.toContainText("Add a card");
 });

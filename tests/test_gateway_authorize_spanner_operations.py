@@ -92,6 +92,42 @@ def fixed_operation_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setitem(MODEL_ENDPOINTS, endpoint.id, endpoint)
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_rampart_byok_typed_wallet_receipt_and_external_usage(fixed_operation_catalog, mixed):
+    from fastapi.testclient import TestClient
+
+    from trusted_router.main import create_app
+    from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
+
+    store, database, key = _seed_typed_gateway_store(
+        generation_records_enabled=True, operational_analytics_outbox_enabled=True,
+    )
+    store.upsert_byok_provider(
+        workspace_id=key.workspace_id, provider="anthropic",
+        secret_ref="fixture/provider", key_hint="fixture",  # noqa: S106 - fixture reference
+    )
+    settings = Settings(environment="test", settle_outbox_enabled=True, operational_analytics_outbox_enabled=True)
+    client = TestClient(create_app(settings, configure_store_arg=False, init_observability=False))
+    body = _lookup_body(key).model_dump(exclude_none=True)
+    body.update(rampart_applied=True, route_type="chat.completions", provider={} if mixed else {"usage": "byok"})
+    response = client.post("/internal/gateway/authorize", json=body)
+    assert response.status_code == 200, response.text
+    auth = response.json()["data"]
+    selected = next(e for e in auth["route_candidates"] if e["usage_type"] == "BYOK")
+    payload = {"authorization_id": auth["authorization_id"], "selected_endpoint": selected["endpoint_id"],
+               "actual_input_tokens": 100, "actual_output_tokens": 100}
+    for _ in range(2):
+        terminal = client.post("/internal/gateway/settle", json=payload)
+        assert terminal.status_code == 200, terminal.text
+    credit = database.typed[CREDIT_BALANCE_TABLE][(key.workspace_id, 0)]
+    counter = database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]
+    assert (credit["total_usage"], credit["reserved"]) == (32, 0)
+    assert (counter["usage"], counter["byok_usage"], counter["reserved"]) == (32, 600, 0)
+    reservation = database.reservations[auth["credit_reservation_id"]]
+    assert (reservation["settled_usage_type"], reservation["actual_micro"]) == ("Credits", 32)
+    assert store.get_gateway_authorization(auth["authorization_id"]).finalized_usage_type == "BYOK"
+
+
 def test_typed_authorize_route_does_not_call_legacy_idempotency_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -690,6 +726,10 @@ def test_remapped_lookup_uses_new_keys_workspace(fixed_operation_catalog: None) 
     other = Workspace(id="ws-other", name="Other", owner_user_id="other", billing_paused=True)
     store._write_entity("workspace", other.id, other)
     _, other_key = store.api_keys.create(workspace_id=other.id, name="other", creator_user_id="other")
+    # The canonical key agrees with the moved lookup. The old workspace
+    # hint must not override the new key's paused workspace.
+    other_key = dataclasses.replace(other_key, lookup_hash=key.lookup_hash)
+    store._write_entity("api_key", other_key.hash, other_key)
     store._write_entity("api_key_lookup", key.lookup_hash,
                         {"key_id": other_key.hash, "workspace_id": key.workspace_id})
     context = store.gateway_api_key_auth_context(key.lookup_hash)
@@ -700,6 +740,26 @@ def test_remapped_lookup_uses_new_keys_workspace(fixed_operation_catalog: None) 
     assert raised.value.status_code == 503
     assert raised.value.detail["error"]["message"] == "Workspace billing is paused"
     assert raised.value.detail["error"]["type"] == "service_unavailable"
+
+
+def test_remapped_lookup_rejects_mismatched_digest(fixed_operation_catalog: None) -> None:
+    store, _database, key = _seed_typed_gateway_store()
+    settings = Settings(environment="test")
+    gateway._authorize_gateway_sync(_request(), _lookup_body(key), settings)
+    other = Workspace(id="ws-other", name="Other", owner_user_id="other", billing_paused=True)
+    store._write_entity("workspace", other.id, other)
+    _, other_key = store.api_keys.create(workspace_id=other.id, name="other", creator_user_id="other")
+    assert other_key.lookup_hash != key.lookup_hash
+    store._write_entity("api_key_lookup", key.lookup_hash,
+                        {"key_id": other_key.hash, "workspace_id": key.workspace_id})
+    context = store.gateway_api_key_auth_context(key.lookup_hash)
+    assert context.api_key == other_key
+    assert context.workspace == other
+    with pytest.raises(HTTPException) as raised:
+        gateway._authorize_gateway_sync(_request(), _lookup_body(key), settings)
+    assert raised.value.status_code == 401
+    assert raised.value.detail["error"]["message"] == "Invalid API key"
+    assert raised.value.detail["error"]["type"] == "invalid_api_key"
 
 
 def test_byok_batch_covers_candidates_aliases_and_removal(
@@ -989,6 +1049,9 @@ def test_folded_pause_gateway_error_bytes_and_rollback(
         if not funded:
             row["total_credits"] = 0
         before = _state(database)
+        # Seeding commits (key creation is a read-write transaction); the
+        # refused authorize commits nothing.
+        commits_before = database.commits
         monkeypatch.setattr(storage_gcp_authorize, "authorize_atomic", implementation)
         with pytest.raises(HTTPException) as raised:
             gateway._authorize_gateway_sync(_request(), _lookup_body(key), Settings(environment="test"))
@@ -996,7 +1059,7 @@ def test_folded_pause_gateway_error_bytes_and_rollback(
         errors.append((error.status_code, json.dumps(error.detail, separators=(",", ":")).encode(), error.headers))
         assert _state(database) == before
         assert database.rollback_calls >= 1
-        assert database.commits == 0
+        assert database.commits == commits_before
     assert errors[0] == errors[1]
     if funded:
         assert errors[1][0] == 403

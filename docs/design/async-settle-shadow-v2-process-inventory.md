@@ -1,5 +1,9 @@
 # A3-C1 process inventory source binding, version 1
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 Status: source protocol submitted for owner/release review in round 3. This is
 not a claim that a reviewer approved these bytes or that native qualification
 ran. The only production observations used are the names/counts in

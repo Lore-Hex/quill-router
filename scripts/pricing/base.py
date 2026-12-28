@@ -39,8 +39,15 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 from bs4 import BeautifulSoup
 
-from trusted_router.pricing import provider_manifest_price_profile_is_valid
+from scripts.pricing.catalog_pages import collect_catalog, collect_text_pages
+from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD
 from trusted_router.provider_contracts import BASETEN_SYSTEMONE_HOLD_REASON
+from trusted_router.provider_lifecycle import provider_model_retired
+from trusted_router.provider_manifest_policy import (
+    UNSERVED_ROUTE_HOLD_REASON,
+    provider_manifest_row_price_is_valid,
+)
+from trusted_router.unserved_route_hold_plan import record_routability_before_hold
 
 log = logging.getLogger("pricing")
 
@@ -267,6 +274,12 @@ class ProviderPricingResult:
     # When set, only these chat model IDs enter the shared token-price index;
     # all prices remain available to the provider manifest writer.
     price_index_model_ids: frozenset[str] | None = None
+    # Per-model manifest holds also appear in the held-price alert section.
+    price_holds: dict[str, str] = field(default_factory=dict)
+    # Models whose test request showed a broken promise (an answer from the wrong
+    # region or model), not a slow moment. One such test takes a live route off
+    # sale; any other failure needs manifest.CANARY_FAILURES_BEFORE_HOLD in a row.
+    broken_promises: frozenset[str] = frozenset()
 
 
 def read_stale_provider_manifest(
@@ -314,7 +327,7 @@ def read_stale_provider_manifest(
             continue
         if not row.get("routable", True):
             continue
-        if not provider_manifest_price_profile_is_valid(row):
+        if not provider_manifest_row_price_is_valid(row):
             invalid_rows += 1
             continue
         raw_tiers = row.get("price_tiers")
@@ -618,18 +631,12 @@ def fetch_html(
     url: str,
     *,
     extra_headers: dict[str, str] | None = None,
-    accepted_status_codes: frozenset[int] = frozenset(),
 ) -> str:
     """Fetch one provider's pricing page. Network IO lives here, only here.
 
     URL must be passed in by the caller from a hardcoded constant in
     `scripts/pricing/providers/<slug>.py`. The LLM-rewriteable parser
     tier never sees a URL and cannot make network calls.
-
-    ``accepted_status_codes`` is intentionally narrow and opt-in. It lets a
-    provider parser consume a known anti-bot checkpoint response and use its
-    checked-in public-price fallback instead of making an external reader
-    proxy a production dependency.
     """
     headers = {"User-Agent": PROVIDER_FETCH_UA}
     if extra_headers:
@@ -643,9 +650,10 @@ def fetch_html(
             sensitive_request=sensitive_request,
             allow_redirects=True,
         )
-        if response.status_code not in accepted_status_codes:
-            response.raise_for_status()
-        return response.text
+        response.raise_for_status()
+        return collect_text_pages(url, response, lambda target: _get_with_safe_redirects(
+            client, target, headers, sensitive_request=sensitive_request, allow_redirects=False,
+        ))
 
 
 def normalize_parser_input(source: str, *, include_raw_html: bool = True) -> str:
@@ -700,22 +708,42 @@ def normalize_parser_input(source: str, *, include_raw_html: bool = True) -> str
     return f"{str(soup)}\n\n<!-- trustedrouter-normalized -->\n{projection}"
 
 
+# In a header's name, wherever and however it is joined to the rest of it, what
+# speaks of pages or of a part: Link, Content-Range, X-NextPageToken,
+# X-Total_Count, X-Results-Truncated. Last-Modified has none of these, and Accept-Ranges says only
+# what may be asked for.
+_OF_A_PART = re.compile(
+    "continuation|cursor|incomplete|link|more|next|offset|omitted|page|pagina|paging|partial|range|remainder|subset|total|truncat")
+
+
+def _each_field_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len(fields := dict(pairs)) != len(pairs):
+        raise ValueError("reply names a field twice")
+    return fields
+
+
 def fetch_json(
     url: str,
     *,
     extra_headers: dict[str, str] | None = None,
     follow_redirects: bool | None = None,
+    single_page: bool = False,
+    whole: bool = False,
+    _catalog: bool = False,
 ) -> Any:
     """Fetch a provider JSON API (e.g., Together's /v1/models). The
     only providers that bypass the parser tier are those with a real
     JSON pricing API; this helper lives here so its network IO is also
     accounted for in the human-only tier. ``extra_headers`` supports
-    provider-specific authentication."""
+    provider-specific authentication. ``single_page`` refuses a partial reply
+    or one whose Link header names a next page. ``whole`` takes the address's own
+    HTTP 200 alone, with no header that speaks of pages or of a part, and refuses
+    a reply in which an object names a field twice, of which json takes the last."""
     headers = {"User-Agent": PROVIDER_FETCH_UA, "Accept": "application/json"}
     if extra_headers:
         headers.update(extra_headers)
     sensitive_request = _request_may_contain_credentials(url, extra_headers)
-    allow_redirects = follow_redirects is not False
+    allow_redirects = follow_redirects is not False and not whole
     with _provider_client(follow_redirects=False) as client:
         response = _get_with_safe_redirects(
             client,
@@ -725,7 +753,31 @@ def fetch_json(
             allow_redirects=allow_redirects,
         )
         response.raise_for_status()
+        if single_page and (
+            response.status_code != 200
+            or re.search(r"""\brel\s*=\s*["']?[^"',;]*\bnext\b""", response.headers.get("link", ""), re.I)
+        ):
+            raise ValueError(f"{url}: reply is only part of the list")
+        if whole:
+            if response.status_code != 200 or any(
+                    _OF_A_PART.search(name.casefold()) for name in response.headers if name.casefold() != "accept-ranges"):
+                raise ValueError(f"{url}: reply may be only part of the list")
+            return json.loads(response.content, object_pairs_hook=_each_field_once)
+        if _catalog:
+            def next_response(target: str) -> httpx.Response:
+                return _get_with_safe_redirects(
+                    client, target, headers, sensitive_request=sensitive_request, allow_redirects=False,
+                )
+
+            return collect_catalog(url, response, next_response)[0]
         return response.json()
+
+
+def fetch_catalog_json(
+    url: str, *, extra_headers: dict[str, str] | None = None, follow_redirects: bool | None = None,
+) -> Any:
+    """Read the full model inventory; signed documents and other JSON use fetch_json instead."""
+    return fetch_json(url, extra_headers=extra_headers, follow_redirects=follow_redirects, _catalog=True)
 
 
 # ----------------------------------------------------------------------
@@ -761,7 +813,11 @@ def guard_manifest_prune(
     Delisted tombstones remain in the baseline so repeated smaller upstream
     changes cannot compound against a shrinking denominator. Curated
     metadata-only rows and never-priced discovery rows were never routes and
-    therefore do not dilute that baseline.
+    therefore do not dilute that baseline. Nor is a model that
+    ``provider_lifecycle`` has retired at this provider: the catalog sells it no
+    more, so its row may be tombstoned (never deleted) however many there are.
+    ``provider_slug`` is the catalog's name of the provider, which is the name
+    of its manifest file ("google-ai-studio"), not of its reader ("gemini").
     """
 
     def routable_ids(rows: list[Any]) -> set[str]:
@@ -784,9 +840,6 @@ def guard_manifest_prune(
         and row["id"]
         and (row.get("routable") is not False or row.get("routable_reason") == "delisted-upstream")
     }
-    disabled = old_routable_ids - new_routable_ids
-    emptied_manifest = bool(old_rows) and not new_rows
-    mass_prune = bool(disabled) and len(disabled) * 2 >= len(baseline_ids)
     # Explicit adapter evidence may quarantine a retained row, never delete it.
     # Unconfirmed losses still use the unchanged availability guard.
     quarantined_ids = {
@@ -794,6 +847,15 @@ def guard_manifest_prune(
         if isinstance(row, dict) and isinstance(row.get("id"), str)
         and row.get("routable") is False
     }
+    retired_ids = {
+        row["id"] for row in old_rows
+        if provider_slug and isinstance(row, dict) and isinstance(row.get("id"), str)
+        and provider_model_retired(provider_slug, row["id"], row.get("upstream_id"))
+    }
+    baseline_ids -= retired_ids
+    disabled = old_routable_ids - new_routable_ids - (retired_ids & quarantined_ids)
+    emptied_manifest = bool(old_rows) and not new_rows
+    mass_prune = bool(disabled) and len(disabled) * 2 >= len(baseline_ids)
     confirmed_quarantine = bool(disabled) and disabled <= (set(confirmed_disabled_ids) & quarantined_ids)
     confirmed_delistings = False
     if allow_confirmed_delistings and disabled and not emptied_manifest:
@@ -845,6 +907,7 @@ def reconcile_manifest_tombstones(
     fresh = source == "api"
     discovery_managed_reasons = {
         "account-unfunded",
+        "awaiting-canary",
         "awaiting-price",
         "delisted-upstream",
         "price-unavailable",
@@ -855,6 +918,8 @@ def reconcile_manifest_tombstones(
         # Vertex rechecks adapter support, complete pricing/limits and a live
         # canary before recovering this machine-created classification.
         "unsupported-vertex-api",
+        # Tinfoil checks the complete Voxtral contract again on every fetch.
+        VOXTRAL_HOLD,
         # Code-owned, not an operator decision: provider_contracts decides
         # which Baseten System One IDs are reviewed, and the Baseten writer
         # reapplies this hold to every unreviewed ID at the final manifest
@@ -862,6 +927,15 @@ def reconcile_manifest_tombstones(
         # System One canary passed.
         BASETEN_SYSTEMONE_HOLD_REASON,
     }
+    # Decision Models' reader held every ID outside s1- until 2026-12-26. No
+    # reader sets this now, so a model that is still offered is judged by price
+    # and test request like any other. One that is gone keeps the reason: it was
+    # never sold, and must not count as a lost route in guard_manifest_prune.
+    retired_hold_reasons = {"decision-model-namespace-unsupported"}
+    # River's reader sets this again on every refresh for each priced model it
+    # does not know. Once the model is added there, a live test decides, as for
+    # a new model. One that is gone keeps the reason, as above.
+    renewed_hold_reasons = {"awaiting-gateway-support"}
     today = missing_date or datetime.now(UTC).date().isoformat()
     existing_ids = {
         row["id"]
@@ -907,7 +981,11 @@ def reconcile_manifest_tombstones(
                 row.pop("missing_since", None)
                 if present_operator_hold:
                     row.pop("unresolved_since", None)
-                elif old_operator_hold:
+                elif old_operator_hold and old_reason not in retired_hold_reasons | renewed_hold_reasons:
+                    if old_reason == UNSERVED_ROUTE_HOLD_REASON and present_reason == "provider-canary-failed":
+                        # This hold ends by itself. The route is then held for
+                        # its failed test, until it passes one.
+                        record_routability_before_hold(row)
                     row["routable"] = False
                     row["routable_reason"] = old_reason
                 elif (
@@ -965,6 +1043,7 @@ def reconcile_manifest_tombstones(
         classified_hold = row.get("routable") is False and reason in {
             "provider-canary-failed", "vertex-metadata-unavailable",
             "vertex-price-context-incomplete", "unsupported-vertex-api",
+            VOXTRAL_HOLD,
         }
         if model_id not in priced_ids and not operator_hold and not classified_hold:
             row["routable"] = False
@@ -1614,7 +1693,6 @@ def fetch_provider(
     required_model_price_aliases: dict[str, str] | None = None,
     require_runtime_models: bool = True,
     extra_headers: dict[str, str] | None = None,
-    accepted_status_codes: frozenset[int] = frozenset(),
     source_transform: Callable[[str], str] | None = None,
 ) -> ProviderPricingResult:
     """Fetch one provider's prices via the deterministic parser, with
@@ -1651,14 +1729,7 @@ def fetch_provider(
         url,
         len(strict_models),
     )
-    if accepted_status_codes:
-        raw_html = fetch_html(
-            url,
-            extra_headers=extra_headers,
-            accepted_status_codes=accepted_status_codes,
-        )
-    else:
-        raw_html = fetch_html(url, extra_headers=extra_headers)
+    raw_html = fetch_html(url, extra_headers=extra_headers)
     # Provider-owned date selection stays outside the rewriteable parser sandbox.
     html = normalize_parser_input(source_transform(raw_html) if source_transform else raw_html)
 

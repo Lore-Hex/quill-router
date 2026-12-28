@@ -21,13 +21,15 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shutil
 import signal
 import stat
 import subprocess
 import tarfile
-import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -43,6 +45,8 @@ BASH = shutil.which("bash") or "/bin/bash"
 OLD = "old-fixture-credential-0123456789"
 NEW = "new-fixture-credential-abcdefghij"
 ENV_LINE = "EnvironmentFile=/etc/tr-clickhouse-ingest.env"
+# Seconds that no passing test comes near.
+GUARD = 300.0
 
 # One program under several names. The ClickHouse client answers the way the
 # server would for the user file that is on disk right now, which is what
@@ -76,9 +80,10 @@ with open(os.environ["STUB_LOG"], "a") as log:
 if name == "hostname":
     print("tr-clickhouse-test")
 elif name == "sleep":
-    if (state / "real-sleep").exists():
-        import time
-        time.sleep(0.2)
+    if "STUB_SLEEP" in os.environ:  # Until the test says so, or closes its end.
+        began, over = map(int, os.environ["STUB_SLEEP"].split())
+        os.write(began, b".")
+        os.read(over, 1)
 elif name == "clickhouse-client":
     outage = "Code: 210. DB::NetException: Connection refused (localhost:9000). (NETWORK_ERROR)"
     if (state / "server-down").exists():
@@ -150,6 +155,50 @@ def _hashed_user_file(password: str) -> str:
     return rendered
 
 
+class Sleeps:
+    """The sleeps of a running script. Each lasts until the test ends it."""
+
+    def __init__(self) -> None:
+        self._open: list[int] = []
+        try:
+            self._began, self.child_began = self._pipe()
+            self.child_over, self._over = self._pipe()
+        except BaseException:
+            self.close()
+            raise
+
+    def _pipe(self) -> tuple[int, int]:
+        ends = os.pipe()
+        self._open.extend(ends)
+        return ends
+
+    def _close(self, *ends: int) -> None:
+        for end in ends:
+            if end in self._open:
+                os.close(end)
+                self._open.remove(end)
+
+    def given_away(self) -> None:
+        """The script has its ends, so that only its own copies keep them open."""
+        self._close(self.child_began, self.child_over)
+
+    def next(self) -> None:
+        """Wait until the script sleeps (again)."""
+        with selectors.DefaultSelector() as ready:
+            ready.register(self._began, selectors.EVENT_READ)
+            assert ready.select(GUARD), "the script neither slept nor ended"
+        assert os.read(self._began, 1) == b".", "the script ended without this sleep"
+
+    def wake(self) -> None:
+        os.write(self._over, b".")
+
+    def wake_for_good(self) -> None:
+        self._close(self._over)
+
+    def close(self) -> None:
+        self._close(*self._open.copy())
+
+
 def _mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
@@ -206,7 +255,7 @@ class Node:
         env = self._env("3")
         return subprocess.run(  # noqa: S603 - fixed script under test
             [BASH, str(NODE_SCRIPT), *args],
-            input=password + "\n", env=env, capture_output=True, text=True, timeout=60,
+            input=password + "\n", env=env, capture_output=True, text=True, timeout=GUARD,
             check=False,
         )
 
@@ -219,7 +268,7 @@ class Node:
             return subprocess.run(  # noqa: S603 - fixed script under test
                 [BASH, str(NODE_SCRIPT), *args], env=self._env("3"),
                 input=(password + "\n").encode(), stdout=write_end, stderr=write_end,
-                timeout=60, check=False,
+                timeout=GUARD, check=False,
             ).returncode
         finally:
             os.close(write_end)
@@ -228,16 +277,30 @@ class Node:
     def unfinished(self) -> Path:
         return self.root / "var/lib/tr-clickhouse-rotate/unfinished"
 
-    def start(self, password: str, *args: str, tries: str) -> subprocess.Popen[str]:
+    @contextmanager
+    def running(self, password: str, *args: str) -> Iterator[tuple[subprocess.Popen[str], Sleeps]]:
+        """The script, for a test that acts while it sleeps. Unless one does,
+        it tries until it has slept more often than any test lets it."""
         self.log.write_text("")
-        process = subprocess.Popen(  # noqa: S603 - fixed script under test
-            [BASH, str(NODE_SCRIPT), *args], env=self._env(tries), text=True,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        assert process.stdin is not None
-        process.stdin.write(password + "\n")
-        process.stdin.close()
-        return process
+        env = self._env("200")
+        with closing(Sleeps()) as sleeps:
+            theirs = (sleeps.child_began, sleeps.child_over)
+            with subprocess.Popen(  # noqa: S603 - fixed script under test
+                [BASH, str(NODE_SCRIPT), *args], text=True, pass_fds=theirs,
+                env={**env, "STUB_SLEEP": " ".join(map(str, theirs))},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as process:
+                try:
+                    sleeps.given_away()
+                    stdin, process.stdin = process.stdin, None
+                    assert stdin is not None
+                    with stdin:
+                        stdin.write(password + "\n")
+                    yield process, sleeps
+                finally:
+                    process.kill()
+                    sleeps.wake_for_good()
+                    process.communicate(timeout=GUARD)
 
     def calls(self, name: str | None = None) -> list[dict]:
         entries = [json.loads(line) for line in self.log.read_text().splitlines()]
@@ -461,8 +524,6 @@ def test_a_rerun_checks_again_that_the_old_password_is_refused(node: Node) -> No
 
 def test_the_wait_for_the_old_password_to_be_refused_can_be_stopped(node: Node) -> None:
     node.mark("also-accepts", OLD)
-    node.mark("real-sleep")
-    process = node.start(NEW, "--apply", tries="200")
 
     def checking_old_password() -> bool:
         # Signals are ignored until the services are restarted; only signal
@@ -473,13 +534,18 @@ def test_the_wait_for_the_old_password_to_be_refused_can_be_stopped(node: Node) 
             c["name"] == "clickhouse-client" and c["password"] == OLD for c in calls[restarts[-1]:]
         )
 
-    deadline = time.monotonic() + 30
-    while not checking_old_password():
-        assert time.monotonic() < deadline, "the script never reached the old-password check"
-        time.sleep(0.05)
-    process.send_signal(signal.SIGTERM)
-    process.wait(timeout=10)
-    assert process.returncode != 0
+    with node.running(NEW, "--apply") as (process, sleeps):
+        sleeps.next()
+        for _ in range(2):  # A pause after each restart, which no signal cuts short.
+            assert not checking_old_password()
+            sleeps.wake()
+            sleeps.next()
+        assert checking_old_password()
+        process.send_signal(signal.SIGTERM)
+        sleeps.wake_for_good()
+        process.communicate(timeout=GUARD)
+        assert process.returncode == -signal.SIGTERM
+    assert sum(c["name"] == "sleep" for c in node.calls()) == 3, "it went on after the signal"
     # The services keep the new value and the user file stays; the next run
     # finishes the check.
     assert node.env_file.read_text() == f"CH_PASSWORD={NEW}\n"
@@ -490,20 +556,16 @@ def test_the_wait_for_the_old_password_to_be_refused_can_be_stopped(node: Node) 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
 def test_an_interrupted_wait_puts_the_previous_user_file_back(node: Node, sig: int) -> None:
     shutil.copy(node.user_file, node.state / "frozen-user.xml")
-    node.mark("real-sleep")
     before = node.files()
-    process = node.start(NEW, "--apply", tries="200")
-    deadline = time.monotonic() + 20
-    while node.user_file.read_text() == before["etc/clickhouse-server/users.d/tr-user.xml"]:
-        assert time.monotonic() < deadline, "the new user file was never installed"
-        time.sleep(0.05)
-    time.sleep(0.3)
-    process.send_signal(sig)
-    process.wait(timeout=20)
-    assert process.stderr is not None
-    stderr = process.stderr.read()
-    assert process.returncode != 0
-    assert "the previous user file is back" in stderr
+    with node.running(NEW, "--apply") as (process, sleeps):
+        sleeps.next()
+        assert node.user_file.read_text() == _hashed_user_file(NEW), "asleep before the install"
+        process.send_signal(sig)
+        sleeps.wake_for_good()
+        _, stderr = process.communicate(timeout=GUARD)
+        assert process.returncode == 130
+    assert "interrupted on " in stderr and "the previous user file is back" in stderr
+    assert sum(c["name"] == "sleep" for c in node.calls()) == 1, "it went on after the signal"
     assert node.files() == before
     assert node.restarted() == []
 
@@ -666,7 +728,7 @@ def _wrapper(
             "FAKE_SECRET": NEW,
             **env,
         },
-        capture_output=True, text=True, timeout=60, check=False,
+        capture_output=True, text=True, timeout=GUARD, check=False,
     )
     journal = fake / "gcloud.jsonl"
     calls = [json.loads(line) for line in journal.read_text().splitlines()] if journal.exists() else []

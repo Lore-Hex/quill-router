@@ -27,7 +27,7 @@ TRUST_EVENT_LIFECYCLE_STATUSES = frozenset(
 )
 TRUST_EVENT_DEBIT_STATUSES = frozenset({"debited", "partial", "unrecovered"})
 _PAYMENT_SOURCES = {
-    "stripe": frozenset({"checkout", "auto_refill"}),
+    "stripe": frozenset({"checkout", "auto_refill", "gift_card"}),
     "paypal": frozenset({"capture"}),
     "adyen": frozenset({"authorisation"}),
     "x402": frozenset({"x402"}),
@@ -253,8 +253,11 @@ def payment_recovery_target(payment: TrustEvent, adverse: Iterable[TrustEvent]) 
         ),
     )
     refund_target = credited * net_refunded // payment_amount
+    # ``closed`` is not here: it is Stripe's ``warning_closed``, an inquiry
+    # that ended without becoming a chargeback, so no funds were withdrawn.
+    # See the horizon wrapper below for the claim a closed row may keep.
     dispute_claims_all = any(
-        row.kind == "dispute" and row.lifecycle_status in {"succeeded", "lost", "closed"}
+        row.kind == "dispute" and row.lifecycle_status in {"succeeded", "lost"}
         for row in rows
     )
     return (credited if dispute_claims_all else refund_target), net_refunded
@@ -311,6 +314,8 @@ def payment_or_grant_event(
         occurred_at=provenance.occurred_at,
     )
     is_payment = provenance.provider in _PAYMENT_SOURCES
+    if provenance.source == "gift_card" and event_id != f"gift_card:{provenance.external_ref}":
+        raise ValueError("Gift card redemption requires its canonical payment event ID")
     credited = int(amount_microdollars)
     payment_amount = (
         int(payment_amount_microdollars)
@@ -380,6 +385,8 @@ def compute_trust_tier(
         event
         for event in events
         if event.kind == "payment"
+        # A gift carries chargeback liability, not the purchaser's trust.
+        and event.provider_subtype != "gift_card"
         and event.provider in qualifying_providers
         and event.lifecycle_status == "succeeded"
     ]
@@ -423,10 +430,14 @@ def _payment_recovery_target_with_horizon(
     credited = int(payment.credited_micro or 0)
     # Horizon terminalization is observational, not a won outcome. Preserve a
     # claim that was already active without turning a warning/pending dispute
-    # into a new monetary claim.
+    # into a new monetary claim. ``closed`` follows the same rule: a closed
+    # inquiry claims nothing of its own, and a ``closed`` row that already
+    # holds the full claim keeps it. Before this rule ``closed`` claimed all
+    # credited principal, so rows stored then hold that claim; it is released
+    # only by an operator, never by the next event on the payment.
     if any(
         row.kind == "dispute"
-        and row.lifecycle_status == "terminal_by_horizon"
+        and row.lifecycle_status in {"closed", "terminal_by_horizon"}
         and int(row.recovery_target or 0) >= credited
         for row in rows
     ):

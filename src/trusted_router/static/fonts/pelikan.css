@@ -1,0 +1,79 @@
+@font-face {
+  font-family: "ABC Pelikan";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanVariable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 200 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ABC Pelikan";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanVariable.woff2") format("woff2");
+  font-style: oblique 0deg 14deg;
+  font-weight: 200 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ABC Pelikan Mono";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanMonoVariable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 200 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ABC Pelikan Mono";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanMonoVariable.woff2") format("woff2");
+  font-style: oblique 0deg 14deg;
+  font-weight: 200 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-Regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-RegularItalic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-Medium.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-MediumItalic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 500;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-Bold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ABC Pelikan Condensed";
+  src: url("/static/fonts/pelikan-v1/ABCPelikanCondensed-BoldItalic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 700;
+  font-display: swap;
+}

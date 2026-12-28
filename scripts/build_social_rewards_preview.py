@@ -36,7 +36,7 @@ def main() -> None:
 const state = {eligible:true,enabled:true,first_call_complete:true,dismissed:false,
  workspace_name:'Personal workspace', actions:[
  ['github','Star TrustedRouter on GitHub'],['x_trustedrouter','Follow TrustedRouter on X'],
- ['x_founder','Follow founder @jperla on X'],['linkedin','Follow TrustedRouter on LinkedIn']
+ ['x_founder','Follow founder @jperla on X'],['linkedin','Follow NY Token Exchange on LinkedIn']
  ].map(([id,label])=>({id,label,url:'#',claimed:false}))};
 const scenario = SCENARIO;
 const key = document.getElementById('preview-key');

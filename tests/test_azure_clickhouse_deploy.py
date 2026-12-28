@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,14 @@ def test_secrets_never_enter_xtrace_or_process_argv(
     secret_sets = [call for call in calls if "keyvault secret set" in call]
     assert len(secret_sets) == 2
     assert all(" --file " in call and " --value " not in call for call in secret_sets)
+    # Key Vault has no default expiry and versions inherit nothing, so every
+    # secret this script creates must carry one: 180 days from creation.
+    for call in secret_sets:
+        match = re.search(r" --expires (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)(?: |$)", call)
+        assert match, call
+        expires = datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        remaining = expires - datetime.now(UTC)
+        assert timedelta(days=179, hours=23) < remaining <= timedelta(days=180)
     observable = "\n".join((*calls, cloud_init, run.stdout, run.stderr))
     password = "harness-password-that-must-not-reach-argv"  # noqa: S105 - leak canary
     assert password not in observable
@@ -181,6 +190,7 @@ def test_existing_node_creates_only_the_missing_reader_secret_after_validation(
     secret_sets = [call for call in calls if "keyvault secret set" in call]
     assert len(secret_sets) == 1
     assert "-n tr-azure-clickhouse-read-password --file " in secret_sets[0]
+    assert " --expires " in secret_sets[0]
     remote = [call for call in calls if "vm run-command invoke" in call]
     assert len(remote) == 2
     assert calls.index(remote[0]) < calls.index(secret_sets[0]) < calls.index(remote[1])

@@ -1,0 +1,23 @@
+displayName: "TR Pool: the fence stopped the book"
+combiner: OR
+enabled: true
+documentation:
+  mimeType: text/markdown
+  content: |
+    Pool's rounds logged `auction_fence.stopped`. The exchange's database and
+    the credit ledger disagree about which book this is or how far it got, as
+    happens after a database restore, or an operator stopped the book.
+
+    Nothing runs until an operator checks the fence state, reconciles any
+    difference with the credit ledger, and decides whether to clear the stop.
+    Do not clear a `restored` stop before reconciling.
+
+    Runbook: docs/runbook.md, "The fence".
+conditions:
+  - displayName: "Pool's rounds logged auction_fence.stopped"
+    conditionMatchedLog:
+      filter: '((resource.type = "cloud_run_job" AND resource.labels.job_name = "trusted-router-pool-round") OR (resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router-pool-rounds")) AND textPayload =~ "^ERROR[: ]trusted_router\.token_auction\.fence[: ]auction_fence\.stopped "'
+alertStrategy:
+  notificationRateLimit:
+    period: 1800s
+  autoClose: 1800s

@@ -26,6 +26,10 @@
       "ExtraStatements: statements,": {
         "count": 1,
         "reason": "Emulator-only test harness: creates a throwaway database on a loopback Spanner emulator (storetest.Start refuses any other host and any GCP credentials) from fastpath/schema/fastpath.sql, the fast path's own schema; it never reaches a deployed database."
+      },
+      "op, err := e.databases.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{": {
+        "count": 1,
+        "reason": "Emulator-only test harness: applies throwaway schema updates on a loopback Spanner emulator (storetest.Start refuses any other host and any GCP credentials) to test multi-step migrations from fastpath/schema/fastpath.sql; it never reaches a deployed database."
       }
     },
     "fastpath/schema/schema_test.go": {
@@ -50,6 +54,12 @@
       "statement=\"${9#--ddl=}\"": {
         "count": 1,
         "reason": "A test double for gcloud in the tests of scripts/deploy/migrate_fastpath.sh (fastpath/schema/migration_test.go): it records the statements the migration gives it in a temporary directory and answers its schema queries from there; it reaches no database and dispatches no DDL."
+      }
+    },
+    "infra/fastpath.tf": {
+      "\"spanner.sessions.create\",": {
+        "count": 1,
+        "reason": "IAM permission name in the fast path nodes' custom role (Terraform); not Spanner DDL."
       }
     },
     "infra/fastpath_deploy_roles.tf": {
@@ -171,11 +181,19 @@
         "count": 1,
         "reason": "Migration comment, verification/acknowledgement or diagnostic text; does not submit additional schema."
       },
-      "INDEX_DDL=\"CREATE INDEX tr_generation_by_terminal_at ON tr_generation(terminal_at DESC) STORING (payload)\"": {
+      "COLUMN_DDL=\"ALTER TABLE tr_generation ADD COLUMN end_shard INT64 AS (MOD(MOD(FARM_FINGERPRINT(generation_id), 16) + 16, 16))\"": {
         "count": 1,
         "reason": "Extractor-reviewed helper declaration or variable binding; dispatch arguments remain structurally validated."
       },
-      "log \"dry-run DDL: ${INDEX_DDL}\"": {
+      "log \"dry-run DDL: ${COLUMN_DDL}\"": {
+        "count": 1,
+        "reason": "Migration comment, verification/acknowledgement or diagnostic text; does not submit additional schema."
+      },
+      "END_INDEX_DDL=\"CREATE INDEX tr_generation_by_end ON tr_generation(end_shard, terminal_at DESC)\"": {
+        "count": 1,
+        "reason": "Extractor-reviewed helper declaration or variable binding; dispatch arguments remain structurally validated."
+      },
+      "log \"dry-run DDL: ${END_INDEX_DDL}\"": {
         "count": 1,
         "reason": "Migration comment, verification/acknowledgement or diagnostic text; does not submit additional schema."
       }
@@ -309,11 +327,11 @@
     "scripts/deploy/spanner_reliability.sh": {
       "run source_gc spanner databases ddl update \"$SPANNER_DATABASE_ID\" \\": {
         "count": 1,
-        "reason": "Reliability provisioning repeats the reviewed infra.sh seven-day PITR database option; no table/index migration."
+        "reason": "Reliability provisioning repeats the reviewed infra.sh one-day PITR database option; no table/index migration."
       },
-      "--ddl=\"ALTER DATABASE \\`${SPANNER_DATABASE_ID}\\` SET OPTIONS (version_retention_period = '7d')\"": {
+      "--ddl=\"ALTER DATABASE \\`${SPANNER_DATABASE_ID}\\` SET OPTIONS (version_retention_period = '1d')\"": {
         "count": 1,
-        "reason": "Seven-day PITR database option matches the reviewed infra.sh retention setting."
+        "reason": "One-day PITR database option matches the reviewed infra.sh retention setting."
       }
     },
     "scripts/deploy/spanner_zero_downtime_cutover.sh": {
@@ -336,12 +354,6 @@
       "--ddl='CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT NULL, body STRING(MAX) NOT NULL, updated_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true)) PRIMARY KEY (kind, id)'": {
         "count": 1,
         "reason": "Cutover duplicate of the infra.sh tr_entities base table, including the commit-timestamp option and primary key."
-      }
-    },
-    "scripts/lightning/activate_web.py": {
-      "operator.gc(\"sql\", \"databases\", \"create\", \"funding\", \"--instance=\" + INSTANCE)": {
-        "count": 1,
-        "reason": "Creates the standalone Lightning PostgreSQL database via gcloud sql, not a Spanner database."
       }
     },
     "src/trusted_router/storage_gcp_authorize.py": {

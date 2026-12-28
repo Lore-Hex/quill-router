@@ -48,7 +48,7 @@ ROUTE_COVERAGE: tuple[RouteCoverage, ...] = (
         "/embeddings",
         "POST",
         "real",
-        "OpenAI/Gemini/Together/Cohere embeddings via the attested gateway.",
+        "OpenAI/Gemini/DeepInfra/Cohere embeddings via the attested gateway.",
     ),
     RouteCoverage("/embeddings/models", "GET", "real", "Embedding-capable model catalog."),
     RouteCoverage("/endpoints/zdr", "GET", "real", "No-retention/attested eligibility report."),
@@ -164,7 +164,7 @@ ROUTE_COVERAGE: tuple[RouteCoverage, ...] = (
         "OpenRouter presets are not supported.",
     ),
     RouteCoverage("/providers", "GET", "real", "Supported providers."),
-    RouteCoverage("/rerank", "POST", "stub", "Rerank is not supported."),
+    RouteCoverage("/rerank", "POST", "real", "Voyage reranking on the GCP API hosts; synchronous, prepaid input-token billing."),
     RouteCoverage("/responses", "POST", "real", "OpenAI Responses-compatible text response."),
     RouteCoverage("/scim/group-mappings", "GET", "stub", "SCIM is not supported."),
     RouteCoverage("/scim/group-mappings", "POST", "stub", "SCIM is not supported."),
@@ -199,7 +199,7 @@ ROUTE_COVERAGE: tuple[RouteCoverage, ...] = (
         "/workspaces/{id}/budgets/{interval}", "PUT", "stub", "Workspace budgets are not supported."
     ),
     RouteCoverage("/workspaces/{id}/members", "GET", "stub", "Use the organization members endpoint."),
-    RouteCoverage("/workspaces/{id}/members/add", "POST", "real", "Bulk add workspace members."),
+    RouteCoverage("/workspaces/{id}/members/add", "POST", "stub", "Adding workspace members by email is not supported."),
     RouteCoverage(
         "/workspaces/{id}/members/remove", "POST", "real", "Bulk remove workspace members."
     ),

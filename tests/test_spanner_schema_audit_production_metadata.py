@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections import Counter
 
 import pytest
 
@@ -90,9 +91,16 @@ def test_column_order_does_not_hide_real_column_changes(attribute, value):
     assert [(d["object"], d["attribute"]) for d in diffs] == [("column/t/id", attribute)]
 
 
-def test_verified_baseline_contains_only_ten_exact_historical_differences():
+def test_verified_baseline_contains_only_the_reviewed_exact_differences():
     entries = json.loads(audit.DEFAULT_ALLOWLIST.read_text())
-    assert len(entries) == 10
+    # Ten historical rolling-upgrade differences, and the emulator's STRING(0)
+    # for the seven columns of the workspace directory view and the twenty of
+    # the welcome mailer's four.
+    assert len(entries) == 37
+    view_entries = [e for e in entries if e["object"].startswith(("column/tr_workspace_directory_source/", "column/tr_welcome_"))]
+    assert Counter(e["object"].split("/")[1] for e in view_entries) == {
+        "tr_workspace_directory_source": 7, "tr_welcome_acquisition_attribution": 6, "tr_welcome_queue": 3, "tr_welcome_user": 7, "tr_welcome_workspace": 4}
+    assert {(e["attribute"], e["production"], e["fixture"]) for e in view_entries} == {("SPANNER_TYPE", "STRING(MAX)", "STRING(0)")}
     assert all(entry["verified_against_production"] for entry in entries)
     diffs = [{**{key: entry[key] for key in ("object", "attribute", "production", "fixture")},
               "direction": "ATTRIBUTE-MISMATCH"} for entry in entries]

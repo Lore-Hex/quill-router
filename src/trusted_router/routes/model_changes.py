@@ -55,6 +55,9 @@ def selected_changes(
     now = timestamp(_utc_now())
     rows = []
     for event in active_history(load_history()):
+        # Keep the append-only history for replay, not public preview discovery.
+        if event["model"].startswith("onton/"):
+            continue
         if since is not None and datetime.fromisoformat(event["recorded_at"].replace("Z", "+00:00")) < since:
             continue
         if model is not None and event["model"] != model:

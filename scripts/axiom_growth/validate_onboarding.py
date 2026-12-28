@@ -67,12 +67,14 @@ def console_fixture():
         }
         return ','.join(values.get(column, "''") for column in CONSOLE_COLUMNS)
     values = [
-        row('console_api_keys_viewed', 'view'),
-        row('console_api_keys_viewed', 'view', exported_at='datetime(2026-10-17T00:02:00Z)'),  # replay
+        row('console_api_keys_viewed', 'view', utm_medium="'internal'"),
+        row('console_api_keys_viewed', 'view', exported_at='datetime(2026-10-18T00:02:00Z)'),  # next-day replay
         row('social_rewards_invitation_viewed', 'impression'),
         row('social_rewards_opened', 'open'),
         row('social_reward_clicked', 'click1', reward_action="'github'"),
-        row('social_reward_clicked', 'click2', reward_action="'github'"),
+        # Same visitor, opposite ID shard from click1, on a different day.
+        row('social_reward_clicked', 'click2', reward_action="'github'",
+            _time='datetime(2026-10-18T00:00:00Z)', exported_at='datetime(2026-10-18T00:01:00Z)'),
         # Grants are server-side conversion rows: workspace identity, no account or device.
         row('social_reward_claimed', 'grant', account_fingerprint="''", workspace_fingerprint="'ws'",
             device_category="''", reward_action="'github'"),
@@ -85,7 +87,8 @@ def console_fixture():
 
 def validate_console():
     fixture = console_fixture()
-    apl = DECL + REWARDS_QUERY.replace("['trustedrouter-marketing']", fixture, 1)
+    fixture_query = REWARDS_QUERY.replace("['trustedrouter-marketing']", fixture)
+    apl = DECL + fixture_query
     stages = {
         r['Stage']: (r['Records'], r['Accounts'], r['Workspaces'], r['Visitors'])
         for r in rows(query(apl))
@@ -96,7 +99,7 @@ def validate_console():
     if stages != expected:
         raise ValueError('Console stage APL regression: ' + json.dumps(stages))
     filtered = DECL.replace("source_filter:string = ''", "source_filter:string = 'bing'", 1)
-    if rows(query(filtered + REWARDS_QUERY.replace("['trustedrouter-marketing']", fixture, 1))):
+    if rows(query(filtered + fixture_query)):
         raise ValueError('Console panels ignore the source filter')
     return stages
 

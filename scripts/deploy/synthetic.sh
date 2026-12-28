@@ -55,6 +55,7 @@ if [ "$DEPLOYED_COMBINED_BRIDGE" = "true" ]; then
     "TR_STRIPE_WEBHOOK_SECRET=trustedrouter-stripe-webhook-secret:latest"
     "TR_INTERNAL_GATEWAY_TOKEN=trustedrouter-internal-gateway-token:latest"
     "TR_OPERATOR_TOKEN=trustedrouter-operator-token:latest"
+    "TR_OPERATOR_IDENTITIES=trustedrouter-operator-identities:latest"
     "TR_SYNTHETIC_MONITOR_API_KEY=trustedrouter-synthetic-monitor-api-key:latest"
   )
   JOB_SECRET_FLAG="--update-secrets"
@@ -98,7 +99,6 @@ if [ "$DEPLOYED_COMBINED_BRIDGE" = "true" ]; then
   BASE_ENV_VARS+=(
     "TR_SERVICE_SURFACE=combined"
     "TR_ALLOW_DEPLOYED_COMBINED_SURFACE=true"
-    "TR_OPERATOR_IDENTITIES=${TR_OPERATOR_IDENTITIES:-joseph@jperla.com}"
     "TR_RATE_LIMIT_ENABLED=false"
   )
 else
@@ -143,12 +143,14 @@ verify_synthetic_ingest_service_contract() {
   local target_region="$1"
   local service_json=""
 
+  local describe_status=0
   service_json="$(gc run services describe "$SYNTHETIC_INGEST_SERVICE" \
     --region "$target_region" \
-    --format=json)" || {
-      echo "ERROR: internal synthetic ingest service is absent in ${target_region}" >&2
-      return 1
-    }
+    --format=json 2>/dev/null)" || describe_status=$?
+  if [ "$describe_status" -ne 0 ]; then
+    echo "ERROR: internal synthetic ingest service is absent in ${target_region} (exit ${describe_status})" >&2
+    return 1
+  fi
   if ! printf '%s' "$service_json" | python3 -c '
 import json
 import sys
@@ -297,10 +299,10 @@ for monitor_region in "${_REGION_LIST[@]}"; do
     # Short random provider/model probes feed uptime and TTFT. Sustained
     # throughput is deliberately disabled in these health jobs.
     "TR_SYNTHETIC_ROTATION_ENABLED=true"
-    # The three-minute cadence keeps regional health inside the five-minute
-    # freshness contract despite Cloud Run startup latency. Two rotations per
-    # pass keeps provider probe volume close to the old 4-per-5-minute rate.
+    # Run the short pair at 0, 60 and 120 seconds. Keep the rest of the
+    # health job (including ledger probes) at one pass per three minutes.
     "TR_SYNTHETIC_ROTATION_PER_PASS=2"
+    "TR_SYNTHETIC_MINUTE_ROTATION=true"
     "TR_SYNTHETIC_THROUGHPUT_ENABLED=false"
     "TR_SYNTHETIC_THROUGHPUT_ONLY=false"
   )
@@ -313,7 +315,7 @@ for monitor_region in "${_REGION_LIST[@]}"; do
 
   prepare_synthetic_ingest_target "$monitor_region"
   log "deploying synthetic Cloud Run job ${job_name} in ${monitor_region}"
-  gc run jobs deploy "$job_name" \
+  redact_addresses --stderr gc run jobs deploy "$job_name" \
     --region "$monitor_region" \
     --image "$IMAGE" \
     --command="/app/.venv/bin/python" \
@@ -381,7 +383,7 @@ if gc secrets describe trustedrouter-stage-d-probe-api-key >/dev/null 2>&1; then
   stage_d_probe_set_env_vars="$(IFS='|'; echo "^|^${stage_d_probe_env_vars[*]}")"
   prepare_synthetic_ingest_target "$stage_d_probe_region"
   log "deploying recurring Stage D probe ${stage_d_probe_job}"
-  gc run jobs deploy "$stage_d_probe_job" \
+  redact_addresses --stderr gc run jobs deploy "$stage_d_probe_job" \
     --region "$stage_d_probe_region" \
     --image "$IMAGE" \
     --command="/app/.venv/bin/python" \
@@ -404,8 +406,8 @@ else
   log "Stage D probe key secret is missing; skipping recurring Stage D probe"
 fi
 
-# Sustained-output benchmark: one deterministic top-200 route per tick. This
-# has a separate Cloud Run Job so a slow 512-token stream cannot delay or
+# Sustained-output benchmark: two distinct routes per five-minute tick. This
+# has a separate Cloud Run Job so a slow long answer cannot delay or
 # overlap TLS, attestation, billing, fallback, or short provider probes.
 throughput_region="us-central1"
 throughput_ingest_base="$(synthetic_ingest_base_for_region "$throughput_region")"
@@ -431,9 +433,10 @@ throughput_env_vars=(
   "TR_SYNTHETIC_THROUGHPUT_ENABLED=true"
   "TR_SYNTHETIC_THROUGHPUT_ONLY=true"
   "TR_SYNTHETIC_THROUGHPUT_REGION=${throughput_region}"
-  "TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT=200"
-  "TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS=512"
-  "TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS=128"
+  "TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT=800"
+  "TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN=2"
+  "TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN=0"
+  "TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS=2000"
   "TR_SYNTHETIC_THROUGHPUT_TIMEOUT_SECONDS=90"
   "TR_SYNTHETIC_THROUGHPUT_TIMEOUT_CEILING_SECONDS=210"
   "TR_SYNTHETIC_THROUGHPUT_INTERVAL_SECONDS=300"
@@ -442,7 +445,7 @@ throughput_set_env_vars="$(IFS='|'; echo "^|^${throughput_env_vars[*]}")"
 
 prepare_synthetic_ingest_target "$throughput_region"
 log "deploying isolated throughput Cloud Run job ${throughput_job_name}"
-gc run jobs deploy "$throughput_job_name" \
+redact_addresses --stderr gc run jobs deploy "$throughput_job_name" \
   --region "$throughput_region" \
   --image "$IMAGE" \
   --command="/app/.venv/bin/python" \
@@ -481,8 +484,10 @@ done
 # (2026-09); see _retired_soak.sh. Absence is the goal state.
 remove_retired_spend_lease_soak
 
-# Image generation is materially more expensive than text PONG probes. Keep it
-# isolated and run one canonical end-to-end request every six hours.
+# Paid media checks (synthetic/image_generation.py, media_rotation.py): the next
+# image model every six hours and the next speech or transcription model every
+# four, about $0.04 a picture and $0.001 a recording, or some $6 per 30 days at
+# our own prices. The schedule's name is older than its hours.
 image_region="us-central1"
 image_ingest_base="$(synthetic_ingest_base_for_region "$image_region")"
 image_job_name="trusted-router-image-generation-${image_region}"
@@ -491,16 +496,12 @@ image_env_vars=(
   "${BASE_ENV_VARS[@]}"
   "TR_SYNTHETIC_MONITOR_REGION=${image_region}"
   "TR_SYNTHETIC_INGEST_URL=${image_ingest_base}/v1/internal/synthetic/samples"
-  "TR_SYNTHETIC_IMAGE_MODEL=google/gemini-3.1-flash-image-preview"
-  "TR_SYNTHETIC_IMAGE_PROVIDER=google-ai-studio"
-  "TR_SYNTHETIC_IMAGE_TIMEOUT_SECONDS=120"
-  "TR_SYNTHETIC_IMAGE_CONFIRMATION_DELAY_SECONDS=2"
 )
 image_set_env_vars="$(IFS='|'; echo "^|^${image_env_vars[*]}")"
 
 prepare_synthetic_ingest_target "$image_region"
 log "deploying isolated image-generation Cloud Run job ${image_job_name}"
-gc run jobs deploy "$image_job_name" \
+redact_addresses --stderr gc run jobs deploy "$image_job_name" \
   --region "$image_region" \
   --image "$IMAGE" \
   --command="/app/.venv/bin/python" \
@@ -510,7 +511,7 @@ gc run jobs deploy "$image_job_name" \
   --set-env-vars "$image_set_env_vars" \
   "$JOB_SECRET_FLAG" "$JOB_SECRETS" \
   --max-retries 0 \
-  --task-timeout 300s \
+  --task-timeout 900s \
   --cpu 1 \
   --memory 512Mi \
   --quiet >/dev/null
@@ -519,12 +520,12 @@ upsert_scheduler \
   "$image_scheduler_name" \
   "$image_job_name" \
   "$image_region" \
-  "17 */6 * * *"
+  "$MEDIA_CHECK_SCHEDULE"
 
 # Video generation is the most expensive synthetic. Run exactly one shortest-
-# valid direct generation per day and rotate through direct video providers.
-# The current eight-day total is $2.827276 including TrustedRouter's 20% fee,
-# or about $10.60 per 30 days. max-retries=0 plus a date-scoped idempotency key
+# valid generation per day and rotate through every video model on sale (17 in
+# December 2026, about $7.30 a cycle or $13 per 30 days at our own prices; one
+# video costs $0.01 to $1.92). max-retries=0 plus a date-scoped idempotency key
 # prevents duplicate billing.
 video_region="us-central1"
 video_ingest_base="$(synthetic_ingest_base_for_region "$video_region")"
@@ -541,7 +542,7 @@ video_set_env_vars="$(IFS='|'; echo "^|^${video_env_vars[*]}")"
 
 prepare_synthetic_ingest_target "$video_region"
 log "deploying isolated daily video-generation Cloud Run job ${video_job_name}"
-gc run jobs deploy "$video_job_name" \
+redact_addresses --stderr gc run jobs deploy "$video_job_name" \
   --region "$video_region" \
   --image "$IMAGE" \
   --command="/app/.venv/bin/python" \

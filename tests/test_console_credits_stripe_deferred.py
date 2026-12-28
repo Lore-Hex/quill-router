@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG, HOLD
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.console import credits as credits_module
@@ -56,7 +57,7 @@ def test_credits_html_finishes_before_stripe_starts_and_keeps_live_money_read(
 
     def blocking_stripe(**_: Any) -> list[dict[str, Any]]:
         stripe_started.set()
-        assert release_stripe.wait(timeout=5)
+        assert release_stripe.wait(timeout=HOLD)
         return []
 
     def live_money(workspace_id: str) -> dict[str, int]:
@@ -78,7 +79,7 @@ def test_credits_html_finishes_before_stripe_starts_and_keeps_live_money_read(
             # stripe_started, not a wall-clock bound, proves the page never
             # waited on Stripe: a 2 s render bound timed out on a loaded CI
             # runner (refresh CI 42932329977). This only bounds a hang.
-            response = request.result(timeout=30)
+            response = request.result(timeout=HANG)
         finally:
             release_stripe.set()
 

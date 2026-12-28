@@ -63,6 +63,9 @@ def test_aggregate_computes_per_model_metrics() -> None:
     # Short request speed is not a sustained-throughput measurement.
     assert model["p50_tokens_per_second"] is None
     assert model["throughput_sample_count"] == 0
+    assert model["p50_completion_ms"] is None
+    assert model["p95_completion_ms"] is None
+    assert model["p50_completion_output_tokens"] is None
     assert result["total_samples"] == 4
 
 
@@ -328,8 +331,57 @@ def test_throughput_only_route_is_visible_without_claiming_availability() -> Non
     assert model["uptime"] is None
     assert model["throughput_sample_count"] == 1
     assert model["p50_tokens_per_second"] == 40.0
+    assert model["p50_completion_ms"] == 6000
+    assert model["p95_completion_ms"] == 6000
+    assert model["p50_completion_output_tokens"] == 240
     assert result["providers"][0]["sample_count"] == 0
     assert result["providers"][0]["uptime"] is None
+
+
+def test_completion_metrics_use_only_successful_timed_throughput_samples() -> None:
+    samples = [
+        _sample(provider="p", model="p/m", source="synthetic_throughput",
+                elapsed_milliseconds=elapsed, output_tokens=tokens)
+        for elapsed, tokens in ((3000, 300), (9000, 450), (5000, 350), (7000, 400))
+    ]
+    samples.extend([
+        _sample(provider="p", model="p/m", source="synthetic_throughput",
+                status="error", elapsed_milliseconds=100_000, output_tokens=9999),
+        _sample(provider="p", model="p/m", source="organic",
+                elapsed_milliseconds=100, output_tokens=1),
+        _sample(provider="p", model="p/m", source="synthetic",
+                elapsed_milliseconds=200, output_tokens=2),
+        *[
+            _sample(provider="p", model="p/m", source="synthetic_throughput",
+                    elapsed_milliseconds=elapsed, output_tokens=9999)
+            for elapsed in (None, 0, -1)
+        ],
+        _sample(provider="other", model="p/m", source="synthetic_throughput",
+                elapsed_milliseconds=1000, output_tokens=10),
+        _sample(provider="p", model="p/other", source="synthetic_throughput",
+                elapsed_milliseconds=2000, output_tokens=20),
+    ])
+
+    rows = aggregate_leaderboard(samples)["models"]
+    model = next(row for row in rows if row["provider"] == "p" and row["model"] == "p/m")
+    assert model["throughput_sample_count"] == 4
+    assert model["p50_completion_ms"] == 6000
+    assert model["p95_completion_ms"] == 9000
+    assert model["p50_completion_output_tokens"] == 375
+
+
+def test_legacy_speed_only_sample_cannot_inflate_completion_evidence() -> None:
+    samples = [
+        _sample(provider="p", model="p/m", source="synthetic_throughput",
+                elapsed_milliseconds=6000, output_tokens=240),
+        _sample(provider="p", model="p/m", source="synthetic_throughput", tps=60),
+    ]
+    model = aggregate_leaderboard(samples)["models"][0]
+    assert model["throughput_sample_count"] == 2
+    assert model["p50_tokens_per_second"] == 50
+    assert model["p50_completion_ms"] is None
+    assert model["p95_completion_ms"] is None
+    assert model["p50_completion_output_tokens"] is None
 
 
 def test_thin_rows_stay_visible_but_do_not_receive_ranks() -> None:

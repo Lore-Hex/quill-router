@@ -13,6 +13,8 @@ from tests.pinned_manifests import (
     PHALA_KIMI_K3,
     serve_manifest_rows,
 )
+from tests.provider_holds import assert_still_served
+from trusted_router import refreshed_data
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, model_open_weights
 from trusted_router.catalog_data import PRIVACY_TIER_STANDARD, ModelEndpoint
 from trusted_router.catalog_privacy import (
@@ -27,6 +29,7 @@ from trusted_router.pricing import (
     _provider_manifest_price_cost,
     _provider_manifest_price_scale,
 )
+from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
 
 KIMI_K3 = "moonshotai/kimi-k3"
 HY4_PREVIEW = "tencent/hy4-preview"
@@ -261,6 +264,26 @@ def test_gmi_kimi_k3_is_a_verified_prepaid_route(
     assert endpoint.completion_price_microdollars_per_million_tokens == 15_825_000
 
 
+def test_gmi_glm54_verified_prepaid_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    mid = "z-ai/glm-5.4"
+    native = "zai-org/GLM-5.4"
+    assert mid in gmi._VERIFIED_PREPAID_MODELS
+    assert gmi.UPSTREAM_ID_MAP[mid] == native
+    serve_manifest_rows(monkeypatch, tmp_path, "gmi", [{
+        "id": mid, "upstream_id": native, "display_name": "ZAI: GLM-5.4",
+        "model_type": "chat", "endpoints": ["chat/completions"],
+        "context_length": 1_048_576, "input_modalities": ["text"], "output_modalities": ["text"],
+        "input_token_price_per_m": 1_400_000, "output_token_price_per_m": 4_400_000,
+        "cached_input_token_price_per_m": 260_000, "status": 1,
+    }])
+    endpoint = MODEL_ENDPOINTS[f"{mid}@gmi/prepaid"]
+    assert endpoint.upstream_id == native == MODEL_ENDPOINTS[f"{mid}@gmi/byok"].upstream_id
+    assert endpoint.prompt_price_microdollars_per_million_tokens == 1_477_000
+    assert endpoint.completion_price_microdollars_per_million_tokens == 4_642_000
+
+
 def test_gmi_hy4_preview_is_a_verified_prepaid_route(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
@@ -278,18 +301,14 @@ def test_gmi_hy4_preview_is_a_verified_prepaid_route(
 def test_gmi_serves_its_verified_kimi_k3_and_hy4_preview() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert f"{KIMI_K3}@gmi/prepaid" in MODEL_ENDPOINTS
-    assert f"{HY4_PREVIEW}@gmi/prepaid" in MODEL_ENDPOINTS
+    assert_still_served(f"{KIMI_K3}@gmi/prepaid")
+    assert_still_served(f"{HY4_PREVIEW}@gmi/prepaid")
 
 
+@pytest.mark.live_catalog
 def test_every_gmi_prepaid_route_is_billed_from_provider_list_price() -> None:
     manifest_path = (
-        Path(__file__).parents[1]
-        / "src"
-        / "trusted_router"
-        / "data"
-        / "provider_models"
-        / "gmi.json"
+        refreshed_data.PROVIDER_MODELS / "gmi.json"
     )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     price_scale = _provider_manifest_price_scale(manifest)
@@ -347,6 +366,7 @@ def test_phala_glm_52_pass_through_is_standard_not_confidential() -> None:
     assert endpoint_e2ee(endpoint) is False
 
 
+@pytest.mark.live_catalog
 def test_phala_glm_53_pass_through_is_standard_not_confidential() -> None:
     # Privacy classification stays correct even while the dispatch route is held.
     assert "z-ai/glm-5.3-flash@phala/prepaid" not in MODEL_ENDPOINTS
@@ -384,14 +404,15 @@ def test_new_phala_glm_release_is_dynamically_standard_not_confidential() -> Non
 def test_phala_serves_its_kimi_k3_and_glm_52_pass_through_routes() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert f"{KIMI_K3}@phala/prepaid" in MODEL_ENDPOINTS
-    assert "z-ai/glm-5.2@phala/prepaid" in MODEL_ENDPOINTS
+    assert_still_served(f"{KIMI_K3}@phala/prepaid")
+    assert_still_served("z-ai/glm-5.2@phala/prepaid")
 
 
 def test_kimi_k3_public_catalog_reports_route_specific_phala_posture(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    # Phala's Kimi K3 route built from its pinned manifest row.
+    # Exercise the privacy contract with a healthy managed key.
+    monkeypatch.delitem(PREPAID_PROVIDER_HOLD_REASONS, "phala", raising=False)
     serve_manifest_rows(monkeypatch, tmp_path, "phala", [PHALA_KIMI_K3])
     response = client.get("/v1/models/moonshotai/kimi-k3/endpoints")
 

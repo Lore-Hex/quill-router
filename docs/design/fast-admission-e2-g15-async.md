@@ -892,6 +892,9 @@ covered by Python admission while Python keeps the signing key. The edge
 mints its authorization and starts its own leased Spanner commit. In parallel
 it requests a ticket from Python, then includes that ticket in its own 200
 only after the authorization is durable (`store.Inserted` or `store.Landed`).
+It asks only once the key's own checks have admitted the request (a capped
+key's cap check, an enforcing windowed key's window check), before the
+owner's admit: a request those checks pass to Python costs no ticket call.
 A ticket must never reach the caller for any other commit result. If Python
 refuses or the ticket is late, the edge returns shape B and the enclave
 settles synchronously through the lease. No enclave protocol change is needed.

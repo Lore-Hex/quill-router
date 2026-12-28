@@ -29,7 +29,7 @@ tests-e2e/
     ├── search.spec.ts                     — In-chat ⌘F
     ├── mobile.spec.ts                     — Mobile chrome + sidebar drawer
     ├── settings.spec.ts                   — Settings overlay
-    ├── export-share.spec.ts               — JSON/MD download, URL share
+    ├── export.spec.ts                     — JSON/MD download, safe rendering
     ├── stop.spec.ts                       — Send→Stop, Esc to abort
     ├── welcome-suggestions.spec.ts        — First-visit card, suggested prompts
     ├── code-blocks.spec.ts                — lang label, copy

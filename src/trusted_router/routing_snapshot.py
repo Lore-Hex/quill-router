@@ -19,13 +19,13 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast
 
 from pydantic import Field, model_validator
 
+from trusted_router import refreshed_data
 from trusted_router.billing_snapshot import (
     MAX_INT,
     Frozen,
@@ -66,13 +66,15 @@ from trusted_router.pricing import (
 )
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
-    BEDROCK_GATEWAY_REGIONS,
-    BEDROCK_RUNTIME_GATEWAY_REGIONS,
-    BEDROCK_RUNTIME_PROFILES,
-    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
-    MAPLE_GATEWAY_REGIONS,
-    MAPLE_MODEL_ID,
+    CREDENTIAL_GATEWAY_REGIONS,
+    GEMINI_1K_IMAGES,
+    LOCAL_GATEWAY_MODELS,
+    SPONSORED_PROVIDER_MODELS,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
+    bedrock_gateway_regions,
+    explicit_gateway_regions,
+    maple_gateway_regions,
+    maple_managed_endpoint,
     qualified_gateway_origin_names,
 )
 from trusted_router.provider_lifecycle import provider_retirements
@@ -493,19 +495,18 @@ class CatalogInputs:
 
     @classmethod
     def live(cls, settings: Settings) -> CatalogInputs:
-        from trusted_router import catalog_data, model_ranking, provider_ranking, routing
+        from trusted_router import catalog_data, model_ranking, routing
         from trusted_router.catalog_registry import CATALOG_RESOLVED_AT, MODEL_ENDPOINTS, MODELS
 
         before = _floor_seconds(catalog_data._utc_now())
         requested = live_requested_models(settings)
         after = _floor_seconds(catalog_data._utc_now())
-        evidence_path = Path(provider_ranking.__file__).with_name("data") / (
-            "provider_routing_evidence.json"
-        )
+        evidence_path = refreshed_data.DIRECTORY / "provider_routing_evidence.json"
+        rerank_ids = {model.id for model in MODELS.values() if model.supports_rerank}
         return cls(
             providers=dict(catalog_data.PROVIDERS),
-            models=tuple(MODELS.values()),
-            endpoints=tuple(MODEL_ENDPOINTS.values()),
+            models=tuple(model for model in MODELS.values() if model.id not in rerank_ids),
+            endpoints=tuple(endpoint for endpoint in MODEL_ENDPOINTS.values() if endpoint.model_id not in rerank_ids),
             requested_models=requested,
             catalog_resolved_at=_floor_seconds(CATALOG_RESOLVED_AT),
             expansions_clock=(before, after),
@@ -531,7 +532,9 @@ def live_aliases() -> Aliases:
             for prefix, replacement in ROUTER_PREFIX_REWRITES
         ),
         router_base_rewrites=dict(ROUTER_BASE_REWRITES),
-        alias_targets=dict(ROUTING_MODEL_ALIAS_TARGETS),
+        # A native id is listed so the evaluator hands it to Python, as it does
+        # an alias; it is not a requested model and expands to nothing here.
+        alias_targets={**routing.native_model_id_targets(), **ROUTING_MODEL_ALIAS_TARGETS},
         dated_suffix_pattern=routing._DATED_SNAPSHOT_RE.pattern,
         bare_vendor_prefix=BARE_VENDOR_PREFIX,
         variant_suffixes=tuple(
@@ -596,6 +599,15 @@ def live_requested_models(settings: Settings) -> tuple[RequestedModel, ...]:
         set(META_MODEL_IDS) | set(ROUTING_MODEL_MIN_PRIVACY_TIERS)
         | set(PRIVATE_PROXY_MODEL_TARGETS) | set(US_PROVIDER_ONLY_MODEL_IDS)
         | set(ROUTING_MODEL_ALIAS_TARGETS.values()) | {GREEN_MODEL_ID, AUTO_MODEL_ID}
+        # Edge releases pass requested_models to Python. Keep sponsored
+        # streams on the authorizer that distinguishes a free tariff from a
+        # paid estimate rounded to zero, including on older edge releases.
+        | {model_id for _, model_id in SPONSORED_PROVIDER_MODELS if model_id in MODELS}
+        # Only Python can enforce the local worker's exact single-ID request.
+        | (LOCAL_GATEWAY_MODELS.keys() & set(MODELS))
+        # Only Python's authorize refuses these to a request that is not for
+        # one image.
+        | (set(GEMINI_1K_IMAGES) & set(MODELS))
         # An alias key is a canonical id of its own only when it is a model.
         | (set(ROUTING_MODEL_ALIAS_TARGETS) & set(MODELS))
     )
@@ -711,17 +723,22 @@ def _retired_at(endpoint: ModelEndpoint) -> int | None:
 def _gateway_regions(endpoint: ModelEndpoint) -> GatewayRegions:
     if endpoint.provider == "maple":
         return GatewayRegions(
-            only=tuple(sorted(qualified_gateway_origin_names(MAPLE_GATEWAY_REGIONS))) if endpoint.model_id == MAPLE_MODEL_ID else (),
+            only=tuple(sorted(qualified_gateway_origin_names(maple_gateway_regions(endpoint.model_id))))
+            if maple_managed_endpoint(endpoint.model_id, endpoint.upstream_id, endpoint.usage_type) else (),
             deny=(), requires_explicit_origin=True,
         )
     if endpoint.provider == BEDROCK_PROVIDER:
         return GatewayRegions(
-            only=tuple(sorted(
-                qualified_gateway_origin_names(BEDROCK_RUNTIME_GATEWAY_REGIONS) if endpoint.model_id in BEDROCK_RUNTIME_PROFILES
-                else BEDROCK_GATEWAY_REGIONS
-            )), deny=(), requires_explicit_origin=True,
+            only=tuple(sorted(bedrock_gateway_regions(endpoint.model_id))),
+            deny=(), requires_explicit_origin=True,
         )
-    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get((endpoint.provider, endpoint.model_id))
+    required_regions = explicit_gateway_regions(endpoint.provider, endpoint.model_id)
+    credential_regions = CREDENTIAL_GATEWAY_REGIONS.get((endpoint.provider, endpoint.usage_type))
+    if credential_regions is not None:
+        required_regions = credential_regions if required_regions is None else required_regions & credential_regions
+        required_regions = required_regions.difference(
+            UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get((endpoint.provider, endpoint.model_id), ()),
+        )
     if required_regions is not None:
         return GatewayRegions(
             only=tuple(sorted(required_regions)), deny=(), requires_explicit_origin=True,
@@ -965,6 +982,11 @@ def compile_routing_snapshot(
         raise SnapshotRefused("at and horizon must be integer seconds")
     if not 0 < horizon <= MAX_HORIZON_SECONDS:
         raise SnapshotRefused("horizon is out of range")
+    rerank_ids = {model.id for model in inputs.models if model.supports_rerank}
+    if rerank_ids:
+        inputs = replace(inputs, endpoints=tuple(
+            endpoint for endpoint in inputs.endpoints if endpoint.model_id not in rerank_ids
+        ))
     _require_global_providers(inputs)
     not_after = _not_after(at, horizon, inputs)
     starts = _epoch_starts(at, not_after)
@@ -993,7 +1015,7 @@ def compile_routing_snapshot(
                 supports_embeddings=model.supports_embeddings,
                 supports_decide=model.supports_decide, context_length=model.context_length,
             )
-            for model in inputs.models
+            for model in inputs.models if not model.supports_rerank
         ),
         endpoints=tuple(_endpoint_entry(endpoint, starts) for endpoint in inputs.endpoints),
         aliases=inputs.aliases,

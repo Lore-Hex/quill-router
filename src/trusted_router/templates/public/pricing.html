@@ -1,77 +1,109 @@
 {% extends "public/_base.html" %}
-{% set hero_offer_metric = true %}
-{% block body %}
-
-<section class="cta-band" aria-label="Per-model pricing" style="margin-bottom:24px">
+{% block head_extra %}<link rel="alternate" type="application/json" href="/pricing/transcription.json" title="Prepaid transcription prices">
+<link rel="stylesheet" href="/static/transcription-prices.css?v={{ static_version }}">{% endblock %}
+{% block body_attributes %}class="pricing-page"{% endblock %}
+{% block promotion %}{% include "public/_fortanix_promo.html" %}{% endblock %}
+{# Pricing keeps the full hero with the price bars beside the copy. #}
+{% block hero %}
+<section class="public-hero marketing-hero">
   <div>
-    <strong>Per-model pricing</strong>
-    <span>Input, cached-input, output, and provider-specific prices are listed on the Models page.</span>
+    <div class="kicker">OpenAI compatible API · Attested · Public status</div>
+    <h1>{{ heading }}</h1>
+    <p class="lead">{{ description }}</p>
+    <div class="hero-actions">
+      <button class="btn primary button button-primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
+      <a class="btn" href="https://trust.trustedrouter.com">Verify gateway</a>
+    </div>
+    <p class="hero-free-note">{{ free_tokens_line() }}</p>
   </div>
-  <a class="btn secondary" href="/models">Browse model prices</a>
+  {% include "public/_price_bars.html" %}
 </section>
-
-<section class="marketing-grid three" aria-label="Ways to pay">
-  <div class="marketing-card">
-    <span class="card-icon">01</span>
-    <h3>Pay as you go</h3>
-    <p>Add prepaid credits and pay only for what you route. Text and embedding routes are provider cost plus 5.5%. Video jobs are the direct provider quote plus 20%. Auto-refill keeps prepaid routes flowing.</p>
-  </div>
-  <div class="marketing-card">
-    <span class="card-icon">02</span>
-    <h3>Bring your own key</h3>
-    <p>BYOK for any provider where you already have committed spend or enterprise rate limits. Keep your discounts; gain the attested prompt path, failover, and one unified API.</p>
-  </div>
-  <div class="marketing-card">
-    <span class="card-icon">03</span>
-    <h3>Migration credits</h3>
-    <p>Teams already spending more than $100/month on LLMs can request migration credits by approval. Move your workloads over with one base_url change and keep your runway.</p>
-  </div>
-</section>
-
-<section class="marketing-split" style="margin-top:40px">
-  <div class="marketing-copy">
-    <h2>Cheaper. Smarter. More reliable. More secure.</h2>
-    <p>5.5% prepaid markup for text and embeddings. Twenty percent for asynchronous video generation. No subscription. One API with measured routing, provider fallback, and a prompt path you can verify.</p>
-    <ul class="check-list">
-      <li>No monthly plan or seat fees — you pay for tokens you route</li>
-      <li>Prepaid text and embedding prices are provider cost + 5.5%, with a $0.01 per million token floor</li>
-      <li>Video generation is the direct provider quote + 20%, billed as exact integer microdollars</li>
-      <li>The same percentage as OpenRouter's published <a href="https://openrouter.ai/pricing">5.5% pay as you go fee on credit purchases</a></li>
-      <li>Per-model prices are published on the <a href="/models">models page</a></li>
-      <li>Prepaid credits, BYOK, and usage-based billing all supported</li>
-      <li>Metadata-only billing records — no prompt or output bodies stored</li>
-      <li>Card, ACH bank, PayPal, and stablecoin checkout for prepaid credits</li>
-    </ul>
-    <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Get an API key</button>
-  </div>
-  <div class="copy-terminal">
-    <div class="code-head"><span>What you pay</span><span>per request</span></div>
-    <pre><code># Text and embeddings bill the provider's token
-# price plus 5.5%. A $0.01/M floor applies to free
-# and near-zero-cost routes.
-#
-# Example price per 1M tokens:
-#
-#   Provider cost                 $1.00
-#   TrustedRouter markup (5.5%)   $0.055
-#   Customer price                $1.055
-#
-# Video generation bills the provider's exact
-# per-job quote plus 20%.
-#
-# Exact prompt and completion prices are listed
-# on /models for every route.
-#
-# trustedrouter/auto picks a healthy route and
-# bills at the selected provider's price.</code></pre>
+{% endblock %}
+{% block body %}
+<section class="pricing-section" aria-labelledby="pricing-ways">
+  <h2 id="pricing-ways">Ways to pay</h2>
+  <div class="pricing-ways">
+    <div>
+      <h3>Pay as you go</h3>
+      <p>Add prepaid credits and pay only for what you route. Text and embedding routes are provider cost plus 5.5%. Video jobs are the direct provider quote plus 20%. Auto-refill keeps prepaid routes flowing.</p>
+    </div>
+    <div>
+      <h3>Bring your own key</h3>
+      <p>BYOK for any provider where you already have committed spend or enterprise rate limits. Keep your discounts; gain the attested prompt path, failover, and one unified API.</p>
+    </div>
+    <div>
+      <h3>Migration credits</h3>
+      <p>Teams already spending more than $100/month on LLMs can request migration credits by approval. Move your workloads over with one base_url change and keep your runway.</p>
+    </div>
   </div>
 </section>
 
+<section class="pricing-section" aria-labelledby="pricing-per-model">
+  <div class="pricing-section-head">
+    <h2 id="pricing-per-model">Per-model pricing</h2>
+    <a class="btn secondary" href="/models">Browse model prices</a>
+  </div>
+  <table class="pricing-rates">
+    <tbody>
+      <tr><th scope="row">Text and embeddings</th><td>Prepaid text and embedding prices are provider cost + 5.5%, with a $0.01 per million token floor</td></tr>
+      <tr><th scope="row"><a href="/docs#deidentification">Optional Rampart de-identification</a></th><td>Adds 5.5% on the same inference base, not on the markup. For $1.00 of standard inference, pay $1.11 prepaid, or $0.055 in credits with BYOK plus your provider's own bill.</td></tr>
+      <tr><th scope="row">Video generation</th><td>Video generation is the direct provider quote + 20%, billed as exact integer microdollars</td></tr>
+      <tr><th scope="row"><a href="#transcription">Audio transcription</a></th><td>Compare prepaid audio, request and token rates by model.</td></tr>
+      <tr><th scope="row">Each model and route</th><td>Input, cached-input, output, and provider-specific prices are listed on the Models page.</td></tr>
+    </tbody>
+  </table>
+  <p class="pricing-note">The same percentage as OpenRouter's published <a href="https://openrouter.ai/pricing" rel="nofollow">5.5% pay as you go fee on credit purchases</a></p>
+</section>
+
+<section class="pricing-section asr-prices" id="transcription" aria-labelledby="asr-title">
+  <div class="pricing-section-head">
+    <h2 id="asr-title">Transcription prices</h2>
+    <a href="/pricing/transcription.json" type="application/json">JSON price feed</a>
+  </div>
+  {% if asr_chart.duration %}
+  <figure>
+    <figcaption>USD per audio hour, prepaid</figcaption>
+    <ol>
+      {% for row in asr_chart.duration %}
+      <li data-model="{{ row.id }}">
+        <a href="/models/{{ row.id }}">{{ row.name }} <small>{{ row.provider }}</small></a>
+        <meter aria-hidden="true" min="0" max="{{ asr_chart.maximum }}" value="{{ row.usd_per_audio_hour }}"></meter>
+        <span>${{ row.usd_per_audio_hour }}</span>
+      </li>
+      {% endfor %}
+    </ol>
+  </figure>
+  <p>Rates are scaled to one hour for comparison. Individual requests are billed in whole seconds and are subject to each model's clip limit.</p>
+  {% endif %}
+  {% if asr_chart.other %}
+  <h3>Per request or per token</h3>
+  <dl>{% for row, label in asr_chart.other %}
+    <div data-model="{{ row.id }}"><dt><a href="/models/{{ row.id }}">{{ row.name }}</a> <small>{{ row.provider }}</small></dt><dd>{{ label }}</dd></div>
+  {% endfor %}</dl>
+  {% endif %}
+  {% if not asr_chart.duration and not asr_chart.other %}<p>No prepaid transcription rates are currently published.</p>{% endif %}
+</section>
+
+<section class="pricing-section" aria-labelledby="pricing-plan">
+  <h2 id="pricing-plan">Cheaper. Smarter. More reliable. More secure.</h2>
+  <ul class="pricing-included">
+    <li>No monthly plan or seat fees — you pay for tokens you route</li>
+    <li>Prepaid credits, BYOK, and usage-based billing all supported</li>
+    <li>Privacy is structural, not a paid add-on — every plan routes through the attested, no-log gateway.</li>
+    <li>Provider failover with <code>trustedrouter/auto</code> is included on every plan.</li>
+    <li>Metadata-only billing records — no prompt or output bodies stored</li>
+    <li>Card, ACH bank, PayPal, and stablecoin checkout for prepaid credits</li>
+  </ul>
+  <button class="btn primary button button-primary" type="button" data-action="open-signin" data-signin-mode="signup">Get an API key</button>
+</section>
+
+<section class="pricing-section" id="api-comparison" aria-labelledby="api-comparison-title">
+  <h2 id="api-comparison-title">LLM API pricing comparison</h2>
+  <p>Compare real prices for any two models on the <a href="/compare/models">model comparison page</a>.</p>
+  <p>A cheap model that needs three tries can cost more than one that gets it right the first time. Test cheaper models with the <a href="/best-llm-for-coding">coding guide</a>.</p>
+</section>
+{% set minimum_charges_collapsed = true %}
 {% include "public/_minimum_charges.html" %}
 
-<section class="marketing-grid two" style="margin-top:40px">
-  <div class="check-card"><span class="card-icon">01</span><span>Privacy is structural, not a paid add-on — every plan routes through the attested, no-log gateway.</span></div>
-  <div class="check-card"><span class="card-icon">02</span><span>Provider failover with <code>trustedrouter/auto</code> is included on every plan.</span></div>
-</section>
-
+<p>See <a href="/docs/claude-code">Claude Code setup and session costs</a>, <a href="/docs/opencode-deepseek">DeepSeek in OpenCode</a>, <a href="/docs/deepseek-harness">DeepSeek Harness</a>, <a href="/docs/agentrun">AgentRun</a> and <a href="/docs/cut-llm-api-costs">cut LLM API costs</a> for setup and savings examples.</p>
 {% endblock %}

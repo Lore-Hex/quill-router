@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from html.parser import HTMLParser
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -19,26 +19,30 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import collect_text_pages
 from scripts.pricing.manifest import (
+    refresh_refused,
     set_manifest_model_canary_states,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 
 SLUG = "databricks"
+# Keep in step with databricksUnityModel in the attested gateway. A model being
+# listed or priced does not mean that the managed gateway can dispatch it.
+_GATEWAY_UNITY_ENDPOINTS = frozenset({
+    "databricks-gemma-3-12b", "databricks-meta-llama-3-1-8b-instruct",
+    "databricks-meta-llama-3-3-70b-instruct", "databricks-llama-4-maverick",
+    "databricks-gpt-oss-20b", "databricks-gpt-oss-120b", "databricks-glm-5-2",
+    "databricks-qwen3-next-80b-a3b-instruct", "databricks-qwen35-122b-a10b",
+})
 PRICING_URL = "https://www.databricks.com/product/pricing/foundation-model-serving"
 SUPPORTED_MODELS_URL = (
     "https://docs.databricks.com/aws/en/machine-learning/"
     "foundation-model-apis/supported-models"
 )
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "databricks.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "databricks.json"
 
 # Databricks publishes Foundation Model API rates in DBUs. The public PAYGO
 # list-price conversion is $0.07/DBU; an account-specific contracted rate can
@@ -48,6 +52,14 @@ DEFAULT_DBU_USD = Decimal("0.07")
 # Price-page label -> canonical model metadata. Endpoint names are checked
 # against Databricks' live supported-model documentation on every refresh.
 MODEL_CONFIG: dict[str, dict[str, Any]] = {
+    "DeepSeek V4.1 Flash (1214) Fast": {
+        "id": "deepseek/deepseek-v4.1-flash-1214-fast",
+        "upstream_id": "databricks-deepseek-v4-1-flash-1214-fast",
+        "display_name": "DeepSeek V4.1 Flash 1214 Fast",
+        "context_length": 1_048_576,
+        "input_modalities": ["text", "image"],
+        "features": ["chat", "completion", "reasoning", "prompt_caching"],
+    },
     "Kimi K3": {
         "id": "moonshotai/kimi-k3",
         "upstream_id": "databricks-kimi-k3",
@@ -153,6 +165,24 @@ _TIER_2_RATE_LIMIT_REQUEST = {
     "submitted_on": "2026-08-19",
     "input_tokens_per_minute": 1_000_000,
     "output_tokens_per_minute": 100_000,
+}
+# Account-level access holds. Discovery, a passing price fetch or a private
+# canary never clears one: the shared writer re-applies it at the manifest
+# boundary, and set_manifest_model_canary_states leaves it in place. Delete
+# the entry (and regenerate the manifest) only after access is restored and a
+# paid-path canary on the operator account succeeds.
+_OPERATOR_HOLD_REASONS: dict[str, str] = {
+    # Unity discovery is global. Require workspace inference and a verified
+    # gateway mapping for the Fast service before releasing this hold.
+    "deepseek/deepseek-v4.1-flash-1214-fast": "provider-access-unavailable",
+    # 2026-11-13 onward: every configured-route probe of databricks-kimi-k3
+    # fails (Sentry QUILL-ROUTER-GK). As of 2026-11-23 the provider says
+    # "PERMISSION_DENIED: Access to this model is disabled for your
+    # workspace. Your Databricks account may require verification or
+    # additional model-access approval." Databricks' other routes still
+    # serve, so only this route is held until the account team restores
+    # model access.
+    "moonshotai/kimi-k3": "provider-access-unavailable",
 }
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
 _LIVE_CANARY_CHECKED_MODEL_IDS: set[str] = set()
@@ -279,7 +309,7 @@ def _parse_catalog(
     discovered: dict[str, dict[str, Any]] = {}
     for label, config in MODEL_CONFIG.items():
         endpoint = str(config["upstream_id"])
-        if endpoint not in supported_models_html:
+        if not re.search(rf"(?<![\w.-]){re.escape(endpoint)}(?![\w.-])", supported_models_html):
             continue
         source = price_rows.get(label)
         if source is None or len(source) < 3:
@@ -360,15 +390,15 @@ def fetch() -> ProviderPricingResult:
         transport=transport,
         headers={"User-Agent": PROVIDER_FETCH_UA},
     ) as client:
-        pricing_response = client.get(PRICING_URL, headers={"Accept": "text/html"})
-        pricing_response.raise_for_status()
-        models_response = client.get(
-            SUPPORTED_MODELS_URL,
-            headers={"Accept": "text/html"},
-        )
-        models_response.raise_for_status()
+        def document(url: str) -> str:
+            headers = {"Accept": "text/html"}
+            response = client.get(url, headers=headers)
+            response.raise_for_status()
+            return collect_text_pages(
+                url, response, lambda target: client.get(target, headers=headers, follow_redirects=False),
+            )
 
-    prices, discovered = _parse_catalog(pricing_response.text, models_response.text)
+        prices, discovered = _parse_catalog(document(PRICING_URL), document(SUPPORTED_MODELS_URL))
     _DISCOVERED_MANIFEST_ROWS = discovered
     errors = validate(prices, EXPECTED_MODELS)
     if errors:
@@ -381,14 +411,19 @@ def fetch() -> ProviderPricingResult:
     _LIVE_CANARY_CHECKED_MODEL_IDS = set()
     _LIVE_CANARY_HEALTHY_MODEL_IDS = set()
     if token and host:
-        base_url = f"{normalize_workspace_host(host)}/serving-endpoints"
+        base_url = f"{normalize_workspace_host(host)}/ai-gateway/mlflow/v1"
         for model_id, row in discovered.items():
+            endpoint = str(row["upstream_id"])
+            if endpoint not in _GATEWAY_UNITY_ENDPOINTS or model_id in _OPERATOR_HOLD_REASONS:
+                continue
             _LIVE_CANARY_CHECKED_MODEL_IDS.add(model_id)
             if probe_openai_chat(
                 base_url=base_url,
                 api_key=token,
-                model=str(row["upstream_id"]),
+                model="system.ai." + endpoint.removeprefix("databricks-"),
                 max_tokens=4,
+                require_usage=True,
+                require_message=True,
             ):
                 _LIVE_CANARY_HEALTHY_MODEL_IDS.add(model_id)
 
@@ -397,6 +432,7 @@ def fetch() -> ProviderPricingResult:
         prices=prices,
         source="api",
         fetched_url=PRICING_URL,
+        price_index_model_ids=frozenset(prices.keys() - _OPERATOR_HOLD_REASONS.keys()),
         notes=[
             f"matched {len(discovered)} documented pay-per-token endpoints",
             f"converted DBU prices at ${_dbu_usd()}/DBU",
@@ -417,11 +453,14 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=SUPPORTED_MODELS_URL,
+        operator_hold_reasons=_OPERATOR_HOLD_REASONS,
+        # The public pages list every row as routable, tested or not.
+        untested_ids=_DISCOVERED_MANIFEST_ROWS.keys() - _LIVE_CANARY_CHECKED_MODEL_IDS,
     )
     # Public hourly refreshes intentionally do not receive production
     # Databricks credentials. Preserve the last private canary state unless
     # this process was explicitly configured to run an authenticated check.
-    if os.environ.get("DATABRICKS_TOKEN") and os.environ.get("DATABRICKS_HOST"):
+    if os.environ.get("DATABRICKS_TOKEN") and os.environ.get("DATABRICKS_HOST") and not refresh_refused(notes):
         set_manifest_model_canary_states(
             MANIFEST_PATH,
             checked_model_ids=_LIVE_CANARY_CHECKED_MODEL_IDS,

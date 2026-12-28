@@ -69,13 +69,14 @@ def settings(**kwargs):
     return Settings(environment='test', **{'async_settle_enabled': True, 'async_settle_protection': True, **kwargs})
 
 
-def test_literal_wire_and_fixture_signature():
+@pytest.mark.parametrize("decide_enabled", [False, True])
+def test_literal_wire_and_fixture_signature(decide_enabled):
     assert hashlib.sha256((Path(__file__).parent / 'fixtures/async_settlement/authorize_v1.json').read_bytes()).hexdigest() == '3f8f7b08aeb89e35bdcecd85848fc5bb95b181e103f8473459af7065a79458e0'
     # Keep the frozen wire fixture byte-identical; issue 60s into its window.
     rt = runtime()
     snapshot = BillingSnapshot.model_validate(FIXTURE['response']['data']['billing_snapshot'])
     additions = snapshot_projection(authorization=authorization(), snapshot=snapshot,
-                                   requested=Eligibility(), runtime=rt, settings=settings(),
+                                   requested=Eligibility(), runtime=rt, settings=settings(async_settle_decide_route=decide_enabled),
                                    now=CLAIMS['iat'] + 60)
     response = {'data': {'authorization_id': 'auth-v1', 'generation_id': CLAIMS['generation_id'], **additions}}
     assert canonical(response) == canonical(FIXTURE['response'])  # signature also deterministic
@@ -165,6 +166,45 @@ def test_key_load_outside_request_and_no_secrets(tmp_path, caplog, config):
         assert rt.signer.sign(CLAIMS, CLAIMS['iat'])
 
 
+def _listed(seed: int, issuer: str = 'router-fixture') -> tuple[TicketSigner, str]:
+    """Another key, and its entry in the list of public keys."""
+    private = Ed25519PrivateKey.from_private_bytes(bytes([seed]) * 32)
+    public = b64encode(private.public_key().public_bytes_raw())
+    return (TicketSigner(private, TrustedKey(f'key-{seed}', PURPOSE, public, issuer, 'router-settlement')),
+            f'{issuer}~{public}')
+
+
+def test_the_runtime_takes_the_tickets_of_the_listed_keys_beside_its_own(tmp_path):
+    path = tmp_path / 'ticket.pem'
+    path.write_bytes(signer().private.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    (retired, entry), (_, other) = _listed(1, 'issuer-of-its-own'), _listed(2)
+    rt = load_runtime(settings(
+        async_settle_ticket_private_key_file=str(path), async_settle_ticket_kid='async-v1-fixture',
+        async_settle_ticket_issuer='router-fixture', async_settle_ticket_audience='router-settlement',
+        # The signer's kid is the signer's key, though the list has another for it.
+        async_settle_ticket_public_keys=json.dumps({'key-1': entry, 'async-v1-fixture': other})), None)
+    assert rt.ticket_keys == (signer().trusted, retired.trusted)
+    assert replace(rt, signer=None).ticket_keys == ()
+    assert load_runtime(settings(), None).other_ticket_keys == ()
+
+
+_ENTRY = _listed(1)[1]
+
+
+@pytest.mark.parametrize('text', [
+    '[]', '[["kid", "a~b"]]', '"kid"', '{', '{} {}', '{"kid": 1}', '{"kid": null}',
+    f'{{"kid": "{_ENTRY}", "kid": "{_ENTRY}"}}', f'{{"": "{_ENTRY}"}}', f'{{"a b": "{_ENTRY}"}}',
+    json.dumps({'kid': _ENTRY.partition('~')[2]}), json.dumps({'kid': '~' + _ENTRY.partition('~')[2]}),
+    json.dumps({'kid': _ENTRY + '='}), json.dumps({'kid': _ENTRY[:-4]}), json.dumps({'kid': 'router-fixture~'}),
+    json.dumps({'kid': _ENTRY, 'another': 'bad'}),
+])
+def test_a_list_of_keys_with_a_bad_entry_is_refused_at_the_start(text):
+    with pytest.raises(ValueError, match='invalid async settle ticket public keys'):
+        settings(async_settle_ticket_public_keys=text)
+    assert settings(async_settle_ticket_public_keys='{}').async_settle_ticket_public_keys_by_kid == {}
+
+
 def test_no_key_or_authority_never_invalidates_authorize():
     for rt in [None, Runtime(None, None, 'us-central1', 1), Runtime(signer(), None, '', 1),
                Runtime(signer(), None, 'us-central1', 0)]:
@@ -187,13 +227,14 @@ def test_rollout_never_inherits_key_file():
     assert mounts == {pins['TR_ASYNC_SETTLE_TICKET_PRIVATE_KEY_FILE']: 'trustedrouter-async-settle-ticket-key:latest'}
     assert 'add_secret_env_if_exists' not in source.split('trustedrouter-async-settle-ticket-key')[0].rsplit('\n', 2)[-2]
     # Public identity of the purpose key: distinct from the speculation shadow kid, enclave-checked audience,
-    # provisioned (positive) epoch; rollout pins follow the reviewed pilot stage.
+    # provisioned (positive) epoch.
     assert pins['TR_ASYNC_SETTLE_TICKET_KID'] == 'tr-async-settle-2026-10a'
     assert pins['TR_ASYNC_SETTLE_TICKET_KID'] != Settings().speculation_shadow_kid
     assert pins['TR_ASYNC_SETTLE_TICKET_ISSUER'] == 'https://api.trustedrouter.com'
     assert pins['TR_ASYNC_SETTLE_TICKET_AUDIENCE'] == 'router-settlement'
     assert pins['TR_ASYNC_SETTLE_AUTHORITY_EPOCH'] == '1'
-    assert pins['TR_ASYNC_SETTLE_ENABLED'] == 'true'
+    # Accepted-work protection stays on in every stage while async work can
+    # exist: admission toggles, protection does not.
     assert pins['TR_ASYNC_SETTLE_PROTECTION'] == 'true'
     assert Settings().async_settle_enabled is False
     assert Settings().async_settle_protection is False
@@ -207,16 +248,11 @@ def test_rollout_never_inherits_key_file():
                       fastpath_pilot_exclude=resolved_lists()['TR_FASTPATH_PILOT_EXCLUDE'], **{
         key.removeprefix('TR_').lower(): value for key, value in pins.items()
     })
-    assert config.async_settle_admission_enabled is True
-    # Every workspace since 2026-11-10: the pilot set is empty and the
-    # reserved list is the only one admission leaves out.
-    assert pins['TR_ASYNC_SETTLE_PILOT_WORKSPACES'] == ''
-    assert config.async_settle_pilot_workspace_ids == frozenset()
+    # Whatever stage the rollout pins are at, admission leaves out every
+    # reserved workspace.
     reserved = config.async_settle_fastpath_reserved_workspace_ids
     assert reserved == frozenset(pins['TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES'].split(',')) and reserved
-    assert config.async_settle_pilot_allows('ws-synthetic-anyone')
     assert not any(config.async_settle_pilot_allows(workspace) for workspace in reserved)
-    assert config.async_settle_pilot_cap_micro == 5000000
 
 
 

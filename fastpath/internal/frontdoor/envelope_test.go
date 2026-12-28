@@ -70,6 +70,18 @@ func TestAnEnvelopeOpensOnlyUnderItsSeal(t *testing.T) {
 	if _, err := Open(key, sealedOver(whole)); err != nil {
 		t.Fatalf("a whole envelope sealed by hand: %v", err)
 	}
+	// One of a row that may be marked says what the row was admitted with, and any
+	// other is as it was before any did.
+	of := e
+	of.Admission, of.EndOfLife = strings.Repeat("a1", 32), want.EndOfLife
+	if got, err := Open(key, sealedOver(strings.TrimSuffix(whole, "}")+`,"r":"`+of.Admission+`"}`)); err != nil || got.Admission != of.Admission {
+		t.Fatalf("one with an admission sealed by hand: %+v, %v", got, err)
+	}
+	if again, err := Seal(key, of); err != nil {
+		t.Fatal(err)
+	} else if got, err := Open(key, again); err != nil || got != of {
+		t.Fatalf("opened %+v, %v; want %+v", got, err, of)
+	}
 	for name, payload := range map[string]string{
 		"a field added":        `{"a":"gwa-1","w":"ws-1","l":"lease-1","o":"node-b","e":40,"eol":"2026-10-08T12:00:00Z","x":1}`,
 		"no authorization":     `{"w":"ws-1","l":"lease-1","o":"node-b","e":40,"eol":"2026-10-08T12:00:00Z"}`,
@@ -87,6 +99,8 @@ func TestAnEnvelopeOpensOnlyUnderItsSeal(t *testing.T) {
 		"a brace after":        whole + `}`,
 		"spaces":               `{"a": "gwa-1","w":"ws-1","l":"lease-1","o":"node-b","e":40,"eol":"2026-10-08T12:00:00Z"}`,
 		"another time form":    `{"a":"gwa-1","w":"ws-1","l":"lease-1","o":"node-b","e":40,"eol":"2026-10-08T12:00:00.000Z"}`,
+		"an admission of none": `{"a":"gwa-1","w":"ws-1","l":"lease-1","o":"node-b","e":40,"eol":"2026-10-08T12:00:00Z","r":""}`,
+		"a short admission":    `{"a":"gwa-1","w":"ws-1","l":"lease-1","o":"node-b","e":40,"eol":"2026-10-08T12:00:00Z","r":"a1"}`,
 		"another time zone":    `{"a":"gwa-1","w":"ws-1","l":"lease-1","o":"node-b","e":40,"eol":"2026-10-08T13:00:00+01:00"}`,
 	} {
 		if _, err := Open(key, sealedOver(payload)); !errors.Is(err, ErrSeal) {

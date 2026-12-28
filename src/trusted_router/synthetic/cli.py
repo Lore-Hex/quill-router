@@ -8,9 +8,9 @@ import os
 import random
 import sys
 import time
+import urllib.parse
 import uuid
 from dataclasses import asdict
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -19,6 +19,7 @@ from trusted_router.client_context import parse_gateway_request_id
 from trusted_router.config import Settings, get_settings
 from trusted_router.provider_reliability import model_deadlines
 from trusted_router.storage_models import ProviderBenchmarkSample, SyntheticProbeSample
+from trusted_router.synthetic import peanut
 from trusted_router.synthetic.internal_auth import (
     synthetic_observer_token,
     synthetic_transaction_token,
@@ -37,9 +38,13 @@ from trusted_router.synthetic.probes import (
     run_synthetic_once,
 )
 from trusted_router.synthetic.throughput import (
+    THROUGHPUT_BATCH_LIMIT,
     THROUGHPUT_INTERVAL_SECONDS,
-    choose_throughput_target,
+    THROUGHPUT_SWEEP_LIMIT,
+    choose_throughput_targets,
+    throughput_batch,
     throughput_candidates,
+    throughput_hot_candidates,
 )
 
 # Inside-a-single-cron-invocation cadence. Cloud Scheduler is minute-granularity
@@ -54,8 +59,9 @@ _DEFAULT_RUN_SPACING_SECONDS = 30.0
 # truthy, so we can watch real token spend for ~24h before ramping.
 _DEFAULT_ROTATION_PER_PASS = 4
 _DEFAULT_THROUGHPUT_ROUTE_LIMIT = 200
+_DEFAULT_THROUGHPUT_ROUTES_PER_RUN = 1
+_DEFAULT_THROUGHPUT_HOT_PER_RUN = 0
 _DEFAULT_THROUGHPUT_MAX_TOKENS = 512
-_DEFAULT_THROUGHPUT_MINIMUM_OUTPUT_TOKENS = 128
 _DEFAULT_THROUGHPUT_TIMEOUT_SECONDS = 90.0
 _DEFAULT_THROUGHPUT_TIMEOUT_CEILING_SECONDS = 210.0
 _DEFAULT_THROUGHPUT_INTERVAL_SECONDS = THROUGHPUT_INTERVAL_SECONDS
@@ -306,14 +312,17 @@ async def _probe_and_rotation_pass(
     throughput_enabled: bool = False,
     throughput_region: str = "us-central1",
     throughput_route_limit: int = _DEFAULT_THROUGHPUT_ROUTE_LIMIT,
+    throughput_routes_per_run: int = _DEFAULT_THROUGHPUT_ROUTES_PER_RUN,
+    throughput_hot_per_run: int = _DEFAULT_THROUGHPUT_HOT_PER_RUN,
     throughput_max_tokens: int = _DEFAULT_THROUGHPUT_MAX_TOKENS,
-    throughput_minimum_output_tokens: int = _DEFAULT_THROUGHPUT_MINIMUM_OUTPUT_TOKENS,
     throughput_timeout_seconds: float = _DEFAULT_THROUGHPUT_TIMEOUT_SECONDS,
     throughput_timeout_ceiling_seconds: float = _DEFAULT_THROUGHPUT_TIMEOUT_CEILING_SECONDS,
     throughput_interval_seconds: int = _DEFAULT_THROUGHPUT_INTERVAL_SECONDS,
     billing_concurrency: int = DEFAULT_SYNTHETIC_BILLING_CONCURRENCY,
+    billing_semaphore: asyncio.Semaphore | None = None,
+    throughput_errors: list[BaseException] | None = None,
 ) -> tuple[list[SyntheticProbeSample], list[ProviderBenchmarkSample]]:
-    billing_semaphore = asyncio.Semaphore(max(1, billing_concurrency))
+    billing_semaphore = billing_semaphore or asyncio.Semaphore(max(1, billing_concurrency))
     probe_task = asyncio.create_task(
         _one_probe_pass(
             settings=settings,
@@ -348,11 +357,13 @@ async def _probe_and_rotation_pass(
                     monitor_region=monitor_region,
                     api_key=api_key,
                     route_limit=throughput_route_limit,
+                    routes_per_run=throughput_routes_per_run,
+                    hot_per_run=throughput_hot_per_run,
                     max_tokens=throughput_max_tokens,
-                    minimum_output_tokens=throughput_minimum_output_tokens,
                     timeout_seconds=throughput_timeout_seconds,
                     timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                     interval_seconds=throughput_interval_seconds,
+                    errors=throughput_errors,
                 )
             )
         )
@@ -387,6 +398,8 @@ async def rotation_pass(
     losing the equal-airtime-per-provider pick.
     """
     pool = rotation_candidates()
+    if settings.api_base_url.rstrip("/") != peanut.GATEWAY or settings.synthetic_canonical_attested:
+        peanut.exclude_local_route(pool)
     if models is not None:
         pool = {
             provider: [model for model in candidates if model in models]
@@ -460,19 +473,61 @@ async def _throughput_pass(
     api_key: str,
     route_limit: int,
     max_tokens: int,
-    minimum_output_tokens: int,
     timeout_seconds: float,
     timeout_ceiling_seconds: float,
     interval_seconds: int,
+    routes_per_run: int = _DEFAULT_THROUGHPUT_ROUTES_PER_RUN,
+    hot_per_run: int = _DEFAULT_THROUGHPUT_HOT_PER_RUN,
+    errors: list[BaseException] | None = None,
 ) -> list[ProviderBenchmarkSample]:
-    candidates = throughput_candidates(limit=route_limit)
-    picked = choose_throughput_target(
-        candidates,
-        interval_seconds=interval_seconds,
-    )
-    if picked is None:
-        return []
-    provider, model = picked
+    if route_limit == THROUGHPUT_SWEEP_LIMIT and not hot_per_run:
+        picked = throughput_batch(
+            throughput_candidates(limit=None),
+            limit=route_limit,
+            batch_size=min(routes_per_run, THROUGHPUT_BATCH_LIMIT),
+            interval_seconds=interval_seconds,
+        )
+    else:
+        picked = choose_throughput_targets(
+            throughput_candidates(limit=route_limit),
+            hot_candidates=throughput_hot_candidates() if hot_per_run else [],
+            routes_per_run=routes_per_run,
+            hot_per_run=hot_per_run,
+            interval_seconds=interval_seconds,
+        )
+    if settings.api_base_url.rstrip("/") != peanut.GATEWAY or settings.synthetic_canonical_attested:
+        picked = [route for route in picked if route not in peanut.ROUTES]
+    results = await asyncio.gather(*(
+        probe_throughput_route(
+            provider, model, settings=settings, monitor_region=monitor_region, api_key=api_key,
+            max_tokens=max_tokens,
+            timeout_seconds=timeout_seconds, timeout_ceiling_seconds=timeout_ceiling_seconds,
+        ) for provider, model in picked
+    ), return_exceptions=True)
+    samples = []
+    failures: list[BaseException] = []
+    for route, result in zip(picked, results, strict=True):
+        if isinstance(result, BaseException):
+            # Normal provider failures already return a benchmark sample. An
+            # unexpected probe failure must not discard successful siblings.
+            print(f"Throughput probe failed for {route}: {type(result).__name__}", file=sys.stderr)
+            failures.append(result)
+        else:
+            samples.append(result)
+    if errors is not None:
+        # The CLI defers failure until successful siblings have been ingested.
+        errors.extend(failures)
+    elif failures:
+        raise failures[0]
+    return samples
+
+
+async def probe_throughput_route(
+    provider: str, model: str, *, settings: Settings, monitor_region: str, api_key: str,
+    max_tokens: int, timeout_seconds: float,
+    timeout_ceiling_seconds: float,
+) -> ProviderBenchmarkSample:
+    target = SyntheticTarget("throughput", settings.api_base_url, monitor_region)
     model_timeout_seconds = max(
         timeout_seconds,
         model_deadlines(
@@ -481,25 +536,23 @@ async def _throughput_pass(
             default_first_token_seconds=settings.synthetic_monitor_timeout_seconds,
         ).completion_seconds,
     )
-    effective_timeout_seconds = min(
-        model_timeout_seconds,
-        max(timeout_ceiling_seconds, 1.0),
-    )
-    target = SyntheticTarget("throughput", settings.api_base_url, monitor_region)
+    effective_timeout_seconds = min(model_timeout_seconds, max(timeout_ceiling_seconds, 1.0))
     async with httpx.AsyncClient(timeout=httpx.Timeout(effective_timeout_seconds)) as client:
-        return [
-            await provider_throughput_probe(
-                client,
-                target,
-                monitor_region=monitor_region,
-                api_key=api_key,
-                provider=provider,
-                model=model,
-                max_tokens=max_tokens,
-                minimum_output_tokens=minimum_output_tokens,
-                total_timeout_seconds=effective_timeout_seconds,
-            )
-        ]
+        return await provider_throughput_probe(
+            client, target, monitor_region=monitor_region, api_key=api_key,
+            provider=provider, model=model, max_tokens=max_tokens,
+            total_timeout_seconds=effective_timeout_seconds,
+        )
+
+
+async def post_benchmarks(
+    client: httpx.AsyncClient, url: str, observer_token: str, samples: list[ProviderBenchmarkSample],
+) -> httpx.Response:
+    return await client.post(
+        url,
+        headers={"x-trustedrouter-internal-token": observer_token},
+        json={"samples": [asdict(sample) for sample in samples]},
+    )
 
 
 async def _post_route_health(
@@ -536,10 +589,28 @@ async def _post_route_health_if_due(
 ) -> None:
     # Fingerprinting groups emissions into one Sentry issue per route. Hourly
     # re-emission (~24/day/route) keeps the signal fresh without burning quota.
+    #
+    # `now` must be when the invocation STARTED, not when this post happens.
+    # The job is scheduled every three minutes; its probes and ingest take
+    # 1.5-2.5 minutes, so the top-of-hour run posts anywhere from minute 1 to
+    # minute 2. Reading the clock here skipped the full sweep whenever that
+    # run finished after minute 2 (about one hour in eight), and the scoped
+    # pass that ran instead printed the same "route-health flagged: 0" line.
     every_pass = os.environ.get("TR_SYNTHETIC_ROUTE_HEALTH_EVERY_PASS") == "1"
     if not every_pass and (now or dt.datetime.now(dt.UTC)).minute >= 2:
+        # Between full sweeps, run only the account-refusal rule: a provider
+        # refusing TR's account should page within minutes, not at the hour.
+        await _post_route_health(
+            client, url=_with_query(url, scope="account_refusals"), internal_token=internal_token,
+        )
         return
     await _post_route_health(client, url=url, internal_token=internal_token)
+
+
+def _with_query(url: str, **params: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    query = urllib.parse.parse_qsl(parts.query) + list(params.items())
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
 
 
 async def _post_remediator(
@@ -567,7 +638,22 @@ async def _post_remediator(
                 return True
         response.raise_for_status()
         payload = response.json()
-        decisions = payload.get("data", {}).get("decisions") if isinstance(payload, dict) else None
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if (
+            response.status_code == 202
+            and isinstance(data, dict)
+            and data.get("deadline_exceeded") is True
+        ):
+            # The pass outlived its request deadline. The control plane logs
+            # it, and escalates repeated overruns itself; one is expected.
+            print(
+                "remediator deadline exceeded: "
+                f"worker={data.get('worker')} "
+                f"elapsed_seconds={data.get('elapsed_seconds')} "
+                f"consecutive={data.get('consecutive_overruns')}"
+            )
+            return True
+        decisions = data.get("decisions") if isinstance(data, dict) else None
         if not isinstance(decisions, int):
             raise ValueError("remediator response did not contain a decision count")
         print(f"remediator decisions: {decisions}")
@@ -593,57 +679,49 @@ async def _run_scheduled_remediator(
         )
 
 
-async def run_shadow_probe(*, once: bool = False, no_ingest: bool = False,
-                           generation_ids_out: Path | None = None) -> int:
-    from trusted_router.config import validate_shadow_probe_key
-    from trusted_router.synthetic.shadow_probe import denominator, run_pass
-
-    output = None
-    try:
-        settings = get_settings()
-        key_file = os.environ.get("TR_ASYNC_SETTLE_SHADOW_PROBE_API_KEY_FILE")
-        if not key_file or os.environ.get("TR_ASYNC_SETTLE_SHADOW_PROBE_API_KEY"):
-            raise ValueError("credential file required")
-        path = Path(key_file)
-        # Cloud Run manages the mounted secret volume permissions; local
-        # callers create their credential file with umask 077.
-        if not path.is_file():
-            raise ValueError("credential file required")
-        key = path.read_text(encoding="utf-8")
-        if not key:
-            raise ValueError("empty credential")
-        validate_shadow_probe_key(settings, key)
-        settings = settings.model_copy(update={"async_settle_shadow_probe_api_key": key})
-        if once:
-            if generation_ids_out is None:
-                raise ValueError("--once requires --generation-ids-out")
-            settings = settings.model_copy(update={"async_settle_shadow_probe_repetitions": 1})
-        if generation_ids_out is not None:
-            fd = os.open(generation_ids_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            output = os.fdopen(fd, "w", encoding="utf-8")
-    except Exception:
-        print("Shadow probe configuration/file invalid; --once requires a new --generation-ids-out file", file=sys.stderr)
-        return 2
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30)) as client:
-            results = await run_pass(settings, monitor_region=settings.synthetic_monitor_region or settings.primary_region,
-                                     client=client, report=print)
-        if output is not None:
-            output.write(denominator(results))
-            output.flush()
-            os.fsync(output.fileno())
-        failed = sum(result.status != "up" for result in results)
-        print(f"shadow probe: {len(results)} requests, {failed} failed")
-        return 1 if failed else 0
-    except Exception:
-        print("Shadow probe pass failed", file=sys.stderr)
-        return 1
-    finally:
-        if output is not None:
-            output.close()
+async def _minute_rotations(
+    *, start: float, settings: Settings, monitor_region: str, api_key: str,
+    observer_token: str, benchmark_url: str, timeout: httpx.Timeout,
+    rng: random.Random, limiter: asyncio.Semaphore,
+) -> bool:
+    """Fill only the two minutes between regional health passes."""
+    ok = True
+    for offset in (60, 120):
+        delay = start + offset - time.monotonic()
+        if delay < 0:
+            # A stalled upload must not bunch paid probes together.
+            print(f"missed rotation at +{offset}s", file=sys.stderr)
+            ok = False
+            continue
+        await asyncio.sleep(delay)
+        samples = await rotation_pass(
+            settings=settings, monitor_region=monitor_region, api_key=api_key,
+            timeout=timeout, count=2, rng=rng, billing_semaphore=limiter,
+        )
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await post_benchmarks(client, benchmark_url, observer_token, samples)
+            recorded = response.json()["data"]["recorded"] if response.status_code == 200 else 0
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            recorded = 0
+        accepted = recorded == len(samples) == 2
+        print(f"short rotation +{offset}s: samples={len(samples)} accepted={accepted}", flush=True)
+        ok = ok and accepted
+    return ok
 
 
 async def run(*, expect_stage_d: bool = False) -> int:
+    if not expect_stage_d and _env_flag("TR_SYNTHETIC_MINUTE_ROTATION"):
+        # Don't orphan timed paid probes if the ordinary monitor raises.
+        async with asyncio.TaskGroup() as tasks:
+            return await _run(expect_stage_d=False, minute_tasks=tasks)
+    return await _run(expect_stage_d=expect_stage_d)
+
+
+async def _run(*, expect_stage_d: bool, minute_tasks: asyncio.TaskGroup | None = None) -> int:
+    # Taken before any probe runs: whether this invocation owes the hourly
+    # full route-health sweep depends on when the scheduler started it.
+    invocation_started_at = dt.datetime.now(dt.UTC)
     settings = get_settings()
     monitor_region = (
         os.environ.get("TR_SYNTHETIC_MONITOR_REGION")
@@ -702,23 +780,15 @@ async def run(*, expect_stage_d: bool = False) -> int:
             )
         ),
     )
-    throughput_max_tokens = max(
-        2,
-        int(
-            os.environ.get(
-                "TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS",
-                str(_DEFAULT_THROUGHPUT_MAX_TOKENS),
-            )
-        ),
+    throughput_routes_per_run = max(
+        1, int(os.environ.get("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN", str(_DEFAULT_THROUGHPUT_ROUTES_PER_RUN)))
     )
-    throughput_minimum_output_tokens = max(
-        2,
-        int(
-            os.environ.get(
-                "TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS",
-                str(_DEFAULT_THROUGHPUT_MINIMUM_OUTPUT_TOKENS),
-            )
-        ),
+    throughput_hot_per_run = min(
+        throughput_routes_per_run,
+        max(0, int(os.environ.get("TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN", str(_DEFAULT_THROUGHPUT_HOT_PER_RUN)))),
+    )
+    throughput_max_tokens = int(
+        os.environ.get("TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS", str(_DEFAULT_THROUGHPUT_MAX_TOKENS))
     )
     throughput_timeout_seconds = float(
         os.environ.get(
@@ -754,9 +824,19 @@ async def run(*, expect_stage_d: bool = False) -> int:
         0.0,
         float(os.environ.get("TR_SYNTHETIC_START_DELAY_SECONDS", "0")),
     )
+    benchmark_url = os.environ.get(
+        "TR_SYNTHETIC_BENCHMARK_INGEST_URL",
+        f"{control_plane.rstrip('/')}/v1/internal/synthetic/benchmark",
+    )
+    extra_rotations = None
+    if (minute_tasks is not None and not throughput_only and rotation_enabled
+            and (runs_per_invocation != 1 or rotation_per_pass != 2 or throughput_enabled)):
+        print("minute rotation requires one health pass with two short probes", file=sys.stderr)
+        return 2
 
     all_samples: list[SyntheticProbeSample] = []
     benchmark_samples: list[ProviderBenchmarkSample] = []
+    throughput_errors: list[BaseException] = []
     if start_delay_seconds:
         await asyncio.sleep(start_delay_seconds)
     stream_probe_ok = True
@@ -853,15 +933,24 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 monitor_region=monitor_region,
                 api_key=api_key,
                 route_limit=throughput_route_limit,
+                routes_per_run=throughput_routes_per_run,
+                hot_per_run=throughput_hot_per_run,
                 max_tokens=throughput_max_tokens,
-                minimum_output_tokens=throughput_minimum_output_tokens,
                 timeout_seconds=throughput_timeout_seconds,
                 timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                 interval_seconds=throughput_interval_seconds,
+                errors=throughput_errors,
             )
         )
     else:
         pass_start_monotonic = time.monotonic()
+        limiter = asyncio.Semaphore(billing_concurrency)
+        if minute_tasks is not None and rotation_enabled and api_key and observer_token:
+            extra_rotations = minute_tasks.create_task(_minute_rotations(
+                start=pass_start_monotonic, settings=settings, monitor_region=monitor_region,
+                api_key=api_key, observer_token=observer_token, benchmark_url=benchmark_url,
+                timeout=timeout, rng=rotation_rng, limiter=limiter,
+            ))
         for pass_idx in range(runs_per_invocation):
             pass_samples, pass_benchmark_samples = await _probe_and_rotation_pass(
                 settings=settings,
@@ -880,12 +969,15 @@ async def run(*, expect_stage_d: bool = False) -> int:
                 throughput_enabled=throughput_enabled,
                 throughput_region=throughput_region,
                 throughput_route_limit=throughput_route_limit,
+                throughput_routes_per_run=throughput_routes_per_run,
+                throughput_hot_per_run=throughput_hot_per_run,
                 throughput_max_tokens=throughput_max_tokens,
-                throughput_minimum_output_tokens=throughput_minimum_output_tokens,
                 throughput_timeout_seconds=throughput_timeout_seconds,
                 throughput_timeout_ceiling_seconds=throughput_timeout_ceiling_seconds,
                 throughput_interval_seconds=throughput_interval_seconds,
                 billing_concurrency=billing_concurrency,
+                billing_semaphore=limiter,
+                throughput_errors=throughput_errors,
             )
             all_samples.extend(pass_samples)
             benchmark_samples.extend(pass_benchmark_samples)
@@ -922,15 +1014,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
             print(response.text)
             ok = response.status_code == 200
         if benchmark_samples:
-            benchmark_url = os.environ.get(
-                "TR_SYNTHETIC_BENCHMARK_INGEST_URL",
-                f"{control_plane.rstrip('/')}/v1/internal/synthetic/benchmark",
-            )
-            bench_response = await client.post(
-                benchmark_url,
-                headers={"x-trustedrouter-internal-token": observer_token},
-                json={"samples": [asdict(sample) for sample in benchmark_samples]},
-            )
+            bench_response = await post_benchmarks(client, benchmark_url, observer_token, benchmark_samples)
             print(bench_response.text)
             ok = ok and bench_response.status_code == 200
             if not throughput_only:
@@ -942,10 +1026,13 @@ async def run(*, expect_stage_d: bool = False) -> int:
                     client,
                     url=route_health_url,
                     internal_token=observer_token,
+                    now=invocation_started_at,
                 )
     if remediator_task is not None:
         ok = (await remediator_task) and ok
-    return 0 if ok else 1
+    if extra_rotations is not None:
+        ok = (await extra_rotations) and ok
+    return 0 if ok and not throughput_errors else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -957,9 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
             "regional-quota pilot path."
         )
     )
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--async-settle-shadow-probe", action="store_true")
-    modes.add_argument(
+    parser.add_argument(
         "--expect-stage-d",
         action="store_true",
         help=(
@@ -967,16 +1052,7 @@ def main(argv: list[str] | None = None) -> int:
             "heartbeat_seq > 0"
         ),
     )
-    parser.add_argument("--once", action="store_true", help="one complete shadow probe pass")
-    parser.add_argument("--no-ingest", action="store_true", help="print smoke metadata only; credential file required")
-    parser.add_argument("--generation-ids-out", type=Path)
     args = parser.parse_args(argv)
-    if (args.once or args.no_ingest or args.generation_ids_out) and not args.async_settle_shadow_probe:
-        parser.error("--once and --no-ingest require --async-settle-shadow-probe")
-    if args.no_ingest and not args.once:
-        parser.error("--no-ingest requires --once")
-    if args.async_settle_shadow_probe:
-        return asyncio.run(run_shadow_probe(once=args.once, no_ingest=args.no_ingest, generation_ids_out=args.generation_ids_out))
     return asyncio.run(run(expect_stage_d=args.expect_stage_d))
 
 

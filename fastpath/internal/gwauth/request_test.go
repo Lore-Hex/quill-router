@@ -1,11 +1,13 @@
 package gwauth
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,6 +25,25 @@ func bodyOf(fields ...string) []byte {
 
 func bodyModel(model string, fields ...string) []byte {
 	return []byte("{" + strings.Join(append([]string{lookup, `"model":"` + model + `"`}, fields...), ",") + "}")
+}
+
+func TestPeanutOpeningIsNotRequestIdentity(t *testing.T) {
+	parse := func(extra ...string) (Request, Pass) {
+		return ParseRequestStreams(bodyModel("hixtube/peanut", append([]string{`"stream":true`}, extra...)...), jsonHeaders, true)
+	}
+	plain, p := parse()
+	if p.Passed() {
+		t.Fatal(p)
+	}
+	if _, p := parse(`"peanut_delivery_v1":true`); p.Reason != ReasonPricedExtra {
+		t.Fatalf("delivery must go to the control plane, got %v", p)
+	}
+	for _, value := range []string{"null", "1", "1797017328000", "9223372036854775807"} {
+		r, p := parse(`"peanut_open_ms":` + value)
+		if p.Passed() || r.Async.Undeclared || !reflect.DeepEqual(plain.Dump, r.Dump) {
+			t.Errorf("opening %s changed the authorization: %v", value, p)
+		}
+	}
 }
 
 // TestTheReasons pins one body per request reason that the vectors reach
@@ -65,6 +86,12 @@ func TestTheReasons(t *testing.T) {
 		{"int as string", ReasonLaxType, bodyOf(`"max_tokens":"64"`), jsonHeaders},
 		{"bool as int", ReasonLaxType, bodyOf(`"stream":0`), jsonHeaders},
 		{"strict int as string", ReasonRefused, bodyOf(`"transcription_duration_ms":"5"`), jsonHeaders},
+		{"opening as string", ReasonRefused, bodyOf(`"peanut_open_ms":"1"`), jsonHeaders},
+		{"opening zero", ReasonRefused, bodyOf(`"peanut_open_ms":0`), jsonHeaders},
+		{"opening overflow", ReasonRefused, bodyOf(`"peanut_open_ms":9223372036854775808`), jsonHeaders},
+		{"speech bytes as string", ReasonRefused, bodyOf(`"speech_input_bytes":"5"`), jsonHeaders},
+		{"speech bytes zero", ReasonRefused, bodyOf(`"speech_input_bytes":0`), jsonHeaders},
+		{"speech bytes too many", ReasonRefused, bodyOf(`"speech_input_bytes":1025`), jsonHeaders},
 		{"int as str field", ReasonRefused, bodyOf(`"region":5`), jsonHeaders},
 		{"null estimate", ReasonRefused, bodyOf(`"estimated_input_tokens":null`), jsonHeaders},
 		{"lax before refused", ReasonLaxType, bodyOf(`"max_tokens":"64"`, `"region":5`), jsonHeaders},
@@ -100,9 +127,14 @@ func TestTheReasons(t *testing.T) {
 		{"affinity", "", bodyOf(`"cache_affinity_key":"` + strings.Repeat("a", 64) + `"`), jsonHeaders},
 		{"affinity explicit only", "", bodyOf(`"cache_affinity_explicit":true`), jsonHeaders},
 		{"receipt", ReasonPricedExtra, bodyOf(`"inference_receipt":true`), jsonHeaders},
+		{"scanned", ReasonPricedExtra, bodyOf(`"rampart_applied":true`), jsonHeaders},
+		{"aligned only", ReasonPricedExtra, bodyOf(`"aligned_only":true`), jsonHeaders},
 		{"zero cost", "", bodyOf(`"additional_cost_reservation_microdollars":0`), jsonHeaders},
 		{"cost", ReasonPricedExtra, bodyOf(`"additional_cost_reservation_microdollars":5`), jsonHeaders},
 		{"video", ReasonPricedExtra, bodyOf(`"video_resolution":"720p"`), jsonHeaders},
+		{"speech bytes", ReasonPricedExtra, bodyOf(`"speech_input_bytes":1024`), jsonHeaders},
+		{"native design", ReasonPricedExtra, bodyModel("magicpath/juice-1"), jsonHeaders},
+		{"native design fallback", ReasonPricedExtra, bodyOf(`"models":["JUICE-1:nitro"]`), jsonHeaders},
 		{"alias", ReasonCanonicalModel, bodyOf(`"models":["minimax/minimax-m3-1-flash"]`), jsonHeaders},
 		{"nyte", ReasonCanonicalModel, bodyModel("nyte/auto"), jsonHeaders},
 		{"custom", ReasonCustomModel, bodyOf(`"models":["TR-Custom-Model/x"]`), jsonHeaders},
@@ -447,12 +479,27 @@ func without(keys ...string) func(pyjson.Object) pyjson.Object {
 // TestOnlyTheEdgeUsesTheRequestSide: the request side is the edge's decide
 // pipeline's (G10, behind -edge-decide-shadow). A file outside the package
 // and the edge may use only the row types of rows.go, which the store (G9)
-// inserts.
+// inserts. The auditor, which holds a row to what wrote it, may also use those
+// that say how a reservation's scope, an end of life, a stream's reason and its
+// prices are written, and no more: it makes no row. asyncsettle and
+// edgeheartbeat, which work out what a marked row's lease is asked with and
+// check a second-marked stream's heartbeats, read the row by the same, and
+// name its generation as the request side does. So may the service's tests,
+// which lay down marked rows as they are admitted and sign tickets for them;
+// its own code may not.
 func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	rows := map[string]bool{"AuthorizationRow": true, "ReservationRow": true}
+	written := map[string]bool{
+		"ScopeOf": true, "EndOfLifeText": true, "StageDOK": true,
+		"StageDLeasedNotStreaming": true, "FrozenEndpoints": true,
+	}
 	root := filepath.Join("..", "..")
 	edgeDir := filepath.Join(root, "internal", "edge")
+	auditorDir := filepath.Join(root, "internal", "auditor")
+	settleDir := filepath.Join(root, "internal", "asyncsettle")
+	heartbeatDir := filepath.Join(root, "internal", "edgeheartbeat")
+	serviceDir := filepath.Join(root, "internal", "service")
 	files, edgeUses := 0, 0
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
@@ -467,8 +514,12 @@ func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 			edgeUses += len(uses)
 			return nil
 		}
+		dir := filepath.Dir(path)
+		serviceTest := dir == serviceDir && strings.HasSuffix(path, "_test.go")
+		reads := dir == auditorDir || serviceTest
+		edgeRowReader := dir == settleDir || dir == heartbeatDir
 		for _, name := range uses {
-			if !rows[name] {
+			if !rows[name] && !(written[name] && (reads || edgeRowReader)) && !(name == "GenerationID" && (edgeRowReader || serviceTest)) {
 				t.Errorf("%s uses gwauth.%s", path, name)
 			}
 		}
@@ -486,9 +537,15 @@ func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	if err != nil || len(uses) != 2 || uses[0] != "ParseRequest" {
 		t.Fatalf("%v %v", uses, err)
 	}
+	// One that uses it without a name is refused, since nothing says which of
+	// its names are gwauth's.
+	if uses, err := gwauthUses("x.go", []byte("package x\nimport . \""+self+"\"\nvar _ = ParseRequest\n")); err == nil {
+		t.Fatalf("a dot import is read as %v", uses)
+	}
 }
 
-// gwauthUses is every gwauth.X a Go file names (src nil: read path).
+// gwauthUses is every gwauth.X a Go file names (src nil: read path). It refuses a
+// file that names them without gwauth.
 func gwauthUses(path string, src []byte) ([]string, error) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	var source any
@@ -507,6 +564,9 @@ func gwauthUses(path string, src []byte) ([]string, error) {
 		name := "gwauth"
 		if spec.Name != nil {
 			name = spec.Name.Name
+		}
+		if name == "." {
+			return nil, fmt.Errorf("%s uses gwauth by a dot import", path)
 		}
 		ast.Inspect(parsed, func(n ast.Node) bool {
 			if sel, ok := n.(*ast.SelectorExpr); ok {

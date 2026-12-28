@@ -43,23 +43,9 @@ def test_kling_hold_blocks_new_admission_but_preserves_existing_settlement() -> 
                for row in MODEL_ENDPOINTS.values())
 
 
-def test_daily_video_canary_skips_held_provider_without_adding_generations() -> None:
-    from datetime import date
+def test_daily_video_canary_checks_kling_through_the_provider_that_still_sells_it() -> None:
+    from trusted_router.synthetic.video_generation import daily_video_profiles
 
-    from trusted_router.synthetic.video_generation import daily_video_profile
-
-    assert daily_video_profile(date(2026, 8, 6)).provider == "ltx"
-    assert daily_video_profile(date(2026, 8, 7)).provider == "ltx"
-    assert daily_video_profile(date(2026, 8, 3)).provider == "grok"
-
-
-def test_daily_video_canary_fails_explicitly_when_all_providers_are_held(monkeypatch: pytest.MonkeyPatch) -> None:
-    from datetime import date
-
-    from trusted_router.synthetic import video_generation
-
-    monkeypatch.setattr(video_generation, "PREPAID_PROVIDER_HOLD_REASONS", {
-        profile.provider: "operator-credit-exhausted" for profile in video_generation.DAILY_VIDEO_PROFILES
-    })
-    with pytest.raises(RuntimeError, match="No unheld prepaid video provider"):
-        video_generation.daily_video_profile(date(2026, 8, 3))
+    routes = {profile.model: profile.provider for profile in daily_video_profiles()}
+    assert "kling" not in routes.values()
+    assert (routes["kling/v3-pro"], routes["kling/o3-pro"]) == ("venice", "venice")

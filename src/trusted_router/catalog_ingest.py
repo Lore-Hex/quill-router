@@ -12,10 +12,10 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import datetime
-from pathlib import Path
+from datetime import UTC, date, datetime
 from typing import Any
 
+from trusted_router import provider_contracts, refreshed_data, tencent_media
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
     union_supported_parameters,
@@ -35,7 +35,12 @@ from trusted_router.catalog_data import (
     _EmbeddingSpec,
     maker_provider_slug,
 )
-from trusted_router.image_generation import OPENAI_IMAGE_MODEL_IDS
+from trusted_router.closed_weight_routes import closed_weight_route_disallowed
+from trusted_router.image_generation import (
+    GOOGLE_SQUARE_IMAGES,
+    OPENAI_IMAGE_26,
+    OPENAI_IMAGE_MODEL_IDS,
+)
 from trusted_router.model_aliases import merge_openrouter_model_rows
 from trusted_router.pricing import (
     PriceTier,
@@ -62,9 +67,19 @@ from trusted_router.provider_contract import (
 )
 from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_PREFIX,
+    COHERE_COMMAND_NATIVE,
+    DECISION_MODELS_PROVIDERS,
+    DEEPINFRA_DECISIONS,
+    FIREWORKS_NATIVE_PROTOCOLS,
     INPUT_ONLY_PROVIDER_MODELS,
+    PHALA_QWEN_EMBED,
+    PHALA_QWEN_NATIVE,
     PREPAID_PROVIDER_HOLD_REASONS,
+    STEALTH_ELIZA_QUARK,
+    STEALTH_RED_DOLPHIN,
+    SYSTEM_ONE_ROUTES,
     baseten_systemone_model_reviewed,
+    decision_models_id,
     provider_model_operator_held,
     provider_model_uses_passthrough_retail_price,
 )
@@ -74,7 +89,10 @@ from trusted_router.provider_manifest_policy import (
 )
 from trusted_router.provider_manifest_policy import (
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
+    ROW_ONLY_PRICE_DEADLINES,
     decision_manifest_price_is_valid,
+    onton_intro_price_is_valid,
+    provider_manifest_row_price_is_valid,
     provider_manifest_row_pricing_deadlines,
 )
 from trusted_router.provider_manifest_policy import (
@@ -107,6 +125,16 @@ def _modalities(value: object, *, default: tuple[str, ...]) -> tuple[str, ...]:
         )
     )
     return normalized or default
+
+
+def _merged_output_modalities(existing: Model, model: Model) -> tuple[str, ...]:
+    """What a model outputs once a second catalog row for the same id is merged in.
+
+    The merge keeps the first row's capability flags, so an embedding row must
+    not add "embeddings" to a chat model that shares its id, or the reverse."""
+    if existing.supports_embeddings != model.supports_embeddings:
+        return existing.output_modalities
+    return tuple(dict.fromkeys((*existing.output_modalities, *model.output_modalities)))
 
 
 def _model_documentation(value: object) -> ModelDocumentation | None:
@@ -171,18 +199,24 @@ def _build_endpoints(models: dict[str, Model]) -> dict[str, ModelEndpoint]:
         if model.id in META_MODEL_IDS or model.supports_video:
             continue
         provider = PROVIDERS[model.provider]
+        if model.supports_rerank and not provider.supports_rerank:
+            continue
         if model.prepaid_available and provider.slug in GATEWAY_PREPAID_PROVIDER_SLUGS:
             endpoint = _endpoint(model, usage_type="Credits")
+            if model.supports_rerank:
+                # Listed rerank routes state their modalities, as manifest-built
+                # embedding routes do; listing consumers read them per route.
+                endpoint = replace(endpoint, input_modalities=model.input_modalities)
             endpoints[endpoint.id] = endpoint
-        if model.byok_available and provider.supports_byok:
+        if model.byok_available and provider.supports_byok and not model.supports_rerank:
             endpoint = _endpoint(model, usage_type="BYOK")
             endpoints[endpoint.id] = endpoint
     return endpoints
 
 
-_INGEST_PATH = Path(__file__).parent / "data" / "openrouter_snapshot.json"
+_INGEST_PATH = refreshed_data.DIRECTORY / "openrouter_snapshot.json"
 
-_PROVIDER_MODELS_DIR = Path(__file__).parent / "data" / "provider_models"
+_PROVIDER_MODELS_DIR = refreshed_data.PROVIDER_MODELS
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +248,30 @@ def _has_token_prices(raw_model: dict[str, Any]) -> bool:
 # freezing unrelated catalog updates. The hourly authenticated discovery
 # advances the deadline automatically.
 _EXPIRING_PROVIDER_MANIFEST_SLUGS = EXPIRING_PROVIDER_MANIFEST_SLUGS
+_TOOLCALL = "scaledown/toolcall"
+
+
+def _scaledown_toolcall_manifest() -> dict[str, Any]:
+    """Toolcall is a separate product with its own origin, canary and price clock."""
+    path = _PROVIDER_MODELS_DIR / "scaledown_toolcall.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    rows = raw.get("models") if isinstance(raw, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return {}
+    row = rows[0]
+    if not (
+        raw.get("provider") == "scaledown" and _provider_manifest_price_scale(raw) == 1
+        and row.get("id") == _TOOLCALL and row.get("upstream_id") == "toolcall"
+        and row.get("model_type") == "chat" and row.get("endpoints") == ["chat/completions"]
+        and row.get("routable") is True and row.get("input_token_price_per_m") == 50_000
+        and provider_manifest_price_profile_is_valid(row)
+        and not {"fixed_request_price_microdollars", "fixed_output_price_microdollars"} & row.keys()
+    ):
+        return {}
+    return raw
 
 
 def provider_manifest_deadlines() -> dict[str, datetime]:
@@ -236,6 +294,39 @@ def provider_manifest_deadlines() -> dict[str, datetime]:
     return deadlines
 
 
+# Where a provider's prices are not in the one file named after it.
+_PRICE_LIST_FILES = {"scaledown": ("scaledown", "scaledown_toolcall"), "stealth": ("onton",)}
+
+
+def price_list_time(value: object) -> datetime | None:
+    """The moment a price list gives for its last refresh, or None if it gives none."""
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return at.astimezone(UTC) if at.tzinfo is not None else None
+    except (ValueError, OverflowError):  # OverflowError: year 1 or 9999, and not in UTC
+        return None
+
+
+def provider_manifest_refreshed_at(provider_slug: str) -> datetime | None:
+    """When a live refresh last renewed this provider's bundled price list, if known.
+
+    The oldest of its files counts: each one is refreshed by itself. A file
+    without a usable time says nothing.
+    """
+    renewed = []
+    for name in _PRICE_LIST_FILES.get(provider_slug, (provider_slug,)):
+        try:
+            raw = json.loads((_PROVIDER_MODELS_DIR / f"{name}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        at = price_list_time(raw.get("generated_at")) if isinstance(raw, dict) else None
+        if at is not None:
+            renewed.append(at)
+    return min(renewed, default=None)
+
+
 def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:
     """Row-level price deadlines of the expiring manifests, by (provider, model).
 
@@ -243,7 +334,7 @@ def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:
     alone: the routing snapshot's publisher places windows at these too.
     """
     deadlines: dict[tuple[str, str], datetime] = {}
-    for provider_slug in _EXPIRING_PROVIDER_MANIFEST_SLUGS:
+    for provider_slug in _EXPIRING_PROVIDER_MANIFEST_SLUGS.union(ROW_ONLY_PRICE_DEADLINES):
         path = _PROVIDER_MODELS_DIR / f"{provider_slug}.json"
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
@@ -251,6 +342,11 @@ def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:
             continue  # The provider deadline already fails every route closed.
         for model_id, deadline in provider_manifest_row_pricing_deadlines(provider_slug, raw).items():
             deadlines[(provider_slug, model_id)] = deadline
+    companion = _scaledown_toolcall_manifest()
+    if companion:
+        deadlines[("scaledown", _TOOLCALL)] = (
+            _provider_manifest_valid_until("scaledown", companion) or _EXPIRED_PROVIDER_MANIFEST
+        )
     return deadlines
 
 
@@ -270,14 +366,18 @@ def _apply_provider_manifest_expiry(
     model_deadlines = provider_manifest_model_deadlines()
 
     def deadline_for(endpoint: ModelEndpoint) -> datetime:
+        if endpoint.model_id in ROW_ONLY_PRICE_DEADLINES.get(endpoint.provider, ()):
+            return model_deadlines.get((endpoint.provider, endpoint.model_id), _EXPIRED_PROVIDER_MANIFEST)
         deadline = deadlines[endpoint.provider]
         model_deadline = model_deadlines.get((endpoint.provider, endpoint.model_id))
+        if (endpoint.provider, endpoint.model_id) == ("scaledown", _TOOLCALL):
+            return model_deadline or _EXPIRED_PROVIDER_MANIFEST
         return deadline if model_deadline is None else min(deadline, model_deadline)
 
     return {
         endpoint_id: (
             replace(endpoint, catalog_valid_until=deadline_for(endpoint))
-            if endpoint.provider in deadlines
+            if endpoint.provider in deadlines or endpoint.model_id in ROW_ONLY_PRICE_DEADLINES.get(endpoint.provider, ())
             else endpoint
         )
         for endpoint_id, endpoint in endpoints.items()
@@ -335,6 +435,17 @@ _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "general-reasoning",
+        "onton",
+        "particle",
+        "primalabs",
+        "liquid",
+        "lyber",
+        "doubleword",
+        "hetzner",
+        "lithosai",
+        "river",
+        "subquadratic",
         "abliteration",
         "coralbricks",
         "boundless",
@@ -345,7 +456,6 @@ _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS = frozenset(
         "featherless",
         "sakana",
         "jina",
-        "openrouter",
     }
 )
 
@@ -367,6 +477,8 @@ def _authoritative_provider_model_ids(
             provider_slug, str(spec["id"]), str(spec.get("upstream_id") or spec["id"]), at=at,
         )
     }
+    if provider_slug == "scaledown" and _scaledown_toolcall_manifest():
+        allowed.add(_TOOLCALL)
     path = _PROVIDER_MODELS_DIR / f"{provider_slug}.json"
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -385,6 +497,8 @@ def _authoritative_provider_model_ids(
             continue
         model_id = row.get("id")
         if not isinstance(model_id, str) or not model_id:
+            continue
+        if provider_slug == "scaledown" and model_id == _TOOLCALL:
             continue
         upstream_id = str(row.get("upstream_id") or model_id)
         if provider_model_operator_held(provider_slug, model_id, upstream_id):
@@ -901,6 +1015,10 @@ def _ingested_models_and_endpoints(
         model_id = raw_model.get("id")
         if not isinstance(model_id, str) or not model_id:
             continue
+        # Neither a stale snapshot nor a third-party listing can publish
+        # preview identities. Only the checked native manifest below can.
+        if model_id.startswith("onton/") or model_id in {STEALTH_ELIZA_QUARK, STEALTH_RED_DOLPHIN}:
+            continue
         raw_endpoints = [e for e in (raw_model.get("endpoints") or []) if isinstance(e, dict)]
         if not raw_endpoints:
             continue
@@ -912,6 +1030,10 @@ def _ingested_models_and_endpoints(
         for raw_ep in raw_endpoints:
             slug = raw_ep.get("tr_provider_slug")
             if not isinstance(slug, str) or slug not in PROVIDERS:
+                continue
+            if slug in {"onton", "stealth"}:
+                continue
+            if model_id in {_TOOLCALL, "google/gemini-decision-1"}:
                 continue
             upstream_id = str(raw_ep.get("model_id") or model_id)
             if _is_provider_deprecated_model(slug, model_id, upstream_id, at=at):
@@ -1098,8 +1220,106 @@ def _ingested_models_and_endpoints(
     return models, endpoints
 
 
+def _retained_chat_tariff(row: dict[str, Any]) -> bool:
+    """Only an upstream delisting with its last complete chat tariff, not a discovery or hold row."""
+    since = row.get("missing_since")
+    if row.get("routable_reason") != "delisted-upstream" or not isinstance(since, str):
+        return False
+    try:
+        if date.fromisoformat(since).isoformat() != since:
+            return False
+    except ValueError:
+        return False
+    return (
+        row.get("model_type") == "chat"
+        and row.get("endpoints") == ["chat/completions"]
+        and isinstance(row.get("upstream_id"), str)
+        and bool(row["upstream_id"].strip())
+        and provider_manifest_price_profile_is_valid(row)
+    )
+
+
+# Holds placed on a row that was serving, each of which leaves its tariff in
+# place. Rows waiting for a price, operator holds and unknown reasons are absent.
+_HELD_CHAT_REASONS = frozenset({
+    "provider-canary-failed", "provider-route-unserved", "provider-route-unavailable",
+    "provider-access-unavailable", "awaiting-canary", "delisted-upstream",
+})
+
+
+# What refreshes write on rows OPERATOR_HELD_PROVIDER_MODELS names, beyond those.
+_LISTED_HOLD_REASONS = _HELD_CHAT_REASONS | {
+    "provider-model-not-found", "provider-alias-unavailable", "provider-geographic-restriction",
+}
+
+
+def _numbers_are_readable(row: dict[str, Any]) -> bool:
+    """No number in row, however it is written, that is infinite (how JSON
+    1e309 reads), NaN or past 64 bits. The catalog's parsers raise on the first
+    two, which stops startup. A loop, so deep nesting cannot raise either."""
+    pending: list[object] = [row]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, int | float | str):
+            number: int | float
+            try:
+                # An integer stays one: a float cannot tell 2**63 - 1 from 2**63.
+                number = value if isinstance(value, int | float) else int(value)
+            except ValueError:
+                try:
+                    number = float(value)
+                except ValueError:  # a string that is not a number
+                    continue
+            if not abs(number) < 2**63:  # false for NaN too
+                return False
+    return True
+
+
+def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> bool:
+    """A held chat row that can finish requests authorized before the hold.
+
+    operator_listed is a row OPERATOR_HELD_PROVIDER_MODELS names. That hold is
+    ours and starts with a deploy, so the provider's row may still be routable.
+    Such a row has no hold reason; one that gives a reason must give a known one.
+
+    The refresh can reprice a held row, and most carry no missing_since, so
+    nothing here says which price an earlier request was authorized at. The
+    caller must not bill from this tariff (see HELD_CHAT_SETTLEMENT_ROUTES). A
+    delisting always records its date, so one without a valid date is refused;
+    the other holds record none, and none is assumed.
+    """
+    reason, endpoints, since = row.get("routable_reason"), row.get("endpoints"), row.get("missing_since")
+    if not isinstance(endpoints, list):
+        return False
+    live = operator_listed and row.get("routable", True) is True and reason is None
+    known = _LISTED_HOLD_REASONS if operator_listed else _HELD_CHAT_REASONS
+    held = row.get("routable") is False and isinstance(reason, str) and reason in known
+    if not (live or held) or not _numbers_are_readable(row):
+        return False
+    if since is not None or reason == "delisted-upstream":
+        try:
+            if not isinstance(since, str) or date.fromisoformat(since).isoformat() != since:
+                return False
+        except ValueError:
+            return False
+    return (
+        row.get("model_type") == "chat"
+        and all(isinstance(item, str) and item.strip() for item in endpoints)
+        and "chat/completions" in endpoints
+        and isinstance(row.get("upstream_id"), str)
+        and bool(row["upstream_id"].strip())
+        and provider_manifest_price_profile_is_valid(row)
+    )
+
+
 def _supplemental_provider_models_and_endpoints(
     *, at: datetime | None = None, held_decisions_only: bool = False,
+    delisted: dict[str, tuple[Model, ModelEndpoint]] | None = None,
+    held: dict[str, tuple[Model, ModelEndpoint]] | None = None,
 ) -> tuple[
     dict[str, Model], dict[str, ModelEndpoint]
 ]:
@@ -1119,7 +1339,7 @@ def _supplemental_provider_models_and_endpoints(
     """
     models: dict[str, Model] = {}
     endpoints: dict[str, ModelEndpoint] = {}
-    for provider_slug in (
+    for feed in (
         "abliterate",
         "abliteration",
         "decisionmodelsio",
@@ -1133,6 +1353,7 @@ def _supplemental_provider_models_and_endpoints(
         "google-vertex",
         "fireworks",
         "deepinfra",
+        "cohere",
         "deepseek",
         "grok",
         "gmi",
@@ -1163,6 +1384,7 @@ def _supplemental_provider_models_and_endpoints(
         "pearl",
         "confidential-ai",
         "scaledown",
+        "scaledown_toolcall",
         "stepfun",
         "relace",
         "recraft",
@@ -1190,6 +1412,7 @@ def _supplemental_provider_models_and_endpoints(
         "aion-labs",
         "sambanova",
         "arcee",
+        "perceptron-inc",
         "inception",
         "io-net",
         "tencent",
@@ -1201,6 +1424,17 @@ def _supplemental_provider_models_and_endpoints(
         "hixtube",
         "muna",
         "negbeta",
+        "general-reasoning",
+        "onton",
+        "particle",
+        "primalabs",
+        "liquid",
+        "lyber",
+        "doubleword",
+        "hetzner",
+        "lithosai",
+        "river",
+        "subquadratic",
         "coralbricks",
         "boundless",
         "zro",
@@ -1213,18 +1447,20 @@ def _supplemental_provider_models_and_endpoints(
         "krea",
         "fal",
         "meta",
-        "openrouter",
     ):
+        provider_slug = "scaledown" if feed == "scaledown_toolcall" else feed
         if held_decisions_only and provider_slug not in {"decisionmodelsio", "decisionmodelsio-eu"}:
             continue
-        path = _PROVIDER_MODELS_DIR / f"{provider_slug}.json"
+        path = _PROVIDER_MODELS_DIR / f"{feed}.json"
         if not path.exists() or provider_slug not in PROVIDERS:
             continue
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = _scaledown_toolcall_manifest() if feed == "scaledown_toolcall" else json.loads(path.read_text(encoding="utf-8"))
         raw_models = raw.get("models")
         if not isinstance(raw_models, list):
             continue
         catalog_valid_until = _provider_manifest_valid_until(provider_slug, raw)
+        if feed == "onton":
+            provider_slug = "stealth"
         provider = PROVIDERS[provider_slug]
         price_scale = _provider_manifest_price_scale(raw)
         for raw_model in raw_models:
@@ -1245,26 +1481,104 @@ def _supplemental_provider_models_and_endpoints(
                     **raw_model, **old_prices, "routable": True,
                     "decision_contract_hold": None, "decision_image_input_price_per_m": None,
                 }
-            # Discovery-only metadata rows must never produce catalog routes.
-            if raw_model.get("routable") is False:
+            # Use the same tariff parser on both sides of a rolling delisting.
+            # Archived routes never contribute to the public models or endpoints.
+            # An operator's listed hold archives the row too. The listing itself
+            # is the test: provider_model_operator_held also matches routes that
+            # were never served.
+            operator_listed = isinstance(raw_model.get("id"), str) and (
+                (provider_slug, raw_model["id"]) in provider_contracts.OPERATOR_HELD_PROVIDER_MODELS
+            )
+            archive = operator_listed or raw_model.get("routable") is False
+            archived_routes = None
+            if archive and provider_slug in GATEWAY_PREPAID_PROVIDER_SLUGS:
+                if not operator_listed and _retained_chat_tariff(raw_model):
+                    archived_routes = delisted
+                elif _held_chat_tariff(raw_model, operator_listed=operator_listed):
+                    archived_routes = held
+            if archive and archived_routes is None:
                 continue
             model_id = raw_model.get("id")
             if not isinstance(model_id, str) or not model_id:
                 continue
+            if model_id == _TOOLCALL and feed != "scaledown_toolcall":
+                continue
             upstream_id = raw_model.get("upstream_id")
             if not isinstance(upstream_id, str) or not upstream_id:
                 upstream_id = model_id
-            if provider_model_operator_held(provider_slug, model_id, upstream_id):
+            if provider_slug == "fireworks" and (model_id in FIREWORKS_NATIVE_PROTOCOLS or
+                    any(upstream_id == native for native, _ in FIREWORKS_NATIVE_PROTOCOLS.values())):
+                expected = FIREWORKS_NATIVE_PROTOCOLS.get(model_id)
+                if expected is None or expected[0] != upstream_id or raw_model.get("endpoints") != [expected[1]] or raw_model.get("model_type") != {"embeddings": "embedding", "rerank": "rerank", "decide": "decision"}[expected[1]]:
+                    continue
+            if feed == "general-reasoning" and (
+                raw_model.get("model_type") != "chat" or raw_model.get("endpoints") != ["chat/completions"]
+                or raw_model.get("input_modalities") != ["text"] or raw_model.get("output_modalities") != ["text"]
+                or raw_model.get("supported_features") != ["chat", "completion"]
+                or raw_model.get("routable") is not True or manifest_supported_parameters(raw_model) != ("max_tokens",)
+            ):
+                continue
+            if feed != "onton" and (
+                model_id.startswith("onton/") or model_id in {STEALTH_ELIZA_QUARK, STEALTH_RED_DOLPHIN}
+            ):
+                continue
+            if feed == "onton" and (
+                provider_model_operator_held(feed, model_id, upstream_id)
+                or _is_provider_deprecated_model(feed, model_id, upstream_id, at=at)
+                or not onton_intro_price_is_valid(raw_model)
+                or raw_model.get("endpoints") != ["chat/completions"]
+                or raw_model.get("input_modalities") != ["text"]
+                or raw_model.get("output_modalities") != ["text"]
+                or raw_model.get("supported_features") != ["chat", "completion"]
+                or raw_model.get("routable") is not True or raw_model.get("lifecycle_status") != "active"
+                or manifest_supported_parameters(raw_model) != ("max_tokens",)
+            ):
+                continue
+            if feed == "onton":
+                # Do not carry native IDs, display names or release links into
+                # endpoints, authorization metadata or public model pages.
+                model_id = upstream_id = STEALTH_ELIZA_QUARK
+                raw_model = {**raw_model, "display_name": "Eliza Quark", "documentation": None}
+            if feed == "cohere" and (upstream_id not in COHERE_COMMAND_NATIVE
+                                     or model_id != "cohere/" + upstream_id
+                                     or raw_model.get("endpoints") != ["chat/completions"]
+                                     or raw_model.get("model_type") != "chat"):
+                continue
+            if not operator_listed and provider_model_operator_held(provider_slug, model_id, upstream_id):
                 continue
             if _is_provider_deprecated_model(provider_slug, model_id, upstream_id, at=at):
                 continue
             if raw_model.get("model_type") not in (None, "chat", "image", "embedding", "decision", "video"):
                 continue
             endpoint_types = {str(item) for item in (raw_model.get("endpoints") or [])}
+            if model_id in GOOGLE_SQUARE_IMAGES or f"google/{upstream_id}" in GOOGLE_SQUARE_IMAGES:
+                if not (model_id in GOOGLE_SQUARE_IMAGES and provider_slug == "google-ai-studio"
+                        and upstream_id == model_id.removeprefix("google/")
+                        and raw_model.get("model_type") == "chat" and endpoint_types == {"images"}):
+                    continue
+            if model_id in OPENAI_IMAGE_26 and not (
+                provider_slug == "openai" and upstream_id == model_id.removeprefix("openai/")
+                and raw_model.get("model_type") == "image" and endpoint_types == {"images"}
+            ):
+                continue
             if not endpoint_types.intersection({"chat/completions", "images", "embeddings", "decide", "videos"}):
                 continue
             token_video = raw_model.get("model_type") == "video"
-            if token_video and (
+            hub_media = tencent_media.METERED.get(model_id)
+            if hub_media is not None:
+                kind = "video" if hub_media.seconds else "image"
+                if (
+                    provider_slug != "tencent" or model_id != f"tencent/{upstream_id}"
+                    or raw_model.get("model_type") != kind or endpoint_types != {kind + "s"}
+                    or raw_model.get("billing_unit") != "output_tokens" or "price_tiers" in raw_model
+                    or raw_model.get("input_token_price_per_m") != 0
+                    or raw_model.get("output_token_price_per_m") != tencent_media.RATE
+                    or raw_model.get("max_output_tokens") != hub_media.limit
+                    or (token_video and raw_model.get("output_token_price_per_m_by_resolution")
+                        != {hub_media.resolution: tencent_media.RATE})
+                ):
+                    continue
+            elif token_video and (
                 provider_slug != "byteplus" or endpoint_types != {"videos"}
                 or raw_model.get("billing_unit") != "output_tokens"
                 or model_id not in {"bytedance/seedance-2.5", "bytedance/seedance-2.0", "bytedance/seedance-2.0-fast"}
@@ -1272,6 +1586,15 @@ def _supplemental_provider_models_and_endpoints(
                 continue
             embedding = raw_model.get("model_type") == "embedding"
             decision = raw_model.get("model_type") == "decision"
+            native_route = (provider_slug, upstream_id)
+            system_one = SYSTEM_ONE_ROUTES.get(model_id) == native_route
+            rune = system_one and model_id == "fireworks/rune"
+            if (model_id in SYSTEM_ONE_ROUTES or native_route in SYSTEM_ONE_ROUTES.values()) and not (decision and system_one):
+                continue
+            if upstream_id in DEEPINFRA_DECISIONS.values() and not (decision and system_one):
+                continue
+            if model_id == "google/gemini-decision-1" and not (decision and provider_slug == "google-ai-studio"):
+                continue
             # Clef's hosted decision protocol is not chat. A generic /models
             # listing must not inherit Regolo's adapter or regional admission.
             if model_id == "cloudflare/clef-flash" and not decision:
@@ -1282,20 +1605,34 @@ def _supplemental_provider_models_and_endpoints(
                 model_id.startswith(BASETEN_SYSTEMONE_PREFIX) or upstream_id.startswith(BASETEN_SYSTEMONE_PREFIX)
             ):
                 continue
+            # Decision Models serves nothing else.
+            if provider_slug in DECISION_MODELS_PROVIDERS and not decision:
+                continue
             if decision and (
                 not (
-                    (provider_slug in {"decisionmodelsio", "decisionmodelsio-eu"} and model_id.startswith(provider_slug + "/s1-"))
+                    (provider_slug in DECISION_MODELS_PROVIDERS and model_id == decision_models_id(provider_slug, upstream_id))
                     or (provider_slug == "regolo" and model_id == "cloudflare/clef-flash" and upstream_id == "clef-flash")
+                    or (provider_slug == "google-ai-studio" and model_id == "google/gemini-decision-1" and upstream_id == "gemini-decision-1")
                     or (provider_slug == "baseten" and baseten_systemone_model_reviewed(model_id, upstream_id))
+                    or system_one
                 )
                 or not decision_manifest_price_is_valid(raw_model)
             ):
                 continue
             if embedding and (not provider.supports_embeddings or endpoint_types != {"embeddings"}):
                 continue
+            if model_id == PHALA_QWEN_EMBED or (provider_slug == "phala" and embedding):
+                if not (
+                    embedding and provider_slug == "phala" and model_id == PHALA_QWEN_EMBED
+                    and upstream_id == PHALA_QWEN_NATIVE and raw_model.get("input_modalities") == ["text"]
+                    and raw_model.get("output_modalities") == ["embeddings"]
+                    and raw_model.get("provider_route_class") == "aci_embedding"
+                    and raw_model.get("context_length") == 32768
+                ):
+                    continue
             # These providers bill per generated image, through a fixed hold.
             fixed_price_image = (
-                raw_model.get("model_type") == "image" and model_id not in OPENAI_IMAGE_MODEL_IDS
+                raw_model.get("model_type") == "image" and model_id not in OPENAI_IMAGE_MODEL_IDS and hub_media is None
             )
             # Every other route is billed by tokens. A missing token price
             # would parse as zero and bill at the customer floor, or at zero
@@ -1323,7 +1660,7 @@ def _supplemental_provider_models_and_endpoints(
                 for resolution, raw_price in raw_resolution_prices.items():
                     price = _provider_manifest_exact_integer(raw_price)
                     if (
-                        resolution not in {"480p", "720p", "1080p"}
+                        (resolution not in {"480p", "720p", "1080p"} and hub_media is None)
                         or price is None or price <= 0
                         or (resolution in {"480p", "720p"} and price * price_scale != completion_cost)
                     ):
@@ -1336,7 +1673,7 @@ def _supplemental_provider_models_and_endpoints(
                     continue
             if (embedding or decision) and (
                 prompt_cost <= 0 or completion_cost != 0
-                or "price_tiers" in raw_model or "cached_input_token_price_per_m" in raw_model
+                or "price_tiers" in raw_model or (not rune and "cached_input_token_price_per_m" in raw_model)
             ):
                 continue
             cached_raw = raw_model.get("cached_input_token_price_per_m")
@@ -1400,8 +1737,8 @@ def _supplemental_provider_models_and_endpoints(
                 if not (embedding or decision) and not provider_manifest_price_profile_is_valid(raw_model):
                     continue
                 completion_price = 0
-                tiers = _flat_tier(prompt_price, 0)
-            if token_video:
+                tiers = _flat_tier(prompt_price, 0, cached_price if rune else None)
+            if token_video or hub_media is not None:
                 prompt_price, cached_price = 0, None
                 tiers = _flat_tier(0, completion_price)
             publisher = (
@@ -1425,6 +1762,9 @@ def _supplemental_provider_models_and_endpoints(
                 supports_chat="chat/completions" in endpoint_types,
                 supports_embeddings=embedding,
             )
+            if model_id == PHALA_QWEN_EMBED:
+                # Fixed 4096-dimensional float vectors. Never advertise truncation.
+                supported_parameters = ()
             reliability = raw_model.get("reliability")
             if not isinstance(reliability, dict):
                 reliability = {}
@@ -1445,7 +1785,7 @@ def _supplemental_provider_models_and_endpoints(
                     raw_model.get("input_modalities"),
                     default=("text",),
                 ),
-                output_modalities=("decision",) if decision else _modalities(
+                output_modalities=("video",) if token_video else ("decision",) if decision else ("embeddings",) if embedding else _modalities(
                     raw_model.get("output_modalities"),
                     default=("text",),
                 ),
@@ -1464,27 +1804,9 @@ def _supplemental_provider_models_and_endpoints(
                 published_price_tiers=tiers,
                 documentation=_model_documentation(raw_model.get("documentation")),
             )
-            existing = models.get(model_id)
-            if existing is None:
-                models[model_id] = model
-            else:
-                models[model_id] = replace(
-                    existing,
-                    # The row that created the model may state no window while
-                    # a later route's does; 0 would publish an unusable window.
-                    context_length=existing.context_length or model.context_length,
-                    input_modalities=tuple(
-                        dict.fromkeys((*existing.input_modalities, *model.input_modalities))
-                    ),
-                    output_modalities=tuple(
-                        dict.fromkeys((*existing.output_modalities, *model.output_modalities))
-                    ),
-                    documentation=existing.documentation or model.documentation,
-                )
-
             if provider_slug in GATEWAY_PREPAID_PROVIDER_SLUGS:
                 credits_id = f"{model_id}@{provider_slug}/prepaid"
-                endpoints[credits_id] = ModelEndpoint(
+                credits = ModelEndpoint(
                     id=credits_id,
                     model_id=model_id,
                     provider=provider_slug,
@@ -1510,10 +1832,33 @@ def _supplemental_provider_models_and_endpoints(
                     stream_idle_timeout_seconds=_positive_float(
                         reliability.get("stream_idle_timeout_seconds")
                     ),
-                    catalog_valid_until=catalog_valid_until,
+                    catalog_valid_until=_EXPIRED_PROVIDER_MANIFEST if archive else catalog_valid_until,
                     output_token_price_per_m_by_resolution=resolution_prices,
                 )
-            if provider.supports_byok:
+                if archived_routes is not None:
+                    archived_routes[credits_id] = (model, credits)
+                    continue
+                endpoints[credits_id] = credits
+
+            existing = models.get(model_id)
+            if existing is None:
+                models[model_id] = model
+            else:
+                models[model_id] = replace(
+                    existing,
+                    # The row that created the model may state no window while
+                    # a later route's does; 0 would publish an unusable window.
+                    context_length=existing.context_length or model.context_length,
+                    input_modalities=tuple(
+                        dict.fromkeys((*existing.input_modalities, *model.input_modalities))
+                    ),
+                    output_modalities=_merged_output_modalities(existing, model),
+                    documentation=existing.documentation or model.documentation,
+                )
+            if (provider.supports_byok and model_id not in {"google/gemini-decision-1", *GOOGLE_SQUARE_IMAGES}
+                    and model_id != PHALA_QWEN_EMBED
+                    and not (provider_slug == "fireworks" and model_id in FIREWORKS_NATIVE_PROTOCOLS)
+                    and model_id not in OPENAI_IMAGE_26 and not system_one):
                 byok_id = f"{model_id}@{provider_slug}/byok"
                 endpoints[byok_id] = ModelEndpoint(
                     id=byok_id,
@@ -1656,6 +2001,7 @@ def _embedding_models() -> dict[str, Model]:
             supported_parameters=manifest_supported_parameters(
                 {}, supports_chat=False, supports_embeddings=True
             ),
+            output_modalities=("embeddings",),
             prepaid_available=True,
             byok_available=True,
             prompt_price_microdollars_per_million_tokens=prompt_price,
@@ -1694,6 +2040,10 @@ def _embedding_models() -> dict[str, Model]:
                 continue
             if not isinstance(upstream_id, str) or not upstream_id:
                 continue
+            # Its exact prepaid embedding endpoint is built by supplemental
+            # ingestion. Do not replace the shared model or synthesize BYOK.
+            if provider_slug in {"fireworks", "hetzner", "phala"} or model_id == PHALA_QWEN_EMBED:
+                continue
             input_cost = _provider_manifest_price_cost(
                 row.get("input_token_price_per_m"),
                 price_scale=price_scale,
@@ -1721,6 +2071,77 @@ def _embedding_models() -> dict[str, Model]:
                 output_modalities=("embeddings",),
                 prepaid_available=provider.supports_prepaid,
                 byok_available=provider.supports_byok,
+                prompt_price_microdollars_per_million_tokens=prompt_price,
+                completion_price_microdollars_per_million_tokens=0,
+                published_prompt_price_microdollars_per_million_tokens=prompt_price,
+                published_completion_price_microdollars_per_million_tokens=0,
+                price_tiers=_flat_tier(prompt_price, 0, None),
+                published_price_tiers=_flat_tier(prompt_price, 0, None),
+            )
+    return models
+
+
+def _rerank_models() -> dict[str, Model]:
+    """Load priced rerank metadata for providers with rerank enabled."""
+    models: dict[str, Model] = {}
+    for path in sorted(_PROVIDER_MODELS_DIR.glob("*.json")):
+        provider_slug = path.stem
+        provider = PROVIDERS.get(provider_slug)
+        if provider is None or not provider.supports_rerank:
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        rows = raw.get("models") if isinstance(raw, dict) else None
+        if not isinstance(rows, list):
+            continue
+        price_scale = _provider_manifest_price_scale(raw)
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or row.get("routable") is False
+                or row.get("model_type") != "rerank"
+                or not provider_manifest_row_price_is_valid(row)
+            ):
+                continue
+            endpoints = {str(item) for item in (row.get("endpoints") or [])}
+            if endpoints != {"rerank"}:
+                continue
+            model_id = row.get("id")
+            upstream_id = row.get("upstream_id")
+            if not isinstance(model_id, str) or not model_id:
+                continue
+            if not isinstance(upstream_id, str) or not upstream_id:
+                continue
+            if provider_slug == "fireworks" and FIREWORKS_NATIVE_PROTOCOLS.get(model_id) != (upstream_id, "rerank"):
+                continue
+            input_cost = _provider_manifest_price_cost(
+                row.get("input_token_price_per_m"),
+                price_scale=price_scale,
+            )
+            if input_cost <= 0:
+                continue
+            prompt_price = _customer_price(input_cost)
+            context_length = _as_positive_int(row.get("context_length")) or 8192
+            input_modalities = tuple(
+                str(value) for value in (row.get("input_modalities") or ["text"])
+            )
+            models[model_id] = Model(
+                id=model_id,
+                name=str(row.get("display_name") or model_id),
+                provider=provider_slug,
+                context_length=context_length,
+                upstream_id=upstream_id,
+                supports_chat=False,
+                supports_messages=False,
+                supports_embeddings=False,
+                supports_rerank=True,
+                supported_parameters=(),
+                input_modalities=input_modalities,
+                output_modalities=("scores",),
+                prepaid_available=provider.supports_prepaid,
+                byok_available=False,
                 prompt_price_microdollars_per_million_tokens=prompt_price,
                 completion_price_microdollars_per_million_tokens=0,
                 published_prompt_price_microdollars_per_million_tokens=prompt_price,
@@ -1768,17 +2189,6 @@ def _input_only_manifest_cost(
     return None
 
 
-# Providers through which we route Anthropic-authored (anthropic/*) models on
-# Credits. First-party Anthropic, Vertex, and Bedrock surfaces are allowed. Resellers that
-# merely list Claude ids are intentionally excluded (see _keep policy below).
-_ANTHROPIC_FIRST_PARTY_PROVIDERS: frozenset[str] = frozenset(
-    # First-party Anthropic surfaces are OK for Claude Credits routing; resellers
-    # are not. Vertex + Bedrock included per product decision (2026-07-18) so
-    # Claude-on-Vertex/Bedrock Credits routes are permitted when they exist.
-    {"anthropic", "google-vertex", "bedrock", "aws-bedrock", "amazon-bedrock"}
-)
-
-
 def _provider_manifest_dark_model_ids() -> dict[str, frozenset[str]]:
     """Return provider-native routes explicitly held by fresh discovery."""
 
@@ -1794,7 +2204,13 @@ def _provider_manifest_dark_model_ids() -> dict[str, frozenset[str]]:
         rows = raw.get("models")
         if not isinstance(provider_slug, str) or not isinstance(rows, list):
             continue
-        dark[provider_slug] = frozenset(
+        if path.stem == "scaledown_toolcall":
+            if provider_slug != "scaledown":
+                continue
+            rows = [row for row in rows if isinstance(row, dict) and row.get("id") == _TOOLCALL]
+        elif provider_slug == "scaledown":
+            rows = [row for row in rows if isinstance(row, dict) and row.get("id") != _TOOLCALL]
+        dark[provider_slug] = dark.get(provider_slug, frozenset()) | frozenset(
             row["id"]
             for row in rows
             if isinstance(row, dict)
@@ -1818,6 +2234,9 @@ def _filter_unserved_provider_endpoints(
     Seven complementary filters apply:
       * operator hold    — drop deliberately disabled provider/model routes for
         every usage type, including third-party Lightning/Cloudflare passthrough.
+      * closed weights   — drop every route (Credits and BYOK) for a closed-weight
+        model on a provider that is not its maker or an authorized cloud
+        (see trusted_router.closed_weight_routes).
       * provider deprecation — drop a disabled upstream route on one provider for
         every usage type (Nebius June 2026 retirements).
       * discovery hold   — drop prepaid routes explicitly held by a fresh
@@ -1826,8 +2245,6 @@ def _filter_unserved_provider_endpoints(
         providers and account-verified Credits models for static allowlists.
       * model denylist    — drop the listed Credits models on EVERY provider (GPT-5.4/pro).
       * provider denylist — drop a Credits model on ONE provider only (gmi closed models).
-      * Claude first-party — route Anthropic-authored models via Anthropic only
-        for Credits, never resellers (policy; see _ANTHROPIC_FIRST_PARTY_PROVIDERS).
     """
     allow = dict(_PROVIDER_SERVED_MODEL_ALLOWLIST)
     dark = _provider_manifest_dark_model_ids()
@@ -1836,6 +2253,8 @@ def _filter_unserved_provider_endpoints(
 
     def _keep(endpoint: ModelEndpoint) -> bool:
         if provider_model_operator_held(endpoint.provider, endpoint.model_id, endpoint.upstream_id):
+            return False
+        if closed_weight_route_disallowed(endpoint.provider, endpoint.model_id):
             return False
         if endpoint.usage_type == "Credits" and endpoint.provider in PREPAID_PROVIDER_HOLD_REASONS:
             return False
@@ -1867,18 +2286,6 @@ def _filter_unserved_provider_endpoints(
             return False
         if endpoint.usage_type != "Credits":
             return True
-        # Policy (2026-07-18): serve Anthropic-authored models via Anthropic
-        # directly for Credits, not resellers. Resellers list Claude ids they
-        # mostly don't actually serve (uniform upstream 404s) and add no value
-        # over first-party; keeping them only produced dead routes and alert
-        # noise. BYOK is untouched — a customer's own reseller key is their
-        # choice. Extend _ANTHROPIC_FIRST_PARTY_PROVIDERS if first-party
-        # Vertex/Bedrock Claude routing is ever enabled.
-        if (
-            endpoint.model_id.startswith("anthropic/")
-            and endpoint.provider not in _ANTHROPIC_FIRST_PARTY_PROVIDERS
-        ):
-            return False
         if endpoint.provider in allow and endpoint.model_id not in allow[endpoint.provider]:
             return False
         if endpoint.model_id in _UNSERVED_CREDITS_MODELS:

@@ -27,6 +27,7 @@ def test_fal_comma_prices_still_reject_conflicting_standard_rates() -> None:
         )
 
 
+@pytest.mark.live_catalog
 def test_streamlake_deprecated_vl_thinking_is_not_substituted() -> None:
     model = "qwen/qwen3-vl-235b-a22b-thinking"
     native = "Qwen3-VL-235B-A22B-Thinking"
@@ -38,6 +39,7 @@ def test_streamlake_deprecated_vl_thinking_is_not_substituted() -> None:
     assert model not in rotation_candidates().get("streamlake", [])
 
 
+@pytest.mark.live_catalog
 def test_pearl_unknown_gemma_is_held_without_affecting_other_providers() -> None:
     model = "google/gemma-4-31b-it"
     assert provider_model_operator_held("pearl", model, "google/gemma-4-31B-it")

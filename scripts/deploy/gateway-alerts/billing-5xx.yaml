@@ -4,24 +4,61 @@ enabled: true
 documentation:
   mimeType: text/markdown
   content: |
-    A customer-facing authorize, settle, or refund call returned an unexpected
-    5xx. Treat this as immediate router-core impact. Intentional 501
-    compatibility rejections are excluded because they happen before a billing
-    hold and do not indicate storage or settlement failure. Authorize 503s are
-    excluded here only because "TR Gateway: authorize 503 not lease headroom"
-    pages on every one the app did not mark as designed and retryable: lease
-    headroom (the 503 TR_FASTPATH_LEASE_HEADROOM_503 answers when a
-    workspace's credits are held by fast-path leases) or rebalance busy (the
-    503 for credit spread across shards while the workspace's rebalance
-    cooldown is held, which "TR Gateway: credit rebalance busy" bounds);
-    that policy must exist before this filter is
-    applied. Inspect Cloud Run request logs, Spanner transaction contention,
-    and billing invariants. Do not silence the alert merely because Spanner is
-    otherwise healthy. Runbook: docs/spanner-reliability.md.
+    A request log matched this policy's filter: as a rule an authorize, settle,
+    or refund call that got a 5xx, or a heartbeat that got one from the edge or
+    from the load balancer. Treat this as immediate router-core impact until the
+    log says otherwise. What follows is of URLs without a query
+    string: the filter reads the whole URL.
+
+    Left out, of what Cloud Run answers (an unversioned settle's or heartbeat's
+    503 that the load balancer makes itself pages here at once):
+
+    - 501, which refuses a request before any billing hold.
+    - Authorize 503s. "TR Gateway: authorize 503 not lease headroom" pages when
+      their count and that of the lines that mark one as designed and retryable
+      have differed for three minutes, either way. Marked are lease headroom
+      (TR_FASTPATH_LEASE_HEADROOM_503), and those that
+      "TR Gateway: credit rebalance busy", "TR Gateway: strict budget busy" and
+      "TR Gateway: credit headroom raced" bound.
+    - Settle 503s. "TR Gateway: settle 503 not marked retryable" compares the
+      count of settle and refund 503s with that of the async_settle.unavailable
+      lines in the same way. A marked one the gateway retries on the same
+      settlement identity until the outcome is confirmed. "TR Gateway: settle
+      unavailable surge" bounds the marked ones except reason=lease_recorded:
+      there the lease's auditor books the winning outcome in lease order; the
+      submitted terminal's charge is not guaranteed to win, as an earlier refund
+      or reap can, and the outcome is decided by the lease rather than lost.
+
+    These policies must exist before this filter is applied. Of what Cloud Run
+    answers, refund 503s and every settle 5xx but a 501 or a 503 still page here
+    at once. Because
+    unversioned /internal/gateway/settle and unversioned
+    /internal/gateway/heartbeat each carry a 24 s route timeout across both
+    tr-fastpath-edge-backend and trusted-router-control-terminal-c1-backend, this
+    same policy also reads
+    both backends' http_load_balancer request logs for exact unversioned
+    /internal/gateway/settle and /internal/gateway/heartbeat. On
+    tr-fastpath-edge-backend it reads every 5xx but a 501 and but a 503 that the
+    edge sent (jsonPayload.statusDetails = "response_sent_by_backend"). On
+    trusted-router-control-terminal-c1-backend it reads every 5xx but those that
+    the backend sent. A settle that got a 504 can have been booked all the same.
+
+    All of it shares this one policy, which notifies at most once in 30
+    minutes: a failure within 30 minutes of another may notify nobody. Read the
+    logs until it has stopped, not the mail.
+
+    Not read here: a 503 that Cloud Run answered to any heartbeat, and any 5xx
+    that it answered to one sent straight to it. The deploy gate
+    (scripts/deploy/assert_no_billing_5xx.sh) reads both.
+
+    Inspect Cloud Run request logs, load balancer request logs, Spanner
+    transaction contention, and billing invariants. Do not silence the alert
+    merely because Spanner is otherwise healthy. Runbook:
+    docs/spanner-reliability.md.
 conditions:
   - displayName: "Any internal gateway billing 5xx"
     conditionMatchedLog:
-      filter: 'resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router" AND httpRequest.status >= 500 AND httpRequest.status < 600 AND httpRequest.status != 501 AND httpRequest.requestUrl =~ "/internal/gateway/(authorize|settle|refund)([?].*)?$" AND NOT (httpRequest.status = 503 AND httpRequest.requestUrl =~ "/internal/gateway/authorize([?].*)?$")'
+      filter: '(resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router" AND httpRequest.status >= 500 AND httpRequest.status < 600 AND httpRequest.status != 501 AND httpRequest.requestUrl =~ "/internal/gateway/(authorize|settle|refund)([?].*)?$" AND NOT (httpRequest.status = 503 AND httpRequest.requestUrl =~ "/internal/gateway/settle([?].*)?$") AND NOT (httpRequest.status = 503 AND httpRequest.requestUrl =~ "/internal/gateway/authorize([?].*)?$")) OR (resource.type = "http_load_balancer" AND resource.labels.backend_service_name = "tr-fastpath-edge-backend" AND httpRequest.status >= 500 AND httpRequest.status < 600 AND httpRequest.status != 501 AND httpRequest.requestUrl =~ "^https?://[^/?#]+/internal/gateway/(settle|heartbeat)([?].*)?$" AND NOT (httpRequest.status = 503 AND jsonPayload.statusDetails = "response_sent_by_backend")) OR (resource.type = "http_load_balancer" AND resource.labels.backend_service_name = "trusted-router-control-terminal-c1-backend" AND httpRequest.status >= 500 AND httpRequest.status < 600 AND httpRequest.requestUrl =~ "^https?://[^/?#]+/internal/gateway/(settle|heartbeat)([?].*)?$" AND NOT (jsonPayload.statusDetails = "response_sent_by_backend"))'
 alertStrategy:
   notificationRateLimit:
     period: 1800s

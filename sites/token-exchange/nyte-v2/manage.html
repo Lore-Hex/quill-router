@@ -5,19 +5,19 @@
   <form id="holder-email-form">
     <label for="holder-email">Purchase email</label>
     <input id="holder-email" type="email" autocomplete="email" maxlength="254" required>
-    <button class="btn btn-primary" type="submit">Email me a link</button>
+    <button data-cta="manage_email_link" class="btn btn-primary" type="submit">Email me a link</button>
   </form>
-  <button id="holder-redeem" class="btn btn-primary" type="button" hidden>Open my reservations</button>
+  <button data-cta="manage_open" id="holder-redeem" class="btn btn-primary" type="button" hidden>Open my reservations</button>
   <p id="holder-status" role="status" aria-live="polite"></p>
   <div id="holder-positions"></div>
-  <button id="holder-more" class="btn btn-secondary" type="button" hidden>More reservations</button>
+  <button data-cta="manage_more" id="holder-more" class="btn btn-secondary" type="button" hidden>More reservations</button>
   <form id="holder-backfill" hidden>
     <p>Missing an older purchase? Enter the purchase email again to retrieve its Stripe receipt.</p>
     <label for="holder-old-email">Purchase email</label>
     <input id="holder-old-email" type="email" autocomplete="email" maxlength="254" required>
-    <button class="btn btn-secondary" type="submit">Find older reservations</button>
+    <button data-cta="manage_find_older" class="btn btn-secondary" type="submit">Find older reservations</button>
   </form>
   <p class="doc-note">Full refund requests received within 30 days of purchase are recorded immediately and sent to our team for a Stripe refund to the original card. After that window, you may list available lots when resale is enabled. You can withdraw unsold listed lots at any time.</p>
-  <p><a href="/reserved-tokens-terms">Read the resale rules</a> · <a href="/buy">Buy reserved tokens</a></p>
-  <noscript>Please enable JavaScript to use private reservation links, or email <a href="mailto:enterprise@trustedrouter.com">enterprise@trustedrouter.com</a> for assistance.</noscript>
+  <p><a data-cta="manage_resale_rules" href="/reserved-tokens-terms">Read the resale rules</a> · <a data-cta="manage_buy" href="/buy">Buy reserved tokens</a></p>
+  <noscript>Please enable JavaScript to use private reservation links, or email <a data-cta="manage_email" href="mailto:enterprise@trustedrouter.com">enterprise@trustedrouter.com</a> for assistance.</noscript>
 </section>

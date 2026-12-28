@@ -151,7 +151,8 @@ def test_legacy_mantle_catalog_waits_for_each_cloud_gateway_upgrade(monkeypatch,
     runtime = {ep.model_id for ep in endpoints.values()
                if ep.provider == "amazon-bedrock" and ep.model_id in bedrock.runtime.PROFILES}
     # Qualification permits an available route; it cannot revive a failed canary.
-    assert runtime == (available_runtime if region != "unknown" else set())
+    expected = available_runtime if allowed else available_runtime - {"anthropic/claude-sonnet-5.6"}
+    assert runtime == (expected if region != "unknown" else set())
 
 
 @pytest.mark.parametrize("region,allowed", [
@@ -216,19 +217,26 @@ def test_failed_fetch_resets_discovery(monkeypatch):
 
 @pytest.mark.parametrize("runtime_qualified", [False, True])
 def test_canary_requires_usage_and_failed_route_stays_held(monkeypatch, tmp_path, runtime_qualified):
-    monkeypatch.setattr(bedrock, "BEDROCK_RUNTIME_GATEWAY_REGIONS",
+    from trusted_router import provider_contracts
+
+    monkeypatch.setattr(provider_contracts, "BEDROCK_RUNTIME_GATEWAY_REGIONS",
                         frozenset({"us-central1"}) if runtime_qualified else frozenset())
     monkeypatch.setenv("BEDROCK_API_KEY", "test-token")
     monkeypatch.setattr(bedrock, "MANIFEST_PATH", tmp_path / "bedrock.json")
     monkeypatch.setattr(bedrock, "fetch_json", lambda url, **kw: catalog("openai.gpt-oss-20b") if url == bedrock.URL else tariff())
     monkeypatch.setattr(bedrock, "fetch_model_limits", lambda _model: {})
     monkeypatch.setattr(bedrock.runtime, "fetch_runtime_prices", lambda: {
-        model: ModelPrice(110_000, 550_000) for model in bedrock.runtime.PROFILES
+        model: ModelPrice(110_000, 550_000) for model in bedrock.runtime.PROFILES | bedrock.runtime.PENDING_PROFILES
     })
     monkeypatch.setattr(bedrock.runtime, "fetch_runtime_rows", lambda _key: {
         model: {"id": model, "upstream_id": profile, "context_length": 1_000_000,
                 "endpoints": ["chat/completions"]}
         for model, profile in bedrock.runtime.PROFILES.items()
+    } | {
+        model: {"id": model, "upstream_id": profile, "context_length": 1_000_000,
+                "endpoints": ["chat/completions"], "routable": False,
+                "routable_reason": "runtime-enclave-rollout-pending"}
+        for model, profile in bedrock.runtime.PENDING_PROFILES.items()
     })
     runtime_probes = []
     def runtime_probe(key, model):
@@ -249,6 +257,11 @@ def test_canary_requires_usage_and_failed_route_stays_held(monkeypatch, tmp_path
     assert row["routable"] is False
     assert row["routable_reason"] == "provider-canary-failed"
     assert set(runtime_probes) == set(bedrock.runtime.PROFILES)
+    for model in bedrock.runtime.PENDING_PROFILES:
+        assert model not in result.prices
+        assert model not in rows
+        assert model not in bedrock.UPSTREAM_ID_MAP
+        assert any(model in note for note in result.notes)
     for model, profile in bedrock.runtime.PROFILES.items():
         assert rows[model]["upstream_id"] == profile
         assert rows[model]["routable"] is runtime_qualified
@@ -272,7 +285,8 @@ def test_registration_and_conservative_privacy():
     assert _import_provider("amazon_bedrock") is bedrock
     assert any(row[0] == slug for row in _DISCOVERABLE_MANIFEST_PROVIDERS)
     provider = PROVIDERS[slug]
-    assert not provider.supports_byok
+    # BYOK takes a native AWS credential (Bedrock API key or IAM keys).
+    assert provider.supports_byok
     assert not provider.provider_zero_data_retention
     assert not provider.prepaid_zero_data_retention
     assert not provider.provider_e2ee
@@ -280,9 +294,14 @@ def test_registration_and_conservative_privacy():
     assert "BEDROCK_API_KEY:trustedrouter-bedrock-api-key" in (root / ".github/workflows/refresh-prices.yml").read_text()
 
 
-def test_committed_routes_use_bedrock_ids_prices_and_fail_closed_holds():
+def test_committed_routes_use_bedrock_ids_prices_and_fail_closed_holds(monkeypatch, tmp_path):
+    from tests.pinned_manifests import serve_committed_route
     from trusted_router.catalog import MODEL_ENDPOINTS
     from trusted_router.pricing import _customer_price
+
+    # The committed row's Bedrock id and prices, whether or not the hourly
+    # refresh has the route down this hour.
+    serve_committed_route(monkeypatch, tmp_path, "openai/gpt-oss-20b@amazon-bedrock/prepaid")
 
     endpoint = MODEL_ENDPOINTS["openai/gpt-oss-20b@amazon-bedrock/prepaid"]
     assert endpoint.upstream_id == "openai.gpt-oss-20b"

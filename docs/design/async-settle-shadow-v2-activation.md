@@ -1,5 +1,9 @@
 # P6 first-window activation — round 2
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 This package prepares and records the first-window actions in §15.8. It does
 not establish a production PASS. The example plan is a review worksheet: its
 zero SHAs and every REVIEW entry must be replaced and independently reviewed.

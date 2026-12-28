@@ -21,6 +21,7 @@ from tests.pinned_manifests import (
     PARASAIL_QWEN_3_5_397B,
     build_manifest_rows,
 )
+from tests.provider_holds import assert_provider_still_serves, assert_still_served
 from trusted_router import catalog_ingest, provider_lifecycle
 from trusted_router.catalog import (
     ADVISOR_CATALOG_MODEL_ORDERS,
@@ -95,6 +96,7 @@ from trusted_router.catalog import (
     SOCRATES_PRO_PLUS_1_0_MODEL_ID,
     SOCRATES_PRO_PLUS_MODEL_ID,
     SYNTH_MODEL_ID,
+    VERIFIED_MODEL_ID,
     ZDR_MODEL_ID,
     ZEUS_1_0_MINI_MODEL_ID,
     ZEUS_1_0_MODEL_ID,
@@ -134,10 +136,13 @@ from trusted_router.catalog_ingest import (
     _modalities,
 )
 from trusted_router.config import Settings
+from trusted_router.gateway_confidential_routes import local_gateway_endpoint
 from trusted_router.main import create_app
+from trusted_router.open_weight_checkpoints import API_ONLY_MODELS, PUBLISHED_CHECKPOINTS
 from trusted_router.pricing import _customer_price
 from trusted_router.provider_lifecycle import (
     BASETEN_SEPTEMBER_2026_RETIREMENT_AT,
+    CONFIDENTIAL_AI_FLASH_1017_RETIREMENT_AT,
     FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT,
     TOGETHER_NOVEMBER_6_RETIREMENT_AT,
     WAFER_KIMI_K26_RETIREMENT_AT,
@@ -243,8 +248,7 @@ def test_archimedes_private_proxy_tracks_mistral_large_without_exposing_it() -> 
     assert "mistral-large-4" not in encoded
 
 
-def test_every_catalog_model_has_integer_prices_and_valid_provider() -> None:
-    assert len(PROVIDERS) >= 8
+def test_kimi_routes_carry_their_manifests_ids_and_prices() -> None:
     assert "kimi" in PROVIDERS
     # Each host that lists Kimi K3 serves it on the exact upstream id its
     # manifest names, and Moonshot's own route at Moonshot's price, marked up.
@@ -281,8 +285,12 @@ def test_every_catalog_model_has_integer_prices_and_valid_provider() -> None:
             endpoint.completion_price_microdollars_per_million_tokens
             for endpoint in kimi_k3_endpoints
         }
-    if "moonshotai/kimi-k2.6" in MODELS:
-        assert "moonshotai/kimi-k2.6" in [model.id for model in auto_candidate_models()]
+
+
+@pytest.mark.live_catalog
+def test_every_catalog_model_has_integer_prices_and_valid_provider() -> None:
+    assert len(PROVIDERS) >= 8
+    assert len(MODELS) >= 100
     for model in MODELS.values():
         assert model.provider in PROVIDERS
         assert isinstance(model.prompt_price_microdollars_per_million_tokens, int)
@@ -322,13 +330,18 @@ def test_parasail_liberty_catalog_publishes_fixed_credits_only_price() -> None:
     ]
 
 
+@pytest.mark.live_catalog
 def test_every_prepaid_endpoint_is_backed_by_attested_gateway_dispatch() -> None:
-    credits_providers = {
-        endpoint.provider
-        for endpoint in MODEL_ENDPOINTS.values()
-        if endpoint.usage_type == "Credits"
-    }
-    assert credits_providers <= GATEWAY_PREPAID_PROVIDER_SLUGS
+    # Only the measured local worker has no external provider adapter.
+    assert "trustedrouter" not in GATEWAY_PREPAID_PROVIDER_SLUGS
+    for endpoint in MODEL_ENDPOINTS.values():
+        if endpoint.usage_type != "Credits":
+            continue
+        if endpoint.provider == "trustedrouter":
+            assert endpoint.id in {"hixtube/peanut@trustedrouter/prepaid", "hixtube/walnut@trustedrouter/prepaid"}
+            assert local_gateway_endpoint(endpoint)
+        else:
+            assert endpoint.provider in GATEWAY_PREPAID_PROVIDER_SLUGS
 
 
 def test_model_storage_flag_is_gateway_scoped_endpoint_flag_is_provider_scoped(
@@ -374,7 +387,8 @@ _NATIVE_PROVIDER_LINEUPS = [
             # canaries follow the successors that notice names.
             "qwen/qwen3.8-27b",
             "deepseek/deepseek-v4.1-flash-1017",
-            "MiniMaxAI/MiniMax-M3",
+            # M3 retires on Dec 21; keep both funding modes under test.
+            "z-ai/glm-5.3",
             "moonshotai/kimi-k3",
         ],
     ),
@@ -456,10 +470,11 @@ def test_native_provider_catalogs_still_serve_their_lineups(
 
     assert len(provider_model_ids) >= min_model_count
     for model_id in sample_ids:
-        assert f"{model_id}@{provider}/prepaid" in MODEL_ENDPOINTS
-        assert f"{model_id}@{provider}/byok" in MODEL_ENDPOINTS
+        assert_still_served(f"{model_id}@{provider}/prepaid")
+        assert_still_served(f"{model_id}@{provider}/byok")
 
 
+@pytest.mark.live_catalog
 def test_novita_native_catalog_preserves_every_eligible_manifest_row() -> None:
     from tests import catalog_vehicles
     from trusted_router.catalog_ingest import (
@@ -517,6 +532,7 @@ def test_cerebras_native_catalog_preserves_every_live_model_id() -> None:
         assert f"{model_id}@cerebras/byok" in MODEL_ENDPOINTS
 
 
+@pytest.mark.live_catalog
 def test_non_chat_deepseek_ocr_is_not_routable_as_chat() -> None:
     assert "deepseek/deepseek-ocr-2@deepseek/prepaid" not in MODEL_ENDPOINTS
     assert "deepseek/deepseek-ocr-2@deepseek/byok" not in MODEL_ENDPOINTS
@@ -684,6 +700,7 @@ def test_novita_hy3_uses_live_provider_id_and_price_floor(
     assert prepaid.price_tiers[0].prompt_cached_price_microdollars_per_million_tokens == 36_925
 
 
+@pytest.mark.live_catalog
 def test_minimax_empty_operator_routes_are_not_prepaid() -> None:
     for model_id in ("minimax/minimax-m2.1", "minimax/minimax-m2.5"):
         assert f"{model_id}@minimax/prepaid" not in MODEL_ENDPOINTS
@@ -765,6 +782,7 @@ def test_minimax_m3_uses_provider_native_context_tiers() -> None:
     ]
 
 
+@pytest.mark.live_catalog
 def test_prompt_price_equals_published_under_uniform_markup() -> None:
     """Under the uniform pricing formula (cost+5.5%, $0.01/M floor), TR no
     longer carries a separate 1¢/M discount. `prompt_price_*` and
@@ -834,6 +852,7 @@ def test_privacy_meta_models_expand_to_expected_provider_pools() -> None:
     assert ZDR_MODEL_ID in MODELS
     assert E2E_MODEL_ID in MODELS
     assert CONFIDENTIAL_MODEL_ID in MODELS
+    assert VERIFIED_MODEL_ID in MODELS
     assert EU_MODEL_ID in MODELS
     assert SYNTH_MODEL_ID in MODELS
     assert FUSION_MODEL_ID in MODELS
@@ -846,6 +865,7 @@ def test_privacy_meta_models_expand_to_expected_provider_pools() -> None:
     assert zdr
     assert e2e
     assert [model.id for model in confidential] == [model.id for model in e2e]
+    assert [model.id for model in meta_candidate_models(VERIFIED_MODEL_ID)] == [model.id for model in e2e]
     assert eu
     assert eu[0].provider == "mistral"
     assert all(model.supports_chat for model in zdr + e2e)
@@ -864,6 +884,7 @@ def test_privacy_meta_models_expand_to_expected_provider_pools() -> None:
     assert eu_shape["trustedrouter"]["auto_candidates"]
 
 
+@pytest.mark.live_catalog
 def test_closed_provider_zdr_claims_are_route_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep public ZDR claims fail-closed for major closed providers.
 
@@ -900,7 +921,13 @@ def test_closed_provider_zdr_claims_are_route_scoped(monkeypatch: pytest.MonkeyP
         endpoint for endpoint in MODEL_ENDPOINTS.values() if endpoint.provider == "google-vertex"
     ]
     assert vertex_endpoints
-    assert all(endpoint.usage_type == "Credits" for endpoint in vertex_endpoints)
+    # Vertex BYOK routes (native service-account credentials) carry no
+    # TrustedRouter retention claim; the prepaid ones are checked below.
+    assert not any(
+        endpoint_zero_data_retention(endpoint) for endpoint in vertex_endpoints if endpoint.usage_type == "BYOK"
+    )
+    vertex_endpoints = [endpoint for endpoint in vertex_endpoints if endpoint.usage_type == "Credits"]
+    assert vertex_endpoints
     from trusted_router.managed_retention import managed_retention_policy
 
     for endpoint in vertex_endpoints:
@@ -934,6 +961,7 @@ def test_closed_provider_zdr_claims_are_route_scoped(monkeypatch: pytest.MonkeyP
                    if endpoint.model_id == "fixture/openai-chat")
 
 
+@pytest.mark.live_catalog
 def test_provider_deprecated_models_have_no_catalog_endpoints() -> None:
     from tests import catalog_vehicles
 
@@ -977,20 +1005,17 @@ def test_provider_deprecated_models_have_no_catalog_endpoints() -> None:
             if endpoint.provider == provider and endpoint.model_id == model_id
         ], f"{provider}/{model_id} should be quarantined"
 
-    # atlas-cloud's healthy openai routes must stay live while it lists them —
-    # only the router-not-found phantoms are quarantined, not the whole openai
-    # namespace.
-    for kept_model in ("openai/gpt-5.5", "openai/gpt-5.6-sol"):
-        assert [
+    # Availability is not admission for closed weights: even working atlas-cloud
+    # GPT routes are refused, independently of what its feed lists.
+    for held_model in ("openai/gpt-5.5", "openai/gpt-5.6-sol"):
+        assert not [
             endpoint
             for endpoint in built.values()
-            if endpoint.provider == "atlas-cloud" and endpoint.model_id == kept_model
-        ] or _listed_row("atlas-cloud", kept_model) is None, (
-            f"atlas-cloud/{kept_model} should remain routable"
-        )
+            if endpoint.provider == "atlas-cloud" and endpoint.model_id == held_model
+        ], f"atlas-cloud/{held_model} is a closed-weight reseller route"
 
-    # Policy (2026-07-18): Anthropic-authored models route via Anthropic only
-    # for Credits. Lightning's later passthrough hold also removes BYOK.
+    # Claude routes only through Anthropic and its authorized clouds, for
+    # Credits and BYOK alike (closed_weight_routes).
     assert "anthropic/claude-fable-5@lightning/prepaid" not in built
     assert "anthropic/claude-fable-5@lightning/byok" not in built
     # Residue quarantine is provider-scoped: healthy siblings survive while
@@ -1011,6 +1036,7 @@ def test_provider_deprecated_models_have_no_catalog_endpoints() -> None:
     )
 
 
+@pytest.mark.live_catalog
 def test_anthropic_opus_41_is_never_prepaid_during_retirement_transition() -> None:
     endpoints = [
         endpoint
@@ -1052,11 +1078,18 @@ def test_deepseek_v4_pro_release_routes_are_keyed_and_credits_only() -> None:
     assert all(endpoint.usage_type == "Credits" for endpoint in current_routes)
     direct_is_pro = catalog_predates(DEEPSEEK_V4_PRO_REDIRECT_AT)
     fireworks_is_live = catalog_predates(FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT)
+    doubleword_row = _listed_row("doubleword", DEEPSEEK_V4_PRO_0813_MODEL_ID)
+    doubleword_id = "deepseek-ai/DeepSeek-V4-Pro-0813"
+    doubleword_live = doubleword_row is not None and doubleword_row["upstream_id"] == doubleword_id
     assert {endpoint.provider for endpoint in current_routes} == (
         {"baseten"}
+        | ({"doubleword"} if doubleword_live else set())
         | ({"fireworks"} if fireworks_is_live else set())
         | ({"deepseek"} if direct_is_pro else set())
     )
+    assert [
+        endpoint.upstream_id for endpoint in current_routes if endpoint.provider == "doubleword"
+    ] == ([doubleword_id] if doubleword_live else [])
     assert {endpoint.provider for endpoint in current_routes} <= GATEWAY_PREPAID_PROVIDER_SLUGS
     assert [
         (endpoint.provider, endpoint.upstream_id)
@@ -1192,14 +1225,14 @@ def test_socrates_aliases_are_cataloged_with_advisor_candidates() -> None:
     socrates_1_1_candidates = [
         "xiaomi/mimo-v2.5-pro-ultraspeed",
         "minimax/minimax-m3",
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "deepseek/deepseek-v4-flash",
         "trustedrouter/zeus-1.0",
     ]
     socrates_2_0_candidates = [
         "xiaomi/mimo-v2.5-pro-ultraspeed",
         "minimax/minimax-m3",
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         DEEPSEEK_V4_PRO_0813_MODEL_ID,
         ZEUS_2_0_MODEL_ID,
     ]
@@ -1324,6 +1357,9 @@ _OPEN_WEIGHT_BADGE_IDS = [
     "moonshotai/kimi-k2.6",
     "moonshotai/kimi-k3",
     "google/gemma-4-31b-it",
+    "amazon/ergo",
+    "coralbricks/amazon-ergo-1.0",
+    "coralbricks/amazon-ergo-1.0-value",
     PROMETHEUS_MODEL_ID,
     PROMETHEUS_1_0_MODEL_ID,
     PROMETHEUS_2_0_MODEL_ID,
@@ -1372,6 +1408,100 @@ def test_open_weights_badge_is_recursive_for_combo_models() -> None:
         assert model_to_openrouter_shape(model)["trustedrouter"]["open_weights"] is expected
 
 
+def test_ergo_badge_does_not_reach_other_amazon_models() -> None:
+    # Only the published Ergo 1.0 checkpoint is open. A later Ergo, or a Nova
+    # model, needs its own evidence before it carries the badge.
+    template = MODELS[_cataloged_model_ids(_OPEN_WEIGHT_BADGE_IDS)[0]]
+    assert model_open_weights(replace(template, id="amazon/ergo"))
+    for model_id in ("amazon/ergo-2.0", "amazon/nova-pro-v1"):
+        assert not model_open_weights(replace(template, id=model_id)), model_id
+
+
+def test_audited_checkpoints_carry_the_badge_and_lookalikes_do_not() -> None:
+    # The badge is a public claim. Published checkpoints carry it by exact id;
+    # a closed or unverified model from the same lab, host or family does not.
+    template = MODELS[_cataloged_model_ids(_OPEN_WEIGHT_BADGE_IDS)[0]]
+    for model_id in (
+        "nousresearch/hermes-3-llama-3.1-70b",
+        "mistralai/mistral-7b-instruct-v0.3",
+        "mistralai/mistral-large-2512",
+        "microsoft/phi-3-mini-4k-instruct",
+        "swiss-ai/apertus-70b-instruct-2509",
+        "tinyllama/tinyllama-1.1b-chat-v1.0",
+        "baai/bge-m3",
+        "openai/whisper-large-v3",
+        "zai-org/glm-4.6",
+    ):
+        assert model_open_weights(replace(template, id=model_id)), model_id
+    for model_id in (
+        # Closed or API-only models from labs that also publish weights.
+        "mistralai/mistral-5-flash",
+        "mistralai/mistral-embed",
+        "mistralai/codestral-embed",
+        "microsoft/mai-voice-2.1",
+        "nvidia/some-hosted-model",
+        "openai/whisper-1",
+        "upstage/solar-pro4",
+        "stepfun-ai/step-5",
+        "minimax/hailuo-3",
+        "x-ai/grok-4.7",
+        # Closed embedding and rerank APIs.
+        "voyage/voyage-4",
+        "cohere/rerank-5-pro",
+        "jina-ai/jina-embeddings-v4",
+        # Hosted variants and tiers without a verified repo of their own.
+        "baai/bge-m3-multi",
+        "coralbricks/deepseek-v4.1-flash-abliterated",
+        "swiss-ai/apertus-70b-instruct",
+        "minimax/minimax-m3.1-flash",
+        # An unlisted release from an audited author is not open by association.
+        "nousresearch/hermes-5-api",
+        "mistralai/mistral-7b-instruct-v9",
+    ):
+        assert not model_open_weights(replace(template, id=model_id)), model_id
+    for model_id, repo in PUBLISHED_CHECKPOINTS.items():
+        assert model_id == model_id.lower(), model_id
+        assert repo.count("/") == 1 and " " not in repo, model_id
+
+
+def test_api_only_tiers_of_open_families_carry_no_badge() -> None:
+    # A family prefix must not badge the lab's hosted-only tiers. Their dated
+    # and suffixed variants follow them; the open siblings keep the badge.
+    template = MODELS[_cataloged_model_ids(_OPEN_WEIGHT_BADGE_IDS)[0]]
+    for model_id in (
+        "qwen/qwen4-max",
+        "qwen/qwen4-max-spot",
+        "qwen/qwen-4-max",
+        "qwen/qwen3.6-max-preview",
+        "qwen/qwen3.7-max-2026-06-08",
+        "qwen/qwen3.7-plus",
+        "qwen/qwen3.6-plus-2026-04-02",
+        "qwen/qwen-image-2.1-pro",
+        "z-ai/glm-5v-turbo",
+        "z-ai/glm-5v-turbo-20260401",
+    ):
+        assert not model_open_weights(replace(template, id=model_id)), model_id
+    for model_id in (
+        "qwen/qwen4-35b-a3b",
+        "qwen/qwen3.8-2.4t-a95b",
+        "qwen/qwen3.8-flash-next",
+        "qwen/qwen3.6-35b-a3b",
+        "qwen/qwen3.6-27b",
+        "qwen/qwen-image-2.1-turbo",
+        "qwen/qwen-image-2512",
+        "z-ai/glm-5.3",
+        "z-ai/glm-5.3-flash",
+        "z-ai/glm-5",
+    ):
+        assert model_open_weights(replace(template, id=model_id)), model_id
+    for model_id, source in API_ONLY_MODELS.items():
+        assert model_id == model_id.lower(), model_id
+        assert source.startswith("https://"), model_id
+    # The exclusion covers suffixed variants, so it must not reach a published row.
+    for model_id in PUBLISHED_CHECKPOINTS:
+        assert model_open_weights(replace(template, id=model_id)), model_id
+
+
 def test_advisor_combo_models_are_cataloged_with_concrete_candidates() -> None:
     expected: dict[str, list[str]] = {
         ARISTOTLE_1_0_MODEL_ID: [
@@ -1386,17 +1516,17 @@ def test_advisor_combo_models_are_cataloged_with_concrete_candidates() -> None:
             DEEPSEEK_V4_PRO_0423_MODEL_ID,
         ],
         ARISTOTLE_1_1_MODEL_ID: [
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "z-ai/glm-5.2",
             "trustedrouter/zeus-1.0",
         ],
         ARISTOTLE_MODEL_ID: [
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "z-ai/glm-5.2",
             ZEUS_2_0_MODEL_ID,
         ],
         ARISTOTLE_2_0_MODEL_ID: [
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "z-ai/glm-5.2",
             ZEUS_2_0_MODEL_ID,
         ],
@@ -1438,21 +1568,21 @@ def test_advisor_combo_models_are_cataloged_with_concrete_candidates() -> None:
         SOCRATES_PRO_PLUS_1_0_MODEL_ID: [
             "xiaomi/mimo-v2.5-pro-ultraspeed",
             "minimax/minimax-m3",
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "deepseek/deepseek-v4-flash",
             "trustedrouter/zeus-1.0",
         ],
         SOCRATES_1_1_MODEL_ID: [
             "xiaomi/mimo-v2.5-pro-ultraspeed",
             "minimax/minimax-m3",
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "deepseek/deepseek-v4-flash",
             "trustedrouter/zeus-1.0",
         ],
         SOCRATES_2_0_MODEL_ID: [
             "xiaomi/mimo-v2.5-pro-ultraspeed",
             "minimax/minimax-m3",
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             DEEPSEEK_V4_PRO_0813_MODEL_ID,
             ZEUS_2_0_MODEL_ID,
         ],
@@ -1460,7 +1590,7 @@ def test_advisor_combo_models_are_cataloged_with_concrete_candidates() -> None:
         SOCRATES_PRO_PLUS_MODEL_ID: [
             "xiaomi/mimo-v2.5-pro-ultraspeed",
             "minimax/minimax-m3",
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "deepseek/deepseek-v4-flash",
             "trustedrouter/zeus-1.0",
         ],
@@ -1469,11 +1599,11 @@ def test_advisor_combo_models_are_cataloged_with_concrete_candidates() -> None:
             "trustedrouter/prometheus-1.0",
         ],
         OPEN_PATCHER_FAST1_MODEL_ID: [
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "trustedrouter/openpatcher-a1",
         ],
         OPEN_PATCHER_G1_MODEL_ID: [
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "z-ai/glm-5.2",
             "moonshotai/kimi-k2.7-code",
             "trustedrouter/prometheus-1.0-1m",
@@ -1591,8 +1721,10 @@ def test_liberty_models_publish_verified_components_and_honest_context_limits() 
         # Together is Inkling's listed provider until its route retires.
         if catalog_predates(TOGETHER_NOVEMBER_6_RETIREMENT_AT):
             assert inkling.provider in provider_ids
+        # Tinker is Inkling's last host until its 2026-12-14 retirement, after
+        # which the model leaves the catalog and this block does not run.
         assert "thinkingmachines" in provider_ids or _delisted(
-            "thinkingmachines/inkling@thinkingmachines/prepaid"
+            inkling.id + "@thinkingmachines/prepaid"
         )
         assert all(endpoint.upstream_id for endpoint in endpoints)
 
@@ -1674,21 +1806,21 @@ def test_liberty_nemotron_resolves_only_to_working_canonical_prepaid_routes() ->
 def test_athena_catalog_hides_orchestration_configuration() -> None:
     expected = {
         ATHENA_1_0_MODEL_ID: [
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "z-ai/glm-5.2",
             ZEUS_1_0_MINI_MODEL_ID,
             "moonshotai/kimi-k2.7-code",
             "moonshotai/kimi-k2.6",
         ],
         ATHENA_2_0_MODEL_ID: [
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "z-ai/glm-5.2",
             ZEUS_2_0_MODEL_ID,
             "moonshotai/kimi-k2.7-code",
             "moonshotai/kimi-k2.6",
         ],
         ATHENA_MODEL_ID: [
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "z-ai/glm-5.2",
             ZEUS_2_0_MODEL_ID,
             "moonshotai/kimi-k2.7-code",
@@ -1714,18 +1846,42 @@ def test_athena_catalog_hides_orchestration_configuration() -> None:
 
 
 @pytest.mark.provider_health
-def test_every_synth_preset_member_is_still_cataloged() -> None:
-    """A versioned synth preset whose member left the catalog runs without it
-    (meta_candidate_models skips a missing id). That must not hold up the price
-    refresh, but someone should know a frozen preset now runs a smaller graph."""
+def test_frozen_synth_presets_have_no_unreviewed_member_loss() -> None:
+    """Never substitute different weights in a frozen graph. Check the exact
+    remaining execution order as well as every unreviewed loss."""
+    from tests.provider_holds import committed_row, row_delisted_by_refresh
     from trusted_router import catalog_data
+    from trusted_router.provider_lifecycle import provider_model_retired
 
-    missing = {
-        name: [model_id for model_id in order if model_id not in MODELS]
+    orders = {
+        name: order
         for name, order in sorted(vars(catalog_data).items())
         if name.startswith("SYNTH_") and name.endswith("_MODEL_ORDER")
     }
-    assert not {name: model_ids for name, model_ids in missing.items() if model_ids}
+    # Atlas, the last host, delisted MiMo 2.5 Pro on Dec 15. No other
+    # model or future preset inherits this exception; a relisting ends it.
+    mimo = "xiaomi/mimo-v2.5-pro"
+    affected = {
+        "SYNTH_QUALITY_1M_MODEL_ORDER": PROMETHEUS_1_0_1M_MODEL_ID,
+        "SYNTH_PROMETHEUS_2_MODEL_ORDER": PROMETHEUS_2_0_MODEL_ID,
+        "SYNTH_PROMETHEUS_3_MODEL_ORDER": PROMETHEUS_3_0_MODEL_ID,
+        "SYNTH_FRONTIER_1_MODEL_ORDER": ZEUS_1_0_MODEL_ID,
+        "SYNTH_FRONTIER_MINI_MODEL_ORDER": ZEUS_1_0_MINI_MODEL_ID,
+        "SYNTH_FRONTIER_MODEL_ORDER": ZEUS_2_0_MODEL_ID,
+    }
+    expected_missing = {}
+    if mimo not in MODELS:
+        row = committed_row("atlas-cloud", mimo)
+        assert row and row_delisted_by_refresh(row) and row["missing_since"] == "2026-12-15"
+        assert provider_model_retired("xiaomi", mimo)
+        expected_missing = {name: [mimo] for name in affected}
+    missing = {name: [m for m in order if m not in MODELS] for name, order in orders.items()}
+    assert {name: ids for name, ids in missing.items() if ids} == expected_missing
+    for name, preset in affected.items():
+        expected = _cataloged_model_ids(list(orders[name]))
+        if preset == PROMETHEUS_1_0_1M_MODEL_ID:
+            expected = [mid for mid in expected if MODELS[mid].context_length >= 1_000_000]
+        assert expected and [m.id for m in meta_candidate_models(preset)] == expected, preset
 
 
 def test_zeus_versions_are_frozen_and_rolling_alias_uses_3_0() -> None:
@@ -1900,7 +2056,9 @@ def test_prometheus_1m_keeps_every_member_that_still_has_a_1m_window() -> None:
     """Live provider state: a member leaves Prometheus 1.0 1M when its window
     falls below 1M or the catalog no longer offers it. provider-catalog-health.yml
     reports it hourly, and the price refresh does not wait on it. Since
-    2026-11-06 MiniMax M3 (524,288) and MiMo-V2.5-Pro (262,144) fall below."""
+    2026-11-06 MiniMax M3 (524,288) falls below. MiMo-V2.5-Pro fell below with
+    it (262,144 on DigitalOcean) until DigitalOcean retired its route on
+    2026-11-23; Atlas Cloud's 1,024,000 window puts it back."""
     frozen = [
         "minimax/minimax-m3",
         "xiaomi/mimo-v2.5-pro",
@@ -1953,6 +2111,7 @@ def test_prometheus_versions_are_frozen_and_rolling_alias_uses_4_0() -> None:
     assert "moonshotai/kimi-k3" not in prometheus_4_ids
 
 
+@pytest.mark.live_catalog
 def test_trustedrouter_meta_models_are_credits_only_not_byok() -> None:
     # Every meta model the catalog offers: a proxy whose backing model is gone
     # (Archimedes without Mistral Large) is not offered at all.
@@ -2010,6 +2169,7 @@ def test_trustedrouter_meta_route_expansion_is_credits_only(model_id: str) -> No
     assert "do not support BYOK" in str(exc.value)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize(
     "model_id",
     [
@@ -2036,7 +2196,7 @@ def test_openpatcher_and_athena_force_us_provider_routes(
 
     # A US host and a Singapore host for the GLM models every one of these
     # presets routes to: only the US host may serve.
-    for candidate in ("z-ai/glm-5.2-fast", "z-ai/glm-5.2"):
+    for candidate in ("z-ai/glm-5.3-fast", "z-ai/glm-5.2"):
         _serve_on_fixture_routes(monkeypatch, candidate, ("deepinfra", "Credits"), ("zai", "Credits"))
     endpoints = chat_route_endpoint_candidates(
         {"model": model_id},
@@ -2068,7 +2228,7 @@ def test_openpatcher_g2_explicitly_uses_global_moonshot_k3_route() -> None:
 def test_openpatcher_g1_and_g2_stay_frozen_while_g3_uses_prometheus_3() -> None:
     expected = {
         OPEN_PATCHER_G1_MODEL_ID: [
-            "z-ai/glm-5.2-fast",
+            "z-ai/glm-5.3-fast",
             "z-ai/glm-5.2",
             "moonshotai/kimi-k2.7-code",
             PROMETHEUS_1_0_1M_MODEL_ID,
@@ -2145,9 +2305,37 @@ def test_privacy_meta_models_force_endpoint_privacy_floor(
         for _model, endpoint in zdr_endpoints
     )
     assert all(
-        provider_privacy_tier(PROVIDERS[endpoint.provider]) >= PRIVACY_TIER_CONFIDENTIAL
+        endpoint_privacy_tier(endpoint) >= PRIVACY_TIER_CONFIDENTIAL
         for _model, endpoint in e2e_endpoints
     )
+    # Exact managed routes, not provider-wide privacy.
+    assert provider_privacy_tier(PROVIDERS["confidential-ai"]) == PRIVACY_TIER_ZERO_RETENTION
+    assert provider_privacy_tier(PROVIDERS["maple"]) < PRIVACY_TIER_CONFIDENTIAL
+    # Confidential.ai's 1017 route retires on 2026-12-25 (its December 23
+    # notice); until then it is the other exact managed route.
+    confidential_ai_1017 = "deepseek/deepseek-v4.1-flash-1017"
+    assert {
+        (endpoint.id, endpoint.provider, endpoint.upstream_id, endpoint.usage_type)
+        for _model, endpoint in e2e_endpoints
+        if provider_privacy_tier(PROVIDERS[endpoint.provider]) < PRIVACY_TIER_CONFIDENTIAL
+    } == {
+        *(
+            {(
+                f"{confidential_ai_1017}@confidential-ai/prepaid",
+                "confidential-ai",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "Credits",
+            )}
+            if catalog_predates(CONFIDENTIAL_AI_FLASH_1017_RETIREMENT_AT)
+            else set()
+        ),
+        (
+            "deepseek/deepseek-v4.1-flash-1214@maple/prepaid",
+            "maple",
+            "deepseek-v4-1-flash-1214",
+            "Credits",
+        ),
+    }
     assert "venice" not in {endpoint.provider for _model, endpoint in e2e_endpoints}
     assert "phala" not in {endpoint.provider for _model, endpoint in e2e_endpoints}
 
@@ -2180,6 +2368,7 @@ _VENICE_ANONYMIZED_MODELS = frozenset({
 })
 
 
+@pytest.mark.live_catalog
 def test_venice_privacy_is_model_specific_and_never_claims_tee(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2193,15 +2382,6 @@ def test_venice_privacy_is_model_specific_and_never_claims_tee(
     assert provider.provider_e2ee is False
 
     video_models = {
-        "bytedance/seedance-2.5",
-        "bytedance/seedance-2.0",
-        "bytedance/seedance-2.0-fast",
-        "google/veo-3.1",
-        "google/veo-3.1-fast",
-        "google/gemini-omni-flash",
-        "openai/sora-2",
-        "openai/sora-2-pro",
-        "runway/gen-4.5",
         "kling/v3-pro",
         "kling/o3-pro",
         "alibaba/wan-2.7",
@@ -2209,10 +2389,16 @@ def test_venice_privacy_is_model_specific_and_never_claims_tee(
         "pixverse/c1",
         "lightricks/ltx-2.3",
         "lightricks/ltx-2.3-fast",
-        "minimax/hailuo-3",
     }
     endpoints = [endpoint for endpoint in MODEL_ENDPOINTS.values() if endpoint.provider == "venice"]
     assert video_models <= {endpoint.model_id for endpoint in endpoints}
+    # Closed Google, OpenAI, ByteDance, MiniMax Hailuo and Runway video models
+    # route only through their makers.
+    assert not {
+        "google/veo-3.1", "google/veo-3.1-fast", "google/gemini-omni-flash",
+        "bytedance/seedance-2.5", "bytedance/seedance-2.0", "bytedance/seedance-2.0-fast",
+        "minimax/hailuo-3", "runway/gen-4.5",
+    } & {endpoint.model_id for endpoint in endpoints}
     assert all(
         PROVIDERS[endpoint.provider].provider_confidential_compute is False
         for endpoint in endpoints
@@ -2263,6 +2449,7 @@ def test_venice_privacy_is_model_specific_and_never_claims_tee(
     assert all(endpoint["provider_zero_data_retention"] is False for endpoint in anonymized_venice)
 
 
+@pytest.mark.live_catalog
 def test_every_tinfoil_endpoint_is_confidential_and_e2ee(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2460,13 +2647,13 @@ def test_xiaomi_mimo_provider_models_present_and_routable() -> None:
 
 
 @pytest.mark.provider_health
-def test_xiaomi_mimo_v25_pro_advertises_its_first_hosts_window() -> None:
-    # Live provider state: provider-catalog-health.yml reports it hourly, and
-    # the price refresh does not wait on it.
-    # Xiaomi retired its own MiMo-V2.5-Pro route on 2026-10-14, so no maker
-    # window applies; the advertised window is the first serving host's.
-    # DigitalOcean, the default prepaid route, serves 262,144 tokens.
-    assert MODELS["xiaomi/mimo-v2.5-pro"].context_length == 262_144
+def test_xiaomi_mimo_pro_advertises_its_serving_window() -> None:
+    if assert_still_served("xiaomi/mimo-v2.6-pro@xiaomi/prepaid"):
+        model = MODELS["xiaomi/mimo-v2.6-pro"]
+        maker = MODEL_ENDPOINTS[f"{model.id}@xiaomi/prepaid"]
+        assert model.context_length == maker.effective_context_length(model) == 1_048_576
+    if _listed_row("atlas-cloud", "xiaomi/mimo-v2.5-pro"):
+        assert MODELS["xiaomi/mimo-v2.5-pro"].context_length == 1_024_000
 
 
 def test_crusoe_provider_models_follow_authoritative_manifest() -> None:
@@ -2493,6 +2680,7 @@ def test_crusoe_provider_models_follow_authoritative_manifest() -> None:
     assert byok == expected
 
 
+@pytest.mark.live_catalog
 def test_makora_provider_models_follow_live_manifest() -> None:
     """Makora routes track its generated catalog without freezing retirements."""
     from tests import catalog_vehicles
@@ -2537,10 +2725,16 @@ def test_makora_provider_models_follow_live_manifest() -> None:
     assert credits_model_ids == set(expected)
     # Our account's billing hold must not disable a customer's own Makora key.
     # Snapshot-backed BYOK routes may survive a Credits-only manifest hold.
+    # The refresh's own unserved-route hold is Credits-only in the same way:
+    # the snapshot it wrote before that step ran still lists the route.
+    from tests.provider_holds import row_taken_down_by_refresh
+
     account_held = {
         row["id"] for row in raw_models
-        if row.get("routable") is False
-        and row.get("routable_reason") == "provider-billing-unavailable"
+        if (
+            row.get("routable") is False
+            and row.get("routable_reason") == "provider-billing-unavailable"
+        ) or row_taken_down_by_refresh(row)
     }
     assert set(expected) <= byok_model_ids
     assert byok_model_ids - set(expected) <= account_held
@@ -2566,6 +2760,7 @@ def test_makora_provider_models_follow_live_manifest() -> None:
         assert credits[0].prompt_price_microdollars_per_million_tokens > 0
 
 
+@pytest.mark.live_catalog
 def test_makora_provider_prices_follow_published_lineup() -> None:
     """Runtime prices follow Makora's generated authenticated catalog.
 
@@ -2942,7 +3137,7 @@ def test_model_shape_without_routes_uses_its_own_cache_rate(monkeypatch, model_c
                 ("kimi-k3", "kimi"),
                 ("kimi-k3", "novita"),
                 ("kimi-k3", "gmi"),
-                ("kimi-k2.7-code", "novita"),
+                ("kimi-k3.1-pro", "novita"),
             )
             for usage in ("prepaid", "byok")
         ),
@@ -2958,7 +3153,7 @@ def test_model_shape_without_routes_uses_its_own_cache_rate(monkeypatch, model_c
                 ("google/gemini-3.8-flash", "google-ai-studio"),
                 ("deepseek/deepseek-v4-flash", "deepseek"),
                 ("mistralai/mistral-small-2603", "mistral"),
-                ("meta-llama/llama-3.1-8b-instruct", "novita"),
+                ("minimax/minimax-m3.1-flash", "novita"),
                 ("tencent/hy3", "novita"),
                 ("z-ai/glm-5.2", "zai"),
                 ("z-ai/glm-5.2", "deepinfra"),
@@ -2968,7 +3163,7 @@ def test_model_shape_without_routes_uses_its_own_cache_rate(monkeypatch, model_c
                 ("z-ai/glm-5.2", "together"),
                 ("z-ai/glm-5.2", "venice"),
                 ("z-ai/glm-5.2", "parasail"),
-                ("z-ai/glm-5.2", "friendli"),
+                ("z-ai/glm-5.3", "friendli"),
                 ("cerebras/gpt-oss-120b", "cerebras"),
             )
             for usage in ("prepaid", "byok")
@@ -2982,7 +3177,7 @@ def test_model_shape_without_routes_uses_its_own_cache_rate(monkeypatch, model_c
     ],
 )
 def test_the_routes_these_rules_were_written_against_are_still_served(endpoint_id: str) -> None:
-    assert endpoint_id in MODEL_ENDPOINTS, f"{endpoint_id} is no longer served"
+    assert_still_served(endpoint_id)
 
 
 @pytest.mark.provider_health
@@ -3057,31 +3252,20 @@ def test_inkling_windows_stay_within_their_hosts_verified_range() -> None:
 @pytest.mark.provider_health
 def test_kimi_k3_is_still_served_across_its_hosts() -> None:
     assert MODELS["moonshotai/kimi-k3"].context_length == 1_048_576
-    assert {
-        ("kimi", "Credits"),
-        ("siliconflow", "Credits"),
-        ("baseten", "Credits"),
-        ("atlas-cloud", "Credits"),
-        ("novita", "Credits"),
-        ("nebius", "Credits"),
-        ("fireworks", "Credits"),
-        ("gmi", "BYOK"),
-    } <= {
-        (endpoint.provider, endpoint.usage_type)
-        for endpoint in endpoints_for_model("moonshotai/kimi-k3")
-    }
+    for host in ("kimi", "siliconflow", "baseten", "atlas-cloud", "novita", "nebius", "fireworks"):
+        assert_still_served(f"moonshotai/kimi-k3@{host}/prepaid")
+    assert_still_served("moonshotai/kimi-k3@gmi/byok")
 
 
 @pytest.mark.provider_health
-def test_inkling_is_served_by_every_host_that_still_lists_it() -> None:
-    """Thinking Machines serves Inkling; every other host that still lists it
-    without a reviewed retirement or hold serves it too. Since 2026-11-06
-    (DeepInfra, Databricks and Together retired it) Thinking Machines is the
-    only host, so a fixed host count would assert something no longer true."""
+def test_inkling_small_is_served_by_every_host_that_still_lists_it() -> None:
+    """Tinker retired the first generation on Dec 14, not Inkling Small."""
     from tests.provider_holds import manifest_rows, row_on_reviewed_hold
     from trusted_router.provider_lifecycle import provider_model_retired
 
-    model_id = "thinkingmachines/inkling"
+    assert provider_model_retired("thinkingmachines", "thinkingmachines/inkling")
+    assert not any(e.provider == "thinkingmachines" for e in endpoints_for_model("thinkingmachines/inkling"))
+    model_id = "thinkingmachines/inkling-small"
     endpoints = endpoints_for_model(model_id)
     provider_ids = {endpoint.provider for endpoint in endpoints}
     listing_hosts = {
@@ -3094,19 +3278,24 @@ def test_inkling_is_served_by_every_host_that_still_lists_it() -> None:
         and not provider_model_retired(path.stem, model_id, row.get("upstream_id"))
     }
 
-    assert "thinkingmachines" in provider_ids
+    for kind in ("prepaid", "byok"):
+        assert_still_served(f"{model_id}@thinkingmachines/{kind}")
     assert listing_hosts <= provider_ids, listing_hosts - provider_ids
-    assert any(endpoint.usage_type == "Credits" for endpoint in endpoints)
-    assert any(endpoint.usage_type == "BYOK" for endpoint in endpoints)
 
 
 @pytest.mark.provider_health
 def test_venice_still_serves_its_private_and_anonymized_lineup() -> None:
-    venice_models = {
-        endpoint.model_id for endpoint in MODEL_ENDPOINTS.values() if endpoint.provider == "venice"
+    # Keep the privacy contract for the historical rows above. The separate
+    # delisting check covers their absence and any later re-admission.
+    delisted = {
+        "qwen/qwen3-235b-a22b-thinking-2507",
+        "z-ai/glm-5",
+        "z-ai/glm-5.1",
+        # Gone from Venice's own /models list on December 19, 2026.
+        "z-ai/glm-5-turbo",
     }
-
-    assert _VENICE_PRIVATE_MODELS | _VENICE_ANONYMIZED_MODELS <= venice_models
+    for model_id in sorted((_VENICE_PRIVATE_MODELS | _VENICE_ANONYMIZED_MODELS) - delisted):
+        assert_provider_still_serves(model_id, "venice")
 
 
 @pytest.mark.provider_health

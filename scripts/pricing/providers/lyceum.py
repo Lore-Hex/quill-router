@@ -7,13 +7,13 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
 from bs4 import BeautifulSoup, Tag
 
-from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_json, validate
+from scripts.pricing.base import ModelPrice, ProviderPricingResult, validate
+from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import (
     apply_canary_results,
     models_requiring_canary,
@@ -21,12 +21,13 @@ from scripts.pricing.manifest import (
 )
 from scripts.pricing.model_ids import mapped_or_canonical_model_id
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 
 SLUG = "lyceum"
 BASE_URL = "https://api.lyceum.technology/openai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = URL
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/lyceum.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "lyceum.json"
 MANIFEST_STALE_FALLBACK = True
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}

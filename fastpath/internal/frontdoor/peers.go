@@ -2,7 +2,9 @@ package frontdoor
 
 import (
 	"context"
+	"log"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
@@ -12,20 +14,27 @@ import (
 // heartbeatAt sends a heartbeat to its owner, and if this front door cannot
 // reach it, through a peer within PeerWait; one this node owns goes through
 // none (peer). Both calls end with hops, the request's answer budget
-// (budget), which New fits both full waits in. It reports whether an owner
-// answered. A request that ended is no evidence that its owner is
-// unreachable, nor is a call the budget cut short (cut): the budget ran
-// out, not the owner's wait or the peer's.
+// (budget), which New fits both full waits in. An owner of another region is
+// asked once alone, and is evidence of nothing (Config.Elsewhere). It reports
+// whether an owner answered. A request that ended is no evidence that its owner is
+// unreachable, nor is a call the budget left less than its wait (hop): the
+// budget ran out, not the owner's wait or the peer's.
 func (f *FrontDoor) heartbeatAt(ctx, hops context.Context, env Envelope, req OwnerHeartbeat) (HeartbeatAnswer, bool) {
-	octx, cancel := context.WithTimeout(hops, f.cfg.OwnerWait)
+	octx, cancel, full := hop(hops, f.cfg.OwnerWait)
 	got, err := f.cfg.Owners.Heartbeat(octx, env.Owner, req)
-	short := cut(octx)
 	cancel()
 	if err == nil {
 		f.reached(env.Owner)
 		return got, true
 	}
-	if ctx.Err() != nil || short {
+	if ctx.Err() != nil {
+		return HeartbeatAnswer{}, false
+	}
+	if !full {
+		f.tally.short()
+		return HeartbeatAnswer{}, false
+	}
+	if f.elsewhere(env.Owner) {
 		return HeartbeatAnswer{}, false
 	}
 	f.failedHere(env.Owner)
@@ -33,16 +42,19 @@ func (f *FrontDoor) heartbeatAt(ctx, hops context.Context, env Envelope, req Own
 		if hops.Err() != nil {
 			return HeartbeatAnswer{}, false
 		}
-		pctx, cancel := context.WithTimeout(hops, f.cfg.PeerWait)
+		pctx, cancel, full := hop(hops, f.cfg.PeerWait)
 		got, err = f.cfg.Peers.Heartbeat(pctx, peer, env.Owner, req)
-		short = cut(pctx)
 		cancel()
 		if err == nil {
 			f.reached(env.Owner)
 			f.unreachedHere(env.Owner)
 			return got, true
 		}
-		if ctx.Err() != nil || short {
+		if ctx.Err() != nil {
+			return HeartbeatAnswer{}, false
+		}
+		if !full {
+			f.tally.short()
 			return HeartbeatAnswer{}, false
 		}
 	}
@@ -50,21 +62,42 @@ func (f *FrontDoor) heartbeatAt(ctx, hops context.Context, env Envelope, req Own
 	return HeartbeatAnswer{}, false
 }
 
-// terminalAt sends a terminal to its owner, and if this front door cannot
-// reach it, through a peer within PeerWait; one this node owns goes through
-// none (peer). Both calls end with hops, as a heartbeat's do (heartbeatAt).
+// checkAt asks an owner what it would say of a heartbeat, which the row refused
+// already, so no stream's life depends on the answer: nothing that becomes of it,
+// as of decidedAt, is evidence about the owner, its leases or this front door, and
+// no peer is asked.
+func (f *FrontDoor) checkAt(_, hops context.Context, env Envelope, req OwnerHeartbeat) (HeartbeatAnswer, bool) {
+	octx, cancel, _ := hop(hops, f.cfg.OwnerWait)
+	defer cancel()
+	got, err := f.cfg.Owners.Heartbeat(octx, env.Owner, req)
+	return got, err == nil
+}
+
+// terminalAt sends a terminal to its owner, and when allowPeer is true and
+// this front door cannot reach it, through a peer within PeerWait; one this
+// node owns goes through none (peer). With allowPeer false (SettleByOwner),
+// no peer is asked and no lease revocation evidence is recorded, since no peer
+// checked the owner. An owner of another region is asked once alone, and is
+// evidence of nothing (Config.Elsewhere). Both calls end with hops, as a
+// heartbeat's do (heartbeatAt).
 // It answers the owner's answer, or why there is none, the drain log row's
 // cause: unreachable, when no owner answered within its wait, or budget,
-// when the answer budget ran out first, which, as an ended request, is no
-// evidence that the owner is unreachable.
-func (f *FrontDoor) terminalAt(ctx, hops context.Context, env Envelope, req OwnerTerminal) (OwnerTerminalAnswer, string) {
+// when the answer budget left a call that did not answer less than its
+// wait (hop), which, as an ended request, is no evidence that the owner is
+// unreachable: a settle's publish past its share, or a scheduler running
+// late. Such an owner call is not tried through a peer either: a peer that
+// then reached the owner would be evidence against this front door from a
+// call that did not have its wait.
+func (f *FrontDoor) terminalAt(ctx, hops context.Context, env Envelope, req OwnerTerminal, allowPeer bool) (OwnerTerminalAnswer, string) {
 	const unreachable, budget = "unreachable", "budget"
+	if !f.cfg.SendOrigin {
+		req.Origin, req.PublishBegan, req.PublishAcked = "", time.Time{}, time.Time{}
+	}
 	if hops.Err() != nil {
 		return OwnerTerminalAnswer{}, budget
 	}
-	octx, cancel := context.WithTimeout(hops, f.cfg.OwnerWait)
+	octx, cancel, full := hop(hops, f.cfg.OwnerWait)
 	got, err := f.cfg.Owners.Terminal(octx, env.Owner, req)
-	short := cut(octx)
 	cancel()
 	if err == nil {
 		f.reached(env.Owner)
@@ -73,17 +106,23 @@ func (f *FrontDoor) terminalAt(ctx, hops context.Context, env Envelope, req Owne
 	if ctx.Err() != nil {
 		return OwnerTerminalAnswer{}, unreachable
 	}
-	if short {
+	if !full {
+		f.tally.short()
 		return OwnerTerminalAnswer{}, budget
 	}
+	if f.elsewhere(env.Owner) {
+		return OwnerTerminalAnswer{}, unreachable
+	}
 	f.failedHere(env.Owner)
+	if !allowPeer {
+		return OwnerTerminalAnswer{}, unreachable
+	}
 	if peer, ok := f.peer(env); ok {
 		if hops.Err() != nil {
 			return OwnerTerminalAnswer{}, budget
 		}
-		pctx, cancel := context.WithTimeout(hops, f.cfg.PeerWait)
+		pctx, cancel, full := hop(hops, f.cfg.PeerWait)
 		got, err = f.cfg.Peers.Terminal(pctx, peer, env.Owner, req)
-		short = cut(pctx)
 		cancel()
 		if err == nil {
 			f.reached(env.Owner)
@@ -93,12 +132,18 @@ func (f *FrontDoor) terminalAt(ctx, hops context.Context, env Envelope, req Owne
 		if ctx.Err() != nil {
 			return OwnerTerminalAnswer{}, unreachable
 		}
-		if short {
+		if !full {
+			f.tally.short()
 			return OwnerTerminalAnswer{}, budget
 		}
 	}
 	f.unreachedAnywhere(env)
 	return OwnerTerminalAnswer{}, unreachable
+}
+
+// elsewhere says whether the owner is another region's.
+func (f *FrontDoor) elsewhere(owner string) bool {
+	return f.cfg.Elsewhere != nil && f.cfg.Elsewhere(owner)
 }
 
 // peer is the front door a request whose owner this one cannot reach is
@@ -127,32 +172,43 @@ func (f *FrontDoor) peer(env Envelope) (string, bool) {
 }
 
 // RelayHeartbeat sends a heartbeat to its owner for a peer that cannot
-// reach it.
+// reach it. No front door has a check relayed (checkAt), and one that were
+// is no evidence here either.
 func (f *FrontDoor) RelayHeartbeat(ctx context.Context, owner string, req OwnerHeartbeat) (HeartbeatAnswer, error) {
 	octx, cancel := context.WithTimeout(ctx, f.cfg.OwnerWait)
 	defer cancel()
 	got, err := f.cfg.Owners.Heartbeat(octx, owner, req)
-	f.relayed(ctx, owner, err)
+	if !req.Check {
+		f.relayed(ctx, owner, err)
+	}
 	return got, err
 }
 
 // RelayTerminal sends a terminal to its owner for a peer that cannot reach
-// it. It appends nothing: the peer does, if no owner answers.
+// it. It appends nothing: the peer does, if no owner answers. With
+// Config.AnswerDigest off, Digest is cleared so no relayed answer carries it.
 func (f *FrontDoor) RelayTerminal(ctx context.Context, owner string, req OwnerTerminal) (OwnerTerminalAnswer, error) {
+	if !f.cfg.SendOrigin {
+		req.Origin, req.PublishBegan, req.PublishAcked = "", time.Time{}, time.Time{}
+	}
 	octx, cancel := context.WithTimeout(ctx, f.cfg.OwnerWait)
 	defer cancel()
 	got, err := f.cfg.Owners.Terminal(octx, owner, req)
 	f.relayed(ctx, owner, err)
+	if !f.cfg.AnswerDigest {
+		got.Digest = nil
+	}
 	return got, err
 }
 
 // relayed keeps what a relay's call to the owner showed: a reach, or a
-// call that failed here, unless the relay's request ended first.
+// call that failed here, unless the relay's request ended first or the owner
+// is another region's.
 func (f *FrontDoor) relayed(ctx context.Context, owner string, err error) {
 	switch {
 	case err == nil:
 		f.reached(owner)
-	case ctx.Err() == nil:
+	case ctx.Err() == nil && !f.elsewhere(owner):
 		f.failedHere(owner)
 	}
 }
@@ -162,7 +218,7 @@ type DirectPeers map[string]*FrontDoor
 
 // Heartbeat has the front door at peer send a heartbeat to its owner.
 func (d DirectPeers) Heartbeat(ctx context.Context, peer, owner string, req OwnerHeartbeat) (HeartbeatAnswer, error) {
-	req.Hash, req.Basis = slices.Clone(req.Hash), slices.Clone(req.Basis)
+	req.Hash, req.Basis, req.Counts = slices.Clone(req.Hash), slices.Clone(req.Basis), req.Counts.Clone()
 	return relay(ctx, d, peer, func(f *FrontDoor) (HeartbeatAnswer, error) { return f.RelayHeartbeat(ctx, owner, req) })
 }
 
@@ -247,7 +303,7 @@ func (f *FrontDoor) unreachedHere(owner string) {
 		}
 	}
 	if n >= 2 && !f.withdrawn {
-		f.withdrawn, f.want = true, store.Withdrawn
+		f.withdrawn = true
 		f.wake()
 	}
 }
@@ -293,7 +349,48 @@ func (f *FrontDoor) wake() {
 func (f *FrontDoor) Withdrawn() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.withdrawn
+	return f.isWithdrawn()
+}
+
+// isWithdrawn is Withdrawn under the front door's lock.
+func (f *FrontDoor) isWithdrawn() bool { return f.withdrawn || f.unpublished() }
+
+// unpublished reports whether a topic does not take this node's records.
+func (f *FrontDoor) unpublished() bool {
+	return slices.ContainsFunc(f.cfg.Topics, func(t Topic) bool { return t.Lost() != nil })
+}
+
+// probeTopic tries a topic that does not take this node's records every
+// ProbeEvery, until ctx ends, and logs each time it turned meanwhile. A topic
+// that turns wakes Run by itself, which waits for no probe.
+func (f *FrontDoor) probeTopic(ctx context.Context, topic Topic) {
+	t := time.NewTicker(f.cfg.ProbeEvery)
+	defer t.Stop()
+	var said error
+	say := func() {
+		lost := topic.Lost()
+		switch {
+		case lost != nil && said == nil:
+			log.Printf("fastpath front door: withdrawn, since it cannot publish: %v", lost)
+		case lost == nil && said != nil:
+			log.Printf("fastpath front door: it can publish again; it could not: %v", said)
+		}
+		said = lost
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if ctx.Err() != nil { // both were ready
+			return
+		}
+		if say(); said != nil {
+			_ = topic.Probe(ctx)
+			say()
+		}
+	}
 }
 
 // Run does the front door's writes, until ctx ends: it hands the node the
@@ -301,9 +398,14 @@ func (f *FrontDoor) Withdrawn() bool {
 // the owners a withdrawn front door could not reach, and serves again once
 // it reaches each that is still a live member; it forgets what it kept of
 // leases an hour old. Its goroutine alone writes, so the writes are in the
-// order wanted, a revocation is checked against a withdrawal just before
-// it is made, and none outlives Run.
+// order wanted, a revocation is checked against a withdrawal just before it is
+// made, and none outlives Run; nor does a topic's probe (probeTopic).
 func (f *FrontDoor) Run(ctx context.Context) error {
+	var probes sync.WaitGroup
+	defer probes.Wait()
+	for _, topic := range f.cfg.Topics {
+		probes.Go(func() { f.probeTopic(ctx, topic) })
+	}
 	every := f.cfg.ProbeEvery
 	if every <= 0 {
 		every = time.Minute
@@ -332,7 +434,10 @@ func (f *FrontDoor) write(ctx context.Context) {
 	for ctx.Err() == nil {
 		f.mu.Lock()
 		now := f.cfg.Clock()
-		state := f.want
+		state := store.Serving
+		if f.isWithdrawn() {
+			state = store.Withdrawn
+		}
 		hand := f.cfg.Node != nil && state != f.handed
 		var ref store.LeaseRef
 		revoke := false
@@ -376,7 +481,7 @@ func (f *FrontDoor) write(ctx context.Context) {
 // the last revocation's end: Run tries again at its next wake, a failure
 // or a probe's tick.
 func (f *FrontDoor) due(now time.Time) (store.LeaseRef, bool) {
-	if f.cfg.RevokeAfter == 0 || f.withdrawn ||
+	if f.cfg.RevokeAfter == 0 || f.isWithdrawn() ||
 		(!f.lastRevoke.IsZero() && now.Sub(f.lastRevoke) < f.cfg.RevokeEvery) {
 		return store.LeaseRef{}, false
 	}
@@ -442,7 +547,7 @@ func (f *FrontDoor) probe(ctx context.Context) {
 		}
 	}
 	if f.withdrawn && len(f.unreached) == 0 {
-		f.withdrawn, f.want = false, store.Serving
+		f.withdrawn = false
 	}
 }
 

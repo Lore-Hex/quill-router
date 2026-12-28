@@ -8,19 +8,21 @@ from fastapi.testclient import TestClient
 def test_video_docs_are_public_discoverable_and_truthful(client: TestClient) -> None:
     response = client.get("/docs/video")
     assert response.status_code == 200
-    assert "minimax/hailuo-3" in response.text
-    assert "minimax/h3-max" in response.text
+    # MiniMax Hailuo 3 / H3 Max have no route under the closed-weight rule.
+    assert "minimax/hailuo-3" not in response.text
+    assert "minimax/h3-max" not in response.text
     assert "bytedance/seedance-2.5" in response.text
-    assert "MiniMax H3 Max" in response.text
-    assert "Hailuo 3, also called H3" in response.text
     assert "google/veo-3.1-fast" in response.text
-    assert "openai/sora-2-pro" in response.text
+    # OpenAI shut Sora down on 2026-09-24.
+    assert "sora" not in response.text.lower()
     assert "runway/gen-4.5" in response.text
     assert "kling/o3-pro" in response.text
     assert "alibaba/wan-2.7" in response.text
     assert "shengshu/vidu-q3" in response.text
     assert "pixverse/c1" in response.text
-    assert "Generate Seedance, Veo, Sora, Runway, Kling, Wan, Vidu, PixVerse" in response.text
+    assert "sand-ai/magi-2" in response.text
+    assert "$0.12 per second" in response.text
+    assert "Generate Seedance, Veo, Runway, Kling, Wan, Vidu, PixVerse" in response.text
     assert "does not pass through OpenRouter" in response.text
     assert "quote plus a 20% TrustedRouter fee" in response.text
     assert "not labeled provider ZDR" in response.text

@@ -6,7 +6,7 @@
     <span class="eyebrow">Confidential computing for LLMs</span>
     <h2>Run LLM inference behind hardware attestation — across every provider.</h2>
     <p>Confidential computing has been deployable for years. The industry just never put inference behind it. TrustedRouter does: the gateway runs inside GCP Confidential Space and signs the exact binary it's running.</p>
-    <p>You challenge it with a nonce, get a JWT signed by the CPU's hardware root key, and match the image digest to the open-source build. That's confidential computing applied to the one data path that's becoming the most sensitive: your prompts.</p>
+    <p>You challenge it with a nonce, get a JWT signed by the CPU's hardware root key, and match the image digest to the open-source build. This lets you verify where your confidential prompts are processed.</p>
     <p>
       <a class="btn primary" href="/security">See the attestation flow</a>
       <a class="btn" href="/chat">Try the playground</a>
@@ -49,7 +49,7 @@ curl -s "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE" | jq .
   </div>
   <div>
     <p>GCP Confidential Space overhead is small compared with model latency. There's no longer a performance reason to run inference outside a TEE — only inertia.</p>
-    <p>TrustedRouter makes confidential inference a one-line base_url change, across 30+ providers, with the attestation exposed for you to check.</p>
+    <p>TrustedRouter makes confidential inference a one-line base_url change, across 100+ providers, with the attestation exposed for you to check.</p>
     <p>The full argument: <a href="https://jperla.com/blog/attestation-is-all-you-need">&ldquo;Attestation is All You Need&rdquo;</a>.</p>
   </div>
 </section>

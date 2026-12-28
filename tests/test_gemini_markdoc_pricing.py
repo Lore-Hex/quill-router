@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+from datetime import date
+from html import escape
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,7 @@ from scripts.pricing.base import (
     _coerce_to_model_prices,
     normalize_parser_input,
 )
+from scripts.pricing.gemini_prices import current_price_source
 from scripts.pricing.parsers import gemini as parser
 from scripts.pricing.providers import gemini as provider
 
@@ -77,6 +80,30 @@ def _prices(source: str) -> dict[str, ModelPrice]:
     assert errors == []
     assert prices is not None
     return prices
+
+
+def test_helium_uses_only_the_published_unversioned_standard_tariff() -> None:
+    source = (
+        '## Gemini Helium {% id="gemini-helium" %}\n'
+        + _tab("Batch", _table("$0.75", "$3.75", "Not available"))
+        + _tab("Standard", _table("$1.50", "$7.50", "$0.075\n  Implicit caching only."))
+    )
+    prices = _prices(source)
+    assert set(prices) == {"google/gemini-helium"}
+    assert prices["google/gemini-helium"].tiers == [
+        PriceTier(None, 1_500_000, 7_500_000, 75_000),
+    ]
+    assert not _prices(source.replace("Gemini Helium", "Gemini Helium Live"))
+
+
+@pytest.mark.parametrize("name", ["Carbon", "Neon", "Hydrogen"])
+def test_short_element_heading_requires_the_exact_google_id(name: str) -> None:
+    native = f"gemini-4-{name.lower()}"
+    tab = _tab("Standard", _table("$1.50", "$7.50", "$0.075"))
+    assert set(_prices(f'## Gemini {name} {{% id="{native}" %}}\n' + tab)) == {f"google/{native}"}
+    assert not _prices(f"## Gemini {name}\n" + tab)
+    assert not _prices(f'## Gemini {name} {{% id="gemini-helium" %}}\n' + tab)
+    assert not _prices(f'## Gemini Helium {{% id="{native}" %}}\n' + tab)
 
 
 def test_markdoc_selects_standard_and_preserves_both_cached_context_tiers() -> None:
@@ -173,6 +200,56 @@ def test_official_page_omni_video_models_are_not_priced_as_chat() -> None:
     assert "google/gemini-3.8-flash" in prices
 
 
+def _studio_table(*rows: tuple[str, str]) -> str:
+    return (
+        "<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>"
+        "<tbody>" + "".join(
+            f"<tr><td>{label}</td><td>Not available</td><td>\n{value}\n</td></tr>"
+            for label, value in rows
+        ) + "</tbody></table>\n"
+    )
+
+
+def test_embedded_standard_table_only_dates_and_cache() -> None:
+    table = _studio_table(
+        ("Input price", "$0.75 through December 31, 2026.\n$1.50 starting January 1, 2027."),
+        ("Output price", "$3.75"), ("Context caching price", "$0.075"),
+    )
+    section = "## Gemini 3.6 Flash {#gemini-3.6-flash}\nBatch\n" + table.replace("0.75", "0.01")
+    section += "\nStandard\n\n" + table
+    shell = "<html><script>Standard</script><noscript><pre>" + escape(section) + "</pre></noscript></html>"
+    for day, prompt in [(date(2026, 12, 31), 750000), (date(2027, 1, 1), 1500000)]:
+        assert parser.parse(current_price_source(shell, today=day)) == {"google/gemini-3.6-flash": {
+            "prompt_micro_per_m": prompt, "completion_micro_per_m": 3750000,
+            "prompt_cached_micro_per_m": 75000,
+        }}
+    with pytest.raises(ValueError, match="ambiguous Standard"):
+        current_price_source(section + "Standard\n" + table)
+
+
+def test_embedded_image_and_input_only_standard_tables() -> None:
+    table = _studio_table(
+        ("Input price", "$1.50 (text/image/video)"),
+        ("Output price", "$7.50 (text and thinking)\n$30.00 (images)\n$0.0336 per 1K image, $0.0504 per 2K image"),
+    )
+    source = "# Gemini Nano Banana 3\n## Pricing {#pricing}\nStandard\n" + table
+    assert provider._nano_price(source) == ModelPrice(1500000, 30000000)
+    square = "## Gemini 3.1 Flash Lite Image {#gemini-3.1-flash-lite-image}\nStandard\n" + table
+    assert provider._square_image_price(
+        square + "1K images consume 1120 tokens", "google/gemini-3.1-flash-lite-image",
+    ) == ModelPrice(1500000, 30000000)
+    decision = "## Pricing {#pricing}\nStandard\n" + _studio_table(
+        ("Input price (text, image, video, audio, PDF)", "$0.10"), ("Output price", "Not applicable (0 output tokens)"),
+    )
+    assert provider._decision_price(decision) == ModelPrice(100000, 0)
+    for bad in ("Batch", "Flex"):
+        with pytest.raises(ValueError):
+            provider._nano_price(source.replace("Standard", bad))
+    with pytest.raises(ValueError):
+        provider._decision_price(decision.replace("USD", "EUR"))
+
+
+@pytest.mark.live_catalog
 def test_ai_studio_omni_routes_are_not_routable_chat() -> None:
     from trusted_router.catalog import MODEL_ENDPOINTS
 
@@ -277,7 +354,7 @@ def test_unchanged_context_boundaries_allow_updated_rates() -> None:
     assert row["price_tiers"][1]["input_token_price_per_m"] == 2_600_000
 
 
-def test_manifest_refresh_retains_file_and_reports_lost_tiers(
+def test_manifest_refresh_retains_prices_and_reports_lost_tiers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     row = {"id": MODEL}
@@ -288,11 +365,10 @@ def test_manifest_refresh_retains_file_and_reports_lost_tiers(
     monkeypatch.setattr(provider, "MANIFEST_PATH", path)
     monkeypatch.setattr(provider, "_DISCOVERED_MANIFEST_ROWS", {MODEL: {"id": MODEL}})
     monkeypatch.setattr(refresh, "_import_provider", lambda _slug: provider)
-    notes, failures = refresh._write_provider_manifests({"gemini": _result({
-        MODEL: ModelPrice(1_250_000, 10_000_000, prompt_cached_micro_per_m=125_000),
-    })})
-    assert notes == []
-    assert len(failures) == 1
-    assert failures[0][0] == "gemini"
-    assert "stage=manifest" in failures[0][1]
-    assert path.read_text() == original
+    published = _result(_prices(_page())).prices[MODEL]
+    lost = _result({MODEL: ModelPrice(1_250_000, 10_000_000, prompt_cached_micro_per_m=125_000)})
+    assert refresh._write_provider_manifests({"gemini": lost})[1] == []
+    assert json.loads(path.read_text())["models"] == json.loads(original)["models"]
+    assert set(lost.price_holds) == {MODEL}
+    # The snapshot is written from the result.
+    assert lost.prices[MODEL] == published

@@ -21,7 +21,7 @@ def _active_backend(rule: dict[str, Any]) -> str:
     if "service" in rule:
         return str(rule["service"])
     active = [entry["backendService"] for entry in
-              rule["routeAction"]["weightedBackendServices"] if entry["weight"] > 0]
+              rule["routeAction"]["weightedBackendServices"] if entry.get("weight", 0) > 0]
     assert len(active) == 1, "deterministic helper requires a 0/100 route"
     return str(active[0])
 

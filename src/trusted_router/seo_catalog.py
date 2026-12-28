@@ -8,7 +8,7 @@ creates a live analytics query of its own.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from typing import Any
 
@@ -24,14 +24,19 @@ from trusted_router.catalog import (
     endpoint_meets_privacy_requirement,
     endpoint_zero_data_retention,
     endpoints_for_model,
+    is_publicly_listed,
     provider_confidential_inference,
 )
-from trusted_router.catalog_aliases import is_listing_alias
+from trusted_router.catalog_aliases import is_listing_alias, model_display_name
 from trusted_router.measured import measured_snapshot
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR
 from trusted_router.provider_branding import provider_logo_url
+from trusted_router.provider_contracts import SPONSORED_PROVIDER_MODELS
+from trusted_router.public_catalog_aliases import provider_page_slug
 
 _MAX_MODELS = 6
+# A hub page that exists to list a whole model family shows more of it.
+_PAGE_MAX_MODELS: dict[str, int] = {"uncensored-ai-models": 24}
 _MAX_PROVIDERS = 8
 
 _DEFAULT_MODEL_IDS: tuple[str, ...] = (
@@ -44,7 +49,12 @@ _DEFAULT_MODEL_IDS: tuple[str, ...] = (
 )
 
 _PAGE_FOCUS_TERMS: dict[str, tuple[str, ...]] = {
-    "abliterated-deepseek": ("deepseek-v4.1-flash-1017-uncensored",),
+    "uncensored-ai-models": ("uncensored", "abliterated"),
+    "abliterated-deepseek": (
+        "deepseek-v4.1-flash-1017-uncensored",
+        "deepseek-v4-1-flash-1017-uncensored",
+        "deepseek-v4-1-flash-uncensored",
+    ),
     "azure-openai-alternative": ("gpt-5", "claude-opus", "gemini"),
     "aws-bedrock-alternative": ("claude", "llama", "mistral"),
     "china-ai-models": ("deepseek", "kimi", "glm", "qwen", "minimax"),
@@ -67,6 +77,7 @@ _PAGE_FOCUS_TERMS: dict[str, tuple[str, ...]] = {
 # Model-family guides should not fill spare rows with unrelated frontier models.
 _MODEL_PAGE_LABELS: dict[str, str] = {
     "abliterated-deepseek": "Abliterated DeepSeek",
+    "uncensored-ai-models": "Uncensored and abliterated models",
     "claude-api-privacy": "Claude",
     "deepseek-api-privacy": "DeepSeek",
     "glm-5-api": "GLM",
@@ -89,7 +100,7 @@ _DEFAULT_PROVIDER_SLUGS: tuple[str, ...] = (
 
 def seo_catalog_evidence(page_key: str, *, test_mode: bool = False) -> dict[str, object]:
     public_models = [model for model in MODELS.values() if model.id not in META_MODEL_IDS
-                     and not model.internal_only and not is_listing_alias(model.id, MODELS)]
+                     and is_publicly_listed(model) and not is_listing_alias(model.id, MODELS)]
     public_model_ids = {model.id for model in public_models}
     public_endpoints = [
         endpoint
@@ -163,6 +174,9 @@ def _select_models(
             model.id,
         )
     )
+    if page_key in _PAGE_MAX_MODELS:
+        # A family list is a price table: leave out names with no route to price.
+        return [model for model in focused if endpoints_for_model(model.id)][:_PAGE_MAX_MODELS[page_key]]
     if page_key in _MODEL_PAGE_LABELS:
         return focused[:_MAX_MODELS]
     selected: list[Model] = []
@@ -211,7 +225,7 @@ def _model_row(
                 "slug": endpoint.provider,
                 "name": provider.name if provider else endpoint.provider,
                 "logo_url": provider_logo_url(endpoint.provider),
-                "detail_href": f"/providers/{endpoint.provider}",
+                "detail_href": f"/providers/{provider_page_slug(endpoint.provider)}",
             }
         )
     representative = _representative_measurement(measured_rows)
@@ -222,7 +236,7 @@ def _model_row(
             availability = representative.get("uptime")
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_display_name(model),
         "detail_href": f"/models/{model.id}",
         "context_length": f"{model.context_length:,}",
         "route_count": len(endpoints),
@@ -235,6 +249,14 @@ def _model_row(
         "completion_price": _endpoint_price_range(
             endpoints,
             "completion_price_microdollars_per_million_tokens",
+        ),
+        "prompt_price_row": _endpoint_row_price(
+            endpoints,
+            lambda endpoint: endpoint.prompt_price_microdollars_per_million_tokens,
+        ),
+        "completion_price_row": _endpoint_row_price(
+            endpoints,
+            lambda endpoint: endpoint.completion_price_microdollars_per_million_tokens,
         ),
         "has_zdr": any(endpoint_zero_data_retention(endpoint) is True for endpoint in endpoints),
         "has_confidential": any(
@@ -299,7 +321,7 @@ def _provider_row(
 ) -> dict[str, object]:
     provider = PROVIDERS[slug]
     if provider_confidential_inference(provider, prepaid=True):
-        privacy = "Confidential + ZDR"
+        privacy = "Verified"
     elif provider.provider_zero_data_retention:
         privacy = "ZDR"
     elif provider.prepaid_zero_data_retention:
@@ -314,7 +336,7 @@ def _provider_row(
     return {
         "slug": slug,
         "name": provider.name,
-        "detail_href": f"/providers/{slug}",
+        "detail_href": f"/providers/{provider_page_slug(slug)}",
         "logo_url": provider_logo_url(slug),
         "privacy": privacy,
         "model_count": model_count,
@@ -346,12 +368,36 @@ def _model_sample_count(rows: Sequence[Mapping[str, object]]) -> int:
 
 
 def _endpoint_price_range(endpoints: Sequence[ModelEndpoint], attr: str) -> str:
-    values = [int(getattr(endpoint, attr)) for endpoint in endpoints if getattr(endpoint, attr) > 0]
+    # Prices are integer microdollars. Zero is a published rate only for sponsored routes.
+    values = [
+        int(getattr(endpoint, attr)) for endpoint in endpoints
+        if getattr(endpoint, attr) >= (
+            0 if (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS else 1
+        )
+    ]
     if not values:
         return "Selected route"
     low = _format_price(min(values))
     high = _format_price(max(values))
     return low if low == high else f"{low} to {high}"
+
+
+def _endpoint_row_price(
+    endpoints: Sequence[ModelEndpoint],
+    price_of: Callable[[ModelEndpoint], int],
+) -> str:
+    """The lowest rate, rounded to cents, for the stacked phone row."""
+    values = [
+        int(price_of(endpoint)) for endpoint in endpoints
+        if price_of(endpoint) >= (
+            0 if (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS else 1
+        )
+    ]
+    if not values:
+        return ""
+    dollars = Decimal(min(values)) / Decimal(MICRODOLLARS_PER_DOLLAR)
+    label = "under $0.01" if 0 < dollars < Decimal("0.01") else f"${dollars:,.2f}"
+    return label if min(values) == max(values) else f"from {label}"
 
 
 def _format_price(microdollars_per_million: int) -> str:

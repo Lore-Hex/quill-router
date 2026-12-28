@@ -15,9 +15,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, unquote_to_bytes, urlencode, urlparse
 
-import httpx
 from email_validator import EmailNotValidError, validate_email
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.openapi.docs import get_swagger_ui_html
@@ -35,12 +34,13 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 from trusted_router.acquisition import (
+    email_domain,
     exchange_site_campaign,
     exchange_site_touch,
     log_browser_funnel_event,
     log_exchange_site_funnel_event,
+    request_visitor_fingerprint,
 )
-from trusted_router.ai_iq import ai_iq_catalog_payload
 from trusted_router.apps import aggregate_apps
 from trusted_router.benchmark_reports import monthly_benchmark_report
 from trusted_router.benchmark_samples import (
@@ -50,10 +50,10 @@ from trusted_router.benchmark_samples import (
     public_video_benchmark_samples,
 )
 from trusted_router.catalog import (
-    META_MODEL_IDS,
     MODELS,
     PROVIDERS,
     endpoints_for_model,
+    is_publicly_listed,
     provider_to_openrouter_shape,
     providers_for_display,
 )
@@ -64,6 +64,7 @@ from trusted_router.dashboard import (
     MODEL_SEO_SECTIONS,
     OPENROUTER_PAID_LANDING_VARIANTS,
     STATIC_DIR,
+    _model_section_indexable,
     assigned_openrouter_landing_path,
     canonical_model_comparison_path,
     dashboard_html,
@@ -71,8 +72,11 @@ from trusted_router.dashboard import (
     docs_llms_txt,
     hipaa_readiness_json,
     llms_txt,
+    pool_docs_html,
+    pool_providers_html,
     procurement_json,
     public_about_html,
+    public_app_profile_html,
     public_apps_html,
     public_baa_html,
     public_benchmark_report_html,
@@ -86,6 +90,7 @@ from trusted_router.dashboard import (
     public_contact_html,
     public_dpa_html,
     public_encrypted_ai_html,
+    public_featherless_directory_html,
     public_fusion_html,
     public_google_search_experiment_html,
     public_hipaa_readiness_html,
@@ -94,10 +99,12 @@ from trusted_router.dashboard import (
     public_model_compare_html,
     public_model_compare_index_html,
     public_model_detail_html,
+    public_model_history_html,
     public_model_not_found_html,
     public_model_region_html,
     public_model_section_html,
     public_models_html,
+    public_not_found_html,
     public_openrouter_experiment_html,
     public_page_html,
     public_privacy_html,
@@ -110,6 +117,7 @@ from trusted_router.dashboard import (
     public_subprocessors_html,
     public_support_html,
     public_terms_html,
+    public_ultrafast_html,
     public_video_leaderboard_html,
     robots_txt,
     sitemap_comparisons_xml,
@@ -129,9 +137,15 @@ from trusted_router.domains import (
     request_control_domain,
     request_hostname,
     status_hostname_for_domain,
+    subdomain_signin_origin,
 )
+from trusted_router.encrypted_ai import directory as app_directory
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
+from trusted_router.gift_catalog import gift_products
+from trusted_router.homepage import newest_models_shown
+from trusted_router.homepage_skyline import skyline_hero_shown
+from trusted_router.markdown_negotiation import MARKDOWN_CONTENT_TYPE
 from trusted_router.marketing_experiments import (
     GOOGLE_SEARCH_CELLS_BY_ID,
     GOOGLE_SEARCH_EXPERIMENT_ID,
@@ -142,6 +156,7 @@ from trusted_router.mcp_metadata import (
     MCP_SERVER_NAME,
     MCP_SERVER_TITLE,
 )
+from trusted_router.measured import leaderboard_evidence_snapshot, leaderboard_month_snapshot
 from trusted_router.og import OG_PNG_PATH
 from trusted_router.operational_analytics import (
     is_analytics_unavailable,
@@ -158,24 +173,33 @@ from trusted_router.provider_contract import (
     PROVIDER_CATALOG_SCHEMA,
     PROVIDER_CATALOG_V2_SCHEMA,
 )
-from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
+from trusted_router.provider_reliability import public_failure_label
+from trusted_router.public_analytics_snapshots import (
+    current_public_analytics_snapshot,
+    log_public_analytics_snapshot_read_failure,
+)
 from trusted_router.public_catalog_aliases import (
     canonical_public_model_id,
     canonical_public_provider_slug,
+    provider_page_slug,
 )
+from trusted_router.public_model_history import model_history
 from trusted_router.receipt_keys import (
     is_canonical_receipt_kid,
     with_receipt_attestation_sha256,
 )
 from trusted_router.request_limits import normalized_client_identity
 from trusted_router.routes.mcp import MCP_PROTOCOL_VERSION
+from trusted_router.routes.notes import register_notes
+from trusted_router.routes.oauth_keys import agent_auth_md
 from trusted_router.scopes import KNOWN_SCOPES
-from trusted_router.services.email import EmailMessage, get_email_service
+from trusted_router.services.email import EmailMessage, get_email_service, sendable_address
 from trusted_router.services.reserved_tokens import (
     ReservationRequest,
     create_reservation_checkout,
     reservation_quote,
 )
+from trusted_router.services.support_mail import support_display
 from trusted_router.services.trust_release import (
     ResolvedTrustRelease,
     TrustReleaseResolver,
@@ -196,11 +220,16 @@ from trusted_router.storage_models import (
     utcnow,
 )
 from trusted_router.synthetic.fleet import fleet_peers, fleet_snapshot
-from trusted_router.synthetic.leaderboard import aggregate_leaderboard
+from trusted_router.synthetic.leaderboard import (
+    PUBLIC_THROUGHPUT_MIN_TOKENS,
+    aggregate_leaderboard,
+    current_leaderboard_samples,
+)
 from trusted_router.synthetic.status import history_payload, status_snapshot
 from trusted_router.synthetic.video_leaderboard import aggregate_video_leaderboard
 from trusted_router.token_exchange import PROFILES as EXCHANGE_PROFILES
 from trusted_router.token_exchange import exchange_evidence
+from trusted_router.transcription_prices import public_transcription_prices
 from trusted_router.trust import aws_release, azure_release, gcp_release, trust_html
 from trusted_router.views import render_template
 
@@ -210,7 +239,6 @@ STATUS_SNAPSHOT_CACHE_SECONDS = 15
 ENCRYPTED_AI_MAX_AGE_SECONDS = 3_600
 LEGACY_MODEL_PAGE_REDIRECTS: dict[str, str] = {
     "deepseek/deepseek-chat-v3.1": "/models/deepseek/deepseek-v3.1",
-    "google/gemini-3-pro-image": "/models/google/gemini-3.1-flash-image-preview",
 }
 LEGACY_MODEL_SECTION_REDIRECTS: dict[tuple[str, str], str] = {
     # This one-route model answers its only pricing question on the overview.
@@ -309,15 +337,35 @@ class _CachedStaticFiles(StaticFiles):
     GET and HEAD requests use the in-memory copy.
 
     Browser caches keep unversioned paths for one day while Cloud CDN keeps a
-    shared copy for seven. Explicit ``?v=`` URLs are immutable for one year.
+    shared copy for seven. A ``?v=`` URL is immutable for one year when the
+    token is one this process produces itself: its release (the pages'
+    ``static_version``), the auth pages' stylesheet fingerprint, or the
+    homepage asset fingerprint. A token of one of those shapes that this
+    process did not produce is answered ``no-store``: during a deploy the
+    control service (which renders /console and /auth pages and stamps its
+    tokens into asset URLs) and the public service (which serves /static) run
+    different releases for a while, and an immutable answer then would let
+    Cloud CDN keep one release's bytes under another release's URL for a year.
+    Any other ``?v=`` (a hand-written number in a static page) keeps the
+    immutable answer.
     """
 
     _SHARED_MAX_AGE = 7 * 86_400
     _VERSIONED_MAX_AGE = 365 * 86_400
+    # Shapes of the generated tokens: a release (7 hex on GCP, `git rev-parse
+    # --short` on AWS and Azure, so the running release's own length is added
+    # below), the 12-hex homepage fingerprint and the 16-hex auth stylesheet
+    # fingerprint.
+    _GENERATED_LENGTHS = frozenset({7, 12, 16})
 
-    def __init__(self, *args: Any, max_age: int = 86_400, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, max_age: int = 86_400, release: str | None = None, **kwargs: Any
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._max_age = max_age
+        # A local build has no release to compare against (its pages use a
+        # file-mtime version), so every ?v= URL stays immutable there.
+        self._release = release if release and release != "local" else None
         self._asset_bytes: dict[str, bytes] = {}
         for directory in self.all_directories:
             root = Path(directory).resolve()
@@ -332,13 +380,36 @@ class _CachedStaticFiles(StaticFiles):
                     }
                     _STATIC_ASSET_BYTES_BY_ROOT[root_key] = cached
             self._asset_bytes.update(cached)
+        # The tokens this process's pages put in ?v=, computed at startup so a
+        # request never reads container files for them.
+        self._own_tokens: frozenset[str] = frozenset()
+        self._generated = re.compile(r"[0-9a-f]{7}|[0-9a-f]{12}|[0-9a-f]{16}")
+        if self._release is not None:
+            from trusted_router.homepage import homepage_assets_version
+            from trusted_router.views import _auth_styles_version
+
+            self._own_tokens = frozenset(
+                {self._release, _auth_styles_version(), homepage_assets_version()}
+            )
+            lengths = sorted(self._GENERATED_LENGTHS | {len(self._release)})
+            self._generated = re.compile("|".join(f"[0-9a-f]{{{n}}}" for n in lengths))
 
     def _cache_control(self, scope: Scope) -> str:
         query = scope.get("query_string", b"")
-        versioned = any(
-            field.partition(b"=")[0] == b"v" for field in query.split(b"&") if field
-        )
-        if versioned:
+        versions = [
+            value
+            for name, _sep, value in (field.partition(b"=") for field in query.split(b"&") if field)
+            if name == b"v"
+        ]
+        if versions:
+            if self._release is not None:
+                for raw in versions:
+                    value = unquote_to_bytes(raw).decode("utf-8", "replace")
+                    foreign_generated = (
+                        not value or self._generated.fullmatch(value) is not None
+                    ) and value not in self._own_tokens
+                    if foreign_generated:
+                        return "no-store"
             return f"public, max-age={self._VERSIONED_MAX_AGE}, immutable"
         return (
             f"public, max-age={self._max_age}, s-maxage={self._SHARED_MAX_AGE}, "
@@ -555,6 +626,11 @@ def _inquiry_client_identity(request: Request, settings: Settings) -> str:
     return normalized_client_identity(request, settings)
 
 
+def _send_email(settings: Settings, message: EmailMessage) -> bool:
+    """Build the SES client and send. Both block, so call this on a worker thread."""
+    return get_email_service(settings).send(message)
+
+
 async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSONResponse:
     """Receive a TrustedOS partner-inquiry submission and email it to the
     configured recipient. Returns an opaque {"ok": true} on accept so the
@@ -585,30 +661,10 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     if not _inquiry_rate_ok(client_ip):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
-    recipient = settings.partner_inquiry_email or settings.ses_from_email
-    if not recipient:
-        # No inbox configured — emit a metadata-only diagnostic and still
-        # report success to the sender.
-        log.error(
-            "trustedos_inquiry.no_recipient name=%r email=%r company_len=%d message_len=%d",
-            name,
-            email,
-            len(company or ""),
-            len(message or ""),
-        )
-        # Full lead goes to first-party stderr logs only. This logger is outside
-        # the trusted_router namespace and propagate=False keeps it off the
-        # root-attached third-party Axiom handler.
-        _leads_log.error(
-            "trustedos_inquiry.lead recipient=%r name=%r email=%r company=%r message=%r",
-            recipient,
-            name,
-            email,
-            company,
-            message,
-        )
-        return ok
-
+    # A real inbox, never the sender: the sender address receives no mail. If
+    # the send fails (SES unconfigured, recipient suppressed), the lead is
+    # logged locally below.
+    recipient = settings.partner_inquiry_email or "enterprise@trustedrouter.com"
     log.info(
         "trustedos_inquiry.received name=%r email=%r company_len=%d message_len=%d",
         name,
@@ -626,15 +682,15 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         f"Message:\n{message}\n"
     )
     subject = f"TrustedOS inquiry: {company or name}"
+    inquiry = EmailMessage(
+        to=recipient,
+        reply_to=email,
+        subject=subject,
+        text_body=text_body,
+        mail_class="partner_inquiry",
+    )
     try:
-        sent = get_email_service(settings).send(
-            EmailMessage(
-                to=recipient,
-                subject=subject,
-                text_body=text_body,
-                mail_class="partner_inquiry",
-            )
-        )
+        sent = await run_in_threadpool(_send_email, settings, inquiry)
     except Exception:  # noqa: BLE001 - never surface mailer errors to the form
         sent = False
         log.exception(
@@ -649,8 +705,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         # suppressed. Surface a metadata-only diagnostic so alerting sees the
         # delivery issue without logging submitted free text.
         log.error(
-            "trustedos_inquiry.delivery_failed recipient=%r name=%r email=%r company_len=%d message_len=%d",
-            recipient,
+            "trustedos_inquiry.delivery_failed name=%r email=%r company_len=%d message_len=%d",
             name,
             email,
             len(company or ""),
@@ -660,8 +715,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         # the trusted_router namespace and propagate=False keeps it off the
         # root-attached third-party Axiom handler.
         _leads_log.error(
-            "trustedos_inquiry.lead recipient=%r name=%r email=%r company=%r message=%r",
-            recipient,
+            "trustedos_inquiry.lead name=%r email=%r company=%r message=%r",
             name,
             email,
             company,
@@ -670,7 +724,9 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     return ok
 
 
-async def _handle_support_inquiry(settings: Settings, request: Request) -> JSONResponse:
+async def _handle_support_inquiry(
+    settings: Settings, request: Request, *, verified_account_email: str | None = None,
+) -> JSONResponse:
     """Send support mail without logging submitted free text or identity fields."""
     try:
         payload = await request.json()
@@ -696,7 +752,7 @@ async def _handle_support_inquiry(settings: Settings, request: Request) -> JSONR
         not name
         or not subject
         or not message
-        or not _EMAIL_RE.fullmatch(email)
+        or sendable_address(email) is None
         or category_label is None
     ):
         return JSONResponse({"ok": False, "error": "missing_fields"}, status_code=422)
@@ -705,27 +761,29 @@ async def _handle_support_inquiry(settings: Settings, request: Request) -> JSONR
     if not _inquiry_rate_ok(f"support:{client_ip}"):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
+    verified_display = support_display(verified_account_email) if verified_account_email else "(not verified for this request)"
     text_body = (
         "New TrustedRouter support request\n\n"
+        f"Verified account email: {verified_display}\n\n"
+        "Submitted contact details (untrusted; addresses shown as text):\n"
         f"Category:   {category_label}\n"
-        f"Name:       {name}\n"
-        f"Email:      {email}\n"
-        f"Request ID: {request_id or '(not given)'}\n\n"
-        f"Subject: {subject}\n\n"
-        f"Message:\n{message}\n"
+        f"Name:       {support_display(name)}\n"
+        f"Email:      {support_display(email)}\n"
+        f"Request ID: {support_display(request_id) or '(not given)'}\n\n"
+        f"Subject: {support_display(subject)}\n\n"
+        f"Message:\n{support_display(message, multiline=True)}\n"
     )
     support_message = EmailMessage(
         to=settings.support_email,
         reply_to=email,
-        subject=f"TrustedRouter support: {category_label}: {subject}",
+        # No submitter-controlled headers besides the validated Reply-To. Use a
+        # first-party reference so unrelated reports do not share one thread.
+        subject=f"TrustedRouter support: {category_label} [{uuid.uuid4().hex[:16]}]",
         text_body=text_body,
         mail_class="support_inquiry",
     )
     try:
-        sent = await run_in_threadpool(
-            get_email_service(settings).send,
-            support_message,
-        )
+        sent = await run_in_threadpool(_send_email, settings, support_message)
     except Exception:  # noqa: BLE001 - return a stable support fallback
         sent = False
         log.exception(
@@ -921,12 +979,13 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
         mail_class="enterprise_brief",
     )
     try:
-        sent = await run_in_threadpool(get_email_service(settings).send, message)
+        sent = await run_in_threadpool(_send_email, settings, message)
     except Exception:  # noqa: BLE001 - never expose submitted identity in exception logs
         sent = False
     if not sent:
         log.error("enterprise_brief.delivery_unavailable")
         return error("delivery_unavailable", 503)
+    requester_domain = email_domain(email)
     if exchange_origin is not None:
         if payload.get("tracking_disabled") is not True:
             try:
@@ -941,12 +1000,10 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
                 referrer_host=referrer_host if isinstance(referrer_host, str) else None,
                 page_path=page_path if isinstance(page_path, str) else "/",
             )
-            if visitor_id:
-                log_exchange_site_funnel_event(request, event, touch, visitor_id=visitor_id)
-            else:
-                log_exchange_site_funnel_event(request, event, touch)
-    else:
-        log_browser_funnel_event(request, event)
+            log_exchange_site_funnel_event(request, event, touch, visitor_id=visitor_id,
+                                         properties={"requester_domain": requester_domain})
+    elif payload.get("tracking_disabled") is not True:
+        log_browser_funnel_event(request, event, requester_domain=requester_domain)
     return FileResponse(
         asset,
         media_type=media_type,
@@ -1050,8 +1107,45 @@ def register_public_action_routes(app: FastAPI, settings: Settings) -> None:
         return await _handle_enterprise_brief_preflight(request)
 
 
+def register_control_plane_evidence(app: FastAPI, settings: Settings) -> None:
+    @app.get("/trust/control-plane.json")
+    def trust_control_plane() -> JSONResponse:
+        """What commit THIS control plane is running.
+
+        The enclave release records answer "which gateway build is serving".
+        Nothing answered the same question about the control plane, and two of
+        the three planes did not even record it: AWS shipped TR_RELEASE="eu"
+        and Azure "azure", both constants, so every deploy reported the same
+        string and a fresh plane was indistinguishable from a stale one. That
+        is why Azure ran for an unknown length of time on a deploy script that
+        could no longer deploy it, with nothing able to notice.
+
+        Deliberately per-plane and unauthenticated: the staleness check reads
+        this from outside, the same way the trust-drift check reads
+        attestations, so it measures what is SERVING rather than what some
+        deploy job believed it shipped.
+        """
+        return JSONResponse(
+            {
+                # trusted_domain is what already differs per plane
+                # (trustedrouter.com / aws. / azure.), so it identifies the
+                # plane without adding a setting that could be set wrong.
+                "plane": settings.trusted_domain,
+                "release": settings.release,
+                "api_base_url": settings.api_base_url,
+            },
+            headers={"cache-control": "no-store",
+                     "link": f'<{canonical_public_url(settings, "/trust/control-plane.json")}>; rel="canonical"'},
+        )
+
+
 def register_public_routes(app: FastAPI, settings: Settings) -> None:
-    app.mount("/static", _CachedStaticFiles(directory=STATIC_DIR), name="static")
+    register_notes(app)
+    app.mount(
+        "/static",
+        _CachedStaticFiles(directory=STATIC_DIR, release=settings.release),
+        name="static",
+    )
     trust_release_resolver = TrustReleaseResolver(settings)
     # One resolver per plane. The control plane mirrors three independently
     # published records rather than authoring two of them from its own config.
@@ -1120,7 +1214,9 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def trust_response_status(status: str) -> int:
         return 200 if status in {"live", "embedded"} else 503
 
-    async def trust_page_response(*, public_domain: str, api_base_url: str) -> HTMLResponse:
+    async def trust_page_response(
+        *, public_domain: str, api_base_url: str, signin_origin: str | None = None
+    ) -> HTMLResponse:
         """The trust page, rendering the three records their own routes serve.
 
         The page takes the cache policy of its least cacheable record: a stale
@@ -1128,12 +1224,12 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         /trust/aws-release.json or /trust/azure-release.json. Its HTTP status
         and x-trustedrouter-release-status are the GCP record's.
         """
-        release = await resolved_trust_release()
-        aws, aws_status = await _plane_record(
-            aws_release_resolver, embedded_aws_metadata, aws_release
-        )
-        azure, azure_status = await _plane_record(
-            azure_release_resolver, embedded_azure_metadata, azure_release
+        # Three independent records, each possibly a network fetch on a cache
+        # miss: resolve them concurrently, not one after another.
+        release, (aws, aws_status), (azure, azure_status) = await asyncio.gather(
+            resolved_trust_release(),
+            _plane_record(aws_release_resolver, embedded_aws_metadata, aws_release),
+            _plane_record(azure_release_resolver, embedded_azure_metadata, azure_release),
         )
         headers = trust_response_headers(release.status)
         if {aws_status, azure_status} - {"live", "embedded"}:
@@ -1149,6 +1245,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 aws_status=aws_status,
                 azure_record=azure,
                 azure_status=azure_status,
+                signin_origin=signin_origin,
             ),
             status_code=trust_response_status(release.status),
             headers=headers,
@@ -1270,13 +1367,53 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def legacy_api_reference() -> RedirectResponse:
         return RedirectResponse(url="/api/reference", status_code=301)
 
+    for base in (
+        "/api/docs",
+        "/docs/api",
+        "/docs/api-reference",
+        "/api-docs",
+        "/api-reference",
+        "/reference",
+        "/swagger",
+        "/docs/reference",
+    ):
+        for path in (base, base + "/"):
+            app.api_route(path, methods=["GET", "HEAD"], include_in_schema=False)(
+                legacy_api_reference
+            )
+
+    if settings.service_surface == "observer":
+        @app.api_route("/openapi.json", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/bedrock-group-buy", methods=["GET", "HEAD"], include_in_schema=False)
+        def observer_public_document(request: Request) -> RedirectResponse:
+            # Regional marketing hosts link to the public schema and signup
+            # site. Keep private observer origins and other surfaces closed.
+            if request_hostname(request) not in {
+                f"aws.{settings.trusted_domain}", f"azure.{settings.trusted_domain}",
+            }:
+                raise HTTPException(status_code=404)
+            return RedirectResponse(url=f"https://{settings.trusted_domain}{request.url.path}", status_code=301)
+
+    def legacy_openapi_spec() -> RedirectResponse:
+        return RedirectResponse(url="/openapi.json", status_code=301)
+
+    for base in ("/docs/openapi", "/openapi.yaml"):
+        for path in (base, base + "/"):
+            app.api_route(path, methods=["GET", "HEAD"], include_in_schema=False)(
+                legacy_openapi_spec
+            )
+
     @public_html_route("/", include_slash=False)
     async def dashboard(request: Request, background_tasks: BackgroundTasks) -> Any:
         hostname = request_hostname(request)
         domain = request_control_domain(request, settings)
         api_base_url = request_api_base_url(request, settings)
         if is_trust_hostname(settings, hostname):
-            return await trust_page_response(public_domain=domain, api_base_url=api_base_url)
+            return await trust_page_response(
+                public_domain=domain,
+                api_base_url=api_base_url,
+                signin_origin=subdomain_signin_origin(settings, hostname),
+            )
         if is_status_hostname(settings, hostname):
             return await _cached_status_page_response(
                 settings,
@@ -1285,6 +1422,12 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             )
         if hostname == "eu.trustedrouter.com":
             return public_page_html(settings, "eu", site_url="https://eu.trustedrouter.com/")
+        # Every brand follows the splits, because analysis cannot tell their homepages apart.
+        # /?show=newest-models and /?show=skyline always have theirs, for previews and tests.
+        fingerprint = request_visitor_fingerprint(request)
+        preview = request.query_params.get("show")
+        show_newest_models = preview == "newest-models" or newest_models_shown(fingerprint)
+        show_skyline = preview == "skyline" or skyline_hero_shown(fingerprint)
         alternate_brand = {
             "uptimerouter.com": "UptimeRouter",
             "www.uptimerouter.com": "UptimeRouter",
@@ -1298,15 +1441,40 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 api_base_url=api_base_url,
                 brand_name=alternate_brand,
                 site_url=f"https://{canonical_host}/",
+                show_newest_models=show_newest_models,
+                show_skyline=show_skyline,
             )
-        return dashboard_html(settings, api_base_url=api_base_url)
+        return dashboard_html(
+            settings, api_base_url=api_base_url, show_newest_models=show_newest_models, show_skyline=show_skyline,
+        )
 
     @public_html_route("/trust")
     async def trust_page(request: Request) -> HTMLResponse:
         return await trust_page_response(
             public_domain=request_control_domain(request, settings),
             api_base_url=request_api_base_url(request, settings),
+            signin_origin=subdomain_signin_origin(settings, request_hostname(request)),
         )
+
+    @public_html_route("/claude-vs-chatgpt")
+    def seo_claude_vs_chatgpt() -> str:
+        return public_page_html(settings, "claude-vs-chatgpt")
+
+    @public_html_route("/gpt-vs-gemini")
+    def seo_gpt_vs_gemini() -> str:
+        return public_page_html(settings, "gpt-vs-gemini")
+
+    @public_html_route("/gemini-vs-claude")
+    def seo_gemini_vs_claude() -> str:
+        return public_page_html(settings, "gemini-vs-claude")
+
+    @public_html_route("/best-llm-for-coding")
+    def seo_best_llm_for_coding() -> str:
+        return public_page_html(settings, "best-llm-for-coding")
+
+    @public_html_route("/coding-agent-api-keys")
+    def seo_coding_agent_api_keys() -> str:
+        return public_page_html(settings, "coding-agent-api-keys")
 
     @public_html_route("/compare/openrouter")
     def compare_openrouter() -> HTMLResponse:
@@ -1334,6 +1502,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def migrate_from_openrouter() -> str:
         return public_page_html(settings, "docs/migrate-from-openrouter")
 
+    @public_html_route("/docs/migrate-from-openai")
+    def migrate_from_openai() -> str:
+        return public_page_html(settings, "docs/migrate-from-openai")
+
     @public_html_route("/docs/agent-setup")
     def agent_setup() -> str:
         return public_page_html(settings, "docs/agent-setup")
@@ -1341,6 +1513,76 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/docs/tagging")
     def tagging_docs() -> str:
         return public_page_html(settings, "docs/tagging")
+
+    @public_html_route("/docs/byok")
+    def byok_docs_page() -> str:
+        return public_page_html(settings, "docs/byok")
+
+    @public_html_route("/who-can-see-your-data")
+    def who_can_see_your_data() -> str:
+        return public_page_html(settings, "who-can-see-your-data")
+
+    @public_html_route("/docs/claude-code")
+    def claude_code_docs() -> str:
+        return public_page_html(settings, "docs/claude-code")
+
+    @public_html_route("/docs/opencode")
+    def opencode_docs() -> str:
+        return public_page_html(settings, "docs/opencode")
+
+    @public_html_route("/docs/opencode-deepseek")
+    def opencode_deepseek_docs() -> str:
+        return public_page_html(settings, "docs/opencode-deepseek")
+
+    @public_html_route("/docs/deepseek-harness")
+    def deepseek_harness_docs() -> str:
+        return public_page_html(settings, "docs/deepseek-harness")
+
+    @public_html_route("/docs/gomodel")
+    def gomodel_docs() -> str:
+        return public_page_html(settings, "docs/gomodel")
+
+    @public_html_route("/docs/agentrun")
+    def agentrun_docs() -> str:
+        return public_page_html(settings, "docs/agentrun")
+
+    @public_html_route("/docs/term-llm")
+    def term_llm_docs() -> str:
+        return public_page_html(settings, "docs/term-llm")
+
+    @public_html_route("/docs/freefall")
+    def freefall_docs() -> str:
+        return public_page_html(settings, "docs/freefall")
+
+    @public_html_route("/docs/open-multi-agent")
+    def open_multi_agent_docs() -> str:
+        return public_page_html(settings, "docs/open-multi-agent")
+
+    @public_html_route("/docs/capy")
+    def capy_docs() -> str:
+        return public_page_html(settings, "docs/capy")
+
+    @public_html_route("/docs/claude-desktop")
+    def claude_desktop_docs() -> str:
+        return public_page_html(settings, "docs/claude-desktop")
+
+    @public_html_route("/docs/cut-llm-api-costs")
+    def cut_llm_api_costs_docs() -> str:
+        return public_page_html(settings, "docs/cut-llm-api-costs")
+
+    @public_html_route("/llm-gateway-pricing")
+    def llm_gateway_pricing() -> str:
+        return public_page_html(settings, "llm-gateway-pricing")
+
+    @public_html_route("/docs/simple-start")
+    def simple_start_docs() -> str:
+        return public_page_html(settings, "docs/simple-start")
+
+    @app.api_route("/docs/routing", methods=["GET", "HEAD"], include_in_schema=False)
+    @app.api_route("/docs/routing/", methods=["GET", "HEAD"], include_in_schema=False)
+    def legacy_routing_guide(request: Request) -> RedirectResponse:
+        query = request.url.query
+        return RedirectResponse("/docs/provider-routing" + (f"?{query}" if query else ""), status_code=301)
 
     @public_html_route("/docs/provider-routing")
     def provider_routing_docs() -> str:
@@ -1389,6 +1631,16 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/docs/batch")
     def batch_docs() -> str:
         return public_page_html(settings, "docs/batch")
+
+    if settings.auction_docs_visible:
+
+        @public_html_route("/docs/pool")
+        def pool_docs() -> str:
+            return pool_docs_html(settings)
+
+        @public_html_route("/docs/pool/providers")
+        def pool_providers() -> str:
+            return pool_providers_html(settings)
 
     @public_html_route("/docs/decide")
     def decide_docs() -> str:
@@ -1457,6 +1709,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/deepseek-api-privacy")
     def seo_deepseek_api_privacy() -> str:
         return public_page_html(settings, "deepseek-api-privacy")
+
+    @public_html_route("/uncensored-ai-models")
+    def seo_uncensored_ai_models() -> str:
+        return public_page_html(settings, "uncensored-ai-models")
 
     @public_html_route("/abliterated-deepseek")
     def seo_abliterated_deepseek() -> str:
@@ -1592,6 +1848,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             },
         )
 
+    @public_html_route("/digitalocean-vs-openrouter")
+    def seo_digitalocean_vs_openrouter() -> str:
+        return public_page_html(settings, "digitalocean-vs-openrouter")
+
     @public_html_route("/openrouter-alternative")
     def seo_openrouter_alternative(
         request: Request,
@@ -1661,6 +1921,30 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def seo_llm_zero_data_retention() -> str:
         return public_page_html(settings, "llm-zero-data-retention")
 
+    @public_html_route("/verify-ai-model")
+    def seo_verify_ai_model() -> str:
+        return public_page_html(settings, "verify-ai-model")
+
+    @public_html_route("/llm-model-substitution")
+    def seo_llm_model_substitution() -> str:
+        return public_page_html(settings, "llm-model-substitution")
+
+    @public_html_route("/confidential-inference-verification")
+    def seo_confidential_inference_verification() -> str:
+        return public_page_html(settings, "confidential-inference-verification")
+
+    @public_html_route("/compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry")
+    def seo_cloud_inference_hub() -> str:
+        return public_page_html(settings, "compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry")
+
+    @public_html_route("/multi-cloud-llm-api")
+    def seo_multi_cloud_llm_api() -> str:
+        return public_page_html(settings, "multi-cloud-llm-api")
+
+    @public_html_route("/bedrock-throttling-quota-guide")
+    def seo_bedrock_quota_guide() -> str:
+        return public_page_html(settings, "bedrock-throttling-quota-guide")
+
     @public_html_route("/claude-api-privacy")
     def seo_claude_api_privacy() -> str:
         return public_page_html(settings, "claude-api-privacy")
@@ -1699,6 +1983,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def company_signin_guide(request: Request) -> str:
         return public_page_html(settings, request.url.path.strip("/"))
 
+    @public_html_route("/free-llm-api")
+    def free_llm_api() -> str:
+        return public_page_html(settings, "free-llm-api")
+
     @public_html_route("/openai-compatible-llm-api")
     def seo_openai_compatible_llm_api() -> str:
         return public_page_html(settings, "openai-compatible-llm-api")
@@ -1711,13 +1999,41 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def seo_gemini_flash_alternative() -> str:
         return public_page_html(settings, "gemini-flash-alternative")
 
+    @public_html_route("/ultra-low-latency-llm-api")
+    def seo_ultra_low_latency() -> str:
+        return public_page_html(settings, "ultra-low-latency-llm-api")
+
     @public_html_route("/llm-provider-latency-benchmarks")
     def seo_llm_provider_latency_benchmarks() -> str:
         return public_page_html(settings, "llm-provider-latency-benchmarks")
 
+    @public_html_route("/gift-cards")
+    def gift_cards() -> str:
+        return public_page_html(settings, "gift-cards")
+
+    @app.api_route("/gift-cards/catalog.json", methods=["GET", "HEAD"])
+    def gift_catalog() -> JSONResponse:
+        """List available gift cards for referral sites.
+
+        Each product includes its SKU, face_usd in workspace credits, fee_cents,
+        total_cents, public url and purchase_url. Products are empty when sales
+        are paused. Only the TrustedRouter console issues and redeems codes.
+        """
+        return JSONResponse({
+            "merchant": "TrustedRouter",
+            "sales_enabled": settings.gift_card_sales_enabled,
+            "products": gift_products(settings) if settings.gift_card_sales_enabled else [],
+            "purchase_requires": ["identity_verified", "saved_card_or_link"],
+            "redeem_url": canonical_public_url(settings, "/console/gift-cards") + "#redeem",
+        }, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=60"})
+
     @public_html_route("/pricing")
     def pricing() -> str:
         return public_page_html(settings, "pricing")
+
+    @app.api_route("/pricing/transcription.json", methods=["GET", "HEAD"], include_in_schema=False)
+    def transcription_price_feed() -> JSONResponse:
+        return JSONResponse(public_transcription_prices(), headers={"Cache-Control": "public, max-age=60"})
 
     @public_html_route("/choose")
     async def choose(background_tasks: BackgroundTasks) -> Response:
@@ -1741,19 +2057,16 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             stale_seconds=CHOOSE_CATALOG_STALE_SECONDS,
             background_tasks=background_tasks,
             build=lambda: _json_body(
-                choose_catalog_payload(test_mode=settings.environment == "test")
+                choose_catalog_payload(
+                    test_mode=settings.environment == "test",
+                    # Reuse the bounded leaderboard snapshot, never a raw history read.
+                    # Recheck age because the leaderboard may serve stale data on outage.
+                    weekly=current_public_analytics_snapshot(
+                        "leaderboard_evidence",
+                        reader=lambda _: _leaderboard_evidence_snapshot(settings),
+                    ),
+                )
             ),
-        )
-
-    @app.get("/ai-iq/models.json")
-    def ai_iq_models() -> JSONResponse:
-        payload = ai_iq_catalog_payload(
-            (model_id for model_id in MODELS if model_id not in META_MODEL_IDS),
-            test_mode=settings.environment == "test",
-        )
-        return JSONResponse(
-            payload,
-            headers={"cache-control": "public, max-age=3600, stale-while-revalidate=86400"},
         )
 
     @public_html_route("/docs")
@@ -1826,9 +2139,35 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def apps() -> str:
         return public_apps_html(settings, apps=_apps_snapshot(settings))
 
+    @public_html_route("/apps/{slug}")
+    def app_profile(request: Request, slug: str) -> Response:
+        profile = app_directory().profiles.get(slug)
+        if profile is None:
+            return HTMLResponse(public_not_found_html(settings, request.url.path), status_code=404)
+        snapshot = (
+            _encrypted_ai_snapshot(settings) if profile.tier == "observed" or profile.confirmed else None
+        )
+        return HTMLResponse(public_app_profile_html(settings, profile, snapshot))
+
     @public_html_route("/encrypted-ai")
-    def encrypted_ai() -> str:
-        return public_encrypted_ai_html(settings, view=directory_view(_encrypted_ai_snapshot(settings)))
+    def encrypted_ai(request: Request) -> str:
+        return app_rankings(request)
+
+    @public_html_route("/encrypted-ai/models")
+    @public_html_route("/app-rankings")
+    @public_html_route("/app-rankings/models")
+    def app_rankings(request: Request) -> str:
+        path = request.url.path.rstrip("/")
+        return public_encrypted_ai_html(
+            settings,
+            view=directory_view(
+                _encrypted_ai_snapshot(settings),
+                all_privacy=path.startswith("/app-rankings"),
+                models_only=path.endswith("/models"),
+                window_name=request.query_params.get("window"),
+                category_filter=request.query_params.get("category"),
+            ),
+        )
 
     @public_html_route("/resources")
     def resources() -> str:
@@ -1871,7 +2210,20 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return public_blog_index_html(settings)
 
     @public_html_route("/blog/{slug}")
-    def blog_post(slug: str) -> Any:
+    def blog_post(slug: str, request: Request) -> Any:
+        # Only former blog URLs with a published, same-topic Notes successor.
+        if slug in {
+            "local-llm-embeddings", "local-llm-model-license", "local-llm-offline",
+            "local-llm-ollama-or-llama-cpp", "local-llm-quantization", "local-llm-tool-use",
+        }:
+            suffix = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse(f"/notes/{slug}{suffix}", status_code=301)
+        if slug == "trustedrouter-mcp-llm-advisor-ai-iq":
+            return RedirectResponse(url="/blog/trustedrouter-mcp-llm-advisor", status_code=301)
+        if slug == "models-we-have-not-verified":
+            return RedirectResponse(url="/blog/you-are-a-model-provider", status_code=301)
+        if slug == "sign-in-with-trustedrouter-slopnazi":
+            return RedirectResponse(url="/blog/sign-in-with-trustedrouter", status_code=301)
         if slug in {"zeus-terminal-bench-hard-72", "socrates-pro-plus-terminal-bench-hard-72"}:
             return RedirectResponse(
                 url="/blog/socrates-1.1-terminal-bench-hard-72", status_code=301
@@ -2161,19 +2513,32 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def oauth_authorization_server_metadata(request: Request) -> JSONResponse:
         """Describe the delegated API-key authorization flow to public clients."""
         origin = f"https://{request_control_domain(request, settings)}"
+        payload: dict[str, Any] = {
+            "issuer": origin,
+            "authorization_endpoint": f"{origin}/oauth/authorize",
+            "token_endpoint": f"{origin}/oauth/token",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "service_documentation": f"{origin}/sign-in-with-trustedrouter",
+            "scopes_supported": sorted(KNOWN_SCOPES),
+        }
+        if settings.agent_login_public:
+            payload["agent_auth_documentation"] = f"{origin}/auth.md"
         return JSONResponse(
-            {
-                "issuer": origin,
-                "authorization_endpoint": f"{origin}/oauth/authorize",
-                "token_endpoint": f"{origin}/oauth/token",
-                "response_types_supported": ["code"],
-                "grant_types_supported": ["authorization_code"],
-                "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": ["none"],
-                "service_documentation": f"{origin}/sign-in-with-trustedrouter",
-                "scopes_supported": sorted(KNOWN_SCOPES),
-            },
+            payload,
             headers={"cache-control": "public, max-age=300, s-maxage=3600"},
+        )
+
+    @app.api_route("/auth.md", methods=["GET", "HEAD"], include_in_schema=False)
+    def agent_auth_markdown() -> Response:
+        if not settings.agent_login_public:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return Response(
+            content=agent_auth_md(settings),
+            media_type=MARKDOWN_CONTENT_TYPE,
+            headers=public_document_headers("/auth.md"),
         )
 
     @app.api_route("/llms.txt", methods=["GET", "HEAD"], response_class=PlainTextResponse)
@@ -2237,10 +2602,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
 
     @public_html_route("/leaderboard")
     async def leaderboard_page(request: Request, background_tasks: BackgroundTasks) -> Response:
-        window = request.query_params.get("window", "24h")
-        if window not in {"24h", "7d"}:
+        window = request.query_params.get("window", "30d")
+        if window not in {"24h", "7d", "30d"}:
             return JSONResponse(
-                {"error": {"type": "bad_request", "message": "window must be 24h or 7d"}},
+                {"error": {"type": "bad_request", "message": "window must be 24h, 7d or 30d"}},
                 status_code=400,
             )
         return await _cached_public_response(
@@ -2253,6 +2618,43 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             build=lambda: public_leaderboard_html(
                 settings, _leaderboard_snapshot(settings, window=window)
             ).encode(),
+        )
+
+    @app.get("/leaderboard/ultrafast/nominees.json", include_in_schema=False)
+    async def ultrafast_nominees(background_tasks: BackgroundTasks) -> Response:
+        def build() -> bytes:
+            from trusted_router.synthetic import fast_routes
+
+            # Reuse the published regular-probe snapshot, never a new analytics query.
+            snapshot = current_public_analytics_snapshot(
+                "leaderboard_evidence", reader=lambda _: _leaderboard_evidence_snapshot(settings),
+            )
+            pool = fast_routes.text_pool()
+            leaders = fast_routes.observed_leaders(
+                row for row in (snapshot or {}).get("models", [])
+                if (row.get("provider"), row.get("model")) in pool
+            )
+            return _json_body({"routes": leaders})
+
+        return await _cached_public_response(
+            settings, key="leaderboard:ultrafast:nominees:v1", media_type="application/json",
+            ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS, stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
+            background_tasks=background_tasks, build=build,
+        )
+
+    @public_html_route("/leaderboard/ultrafast")
+    async def ultrafast_page(request: Request, background_tasks: BackgroundTasks) -> Response:
+        metric = request.query_params.get("metric", "generation")
+        if metric not in {"generation", "answer"}:
+            metric = "generation"
+        return await _cached_public_response(
+            settings,
+            key=f"leaderboard:ultrafast:{metric}",
+            media_type="text/html",
+            ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS,
+            stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
+            background_tasks=background_tasks,
+            build=lambda: public_ultrafast_html(settings, metric=metric).encode(),
         )
 
     @public_html_route("/leaderboard/video")
@@ -2390,12 +2792,30 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             }
         )
 
+    @public_html_route("/providers/featherless/models")
+    def featherless_directory(request: Request) -> Response:
+        raw_page = request.query_params.get("page", "1")
+        page = int(raw_page) if raw_page.isdecimal() and len(raw_page) <= 4 else 0
+        body = public_featherless_directory_html(settings, request.query_params.get("q", ""), page)
+        if body is None:
+            return HTMLResponse(public_not_found_html(settings, request.url.path), status_code=404)
+        return HTMLResponse(body)
+
+    def provider_redirect(requested: str, canonical: str, suffix: str = "") -> RedirectResponse | None:
+        page = provider_page_slug(canonical) if canonical in PROVIDERS else canonical
+        if requested == page:
+            return None
+        path = f"/providers/{page}{suffix}"
+        return RedirectResponse(url=path, status_code=301, headers={
+            "Link": f'<https://{settings.trusted_domain}{path}>; rel="canonical"',
+        })
+
     @public_html_route("/providers/{provider_slug}/performance")
     def provider_performance(provider_slug: str) -> Response:
         requested = provider_slug.strip()
         canonical = _canonical_public_provider_slug(requested)
-        if canonical != requested:
-            return RedirectResponse(url=f"/providers/{canonical}/performance", status_code=301)
+        if redirect := provider_redirect(requested, canonical, "/performance"):
+            return redirect
         body = public_provider_performance_html(settings, canonical)
         if body is None:
             return HTMLResponse(
@@ -2405,11 +2825,14 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return HTMLResponse(body)
 
     @public_html_route("/providers/{provider_slug}")
-    def provider_detail(provider_slug: str) -> Response:
+    def provider_detail(provider_slug: str, request: Request) -> Response:
+        if provider_slug == "vercel-ai-gateway" and provider_slug not in PROVIDERS:
+            query = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse("/compare/vercel-ai-gateway" + query, status_code=301)
         requested = provider_slug.strip()
         canonical = _canonical_public_provider_slug(requested)
-        if canonical != requested:
-            return RedirectResponse(url=f"/providers/{canonical}", status_code=301)
+        if redirect := provider_redirect(requested, canonical):
+            return redirect
         body = public_provider_detail_html(settings, canonical)
         if body is None:
             return HTMLResponse(
@@ -2438,6 +2861,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
 
     @public_html_route("/compare/models/{left_author}/{left_slug}/vs/{right_author}/{right_slug}")
     def model_compare(
+        request: Request,
         left_author: str,
         left_slug: str,
         right_author: str,
@@ -2447,11 +2871,34 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         requested_right_id = f"{right_author.strip()}/{right_slug.strip()}"
         left_id = _canonical_public_model_id(requested_left_id)
         right_id = _canonical_public_model_id(requested_right_id)
+        query = f"?{request.url.query}" if request.url.query else ""
+        if left_id == right_id and requested_left_id != requested_right_id:
+            single = MODELS.get(left_id)
+            if single is not None and is_publicly_listed(single):
+                return RedirectResponse(f"/models/{single.id}{query}", status_code=301)
+        # Match the temporary handoff on the preview's detail page. Never
+        # substitute a different release or change inference routing.
+        preview_id = "stepfun-ai/step-5-preview"
+        if preview_id in (left_id, right_id) and preview_id not in MODELS:
+            preview = MODELS.get("stepfun/step-5-preview")
+            peer = MODELS.get(right_id if left_id == preview_id else left_id)
+            if preview and peer and is_publicly_listed(preview) and is_publicly_listed(peer):
+                target = canonical_model_comparison_path(preview.id, peer.id)
+                if target:
+                    return RedirectResponse(target + query, status_code=302, headers={"Cache-Control": "no-store"})
         canonical_path = canonical_model_comparison_path(left_id, right_id)
         if canonical_path is not None:
             requested_path = f"/compare/models/{requested_left_id}/vs/{requested_right_id}"
             if requested_path != canonical_path:
-                return RedirectResponse(url=canonical_path, status_code=301)
+                return RedirectResponse(url=canonical_path + query, status_code=301)
+        if canonical_path is None:
+            ordered = tuple(sorted((left_id, right_id), key=str.casefold))
+            archive = public_model_history_html(settings, ordered)
+            if archive:
+                path = "/compare/models/" + "/vs/".join(ordered)
+                if path != f"/compare/models/{requested_left_id}/vs/{requested_right_id}":
+                    return RedirectResponse(url=path + query, status_code=301)
+                return HTMLResponse(archive)
         body = public_model_compare_html(settings, left_id, right_id)
         if body is None:
             return HTMLResponse(
@@ -2491,29 +2938,56 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         methods=["GET", "HEAD"],
         response_class=HTMLResponse,
     )
-    def model_detail(model_id: str) -> Response:
+    def model_detail(model_id: str, request: Request) -> Response:
         cleaned = model_id.strip()
         maybe_base_model_id, separator, maybe_section = cleaned.rpartition("/")
         legacy_model_id = (
             maybe_base_model_id if separator and maybe_section in MODEL_SEO_SECTIONS else cleaned
         )
+        # Existing permanent page redirects can intentionally drop a retired
+        # facet, even when the base ID is also an accepted inference alias.
+        legacy_target = LEGACY_MODEL_PAGE_REDIRECTS.get(legacy_model_id)
+        if legacy_target:
+            return RedirectResponse(url=legacy_target, status_code=301)
+        # The NVIDIA listing has disappeared and returned between refreshes.
+        # Keep this a temporary HTML-only handoff, never an inference alias.
+        if legacy_model_id == "stepfun-ai/step-5-preview" and legacy_model_id not in MODELS:
+            preview = MODELS.get("stepfun/step-5-preview")
+            if preview is not None and is_publicly_listed(preview):
+                target = f"/models/{preview.id}"
+                if maybe_section in {"providers", "pricing"} and _model_section_indexable(preview, maybe_section, []):
+                    target += f"/{maybe_section}"
+                if request.url.query:
+                    target += f"?{request.url.query}"
+                return RedirectResponse(url=target, status_code=302, headers={"Cache-Control": "no-store"})
         canonical_model_id = _canonical_public_model_id(legacy_model_id)
         section_redirect = LEGACY_MODEL_SECTION_REDIRECTS.get((canonical_model_id, maybe_section))
         if section_redirect and canonical_model_id in MODELS:
             return RedirectResponse(url=section_redirect, status_code=301)
+        if model_history(canonical_model_id):
+            if cleaned != canonical_model_id:
+                query = f"?{request.url.query}" if request.url.query else ""
+                return RedirectResponse(url=f"/models/{canonical_model_id}{query}", status_code=301)
+            archive = public_model_history_html(settings, (canonical_model_id,))
+            if archive:
+                return HTMLResponse(archive)
         if canonical_model_id != legacy_model_id:
             section_suffix = (
                 f"/{maybe_section}" if separator and maybe_section in MODEL_SEO_SECTIONS else ""
             )
             return RedirectResponse(
-                url=f"/models/{canonical_model_id}{section_suffix}",
+                url=f"/models/{canonical_model_id}{section_suffix}" + (
+                    f"?{request.url.query}" if request.url.query else ""
+                ),
                 status_code=301,
             )
-        legacy_target = LEGACY_MODEL_PAGE_REDIRECTS.get(legacy_model_id)
-        if legacy_target:
-            return RedirectResponse(url=legacy_target, status_code=301)
         if separator and maybe_section in MODEL_SEO_SECTIONS:
             body = public_model_section_html(settings, maybe_base_model_id, maybe_section)
+            if body is None and cleaned == "trustedrouter/polyphemus-1.0/performance":
+                model = MODELS.get(maybe_base_model_id)
+                if model and is_publicly_listed(model):
+                    query = f"?{request.url.query}" if request.url.query else ""
+                    return RedirectResponse(f"/models/{model.id}{query}", status_code=302)
             if body is None:
                 return HTMLResponse(
                     public_model_not_found_html(settings, cleaned),
@@ -2545,34 +3019,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             headers={"cache-control": "max-age=86400, public"},
         )
 
-    @app.get("/trust/control-plane.json")
-    def trust_control_plane() -> JSONResponse:
-        """What commit THIS control plane is running.
-
-        The enclave release records answer "which gateway build is serving".
-        Nothing answered the same question about the control plane, and two of
-        the three planes did not even record it: AWS shipped TR_RELEASE="eu"
-        and Azure "azure", both constants, so every deploy reported the same
-        string and a fresh plane was indistinguishable from a stale one. That
-        is why Azure ran for an unknown length of time on a deploy script that
-        could no longer deploy it, with nothing able to notice.
-
-        Deliberately per-plane and unauthenticated: the staleness check reads
-        this from outside, the same way the trust-drift check reads
-        attestations, so it measures what is SERVING rather than what some
-        deploy job believed it shipped.
-        """
-        return JSONResponse(
-            {
-                # trusted_domain is what already differs per plane
-                # (trustedrouter.com / aws. / azure.), so it identifies the
-                # plane without adding a setting that could be set wrong.
-                "plane": settings.trusted_domain,
-                "release": settings.release,
-                "api_base_url": settings.api_base_url,
-            },
-            headers=public_document_headers("/trust/control-plane.json"),
-        )
+    register_control_plane_evidence(app, settings)
 
     @app.get("/.well-known/inference-receipt-keys", include_in_schema=False)
     @app.get("/trust/receipt-keys.json", include_in_schema=False)
@@ -2986,6 +3433,9 @@ def _json_body(payload: dict[str, Any]) -> bytes:
 
 def _unserved_routes_json_body() -> bytes:
     from trusted_router.synthetic.route_health import (
+        TRIAL_MIN_SAMPLES,
+        TRIAL_MIN_SPAN,
+        UNAVAILABLE_MIN_SPAN,
         UNSERVED_MAX_AGE,
         UNSERVED_MAX_PROBE_GAP,
         UNSERVED_MIN_SAMPLES,
@@ -3002,6 +3452,9 @@ def _unserved_routes_json_body() -> bytes:
         "policy": {
             "min_consecutive_samples": UNSERVED_MIN_SAMPLES,
             "min_span_seconds": int(UNSERVED_MIN_SPAN.total_seconds()),
+            "min_unavailable_span_seconds": int(UNAVAILABLE_MIN_SPAN.total_seconds()),
+            "trial_min_consecutive_samples": TRIAL_MIN_SAMPLES,
+            "trial_min_span_seconds": int(TRIAL_MIN_SPAN.total_seconds()),
             "max_age_seconds": int(UNSERVED_MAX_AGE.total_seconds()),
             "max_probe_gap_seconds": int(UNSERVED_MAX_PROBE_GAP.total_seconds()),
             "sibling_success_window_seconds": int(UNSERVED_SIBLING_SUCCESS_WINDOW.total_seconds()),
@@ -3013,7 +3466,9 @@ def _unserved_routes_json_body() -> bytes:
                 "samples": route.samples,
                 "first_failure_at": route.first_failure_at,
                 "last_failure_at": route.last_failure_at,
-                "error_types": list(route.error_types),
+                "error_types": sorted({public_failure_label(t) for t in route.error_types}),
+                "kind": route.kind,
+                "trial_lifted_at": route.trial_lifted_at if route.trial_only else None,
             }
             for route in routes
         ],
@@ -3100,6 +3555,11 @@ def _status_history_page_html(
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=(
+            f"{signin_origin}/?reason=signin"
+            if (signin_origin := subdomain_signin_origin(settings, hostname))
+            else settings.wallet_signin_href
+        ),
         static_version=settings.release,
         snapshot=_status_snapshot(settings),
         history=history,
@@ -3108,13 +3568,12 @@ def _status_history_page_html(
     )
 
 
-_LEADERBOARD_EVIDENCE_CACHE: tuple[float, dict[str, Any]] | None = None
-
-
 def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[str, Any]:
+    if window == "30d" and settings.environment != "test":
+        return leaderboard_month_snapshot()
     if window == "7d":
         return _leaderboard_evidence_snapshot(settings)
-    if window != "24h":
+    if window not in {"24h", "30d"}:
         raise ValueError("unsupported leaderboard window")
     global _LEADERBOARD_CACHE
     now = time.monotonic()
@@ -3136,7 +3595,7 @@ def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[st
     try:
         samples = public_benchmark_samples(
             limit=LEADERBOARD_SAMPLE_LIMIT,
-            recent_minutes=LEADERBOARD_RECENT_WINDOW_MINUTES,
+            recent_minutes=30 * 24 * 60 if window == "30d" else LEADERBOARD_RECENT_WINDOW_MINUTES,
         )
         payload = _leaderboard_payload(samples)
     except Exception as exc:
@@ -3160,20 +3619,25 @@ def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[st
         # empty table alone would read as "no provider has been measured".
         payload = _leaderboard_payload([])
         payload["data_unavailable"] = True
-        return payload
-    if settings.environment != "test":
-        _LEADERBOARD_CACHE = (now, payload)
+    else:
+        if settings.environment != "test":
+            _LEADERBOARD_CACHE = (now, payload)
+    if window == "30d":
+        payload.update(window=window, window_label="30-day window")
     return payload
 
 
 def _leaderboard_payload(samples: list[ProviderBenchmarkSample]) -> dict[str, Any]:
+    samples = current_leaderboard_samples(samples)
     payload = aggregate_leaderboard(
         samples,
         min_samples=LEADERBOARD_MIN_SAMPLES,
         model_rank_min_samples=LEADERBOARD_MODEL_RANK_MIN_SAMPLES,
         provider_rank_min_samples=LEADERBOARD_PROVIDER_RANK_MIN_SAMPLES,
         rank_min_ttft_samples=LEADERBOARD_RANK_MIN_TTFT_SAMPLES,
+        min_throughput_tokens=PUBLIC_THROUGHPUT_MIN_TOKENS,
     )
+    payload["min_throughput_tokens"] = PUBLIC_THROUGHPUT_MIN_TOKENS
     payload["rank_minimums"] = {
         "model_availability_samples": LEADERBOARD_MODEL_RANK_MIN_SAMPLES,
         "provider_availability_samples": LEADERBOARD_PROVIDER_RANK_MIN_SAMPLES,
@@ -3189,36 +3653,7 @@ def _leaderboard_payload(samples: list[ProviderBenchmarkSample]) -> dict[str, An
 
 
 def _leaderboard_evidence_snapshot(settings: Settings) -> dict[str, Any]:
-    global _LEADERBOARD_EVIDENCE_CACHE
-    now = time.monotonic()
-    if settings.environment != "test" and _LEADERBOARD_EVIDENCE_CACHE is not None:
-        cached_at, cached = _LEADERBOARD_EVIDENCE_CACHE
-        if now - cached_at < LEADERBOARD_SNAPSHOT_CACHE_SECONDS:
-            return cached
-    payload = None
-    if settings.environment != "test":
-        try:
-            payload = _precomputed_public_analytics_snapshot("leaderboard_evidence")
-        except Exception as exc:
-            _log_public_analytics_snapshot_read_failure("leaderboard_evidence", exc)
-            if _LEADERBOARD_EVIDENCE_CACHE is not None:
-                return _LEADERBOARD_EVIDENCE_CACHE[1]
-    if payload is None:
-        # Never add a seven-day raw scan to the public request path. A worker
-        # that has not published yet is honestly shown as warming.
-        payload = aggregate_leaderboard([], min_samples=LEADERBOARD_MIN_SAMPLES)
-        payload.update(
-            {
-                "generated_at": utcnow().isoformat().replace("+00:00", "Z"),
-                "sample_limit": LEADERBOARD_SAMPLE_LIMIT,
-                "sample_window_count": 0,
-                "window_label": "7-day evidence sample, awaiting publication",
-            }
-        )
-    payload = {**payload, "window": "7d"}
-    if settings.environment != "test":
-        _LEADERBOARD_EVIDENCE_CACHE = (now, payload)
-    return payload
+    return leaderboard_evidence_snapshot(test_mode=settings.environment == "test")
 
 
 def _video_leaderboard_snapshot(settings: Settings) -> dict[str, Any]:
@@ -3390,24 +3825,7 @@ def _precomputed_public_analytics_snapshot(name: str) -> dict[str, Any] | None:
 
 
 def _log_public_analytics_snapshot_read_failure(name: str, exc: Exception) -> None:
-    """Keep cacheable dependency blips visible without paging twice.
-
-    Every public analytics surface has a stale or live fallback, and the fleet
-    freshness workflow separately pages on sustained snapshot unavailability.
-    A connect/read timeout here therefore degrades one cache fill; it is not an
-    unhandled application error. Unexpected response/schema defects remain
-    ERRORs with tracebacks because those require a code or data repair.
-    """
-    context = {
-        "snapshot_name": name,
-        "error_class": type(exc).__name__,
-        "error_message": str(exc)[:500],
-        "retryable": isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)),
-    }
-    if context["retryable"]:
-        log.warning("public_analytics_snapshot_read_degraded", extra=context)
-        return
-    log.exception("public_analytics_snapshot_read_failed", extra=context)
+    log_public_analytics_snapshot_read_failure(log, name, exc)
 
 
 def _merge_client_observed_status(
@@ -3971,6 +4389,11 @@ def _status_page_html(settings: Settings, *, host: str) -> str:
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=(
+            f"{signin_origin}/?reason=signin"
+            if (signin_origin := subdomain_signin_origin(settings, hostname))
+            else settings.wallet_signin_href
+        ),
         static_version=settings.release,
         snapshot=snapshot,
         public_client_observed_enabled=settings.public_client_observed_enabled,

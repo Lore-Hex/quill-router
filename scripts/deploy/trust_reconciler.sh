@@ -42,7 +42,7 @@ if gc run jobs describe "$JOB_NAME" --region "$JOB_REGION" >/dev/null 2>&1; then
 else
   mutation=create
 fi
-gc run jobs "$mutation" "$JOB_NAME" \
+redact_addresses --stderr gc run jobs "$mutation" "$JOB_NAME" \
   --region "$JOB_REGION" \
   --image "$IMAGE" \
   --command="/app/.venv/bin/python" \
@@ -56,7 +56,7 @@ gc run jobs "$mutation" "$JOB_NAME" \
   --memory=512Mi \
   --quiet >/dev/null
 
-gc run jobs add-iam-policy-binding "$JOB_NAME" \
+redact_addresses --stderr gc run jobs add-iam-policy-binding "$JOB_NAME" \
   --region="$JOB_REGION" \
   --member="serviceAccount:${RUN_SERVICE_ACCOUNT}" \
   --role=roles/run.invoker \

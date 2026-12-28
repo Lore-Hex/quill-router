@@ -38,11 +38,12 @@ from trusted_router.catalog import (
     Model,
     Provider,
     endpoints_for_model,
+    is_publicly_listed,
     meta_candidate_models,
     model_open_weights,
     model_us_provider_available,
 )
-from trusted_router.catalog_aliases import is_listing_alias
+from trusted_router.catalog_aliases import is_listing_alias, model_display_name
 from trusted_router.catalog_data import (
     LIBERTY_1_0_1M_MODEL_ID,
     LIBERTY_1_0_MODEL_ID,
@@ -57,6 +58,7 @@ from trusted_router.catalog_data import (
     model_origin_for_model_id,
 )
 from trusted_router.catalog_privacy import provider_privacy_tier
+from trusted_router.public_catalog_aliases import provider_page_slug
 
 # The 27 EU member states, as ISO 3166-1 alpha-2 codes, from the EU's own list
 # of member countries (https://european-union.europa.eu/principles-countries-history/eu-countries_en).
@@ -100,9 +102,11 @@ EU_MEMBER_COUNTRIES: frozenset[str] = frozenset(
 # renders as the code itself rather than a guessed name.
 COUNTRY_NAMES: dict[str, str] = {
     "AT": "Austria",
+    "AU": "Australia",
     "BE": "Belgium",
     "BG": "Bulgaria",
     "CA": "Canada",
+    "CH": "Switzerland",
     "CN": "China",
     "CY": "Cyprus",
     "CZ": "Czechia",
@@ -118,12 +122,16 @@ COUNTRY_NAMES: dict[str, str] = {
     "HU": "Hungary",
     "IE": "Ireland",
     "IL": "Israel",
+    "IS": "Iceland",
     "IT": "Italy",
+    "LI": "Liechtenstein",
     "LT": "Lithuania",
     "LU": "Luxembourg",
     "LV": "Latvia",
     "MT": "Malta",
     "NL": "Netherlands",
+    "NO": "Norway",
+    "NZ": "New Zealand",
     "PL": "Poland",
     "PT": "Portugal",
     "RO": "Romania",
@@ -241,6 +249,7 @@ def _directory_models() -> list[Model]:
         for model in MODELS.values()
         if model.id not in META_MODEL_IDS
         and not model.hidden_public_metadata
+        and is_publicly_listed(model, include_internal=True)
         and not is_listing_alias(model.id, MODELS)
         and endpoints_for_model(model.id)
     ]
@@ -255,13 +264,15 @@ def _served_model_counts() -> dict[str, int]:
 
 
 def _provider_row(provider: Provider, *, model_count: int) -> dict[str, object]:
+    tier = provider_privacy_tier(provider)
     return {
         "slug": provider.slug,
         "name": provider.name,
-        "detail_href": f"/providers/{provider.slug}",
+        "detail_href": f"/providers/{provider_page_slug(provider.slug)}",
         "country_code": provider.provider_headquarters_country,
         "country_label": country_label(provider.provider_headquarters_country),
-        "privacy_tier_label": PRIVACY_TIER_LABELS[provider_privacy_tier(provider)],
+        "privacy_tier": tier,
+        "privacy_tier_label": PRIVACY_TIER_LABELS[tier],
         "provider_zero_data_retention": provider.provider_zero_data_retention,
         "prepaid_zero_data_retention": provider.prepaid_zero_data_retention,
         "provider_confidential_compute": provider.provider_confidential_compute,
@@ -280,7 +291,7 @@ def _operator_rows(model: Model) -> list[dict[str, object]]:
         {
             "slug": slug,
             "name": PROVIDERS[slug].name,
-            "detail_href": f"/providers/{slug}",
+            "detail_href": f"/providers/{provider_page_slug(slug)}",
             "country_code": PROVIDERS[slug].provider_headquarters_country,
             "country_label": country_label(PROVIDERS[slug].provider_headquarters_country),
         }
@@ -333,7 +344,7 @@ def _model_row(model: Model, *, region: ModelRegion) -> dict[str, object]:
     ]
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_display_name(model),
         "detail_href": f"/models/{model.id}",
         "context_length": f"{model.context_length:,}",
         "route_count": len(endpoints),
@@ -414,7 +425,7 @@ def _liberty_component_row(component: Model) -> dict[str, object]:
     origin = model_origin_for_model_id(component.id)
     return {
         "id": component.id,
-        "name": component.name,
+        "name": model_display_name(component),
         "detail_href": f"/models/{component.id}",
         "lab_name": origin.lab_name if origin is not None else None,
         "country_label": country_label(origin.country if origin is not None else None),
@@ -434,7 +445,7 @@ def _liberty_rows() -> list[dict[str, object]]:
         rows.append(
             {
                 "id": model_id,
-                "name": model.name,
+                "name": model_display_name(model),
                 "detail_href": f"/models/{model_id}",
                 "context_length": f"{model.context_length:,}",
                 "component_count": component_count,

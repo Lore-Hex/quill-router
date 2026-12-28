@@ -29,8 +29,22 @@ from trusted_router.catalog_data import (
     Provider,
     model_vendor_provider_slugs,
 )
+from trusted_router.gateway_confidential_routes import (
+    confidential_ai_managed_endpoint,
+    local_gateway_endpoint,
+    phala_managed_embedding,
+)
 from trusted_router.managed_retention import managed_retention_policy
-from trusted_router.provider_contracts import MAPLE_MODEL_ID, MAPLE_NATIVE_ID
+from trusted_router.provider_contracts import (
+    DEEPSEEK_FLASH_1214,
+    LOCAL_GATEWAY_MODELS,
+    MAPLE_ERGO_MODEL_ID,
+    MAPLE_INKLING_MODEL_ID,
+    MAPLE_MODEL_ID,
+    MAPLE_UNCENSORED_1214_MODEL_ID,
+    maple_gateway_regions,
+    maple_managed_endpoint,
+)
 from trusted_router.wafer_policy import wafer_zdr_support
 
 
@@ -78,8 +92,47 @@ def provider_privacy_tier(provider: Provider) -> int:
 def _model_provider_privacy_override(
     model_id: str, provider_slug: str
 ) -> ModelProviderPrivacyOverride | None:
-    if provider_slug == "maple" and model_id != MAPLE_MODEL_ID:
-        return _unqualified_maple_privacy()
+    if model_id in LOCAL_GATEWAY_MODELS and provider_slug == "trustedrouter":
+        return ModelProviderPrivacyOverride(
+            # Inherit all three technical prerequisites from the gateway.
+            # The route-specific operator review cannot override a missing one.
+            privacy_tier=PRIVACY_TIER_TRUSTED,
+            provider_policy=(
+                "TrustedRouter runs this model inside the same attested GCP gateway that terminates TLS. "
+                "No upstream provider receives the text. The local worker exits after each request."
+            ),
+        )
+    if provider_slug == "maple":
+        if model_id != MAPLE_MODEL_ID and not maple_gateway_regions(model_id):
+            return _unqualified_maple_privacy()
+        if model_id in {DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MODEL_ID, MAPLE_INKLING_MODEL_ID}:
+            worker, review = {
+                DEEPSEEK_FLASH_1214: ("i03", 1210),
+                MAPLE_UNCENSORED_1214_MODEL_ID: ("i04", 1236),
+                MAPLE_INKLING_MODEL_ID: ("i02", 1003),
+            }[model_id]
+            return ModelProviderPrivacyOverride(
+                privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+                stores_content=False, provider_zero_data_retention=True,
+                provider_confidential_compute=True, provider_e2ee=True,
+                provider_policy="The measured gateway uses Maple Transport V2 and accepts only a front "
+                "release Maple has signed for production or TrustedRouter has reproduced. "
+                "The reviewed front routes this checkpoint only to its dedicated "
+                f"attested {worker} worker. Managed requests have zero prompt and output retention; "
+                "there is no plaintext or shared-provider fallback.",
+                provider_policy_url=f"https://github.com/Lore-Hex/quill-cloud-proxy/pull/{review}",
+            )
+        if model_id == MAPLE_ERGO_MODEL_ID:
+            return ModelProviderPrivacyOverride(
+                privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+                stores_content=False, provider_zero_data_retention=True,
+                provider_confidential_compute=True, provider_e2ee=True,
+                provider_policy="Managed API requests use Maple Transport V2. The measured gateway "
+                "accepts only a Maple front whose attested measurement Maple has signed for production "
+                "or TrustedRouter has reproduced, as Maple's own SDK clients check. "
+                "Prompt and output retention is disabled for this managed account. No plaintext fallback.",
+                provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/docs/providers/maple.md",
+            )
     override = _MODEL_PROVIDER_PRIVACY_OVERRIDES.get(
         (model_id, provider_slug)
     ) or _MODEL_PROVIDER_PRIVACY_OVERRIDES.get((model_id, "*"))
@@ -115,21 +168,40 @@ def _unqualified_maple_privacy() -> ModelProviderPrivacyOverride:
 def _endpoint_privacy_override(
     endpoint: ModelEndpoint,
 ) -> ModelProviderPrivacyOverride | None:
-    if endpoint.provider == "maple" and (
-        endpoint.model_id != MAPLE_MODEL_ID or endpoint.upstream_id != MAPLE_NATIVE_ID
-        or endpoint.usage_type != "Credits"
+    if endpoint.model_id in LOCAL_GATEWAY_MODELS and not local_gateway_endpoint(endpoint):
+        return ModelProviderPrivacyOverride(
+            privacy_tier=PRIVACY_TIER_STANDARD, stores_content=True, provider_zero_data_retention=False,
+            provider_confidential_compute=False, provider_e2ee=False,
+        )
+    if endpoint.provider == "maple" and not maple_managed_endpoint(
+        endpoint.model_id, endpoint.upstream_id, endpoint.usage_type,
     ):
         return _unqualified_maple_privacy()
     retention = managed_retention_policy(
         endpoint.provider, endpoint.model_id, endpoint.upstream_id, endpoint.usage_type,
     )
     if retention is not None and not retention.permits_strict_zdr:
+        no_store = retention.permits_no_store
         return ModelProviderPrivacyOverride(
-            privacy_tier=PRIVACY_TIER_STANDARD,
-            stores_content=True,
+            privacy_tier=PRIVACY_TIER_NO_STORE if no_store else PRIVACY_TIER_STANDARD,
+            stores_content=not no_store,
             provider_zero_data_retention=False,
             provider_policy=retention.detail,
             provider_policy_url=retention.source_url,
+        )
+    if confidential_ai_managed_endpoint(endpoint):
+        # ZDR and confidential compute remain independent provider prerequisites.
+        return ModelProviderPrivacyOverride(
+            privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+            provider_confidential_compute=PROVIDERS[endpoint.provider].provider_confidential_compute,
+            provider_e2ee=True,
+            provider_policy=(
+                "Managed text only. The gateway verifies Confidential AI's measured cluster, "
+                "routing policy and serving TLS certificate before sending the request. "
+                "GPU checks run inside the measured guest at boot, not per request. "
+                "No prompt or completion retention; operational and billing metadata are retained."
+            ),
+            provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/pull/1153",
         )
     if endpoint.provider == "amazon-bedrock" and retention is not None:
         # Exact canonical/profile/managed-key pairs only. The provider-wide
@@ -144,7 +216,19 @@ def _endpoint_privacy_override(
             provider_policy_url=retention.source_url,
         )
     if endpoint.provider == "phala":
-        # Only the exact phala/* upstream namespace selects Phala's
+        if phala_managed_embedding(endpoint):
+            return ModelProviderPrivacyOverride(
+                privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+                provider_confidential_compute=PROVIDERS["phala"].provider_confidential_compute,
+                provider_e2ee=True,
+                provider_policy=(
+                    "Managed text embeddings only. The gateway pins Phala's attested front "
+                    "and worker session, checks measured GPU boot evidence, and verifies "
+                    "the signed request and response hashes before returning vectors."
+                ),
+                provider_policy_url="https://phala.com/confidential-ai-models/verification",
+            )
+        # For chat, only the exact phala/* upstream namespace selects Phala's
         # Confidential AI route. Fail closed for missing or upstream-author
         # IDs so a newly discovered pass-through model cannot inherit the
         # provider-wide TEE/ZDR posture before a human reviews it.
@@ -182,7 +266,7 @@ def _model_provider_privacy_tier(model_id: str, provider_slug: str) -> int:
         and model_provider_e2ee(model_id, provider_slug) is True
         and model_provider_zero_data_retention(model_id, provider_slug) is True
     ):
-        if provider_slug in TRUSTED_PROVIDER_SLUGS:
+        if provider_slug in TRUSTED_PROVIDER_SLUGS or (model_id in LOCAL_GATEWAY_MODELS and provider_slug == "trustedrouter"):
             return PRIVACY_TIER_TRUSTED
         return PRIVACY_TIER_CONFIDENTIAL
     if override is not None:
@@ -307,7 +391,8 @@ def endpoint_meets_privacy_requirement(endpoint: ModelEndpoint, requirement: int
         return endpoint_zero_data_retention(endpoint) is True
     if requirement in {PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED}:
         return (
-            (requirement != PRIVACY_TIER_TRUSTED or endpoint.provider in TRUSTED_PROVIDER_SLUGS)
+            (requirement != PRIVACY_TIER_TRUSTED or endpoint.provider in TRUSTED_PROVIDER_SLUGS
+             or local_gateway_endpoint(endpoint))
             and endpoint_confidential_compute(endpoint) is True
             and endpoint_e2ee(endpoint) is True
             and endpoint_zero_data_retention(endpoint) is True

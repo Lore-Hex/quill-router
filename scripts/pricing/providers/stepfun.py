@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -20,6 +19,7 @@ from scripts.pricing.base import (
     fetch_html,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import (
     apply_canary_results,
     models_requiring_canary,
@@ -29,19 +29,13 @@ from scripts.pricing.openai_catalog import (
     discover_available_priced_chat_catalog,
     probe_openai_chat,
 )
+from trusted_router import refreshed_data
 
 SLUG = "stepfun"
 BASE_URL = "https://api.stepfun.ai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://platform.stepfun.ai/docs/en/guides/pricing/details"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "stepfun.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "stepfun.json"
 
 EXPLICIT_MODEL_MAP = {
     "step-3.5-flash": "stepfun/step-3.5-flash",
@@ -142,7 +136,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(
+        response = catalog_get(client,
             URL,
             headers={
                 "Authorization": f"Bearer {api_key}",

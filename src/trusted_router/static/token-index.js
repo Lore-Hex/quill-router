@@ -12,7 +12,7 @@
     const source = figures.length ? figures[0].dataset.series : undefined;
     if (!figures.length || !source)
         return;
-    const NAMES = { ALL: 'NYTE', AAA: 'Frontier', A: 'Advanced', B: 'Professional', C: 'Efficient' };
+    const NAMES = { ALL: 'NYTE', AAA: 'SOTA', A: 'Advanced', B: 'Professional', C: 'Efficient' };
     const GRADES = ['AAA', 'A', 'B', 'C'];
     const RANGES = [['1M', 31], ['3M', 92], ['6M', 183], ['All', 0]];
     const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

@@ -4,10 +4,13 @@ import base64
 import datetime as dt
 
 import pytest
+from fastapi import Request
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from tests.fakes.production_storage import PRODUCTION_SPANNER_STORAGE
 from tests.route_inventory import route_paths
+from trusted_router import storage_rate_limits
 from trusted_router.acquisition import (
     AttributionContext,
     decode_attribution_cookie,
@@ -15,6 +18,10 @@ from trusted_router.acquisition import (
 )
 from trusted_router.config import SERVICE_SURFACE_SECRET_OWNERS, Settings
 from trusted_router.main import create_app
+from trusted_router.request_limits import (
+    UNTRUSTED_LOAD_BALANCER_SUBJECT,
+    normalized_client_identity,
+)
 
 _ATTRIBUTION_SECRET = "attribution-only-" + "a" * 32
 _ATTRIBUTION_KEY = "aDMnBV9nDwwAD1tr4MpooFMj7i8Kv6lB5Q9LTmrjTfc="
@@ -40,6 +47,11 @@ _CONTROL_SECRETS = {
 _ACTION_FORBIDDEN_CONFIG: tuple[tuple[str, object, str], ...] = (
     ("postgres_dsn", "postgresql://actions:secret@db/actions", "TR_POSTGRES_DSN"),
     ("postgres_iam_auth", "aws-dsql", "TR_POSTGRES_IAM_AUTH"),
+    (
+        "auction_database_url",
+        "postgresql://auction:secret@db.example/auction?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt",
+        "TR_AUCTION_DATABASE_URL",
+    ),
     ("clickhouse_url", "https://clickhouse.example", "TR_CLICKHOUSE_URL"),
     ("clickhouse_password", "clickhouse-secret", "TR_CLICKHOUSE_PASSWORD"),
     (
@@ -125,13 +137,13 @@ _ACTION_FORBIDDEN_CONFIG: tuple[tuple[str, object, str], ...] = (
     ("twilio_account_sid", "twilio-account", "TR_TWILIO_ACCOUNT_SID"),
     ("twilio_auth_token", "twilio-secret", "TR_TWILIO_AUTH_TOKEN"),
     ("twilio_api_key_secret", "twilio-api-secret", "TR_TWILIO_API_KEY_SECRET"),
+    ("turnstile_secret_key", "turnstile-secret", "TR_TURNSTILE_SECRET_KEY"),
     (
         "synthetic_monitor_api_key",
         "synthetic-secret",
         "TR_SYNTHETIC_MONITOR_API_KEY",
     ),
     ("stage_d_probe_api_key", "probe-secret", "TR_STAGE_D_PROBE_API_KEY"),
-    ("async_settle_shadow_probe_api_key", "shadow-probe-secret", "TR_ASYNC_SETTLE_SHADOW_PROBE_API_KEY"),
     ("federation_peer_token", "f" * 32, "TR_FEDERATION_PEER_TOKEN"),
     ("federation_home_token", "h" * 32, "TR_FEDERATION_HOME_TOKEN"),
     (
@@ -160,6 +172,7 @@ _ACTION_FORBIDDEN_CONFIG: tuple[tuple[str, object, str], ...] = (
 _SENSITIVE_TEST_VALUES: dict[str, object] = {
     "postgres_dsn": "postgresql://surface:secret@db.example/surface",
     "postgres_iam_auth": "aws-dsql",
+    "auction_database_url": "postgresql://auction:secret@db.example/auction?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt",
     "clickhouse_url": "https://clickhouse.example",
     "clickhouse_password": "clickhouse-secret",
     "provider_analytics_clickhouse_url": "https://provider-clickhouse.example",
@@ -172,11 +185,12 @@ _SENSITIVE_TEST_VALUES: dict[str, object] = {
     "attribution_cookie_key": _ATTRIBUTION_KEY,
     "attribution_cookie_secret": _ATTRIBUTION_SECRET,
     "internal_gateway_token": _GATEWAY_SECRET,
+    "managed_key_funding_token": "test-funding-reader-only",
     "operator_token": _OPERATOR_SECRET,
-    "lightning_funding_token": "lightning-only-" + "l" * 32,
     "observer_internal_token": "observer-only-" + "o" * 32,
     "stripe_webhook_secret": "whsec-test",
     "stripe_secret_key": "sk-test",
+    "gift_card_secret": "ab" * 32,
     "paypal_client_id": "paypal-client",
     "paypal_client_secret": "paypal-secret",
     "paypal_webhook_id": "paypal-webhook",
@@ -208,11 +222,11 @@ _SENSITIVE_TEST_VALUES: dict[str, object] = {
     "twilio_account_sid": "twilio-account",
     "twilio_auth_token": "twilio-secret",
     "twilio_api_key_secret": "twilio-api-secret",
+    "turnstile_secret_key": "turnstile-secret",
     "aws_access_key_id": "ses-access",
     "aws_secret_access_key": "ses-secret",
     "synthetic_monitor_api_key": "synthetic-secret",
     "stage_d_probe_api_key": "probe-secret",
-    "async_settle_shadow_probe_api_key": "shadow-probe-secret",
     "federation_peer_token": "f" * 40,
     "federation_home_token": "h" * 40,
     "federation_credit_inbound_token": "i" * 40,
@@ -235,6 +249,7 @@ _EXPECTED_OWNER_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
     (
         frozenset({"control", "internal"}),
         (
+            "auction_database_url",
             "clickhouse_url",
             "clickhouse_password",
             "operational_analytics_clickhouse_write_password",
@@ -249,6 +264,7 @@ _EXPECTED_OWNER_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
             "byok_envelope_key_b64",
             "google_data_manager_kms_key_name",
             "stripe_webhook_secret",
+            "gift_card_secret",
             "paypal_client_id",
             "paypal_client_secret",
             "paypal_webhook_id",
@@ -278,6 +294,7 @@ _EXPECTED_OWNER_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
             "twilio_account_sid",
             "twilio_auth_token",
             "twilio_api_key_secret",
+            "turnstile_secret_key",
         ),
     ),
     (frozenset({"public", "control", "internal", "observer", "settle-drain"}), ("sentry_dsn",)),
@@ -287,7 +304,7 @@ _EXPECTED_OWNER_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
     ),
     (
         frozenset({"internal"}),
-        ("internal_gateway_token", "operator_token", "stage_d_probe_api_key", "async_settle_shadow_probe_api_key", "lightning_funding_token"),
+        ("internal_gateway_token", "managed_key_funding_token", "operator_token", "stage_d_probe_api_key"),
     ),
     (
         frozenset({"internal", "observer"}),
@@ -397,12 +414,37 @@ def test_combined_bridge_preserves_legacy_required_credentials(field_name: str) 
         Settings(**values)
 
 
-def test_combined_bridge_requires_the_legacy_rate_limiter_to_stay_off() -> None:
+@pytest.mark.parametrize("mode", ["untrusted", "edge_header"])
+def test_combined_bridge_requires_scoped_ingress_identity(mode: str) -> None:
     values = _full_combined_bridge_production()
     values["rate_limit_enabled"] = True
+    values["rate_limit_client_ip_mode"] = mode
 
     with pytest.raises(ValidationError, match="TR_RATE_LIMIT_ENABLED=false"):
         Settings(**values)
+
+
+def test_combined_bridge_isolates_sources_without_enabling_attribution(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Mid-window, so the bucket cannot roll over between the requests.
+    monkeypatch.setattr(storage_rate_limits, "utcnow", lambda: dt.datetime(2026, 8, 19, 12, 0, 30, tzinfo=dt.UTC))
+    values = _full_combined_bridge_production()
+    values.update(rate_limit_enabled=True, rate_limit_client_ip_mode="ingress_edge_header",
+                  rate_limit_ip_per_window=1)
+    settings = Settings(**values)
+    app = create_app(settings, configure_store_arg=False, init_observability=False)
+    client = TestClient(app, base_url="https://trustedrouter.com")
+    header = "x-trustedrouter-client-ip"
+    for ip in ("192.0.2.16", "192.0.2.17"):
+        headers = {header: ip}
+        request = Request({"type": "http", "headers": [(header.encode(), ip.encode())]})
+        assert normalized_client_identity(request, settings) == UNTRUSTED_LOAD_BALANCER_SUBJECT
+        assert client.post("/v1/signup", headers=headers, json={}).status_code == 400
+        headers["x-forwarded-for"] = "192.0.2.18"
+        assert client.post("/v1/signup", headers=headers, json={}).status_code == 429
+    assert client.post("/v1/signup", json={}).status_code == 400
+    duplicate = [(header, "192.0.2.19"), (header, "192.0.2.20")]
+    assert client.post("/v1/signup", headers=duplicate, json={}).status_code == 429
+    assert client.get("/health").status_code == 200
 
 
 @pytest.mark.parametrize(

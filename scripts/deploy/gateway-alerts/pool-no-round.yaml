@@ -1,0 +1,38 @@
+displayName: "TR Pool: no round completed"
+combiner: OR
+enabled: true
+documentation:
+  mimeType: text/markdown
+  content: |
+    The Pool rounds worker completed a round in the last six hours and none in
+    the last five minutes. Either the worker is down, it cannot reach the
+    exchange database or credit store, the fence stopped or could not verify
+    the book, or every grade's round errored or was refused.
+
+    Rounds paused with the fence's `pause` command do not page here, because
+    those reports still count as completed. A worker moved to `dark`, taken
+    away, or replaced by the schedule does page once, because it stops logging
+    completed reports after having done so.
+
+    This alert closes after six hours without a round even if nothing
+    recovered. The heartbeat alert (`heartbeat-stale` for `job:auction-tick`)
+    is the one that stays open until a run succeeds.
+
+    A report with errors can still complete a round and stay quiet here if at
+    least one grade cleared or was already held, so check the round-errors
+    alert too. Runbook: docs/runbook.md, "Pool (the token auction)", "What to
+    watch".
+conditions:
+  - displayName: "Pool rounds worker completed a round in 6h and none in 5m"
+    conditionPrometheusQueryLanguage:
+      query: |
+        (sum(increase(logging_googleapis_com:user_trustedrouter_pool_round_completed{monitored_resource="cloud_run_revision"}[6h])) > 0.5)
+        unless
+        (sum(increase(logging_googleapis_com:user_trustedrouter_pool_round_completed{monitored_resource="cloud_run_revision"}[5m])) > 0.5)
+      duration: 60s
+      evaluationInterval: 60s
+alertStrategy:
+  autoClose: 1800s
+  notificationPrompts:
+    - OPENED
+    - CLOSED

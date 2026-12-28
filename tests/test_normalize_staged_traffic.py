@@ -5,6 +5,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from tests.patience import HANG
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "deploy" / "normalize_staged_traffic.sh"
 
@@ -41,7 +43,7 @@ fi
         capture_output=True,
         text=True,
         env=env,
-        timeout=10,
+        timeout=HANG,
     )
     calls = call_log.read_text().splitlines() if call_log.exists() else []
     return run, calls

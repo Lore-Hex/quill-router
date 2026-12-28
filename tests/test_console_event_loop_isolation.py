@@ -1,16 +1,4 @@
-"""Regression coverage for control-plane event-loop isolation.
-
-Console pages are dominated by synchronous storage, KMS, payment-provider, and
-template work.  FastAPI only moves that work to AnyIO's worker pool when the
-decorated endpoint is a plain ``def``.  The four console endpoints that really
-await network I/O or coordinate concurrent provider calls keep ``async def`` and
-place each synchronous segment behind ``run_in_threadpool`` explicitly.
-
-The AST checks make the 59/4 split non-vacuous; the thread-id and heartbeat
-checks prove the framework/runtime behavior instead of merely matching source
-text.  Storage methods are patched on ``InMemoryStore`` rather than the global
-``STORE`` proxy so pytest restores them without poisoning later tests.
-"""
+"""Pin the async console routes and verify blocking operations run off the event loop."""
 
 from __future__ import annotations
 
@@ -23,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.patience import HANG, HOLD, async_until
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.console import credits as console_credits
@@ -33,6 +22,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 _CONSOLE_DIR = _ROOT / "src" / "trusted_router" / "routes" / "console"
 _ASYNC_CONSOLE_HANDLERS = {
     "console_credit_stripe_details",
+    "support_inquiry",
 }
 
 
@@ -118,10 +108,27 @@ def _nested_function(
 
 def test_console_route_async_split_and_worker_boundaries_are_total() -> None:
     routes = _console_route_functions()
-    assert len(routes) == 53, "guard must inspect every decorated console route"
+    # The guard must inspect every console route the app serves. Compare with
+    # the app's own routes rather than a pinned count, which every new console
+    # page had to bump.
+    app = create_app(
+        Settings(
+            environment="test",
+            auction_enabled=True,
+            auction_database_url="postgresql://unused@127.0.0.1:9/unused",
+        ),
+        init_observability=False,
+    )
+    served = {
+        route.endpoint.__name__
+        for route in app.routes
+        if getattr(route, "path", "").startswith("/console") and hasattr(route, "endpoint")
+    }
+    assert served and {node.name for node in routes} == served, (
+        "guard must inspect every decorated console route"
+    )
     async_routes = {node.name for node in routes if isinstance(node, ast.AsyncFunctionDef)}
     assert async_routes == _ASYNC_CONSOLE_HANDLERS
-    assert sum(isinstance(node, ast.FunctionDef) for node in routes) == 52
 
     by_name = {node.name: node for node in routes}
     for name in (
@@ -157,12 +164,94 @@ def test_limiter_stays_storage_free() -> None:
     assert "run_in_threadpool" not in source
 
 
+def test_authenticated_support_mail_is_sent_off_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = create_app(Settings(environment="test"), init_observability=False)
+    token = _active_console_session(app, "support-loop@example.com")
+    send_threads: list[int] = []
+
+    class Mail:
+        def send(self, _message: Any) -> bool:
+            send_threads.append(threading.get_ident())
+            return True
+
+    monkeypatch.setattr("trusted_router.routes.public.get_email_service", lambda settings: Mail())
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            cookies={"tr_session": token},
+        ) as client:
+            response = await client.post(
+                "/console/support/inquiry", headers={"Origin": "http://testserver"},
+                json={"name": "Test", "email": "reply@example.com", "subject": "Help", "message": "Test"},
+            )
+        assert response.status_code == 200
+        assert len(send_threads) == 1 and send_threads[0] != threading.get_ident()
+
+    asyncio.run(scenario())
+
+
+def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled SES connect held the loop for 30 s on 2026-12-07 and ended the instance."""
+    from trusted_router.routes import public as public_routes
+
+    with public_routes._INQUIRY_RATE_LOCK:
+        public_routes._INQUIRY_HITS.clear()
+        public_routes._INQUIRY_GLOBAL_HITS.clear()
+    app = create_app(Settings(environment="test"), init_observability=False)
+    threads: list[int] = []
+
+    class Mail:
+        def send(self, _message: Any) -> bool:
+            threads.append(threading.get_ident())
+            return True
+
+    def mail(_settings: Any) -> Mail:
+        # Building the SES client blocks too: boto3 loads its service models.
+        threads.append(threading.get_ident())
+        return Mail()
+
+    monkeypatch.setattr("trusted_router.routes.public.get_email_service", mail)
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            response = await client.post(
+                "/trustedos/inquiry",
+                json={"name": "Test", "email": "reply@example.com", "message": "Test"},
+            )
+        assert response.status_code == 200
+        assert len(threads) == 2 and threading.get_ident() not in threads
+
+    asyncio.run(scenario())
+
+
+def test_no_async_function_builds_the_mail_service_on_the_event_loop() -> None:
+    callers: set[str] = set()
+    on_loop: list[str] = []
+    for path in sorted((_ROOT / "src" / "trusted_router").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for function in ast.walk(tree):
+            if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for node in _walk_without_nested_functions(function):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name | ast.Attribute)
+                    and ast.unparse(node.func).rpartition(".")[2] in {"get_email_service", "EmailService"}
+                ):
+                    callers.add(function.name)
+                    if isinstance(function, ast.AsyncFunctionDef):
+                        on_loop.append(f"{path.name}:{node.lineno} {function.name}")
+    assert "_send_email" in callers, "guard must see the public forms' sender"
+    assert on_loop == []
+
+
 async def _wait_until_started(started: threading.Event) -> None:
-    for _ in range(400):
-        if started.is_set():
-            return
-        await asyncio.sleep(0.005)
-    raise AssertionError("blocked operation never started")
+    await async_until(started.is_set, "blocked operation never started")
 
 
 async def _five_heartbeats() -> None:
@@ -198,7 +287,7 @@ def test_sync_console_handler_runs_storage_off_loop_and_keeps_heartbeat_alive(
     def blocking_list_api_keys_with_usage(self: InMemoryStore, workspace_id: str) -> Any:
         storage_thread["id"] = threading.get_ident()
         started.set()
-        assert release.wait(timeout=2.0), "console storage ran on the blocked event loop"
+        assert release.wait(timeout=HOLD), "console storage ran on the blocked event loop"
         return original(self, workspace_id)
 
     monkeypatch.setattr(
@@ -222,10 +311,10 @@ def test_sync_console_handler_runs_storage_off_loop_and_keeps_heartbeat_alive(
                 assert storage_thread["id"] != loop_thread
             finally:
                 release.set()
-            response = await asyncio.wait_for(request, timeout=5.0)
+            response = await asyncio.wait_for(request, timeout=HANG)
             assert response.status_code == 200
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    asyncio.run(asyncio.wait_for(scenario(), timeout=HANG))
 
 
 def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive(
@@ -252,7 +341,7 @@ def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive
     def blocking_render(*args: Any, **kwargs: Any) -> str:
         render_thread["id"] = threading.get_ident()
         started.set()
-        assert release.wait(timeout=2.0), "Stripe template blocked the event loop"
+        assert release.wait(timeout=HOLD), "Stripe template blocked the event loop"
         return original_render(*args, **kwargs)
 
     monkeypatch.setattr(console_credits, "render_template", blocking_render)
@@ -272,10 +361,10 @@ def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive
                 assert render_thread["id"] != loop_thread
             finally:
                 release.set()
-            response = await asyncio.wait_for(request, timeout=5.0)
+            response = await asyncio.wait_for(request, timeout=HANG)
             assert response.status_code == 200
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    asyncio.run(asyncio.wait_for(scenario(), timeout=HANG))
 
 
 def test_http_rate_limit_never_schedules_durable_store_work(

@@ -2,9 +2,9 @@
   "_about": "Provider-native Telnyx inference routes, context windows, capabilities, and reconciled account-billable prices refreshed hourly from Telnyx-owned sources.",
   "provider": "telnyx",
   "source": "https://api.telnyx.com/v2/ai/openai/models",
-  "generated_at": "2026-11-16T09:21:39Z",
+  "generated_at": "2026-12-28T21:46:49Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 21,
+  "model_count": 22,
   "models": [
     {
       "display_name": "gemma-2b-it",
@@ -296,6 +296,8 @@
       "status": 1,
       "id": "moonshotai/kimi-k3",
       "upstream_id": "moonshotai/Kimi-K3",
+      "retirement_at": "2027-01-15T00:00:00Z",
+      "replacement_model_id": "moonshotai/kimi-k3.1-pro",
       "context_length": 1000000,
       "max_output_tokens": 64000,
       "provider_regions": [
@@ -408,7 +410,10 @@
         "priority"
       ],
       "pricing_source": "https://api.telnyx.com/v2/ai/openai/models",
-      "license": "MIT"
+      "license": "MIT",
+      "missing_since": "2026-12-08",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek-V4-Flash-0731",
@@ -438,7 +443,10 @@
       ],
       "pricing_source": "https://api.telnyx.com/v2/ai/openai/models",
       "license": "mit",
-      "max_output_tokens": null
+      "max_output_tokens": null,
+      "missing_since": "2026-12-08",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.8-27B",
@@ -570,7 +578,10 @@
         "flex"
       ],
       "pricing_source": "https://api.telnyx.com/v2/ai/openai/models",
-      "license": "mit"
+      "license": "mit",
+      "missing_since": "2026-12-08",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Laguna-S-2.1",
@@ -696,6 +707,37 @@
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
       "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "DeepSeek-V4.1-Flash-1214",
+      "title": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "provider_service_tiers": [
+        "default"
+      ],
+      "pricing_source": "https://api.telnyx.com/v2/ai/openai/models",
+      "license": "mit",
+      "context_length": 1048576,
+      "max_output_tokens": 64000,
+      "provider_regions": [
+        "USA"
+      ],
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 6000
     }
   ]
 }

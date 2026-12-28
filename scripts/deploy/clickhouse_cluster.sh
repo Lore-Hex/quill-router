@@ -104,12 +104,36 @@ ensure_service_account() {
   # 2026-11-11 stolen token used (INC-2026-003).
 }
 
+firewall_refuse() { echo "ClickHouse firewall: $*" >&2; exit 1; }
+
+# Prints the first source range in a comma-separated list that is broader than
+# a /20 (the size of one regional subnet of the default VPC), or nothing.
+# A priority-1000 allow from such a range would override the deny rule.
+firewall_first_wide_range() {
+  printf '%s\n' "$1" | tr ',' '\n' | awk -F/ 'NF { if ($2 == "" || $2 + 0 < 20) { print; exit } }'
+}
+
 ensure_network() {
-  log "ensuring private ClickHouse and Keeper network rules"
-  gc compute firewall-rules update tr-clickhouse-internal \
-    --allow=tcp:8123,tcp:9000,tcp:9181,tcp:9234 \
-    --source-ranges=10.128.0.0/9 \
-    --quiet
+  # The cluster's firewall is owned by Terraform (quill-cloud-infra
+  # envs/gcp-prod, module clickhouse-cluster): tr-clickhouse-internal admits
+  # only the clients' subnets, tr-clickhouse-node-to-node admits members to
+  # each other, and tr-clickhouse-deny-internal refuses every other internal
+  # source. This script used to rewrite tr-clickhouse-internal to the whole
+  # VPC (10.128.0.0/9), which would silently undo that narrowing on every run.
+  # It now only verifies, and refuses to continue on a wide or missing rule.
+  log "verifying the Terraform-owned ClickHouse network rules"
+  local internal_ranges
+  internal_ranges=$(gc compute firewall-rules describe tr-clickhouse-internal \
+    --format='value(sourceRanges.list())') \
+    || firewall_refuse "tr-clickhouse-internal is missing: apply quill-cloud-infra envs/gcp-prod first"
+  local wide
+  wide=$(firewall_first_wide_range "$internal_ranges")
+  [ -z "$wide" ] \
+    || firewall_refuse "tr-clickhouse-internal admits ${wide}, broader than one subnet: apply quill-cloud-infra envs/gcp-prod"
+  gc compute firewall-rules describe tr-clickhouse-node-to-node >/dev/null 2>&1 \
+    || firewall_refuse "tr-clickhouse-node-to-node is missing: apply quill-cloud-infra envs/gcp-prod first"
+  gc compute firewall-rules describe tr-clickhouse-deny-internal >/dev/null 2>&1 \
+    || firewall_refuse "tr-clickhouse-deny-internal is missing: apply quill-cloud-infra envs/gcp-prod first"
   if gc compute firewall-rules describe tr-clickhouse-health-check >/dev/null 2>&1; then
     gc compute firewall-rules update tr-clickhouse-health-check \
       --allow=tcp:8123 \

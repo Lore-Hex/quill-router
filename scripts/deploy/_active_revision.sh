@@ -51,29 +51,37 @@ _exact_service_not_found() {
 active_revision_json() {
   local region="$1"
   local allow_fresh_environment="${2:-false}"
-  local service_json
+  local service_json err_file err_text=""
   local status=0
 
+  export CLOUDSDK_CORE_LOG_HTTP=false
+  err_file="$(mktemp "${TMPDIR:-/tmp}/tr-active-revision.XXXXXX")"
   service_json="$(
     gc run services describe "$SERVICE" \
       --region="$region" \
-      --format=json 2>&1
+      --format=json 2>"$err_file"
   )" || status=$?
   if [ "$status" -ne 0 ]; then
+    err_text="$(cat "$err_file" 2>/dev/null || true)"
+    rm -f "$err_file"
     if [ "$allow_fresh_environment" = "true" ] &&
-       _exact_service_not_found "$service_json"; then
+       _exact_service_not_found "${err_text:-$service_json}"; then
       return 3
     fi
-    log "refusing rollout: cannot read service ${SERVICE} in ${region}: ${service_json}"
+    log "refusing rollout: cannot read service ${SERVICE} in ${region} (exit ${status})"
     return 1
   fi
+  rm -f "$err_file"
 
   local active_revision
   if ! active_revision="$(python3 -c '
 import json
 import sys
 
-service = json.load(sys.stdin)
+try:
+    service = json.load(sys.stdin)
+except ValueError:
+    raise SystemExit("invalid service JSON")
 traffic = [
     item
     for item in service.get("status", {}).get("traffic", [])
@@ -95,10 +103,10 @@ print(revision)
   revision_json="$(
     gc run revisions describe "$active_revision" \
       --region="$region" \
-      --format=json 2>&1
+      --format=json 2>/dev/null
   )" || status=$?
   if [ "$status" -ne 0 ]; then
-    log "refusing rollout: cannot read active revision ${active_revision} in ${region}: ${revision_json}"
+    log "refusing rollout: cannot read active revision ${active_revision} in ${region} (exit ${status})"
     return 1
   fi
   printf '%s\n' "$revision_json"

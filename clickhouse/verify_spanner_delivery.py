@@ -28,6 +28,9 @@ from trusted_router.storage_models import Generation
 PROJECT = "quill-cloud-proxy"
 SPANNER_INSTANCE = "trusted-router-nam6"
 SPANNER_DATABASE = "trusted-router"
+# Must match tr_generation.end_shard in scripts/deploy/migrate_generation_records.sh.
+END_SHARDS = 16
+_END_INDEX = "tr_generation_by_end"
 
 
 class GenerationSource(Protocol):
@@ -50,14 +53,12 @@ class SpannerGenerationSource:
         database_role: str | None = None,
     ) -> None:
         from google.cloud import spanner
-        from google.cloud.spanner_v1 import param_types
 
         self._database = open_database(
             spanner.Client(project=project, disable_builtin_metrics=True).instance(instance),
             database,
             database_role,
         )
-        self._pt = param_types
 
     def fetch(
         self,
@@ -66,20 +67,42 @@ class SpannerGenerationSource:
         end: dt.datetime,
         limit: int,
     ) -> list[Generation]:
-        with self._database.snapshot() as snapshot:
-            rows = snapshot.execute_sql(
-                "SELECT payload FROM "
-                "tr_generation@{FORCE_INDEX=tr_generation_by_terminal_at} "
-                "WHERE terminal_at >= @start AND terminal_at < @end "
-                "ORDER BY terminal_at DESC LIMIT @limit",
-                params={"start": start, "end": end, "limit": limit},
-                param_types={
-                    "start": self._pt.TIMESTAMP,
-                    "end": self._pt.TIMESTAMP,
-                    "limit": self._pt.INT64,
-                },
+        """The newest of [start, end), newest first and then by ID.
+
+        Read by key ranges and not by a query, so nothing is left to a plan: the
+        index gives the newest of each shard, and only those that are returned are
+        read whole, by the primary key. All in one snapshot, so each is there.
+        """
+        from google.cloud.spanner_v1 import KeyRange, KeySet
+
+        with self._database.snapshot(multi_use=True) as snapshot:
+            ended: list[tuple[str, dt.datetime]] = []
+            for shard in range(END_SHARDS):
+                # The index has the newest first, so a range of it begins at the end.
+                hour = KeyRange(start_open=[shard, end], end_closed=[shard, start])
+                ended += [
+                    (str(generation_id), terminal_at)
+                    for generation_id, terminal_at in snapshot.read(
+                        table="tr_generation",
+                        index=_END_INDEX,
+                        columns=("generation_id", "terminal_at"),
+                        keyset=KeySet(ranges=[hour]),
+                        limit=limit,
+                    )
+                ]
+            ended.sort(key=lambda row: row[0])
+            ended.sort(key=lambda row: row[1], reverse=True)
+            newest = [generation_id for generation_id, _ in ended[:limit]]
+            if not newest:
+                return []
+            bodies = dict(
+                snapshot.read(
+                    table="tr_generation",
+                    columns=("generation_id", "payload"),
+                    keyset=KeySet(keys=[[generation_id] for generation_id in newest]),
+                )
             )
-            return [_generation(str(row[0])) for row in rows]
+        return [_generation(str(bodies[generation_id])) for generation_id in newest]
 
 
 def _generation(payload: str) -> Generation:

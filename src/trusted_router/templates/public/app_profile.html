@@ -1,0 +1,80 @@
+{% extends "public/_base.html" %}
+{% set app = view.app %}
+{% block head_extra %}
+<style nonce="{{ csp_nonce() }}">
+  .profile-head { padding: 40px 0 32px; border-bottom: 1.5px solid var(--line); }
+  .profile-head nav, .profile-copy { color: var(--muted); line-height: 1.55; max-width: 72ch; }
+  .profile-head h1 { margin: 24px 0 12px; font-size: 48px; line-height: 1.1; letter-spacing: 0; }
+  .profile-head p { font-size: 19px; line-height: 1.5; max-width: 66ch; }
+  .profile-block { margin: 36px 0; }
+  .profile-block h2 { font-size: 25px; line-height: 1.2; margin-bottom: 16px; }
+  .profile-links { display: flex; flex-wrap: wrap; gap: 12px 24px; }
+  .profile-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
+  .profile-stats section { border-top: 2px solid var(--tr-color-accent-base); }
+  .profile-stats h3 { font-size: 17px; margin: 16px 0; }
+  .profile-stats dl { display: grid; gap: 12px; margin: 0; }
+  .profile-stats dl div { display: flex; gap: 8px; justify-content: space-between; align-items: baseline; }
+  .profile-stats dd { margin: 0; font-family: var(--tr-font-family-mono); }
+  @media (max-width: 899px) {
+    .profile-head h1 { font-size: 34px; }
+    .profile-head p { font-size: 16px; }
+    .profile-stats { grid-template-columns: 1fr; }
+  }
+</style>
+{% endblock %}
+{% block hero %}
+<header class="profile-head">
+  <nav aria-label="Breadcrumb"><a href="/apps">Apps</a> / {{ view.category }}</nav>
+  <h1>{{ app.name }}</h1>
+  <p>{{ app.description }}</p>
+  <div class="profile-links">
+    <a href="{{ app.url }}" target="_blank" rel="noopener noreferrer">{{ app.name }} website ↗</a>
+    {% if app.verify_url %}<a href="{{ app.verify_url }}" target="_blank" rel="noopener noreferrer">Provider evidence ↗</a>{% endif %}
+  </div>
+</header>
+{% endblock %}
+{% block body %}
+<section class="profile-block">
+  {% if app.tier == "observed" or app.confirmed %}
+  <h2>Token usage rankings</h2>
+  {% if view.periods %}
+  <div class="profile-stats">
+    {% for period in view.periods | reverse %}
+    {% set query = "" if period.name == "month" else "?window=" ~ period.name %}
+    <section>
+      <h3>{{ period.label }}</h3>
+      <dl>
+        {% for path, label, positions in [("/encrypted-ai", "Encrypted only", period.encrypted), ("/app-rankings", "All privacy levels", period.overall)] %}
+        <div><dt><a href="{{ path }}{{ query }}">{{ label }}</a></dt>
+          <dd>{% if positions %}#{{ positions | join(", #") }}{% else %}Unranked{% endif %}</dd>
+        </div>
+        {% endfor %}
+      </dl>
+    </section>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p role="status">Rankings are refreshing. Check back in a few minutes.</p>
+  {% endif %}
+  <p class="profile-copy">Positions reflect traffic identifying itself as {{ app.name }} on TrustedRouter, not the app's total usage. Names and domains are self-reported. Encrypted rankings count only Confidential and Trusted routes. A ranking does not certify the app.</p>
+  {% else %}
+  <h2>Privacy and verification</h2>
+  <p class="profile-copy">{% if app.tier == "self_attested" %}{{ app.name }} publishes its own evidence for confidential computing. TrustedRouter has not independently verified that traffic.{% elif app.tier == "on_device" %}{{ app.name }} describes its approach as local-first. On-device processing is different from a remote request to a Confidential or Trusted route.{% else %}{{ app.name }} is on the watchlist. TrustedRouter does not have enough evidence to confirm how the app handles prompts.{% endif %}</p>
+  <p class="profile-copy">We only attribute rankings to this directory listing after the operator confirms ownership.</p>
+  {% endif %}
+  <div class="profile-links">
+    <a href="/encrypted-ai">Encrypted app rankings</a>
+    <a href="/app-rankings">All app rankings</a>
+    <a href="/docs/receipts#verify">How to verify a receipt</a>
+  </div>
+</section>
+{% if view.related %}
+<section class="profile-block">
+  <h2>More in {{ view.category }}</h2>
+  <div class="profile-links">
+    {% for other in view.related %}<a href="/apps/{{ other.slug }}">{{ other.name }}</a>{% endfor %}
+  </div>
+</section>
+{% endif %}
+<p><a href="/support?category=other&amp;listing={{ app.name | urlencode }}#support-inquiry">Claim or correct this listing</a></p>
+{% endblock %}

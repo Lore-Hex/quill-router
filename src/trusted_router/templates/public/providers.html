@@ -9,8 +9,8 @@
       <h2>Compare the providers running your models.</h2>
     </div>
     <div>
-      <p>Every label below describes the upstream provider. Confidential requires verified provider compute, end-to-end encryption and explicit ZDR on the same route. Confidential providers appear first, followed by ZDR providers and the rest.</p>
-      <a class="btn" href="/providers/marketplace">List your models <span aria-hidden="true">→</span></a>
+      <p data-upstream-provider-disclaimer>Every label below describes the upstream provider. Verified requires verified provider compute, end-to-end encryption and explicit ZDR on the same route. Verified providers appear first, followed by ZDR providers and the rest.</p>
+      <a class="btn" href="/providers/marketplace">List your models</a>
     </div>
   </div>
   <div class="model-explorer-toolbar provider-explorer-toolbar" data-provider-explorer>
@@ -29,7 +29,7 @@
       <span class="model-control-label">Privacy</span>
       <select data-provider-privacy aria-label="Filter providers by privacy">
         <option value="all">All providers</option>
-        <option value="confidential">Confidential</option>
+        <option value="confidential">Verified</option>
         <option value="trusted">Trusted</option>
         <option value="zdr">ZDR</option>
       </select>
@@ -69,7 +69,7 @@
         </summary>
         <div class="provider-policy-full">
           <p>{{ provider.policy }}</p>
-          {% if provider.policy_url %}<a href="{{ provider.policy_url }}">Policy source</a>{% endif %}
+          {% if provider.policy_url %}<a href="{{ provider.policy_url }}" rel="{{ provider.policy_url|provider_link_rel }}">Policy source</a>{% endif %}
         </div>
       </details>
     </article>
@@ -85,7 +85,7 @@
   <div class="marketing-card">
     <span class="card-label">Provider verification</span>
     <h3>Proof through model inference.</h3>
-    <p>Verified means TrustedRouter tracks both attested provider compute and end-to-end encryption for the provider path. A provider's own compute claim alone stays unverified. Check the model's route for its exact scope.</p>
+    <p>A Verified route requires attested provider compute, end-to-end encryption, and zero data retention on the same path. A provider's own compute claim alone does not qualify. Check the model's route for its exact scope.</p>
   </div>
   <div class="marketing-card">
     <span class="card-label">Provider retention</span>

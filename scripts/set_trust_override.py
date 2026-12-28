@@ -9,7 +9,7 @@ every credit shard, which the fast path's grant reads.
 
 Example:
   uv run python scripts/set_trust_override.py --workspace-id WS --tier 1 \
-    --operator josephjavierperla@tt.live --reason "fastpath P1 synthetic workspace" --apply
+    --operator operator@example.com --reason "fastpath P1 synthetic workspace" --apply
 """
 
 from __future__ import annotations

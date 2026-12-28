@@ -8,6 +8,11 @@ from fastapi.responses import JSONResponse
 
 from trusted_router.auth import ManagementPrincipal, SettingsDep
 from trusted_router.billing_policy import WALLET_ONLY_BYOK_MESSAGE, is_wallet_only_principal
+from trusted_router.byok_cloud_credentials import (
+    CloudCredentialError,
+    is_cloud_credential_provider,
+    normalize_cloud_credential,
+)
 from trusted_router.byok_crypto import encrypt_byok_secret
 from trusted_router.catalog import PROVIDERS
 from trusted_router.errors import api_error
@@ -26,7 +31,11 @@ log = logging.getLogger(__name__)
 
 
 def register_byok_routes(router: APIRouter) -> None:
-    @router.get("/byok/providers")
+    @router.get(
+        "/byok/providers",
+        summary="List configured BYOK providers",
+        description="List BYOK provider configurations for the authenticated workspace. Returns metadata and key hints, never raw credentials. Served on https://trustedrouter.com/v1.",
+    )
     def byok_providers(principal: ManagementPrincipal) -> dict[str, list[dict[str, Any]]]:
         configs = STORE.list_byok_providers(principal.workspace.id)
         # Prefer a post-split row when both exist, and never expose the retired
@@ -39,7 +48,11 @@ def register_byok_routes(router: APIRouter) -> None:
             rows.setdefault(public_provider, shape)
         return {"data": list(rows.values())}
 
-    @router.get("/byok/providers/{provider}")
+    @router.get(
+        "/byok/providers/{provider}",
+        summary="Get a BYOK provider",
+        description="Get one workspace provider configuration; returns 404 when not configured. Served on https://trustedrouter.com/v1.",
+    )
     def byok_provider(provider: str, principal: ManagementPrincipal) -> dict[str, Any]:
         slug = _require_byok_provider(provider)
         config = _get_byok_provider(principal.workspace.id, slug)
@@ -49,7 +62,11 @@ def register_byok_routes(router: APIRouter) -> None:
         shape["provider"] = slug
         return {"data": shape}
 
-    @router.put("/byok/providers/{provider}")
+    @router.put(
+        "/byok/providers/{provider}",
+        summary="Set a BYOK provider key",
+        description="Create or replace the workspace's upstream provider key. Requires management authentication and BYOK registration eligibility. Upload api_key, or a provider-native credential object for amazon-bedrock, google-vertex and azure. Served on https://trustedrouter.com/v1.",
+    )
     def upsert_byok_provider(
         provider: str,
         body: UpsertByokRequest,
@@ -71,9 +88,11 @@ def register_byok_routes(router: APIRouter) -> None:
                 "Register keys at https://api.trustedrouter.com.",
                 ErrorType.SERVICE_UNAVAILABLE,
             )
-        api_key = body.api_key or body.key
+        # A cloud provider's upload is a native credential, validated and
+        # normalized here; any other provider's is a plain API key.
+        api_key, upload_hint = _byok_upload(slug, body.api_key or body.key, body.credential)
         secret_ref = body.secret_ref
-        key_hint = body.key_hint
+        key_hint = body.key_hint or upload_hint
         encrypted_secret = None
 
         if api_key is not None:
@@ -121,21 +140,10 @@ def register_byok_routes(router: APIRouter) -> None:
                     "BYOK key encryption is temporarily unavailable. Please retry shortly.",
                     ErrorType.SERVICE_UNAVAILABLE,
                 ) from exc
-        elif secret_ref is None:
-            raise api_error(400, "api_key or secret_ref is required", ErrorType.BAD_REQUEST)
-
-        if not secret_ref:
-            raise api_error(400, "secret_ref must be a non-empty string", ErrorType.BAD_REQUEST)
-        if encrypted_secret is None and secret_ref.startswith("byok://"):
+        else:
             raise api_error(
                 400,
-                "byok:// refs are generated from raw api_key uploads",
-                ErrorType.BAD_REQUEST,
-            )
-        if _looks_like_raw_secret(secret_ref):
-            raise api_error(
-                400,
-                "secret_ref must point to Secret Manager or an environment alias",
+                "Upload an api_key or native credential; external secret references are not supported",
                 ErrorType.BAD_REQUEST,
             )
 
@@ -152,7 +160,11 @@ def register_byok_routes(router: APIRouter) -> None:
             status_code=201 if created else 200,
         )
 
-    @router.delete("/byok/providers/{provider}")
+    @router.delete(
+        "/byok/providers/{provider}",
+        summary="Delete a BYOK provider",
+        description="Remove the provider configuration and its stored workspace key. Does not revoke credentials at the upstream provider. Served on https://trustedrouter.com/v1.",
+    )
     def delete_byok_provider(
         provider: str,
         principal: ManagementPrincipal,
@@ -197,10 +209,27 @@ def _secret_hint(api_key: str) -> str:
     return f"{stripped[:6]}...{stripped[-4:]}"
 
 
-def _looks_like_raw_secret(value: str) -> bool:
-    stripped = value.strip()
-    if stripped.startswith(("secretmanager://", "projects/", "env://")):
-        return False
-    if stripped.startswith(("sk-", "sk_", "sk-ant-", "AIza", "csk-")):
-        return True
-    return len(stripped) > 48 and "/" not in stripped and ":" not in stripped
+def _byok_upload(
+    provider: str, api_key: str | None, credential: dict[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    """The secret a request uploads and its display hint.
+
+    A cloud provider's upload is a native credential, validated and
+    normalized here; any other provider's is a plain API key."""
+    if credential is not None and api_key is not None:
+        raise api_error(400, "send api_key or credential, not both", ErrorType.BAD_REQUEST)
+    if not is_cloud_credential_provider(provider):
+        if credential is not None:
+            raise api_error(
+                400,
+                "credential objects are for amazon-bedrock, google-vertex and azure; send api_key",
+                ErrorType.BAD_REQUEST,
+            )
+        return api_key, None
+    upload = credential if credential is not None else api_key
+    if upload is None:
+        return None, None
+    try:
+        return normalize_cloud_credential(provider, upload)
+    except CloudCredentialError as exc:
+        raise api_error(400, str(exc), ErrorType.BAD_REQUEST) from exc

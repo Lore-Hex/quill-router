@@ -1,0 +1,10 @@
+# The heavy lane's test files (scripts/ci/commit_scope.py's HEAVY_TESTS):
+# ci.yml's eight `test` shards ignore them and test-heavy runs them when a
+# change can reach them (run_heavy). One repository path a line, sorted.
+# A list, not code: application boundary guards scan scripts/*.py for the
+# module names written in them.
+#
+# The map workflow's "heavy lane scope" job checks each new map of main
+# against the lane's scope (testmap.py heavy); a file the lane's tests use
+# that no change would run them for opens or updates an issue.
+tests/test_async_settle_proof_oracle.py

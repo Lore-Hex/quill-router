@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -711,6 +713,9 @@ func TestTheAsyncAdmissionVectors(t *testing.T) {
 			if got := a.Admits(ws); got != want {
 				t.Errorf("%s: Admits(%s) %v, Python's %v", c.Name, ws, got, want)
 			}
+			if got := a.TakesSettles(ws); got != want {
+				t.Errorf("%s: TakesSettles(%s) %v, Python's %v", c.Name, ws, got, want)
+			}
 			if want {
 				admitted++
 			} else {
@@ -825,6 +830,193 @@ func TestTheKeyWindowsModeIsOptional(t *testing.T) {
 	}
 }
 
+// strictKeysMember matches a fastpath_pilot_strict_keys member, whatever its
+// value, so the tests run on a golden body with or without one.
+var strictKeysMember = regexp.MustCompile(`"fastpath_pilot_strict_keys":("[^"]*"|[^,]*),`)
+
+// withStrictKeys is the golden body with its fastpath_pilot_strict_keys
+// member set to value (raw JSON) in its canonical place, just before
+// fastpath_pilot_workspaces; "" removes it.
+func withStrictKeys(t *testing.T, raw []byte, value string) []byte {
+	t.Helper()
+	out := strictKeysMember.ReplaceAll(raw, nil)
+	if value == "" {
+		return out
+	}
+	at := []byte(`"fastpath_pilot_workspaces":`)
+	if bytes.Count(out, at) != 1 {
+		t.Fatal("the golden body has no single fastpath_pilot_workspaces")
+	}
+	return bytes.Replace(out, at, append([]byte(`"fastpath_pilot_strict_keys":`+value+`,`), at...), 1)
+}
+
+// TestTheStrictKeysModeIsOptional (docs/design/fast-admission-e2-strict-keys.md
+// section 5): Go ships before Python publishes the member, so a body
+// without fastpath_pilot_strict_keys parses and reads as off, the only form
+// of off; a body with it parses "shadow" and "enforce" as published, and
+// verifies under a manifest signed for it; "off", null, another string,
+// another type and a member out of canonical order are refused, as
+// Python's parse_edge_policy refuses them.
+func TestTheStrictKeysModeIsOptional(t *testing.T) {
+	m, published := policyGolden(t)
+	raw := withStrictKeys(t, published, "")
+	p, err := ParseEdgePolicy(raw)
+	if err != nil || p.FastpathPilotStrictKeys != nil || p.StrictKeysMode() != StrictKeysOff {
+		t.Fatalf("absent fastpath_pilot_strict_keys: %v, %+v", err, p)
+	}
+	for _, mode := range []string{StrictKeysShadow, StrictKeysEnforce} {
+		body := withStrictKeys(t, raw, `"`+mode+`"`)
+		got, err := ParseEdgePolicy(body)
+		if err != nil || got.FastpathPilotStrictKeys == nil || got.StrictKeysMode() != mode {
+			t.Fatalf("%s: %v, %+v", mode, err, got)
+		}
+		// Every other field is what the golden body says, the key windows'
+		// mode among them.
+		got.FastpathPilotStrictKeys = nil
+		if a, b := canonical(got), canonical(p); !bytes.Equal(a, b) {
+			t.Fatalf("%s changed another field:\n%s\n%s", mode, a, b)
+		}
+		if got.KeyWindowsMode() != p.KeyWindowsMode() {
+			t.Fatalf("%s moved the key windows' mode", mode)
+		}
+	}
+	signed := withStrictKeys(t, raw, `"enforce"`)
+	s := testKeySigner(t, m)
+	verified, _, err := VerifyEdgePolicy(s.signPolicy(t, signed), []TrustedKey{goldenKey(t, m)}, signed,
+		policyOptions(m, policyIssuedAt))
+	if err != nil || verified.StrictKeysMode() != StrictKeysEnforce {
+		t.Fatalf("a signed body with fastpath_pilot_strict_keys: %v, %+v", err, verified)
+	}
+	for name, value := range map[string]string{
+		"off":           `"off"`,
+		"null":          `null`,
+		"empty":         `""`,
+		"upper case":    `"ENFORCE"`,
+		"another mode":  `"alert"`,
+		"padded":        `" shadow"`,
+		"a bool":        `true`,
+		"an integer":    `1`,
+		"an object":     `{"mode":"shadow"}`,
+		"an array":      `["shadow"]`,
+		"unknown key":   `"shadow","fastpath_pilot_strict_keys_x":"shadow"`,
+		"windows' name": `"enforce","fastpath_pilot_strict_windows":"enforce"`,
+	} {
+		if got, err := ParseEdgePolicy(withStrictKeys(t, raw, value)); err == nil {
+			t.Errorf("%s: accepted as %v", name, got.StrictKeysMode())
+		}
+	}
+	// Out of canonical order: the member before fastpath_pilot_regions.
+	at := []byte(`"fastpath_pilot_regions":`)
+	misplaced := bytes.Replace(raw, at, append([]byte(`"fastpath_pilot_strict_keys":"shadow",`), at...), 1)
+	if _, err := ParseEdgePolicy(misplaced); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("a misplaced member: %v", err)
+	}
+	// The positive control for the refusals: the same splice accepts a mode.
+	if _, err := ParseEdgePolicy(withStrictKeys(t, raw, `"shadow"`)); err != nil {
+		t.Fatalf("the refusals' control: %v", err)
+	}
+}
+
+// softCapsMember matches a fastpath_pilot_soft_caps member, whatever its
+// value, so the tests run on a golden body with or without one.
+var softCapsMember = regexp.MustCompile(`"fastpath_pilot_soft_caps":("[^"]*"|[^,]*),`)
+
+// withSoftCaps is the body with its fastpath_pilot_soft_caps member set to
+// value (raw JSON) in its canonical place, just before
+// fastpath_pilot_strict_keys when the body carries one and before
+// fastpath_pilot_workspaces otherwise; "" removes it.
+func withSoftCaps(t *testing.T, raw []byte, value string) []byte {
+	t.Helper()
+	out := softCapsMember.ReplaceAll(raw, nil)
+	if value == "" {
+		return out
+	}
+	at := []byte(`"fastpath_pilot_strict_keys":`)
+	if !bytes.Contains(out, at) {
+		at = []byte(`"fastpath_pilot_workspaces":`)
+	}
+	if bytes.Count(out, at) != 1 {
+		t.Fatal("the golden body has no single place for fastpath_pilot_soft_caps")
+	}
+	return bytes.Replace(out, at, append([]byte(`"fastpath_pilot_soft_caps":`+value+`,`), at...), 1)
+}
+
+// TestTheSoftCapsModeIsOptional (docs/design/fast-admission-e2-soft-caps.md
+// section 5): Go ships before Python publishes the member, so a body without
+// fastpath_pilot_soft_caps parses and reads as off, the only form of off; a
+// body with it parses "shadow" and "enforce" as published, beside the strict
+// keys' member or without it, and verifies under a manifest signed for it;
+// "off", null, another string, another type and a member out of canonical
+// order are refused, as Python's parse_edge_policy refuses them.
+func TestTheSoftCapsModeIsOptional(t *testing.T) {
+	m, published := policyGolden(t)
+	raw := withSoftCaps(t, withStrictKeys(t, published, ""), "")
+	p, err := ParseEdgePolicy(raw)
+	if err != nil || p.FastpathPilotSoftCaps != nil || p.SoftCapsMode() != SoftCapsOff {
+		t.Fatalf("absent fastpath_pilot_soft_caps: %v, %+v", err, p)
+	}
+	for _, mode := range []string{SoftCapsShadow, SoftCapsEnforce} {
+		for _, strict := range []string{"", `"enforce"`} {
+			body := withSoftCaps(t, withStrictKeys(t, raw, strict), `"`+mode+`"`)
+			got, err := ParseEdgePolicy(body)
+			if err != nil || got.FastpathPilotSoftCaps == nil || got.SoftCapsMode() != mode {
+				t.Fatalf("%s beside strict %q: %v, %+v", mode, strict, err, got)
+			}
+			// Every other field is what the body said without the member,
+			// the other two key switches' modes among them.
+			if (got.StrictKeysMode() == StrictKeysEnforce) != (strict != "") || got.KeyWindowsMode() != p.KeyWindowsMode() {
+				t.Fatalf("%s moved another mode: strict %q windows %q", mode, got.StrictKeysMode(), got.KeyWindowsMode())
+			}
+			got.FastpathPilotSoftCaps, got.FastpathPilotStrictKeys = nil, nil
+			if a, b := canonical(got), canonical(p); !bytes.Equal(a, b) {
+				t.Fatalf("%s changed another field:\n%s\n%s", mode, a, b)
+			}
+		}
+	}
+	signed := withSoftCaps(t, raw, `"enforce"`)
+	s := testKeySigner(t, m)
+	verified, _, err := VerifyEdgePolicy(s.signPolicy(t, signed), []TrustedKey{goldenKey(t, m)}, signed,
+		policyOptions(m, policyIssuedAt))
+	if err != nil || verified.SoftCapsMode() != SoftCapsEnforce {
+		t.Fatalf("a signed body with fastpath_pilot_soft_caps: %v, %+v", err, verified)
+	}
+	for name, value := range map[string]string{
+		"off":             `"off"`,
+		"null":            `null`,
+		"empty":           `""`,
+		"upper case":      `"ENFORCE"`,
+		"another mode":    `"alert"`,
+		"padded":          `" shadow"`,
+		"a bool":          `true`,
+		"an integer":      `1`,
+		"an object":       `{"mode":"shadow"}`,
+		"an array":        `["shadow"]`,
+		"unknown key":     `"shadow","fastpath_pilot_soft_caps_x":"shadow"`,
+		"a factor member": `"enforce","fastpath_pilot_soft_caps_factor":10`,
+	} {
+		if got, err := ParseEdgePolicy(withSoftCaps(t, raw, value)); err == nil {
+			t.Errorf("%s: accepted as %v", name, got.SoftCapsMode())
+		}
+	}
+	// Out of canonical order: the member before fastpath_pilot_regions, and
+	// after fastpath_pilot_strict_keys.
+	at := []byte(`"fastpath_pilot_regions":`)
+	misplaced := bytes.Replace(raw, at, append([]byte(`"fastpath_pilot_soft_caps":"shadow",`), at...), 1)
+	if _, err := ParseEdgePolicy(misplaced); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("a misplaced member: %v", err)
+	}
+	at = []byte(`"fastpath_pilot_workspaces":`)
+	after := bytes.Replace(withStrictKeys(t, raw, `"shadow"`), at,
+		append([]byte(`"fastpath_pilot_soft_caps":"shadow",`), at...), 1)
+	if _, err := ParseEdgePolicy(after); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("the member after the strict keys': %v", err)
+	}
+	// The positive control for the refusals: the same splice accepts a mode.
+	if _, err := ParseEdgePolicy(withSoftCaps(t, raw, `"shadow"`)); err != nil {
+		t.Fatalf("the refusals' control: %v", err)
+	}
+}
+
 // TestTheStreamsMemberVectors: fastpath_edge_streams as Python publishes and
 // reads it (scripts/fastpath/edge_policy_vectors.py writes
 // edge_policy_streams_v1.json; tests/test_edge_policy_publish.py holds
@@ -915,6 +1107,169 @@ func TestTheStreamCeilingMemberVectors(t *testing.T) {
 	}
 	if accepted != 2 || refused != 4 || on != 1 {
 		t.Fatalf("%d accepted (%d with the member), %d refused: not the vectors' 2 (1) and 4", accepted, on, refused)
+	}
+}
+
+// TestTheStrictStreamsMemberVectors: fastpath_strict_streams as Python
+// publishes and reads it (scripts/fastpath/edge_policy_vectors.py writes
+// edge_policy_strict_streams_v1.json; tests/test_edge_policy_publish.py holds
+// Python to the same cases; docs/design/fast-admission-e2-strict-keys.md
+// section 10): the publisher's body with the setting off, the golden body
+// with no member, and on, the member true, and the member's other spellings,
+// refused by both readers.
+func TestTheStrictStreamsMemberVectors(t *testing.T) {
+	var file struct {
+		Generator string `json:"generator"`
+		Cases     []struct {
+			Name          string `json:"name"`
+			Setting       *bool  `json:"setting"`
+			Body          string `json:"body"`
+			Accept        bool   `json:"accept"`
+			StrictStreams bool   `json:"strict_streams"`
+		} `json:"cases"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(testdata(t, "edge_policy_strict_streams_v1.json")))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatal(err)
+	}
+	accepted, refused, on := 0, 0, 0
+	for _, c := range file.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Errorf("%s: accepted %v, Python's %v (%v)", c.Name, err == nil, c.Accept, err)
+			continue
+		}
+		if err != nil {
+			refused++
+			continue
+		}
+		accepted++
+		if p.StrictStreams() != c.StrictStreams || (p.FastpathStrictStreams != nil) != c.StrictStreams {
+			t.Errorf("%s: StrictStreams %v, Python's %v", c.Name, p.StrictStreams(), c.StrictStreams)
+		}
+		if p.StrictStreams() {
+			on++
+		}
+	}
+	if accepted != 2 || refused != 4 || on != 1 {
+		t.Fatalf("%d accepted (%d with the member), %d refused: not the vectors' 2 (1) and 4", accepted, on, refused)
+	}
+}
+
+// TestTheSettleMarkMemberVectors: both readers take a body with the settle
+// marks' members or both refuse it, and they mark the same workspaces.
+func TestTheSettleMarkMemberVectors(t *testing.T) {
+	var file struct {
+		Generator string   `json:"generator"`
+		Asked     []string `json:"asked"`
+		Cases     []struct {
+			Name   string   `json:"name"`
+			Body   string   `json:"body"`
+			Accept bool     `json:"accept"`
+			Marked []string `json:"marked"`
+		} `json:"cases"`
+		Shares json.RawMessage `json:"shares"` // package marks's
+		Steps  json.RawMessage `json:"steps"`  // package marks's
+	}
+	decoder := json.NewDecoder(bytes.NewReader(testdata(t, "settle_marks_v1.json")))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatal(err)
+	}
+	accepted, refused, some := 0, 0, 0
+	for _, c := range file.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Errorf("%s: accepted %v, Python's %v (%v)", c.Name, err == nil, c.Accept, err)
+			continue
+		}
+		if err != nil {
+			refused++
+			continue
+		}
+		accepted++
+		marked := []string{}
+		for _, workspace := range file.Asked {
+			if p.MarksSettles(workspace) {
+				marked = append(marked, workspace)
+			}
+		}
+		if !slices.Equal(marked, c.Marked) {
+			t.Errorf("%s: marks %v, Python %v", c.Name, marked, c.Marked)
+		}
+		if len(marked) > 0 && len(marked) < len(file.Asked) {
+			some++
+		}
+	}
+	if accepted != 7 || refused != 14 || some != 5 || len(file.Asked) != 102 {
+		t.Fatalf("%d accepted (%d mark some), %d refused, %d asked of: not the vectors' 7 (5), 14 and 102",
+			accepted, some, refused, len(file.Asked))
+	}
+}
+
+// TestTheHeartbeatMarkMemberVectors: both readers take a body with the
+// heartbeat marks' members or both refuse it, and they mark the same workspaces.
+func TestTheHeartbeatMarkMemberVectors(t *testing.T) {
+	var file struct {
+		Generator string   `json:"generator"`
+		Asked     []string `json:"asked"`
+		Cases     []struct {
+			Name   string   `json:"name"`
+			Body   string   `json:"body"`
+			Accept bool     `json:"accept"`
+			Marked []string `json:"marked"`
+		} `json:"cases"`
+		Shares json.RawMessage `json:"shares"` // package marks's
+		Steps  json.RawMessage `json:"steps"`  // package marks's
+	}
+	decoder := json.NewDecoder(bytes.NewReader(testdata(t, "heartbeat_marks_v1.json")))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatal(err)
+	}
+	accepted, refused, some := 0, 0, 0
+	for _, c := range file.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Errorf("%s: accepted %v, Python's %v (%v)", c.Name, err == nil, c.Accept, err)
+			continue
+		}
+		if err != nil {
+			refused++
+			continue
+		}
+		accepted++
+		marked := []string{}
+		for _, workspace := range file.Asked {
+			if p.MarksHeartbeats(workspace) {
+				marked = append(marked, workspace)
+			}
+		}
+		if !slices.Equal(marked, c.Marked) {
+			t.Errorf("%s: marks %v, Python %v", c.Name, marked, c.Marked)
+		}
+		if len(marked) > 0 && len(marked) < len(file.Asked) {
+			some++
+		}
+	}
+	if accepted != 7 || refused != 14 || some != 5 || len(file.Asked) != 102 {
+		t.Fatalf("%d accepted (%d mark some), %d refused, %d asked of: not the vectors' 7 (5), 14 and 102",
+			accepted, some, refused, len(file.Asked))
+	}
+	// A policy without the heartbeat mark members parses as before.
+	_, published := policyGolden(t)
+	golden, err := ParseEdgePolicy(published)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if golden.FastpathHeartbeatMarkWorkspaces != nil || golden.FastpathHeartbeatMarkPercent != nil {
+		t.Fatalf("golden policy unexpectedly carries heartbeat marks: %+v", golden)
+	}
+	for _, workspace := range file.Asked {
+		if golden.MarksHeartbeats(workspace) {
+			t.Errorf("golden policy MarksHeartbeats(%q) = true, want false", workspace)
+		}
 	}
 }
 
@@ -1091,5 +1446,543 @@ func TestTheAllModeMembersAreOptional(t *testing.T) {
 	// is the golden body's own bytes.
 	if got := withAllMembers(t, raw, "true", `["ws-synthetic-excluded-a","ws-synthetic-excluded-b"]`, `[]`); !bytes.Equal(got, raw) {
 		t.Fatalf("the splice does not rebuild the golden body:\n%s\n%s", got, raw)
+	}
+}
+
+func TestHostedDecidePolicyVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_policy_hosted_decide_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Cases []struct {
+			Name, Body             string
+			Accept, Hosted, Decide bool
+		}
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			p, err := ParseEdgePolicy([]byte(c.Body))
+			if (err == nil) != c.Accept {
+				t.Fatalf("accept=%v, error=%v", c.Accept, err)
+			}
+			if c.Accept && (p.HostedDecide() != c.Hosted || p.AsyncSettle.SupportsDecide() != c.Decide) {
+				t.Fatal("policy permissions differ")
+			}
+		})
+	}
+}
+
+// TestImageInputPolicyVectors reads async_settle.image_input as Python's
+// publisher writes it, and refuses it spelled any other way.
+func TestImageInputPolicyVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_policy_image_input_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Cases []struct {
+			Name, Body string
+			Accept     bool
+			ImageInput bool `json:"image_input"`
+		}
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	said := map[bool]int{}
+	for _, c := range f.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Fatalf("%s: accept=%v, error=%v", c.Name, c.Accept, err)
+		}
+		if c.Accept {
+			said[c.ImageInput]++
+			if p.AsyncSettle.TakesImages() != c.ImageInput {
+				t.Errorf("%s: takes images %v", c.Name, p.AsyncSettle.TakesImages())
+			}
+		}
+	}
+	if said[true] != 1 || said[false] != 1 || len(f.Cases) < 6 {
+		t.Fatalf("the vectors: %v of %d", said, len(f.Cases))
+	}
+	if (*AsyncSettle)(nil).TakesImages() {
+		t.Error("a policy without async_settle takes images")
+	}
+}
+
+// TestAsyncSettleTakesSettles verifies TakesSettles against Python's
+// async_settle_pilot_allows rule and documents its difference from Admits and
+// AdmitsLeased: nil-safe, respects admission_excluded_workspaces, and does not
+// narrow by edge_leased or overlap_workspaces.
+func TestAsyncSettleTakesSettles(t *testing.T) {
+	var absent *AsyncSettle
+	if absent.TakesSettles("ws_a") {
+		t.Fatal("nil AsyncSettle must not take settles")
+	}
+	off := &AsyncSettle{AdmissionEnabled: false}
+	if off.TakesSettles("ws_a") {
+		t.Fatal("admission off must not take settles")
+	}
+	on := true
+	pilots := []string{"ws_a", "ws_b"}
+	excluded := []string{"ws_b"}
+	overlap := []string{"ws_a"}
+	a := &AsyncSettle{
+		AdmissionEnabled:            true,
+		AdmissionWorkspaces:         &pilots,
+		AdmissionExcludedWorkspaces: &excluded,
+		EdgeLeased:                  &on,
+		OverlapWorkspaces:           &overlap,
+	}
+	for ws, want := range map[string]bool{"ws_a": true, "ws_b": false, "ws_c": false} {
+		if got := a.TakesSettles(ws); got != want {
+			t.Errorf("with pilots and excluded: TakesSettles(%q) = %v, want %v", ws, got, want)
+		}
+	}
+	// With admission_workspaces absent and edge_leased on, a covered workspace
+	// outside overlap_workspaces is still accepted by TakesSettles (Python's
+	// async_settle_pilot_allows), whereas AdmitsLeased refuses it.
+	allLeased := &AsyncSettle{
+		AdmissionEnabled:            true,
+		AdmissionExcludedWorkspaces: &excluded,
+		EdgeLeased:                  &on,
+		OverlapWorkspaces:           &overlap,
+	}
+	if !allLeased.TakesSettles("ws_any") || allLeased.AdmitsLeased("ws_any") {
+		t.Fatal("TakesSettles must not narrow by edge_leased or overlap_workspaces")
+	}
+	if allLeased.TakesSettles("ws_b") {
+		t.Fatal("TakesSettles must exclude admission_excluded_workspaces")
+	}
+}
+
+// TestTheEdgeSettlesMemberVectors holds Go's EdgePolicy.SettleRules,
+// EdgePolicy.AnswersSettles and ParseEdgePolicy to
+// fastpath/testdata/edge_policy_settles_v1.json (written by
+// scripts/fastpath/edge_policy_vectors.py).
+func TestTheEdgeSettlesMemberVectors(t *testing.T) {
+	var file struct {
+		Generator string   `json:"generator"`
+		Asked     []string `json:"asked"`
+		Cases     []struct {
+			Name        string   `json:"name"`
+			Body        string   `json:"body"`
+			Accept      bool     `json:"accept"`
+			Present     bool     `json:"present"`
+			DecideRoute bool     `json:"decide_route"`
+			Answered    []string `json:"answered"`
+		} `json:"cases"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(testdata(t, "edge_policy_settles_v1.json")))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatal(err)
+	}
+	accepted, refused, present, decide, some := 0, 0, 0, 0, 0
+	for _, c := range file.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Errorf("%s: accepted %v, Python's %v (%v)", c.Name, err == nil, c.Accept, err)
+			continue
+		}
+		if err != nil {
+			refused++
+			continue
+		}
+		accepted++
+		encoded, err := json.Marshal(p)
+		var generic any
+		dec := json.NewDecoder(bytes.NewReader(encoded))
+		dec.UseNumber()
+		if err != nil || dec.Decode(&generic) != nil || !bytes.Equal(canonical(generic), []byte(c.Body)) {
+			t.Errorf("%s: does not round trip to canonical bytes", c.Name)
+		}
+		rules, ok := p.SettleRules()
+		if ok != c.Present || (rules != nil) != c.Present {
+			t.Errorf("%s: SettleRules ok=%v rules=%v, want present=%v", c.Name, ok, rules != nil, c.Present)
+			continue
+		}
+		gotDecide := rules != nil && rules.DecideRoute != nil && *rules.DecideRoute
+		if gotDecide != c.DecideRoute {
+			t.Errorf("%s: decide_route %v, want %v", c.Name, gotDecide, c.DecideRoute)
+		}
+		if c.Name == "publisher:decide:off:True" && p.AsyncSettle.SupportsDecide() {
+			t.Errorf("%s: fastpath_edge_settles.decide_route must not imply async_settle.decide_route", c.Name)
+		}
+		if c.Name == "publisher:keys:4:dedup_sorted" {
+			if rules.Epoch != 3 || rules.JournalRegion != "us-east4" || len(rules.Keys) != 4 {
+				t.Errorf("%s: unexpected rules %+v", c.Name, rules)
+			}
+			wantKids := []string{"ticket-key-a", "ticket-key-b", "ticket-key-c", "ticket-key-d"}
+			gotKids := []string{rules.Keys[0].Kid, rules.Keys[1].Kid, rules.Keys[2].Kid, rules.Keys[3].Kid}
+			if !slices.Equal(gotKids, wantKids) {
+				t.Errorf("%s: kids %v, want %v", c.Name, gotKids, wantKids)
+			}
+		}
+		answered := []string{}
+		for _, ws := range file.Asked {
+			if p.AnswersSettles(ws) {
+				answered = append(answered, ws)
+			}
+		}
+		if !slices.Equal(answered, c.Answered) {
+			t.Errorf("%s: answers %v, Python %v", c.Name, answered, c.Answered)
+		}
+		if c.Present {
+			present++
+		}
+		if gotDecide {
+			decide++
+		}
+		if len(answered) > 0 && len(answered) < len(file.Asked) {
+			some++
+		}
+	}
+	if accepted != 19 || refused != 85 || present != 14 || decide != 2 || some != 6 || len(file.Asked) != 102 {
+		t.Fatalf("%d accepted (%d present, %d decide, %d partial), %d refused, %d asked: want 19 (14, 2, 6), 85, 102",
+			accepted, present, decide, some, refused, len(file.Asked))
+	}
+}
+
+// TestEdgeSettlesVerifyAndCanonicalOrder checks nil receivers, signed manifest
+// verification, absent async_settle refusal, max bounds, and canonical key
+// ordering for fastpath_edge_settles.
+func TestEdgeSettlesVerifyAndCanonicalOrder(t *testing.T) {
+	var nilPolicy *EdgePolicy
+	if rules, ok := nilPolicy.SettleRules(); ok || rules != nil || nilPolicy.AnswersSettles("ws-1") {
+		t.Fatal("nil EdgePolicy must have no settle rules and answer no settles")
+	}
+	m, goldenRaw := policyGolden(t)
+	golden, err := ParseEdgePolicy(goldenRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rules, ok := golden.SettleRules(); ok || rules != nil || golden.AnswersSettles("ws-synthetic-pilot-1") {
+		t.Fatal("golden body without fastpath_edge_settles must have no settle rules")
+	}
+	var file struct {
+		Cases []struct {
+			Name string `json:"name"`
+			Body string `json:"body"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(testdata(t, "edge_policy_settles_v1.json"), &file); err != nil {
+		t.Fatal(err)
+	}
+	var sample []byte
+	for _, c := range file.Cases {
+		if c.Name == "publisher:answers:ws-synthetic-pilot-1:10" {
+			sample = []byte(c.Body)
+			break
+		}
+	}
+	if len(sample) == 0 {
+		t.Fatal("sample case not found")
+	}
+	// Signed manifest verification succeeds with fastpath_edge_settles present.
+	s := testKeySigner(t, m)
+	verified, _, err := VerifyEdgePolicy(
+		s.signPolicy(t, sample), []TrustedKey{goldenKey(t, m)}, sample, policyOptions(m, policyIssuedAt),
+	)
+	if err != nil {
+		t.Fatalf("signed body with fastpath_edge_settles failed to verify: %v", err)
+	}
+	if rules, ok := verified.SettleRules(); !ok || rules.Epoch != 1 || !verified.AnswersSettles("ws-synthetic-pilot-1") {
+		t.Fatalf("verified settle rules unexpected: %+v, %v", rules, ok)
+	}
+	// Absent async_settle beside fastpath_edge_settles is refused.
+	noAsync := withoutAsyncSettle(t, sample)
+	if _, err := ParseEdgePolicy(noAsync); err == nil {
+		t.Fatal("fastpath_edge_settles without async_settle was accepted")
+	}
+	// Out-of-canonical-order at top level, inside fastpath_edge_settles, and inside keys[0].
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(sample))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	esRaw, err := json.Marshal(doc["fastpath_edge_settles"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	withoutES := bytes.Replace(sample, append([]byte(`"fastpath_edge_settles":`), append(esRaw, ',')...), nil, 1)
+	if bytes.Equal(withoutES, sample) {
+		t.Fatal("failed to splice out fastpath_edge_settles")
+	}
+	misplacedTop := bytes.Replace(withoutES, []byte(`"fastpath_pilot_regions":`),
+		append([]byte(`"fastpath_edge_settles":`), append(esRaw, []byte(`,"fastpath_pilot_regions":`)...)...), 1)
+	if _, err := ParseEdgePolicy(misplacedTop); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("misplaced top-level fastpath_edge_settles: %v", err)
+	}
+	misplacedInner := bytes.Replace(sample,
+		[]byte(`"answer_percent":10,"answer_workspaces":["ws-synthetic-pilot-1"],"epoch":1`),
+		[]byte(`"epoch":1,"answer_percent":10,"answer_workspaces":["ws-synthetic-pilot-1"]`), 1)
+	if bytes.Equal(misplacedInner, sample) {
+		t.Fatal("inner mutation did not apply")
+	}
+	if _, err := ParseEdgePolicy(misplacedInner); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("misplaced inner field: %v", err)
+	}
+	misplacedKey := bytes.Replace(sample,
+		[]byte(`"aud":"router-settlement","iss":"https://api.trustedrouter.com","kid":"ticket-key-a"`),
+		[]byte(`"kid":"ticket-key-a","aud":"router-settlement","iss":"https://api.trustedrouter.com"`), 1)
+	if bytes.Equal(misplacedKey, sample) {
+		t.Fatal("key mutation did not apply")
+	}
+	if _, err := ParseEdgePolicy(misplacedKey); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("misplaced key field: %v", err)
+	}
+	// Max bounds accepted: int64 max epoch and 512-byte identity fields.
+	longID := strings.Repeat("a", 512)
+	maxDoc := map[string]any{}
+	dec2 := json.NewDecoder(bytes.NewReader(sample))
+	dec2.UseNumber()
+	if err := dec2.Decode(&maxDoc); err != nil {
+		t.Fatal(err)
+	}
+	es := maxDoc["fastpath_edge_settles"].(map[string]any)
+	es["epoch"] = json.Number("9223372036854775807")
+	es["journal_region"] = longID
+	key0 := es["keys"].([]any)[0].(map[string]any)
+	key0["aud"] = longID
+	key0["iss"] = longID
+	key0["kid"] = longID
+	maxBody := canonical(maxDoc)
+	parsedMax, err := ParseEdgePolicy(maxBody)
+	if err != nil {
+		t.Fatalf("max-bound fastpath_edge_settles refused: %v", err)
+	}
+	if rules, ok := parsedMax.SettleRules(); !ok || rules.Epoch != 1<<63-1 || rules.JournalRegion != longID {
+		t.Fatalf("max-bound parsed values wrong: %+v", rules)
+	}
+}
+
+// TestTheEdgeHeartbeatsMemberVectors holds Go's EdgePolicy.HeartbeatRules,
+// EdgePolicy.AnswersHeartbeats and ParseEdgePolicy to
+// fastpath/testdata/edge_policy_heartbeats_v1.json (written by
+// scripts/fastpath/edge_policy_vectors.py).
+func TestTheEdgeHeartbeatsMemberVectors(t *testing.T) {
+	var file struct {
+		Generator string   `json:"generator"`
+		Asked     []string `json:"asked"`
+		Cases     []struct {
+			Name     string   `json:"name"`
+			Body     string   `json:"body"`
+			Accept   bool     `json:"accept"`
+			Present  bool     `json:"present"`
+			Answered []string `json:"answered"`
+		} `json:"cases"`
+		Shares json.RawMessage `json:"shares"`
+		Steps  json.RawMessage `json:"steps"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(testdata(t, "edge_policy_heartbeats_v1.json")))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatal(err)
+	}
+	accepted, refused, present, some := 0, 0, 0, 0
+	for _, c := range file.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Errorf("%s: accepted %v, Python's %v (%v)", c.Name, err == nil, c.Accept, err)
+			continue
+		}
+		if err != nil {
+			refused++
+			continue
+		}
+		accepted++
+		encoded, err := json.Marshal(p)
+		var generic any
+		dec := json.NewDecoder(bytes.NewReader(encoded))
+		dec.UseNumber()
+		if err != nil || dec.Decode(&generic) != nil || !bytes.Equal(canonical(generic), []byte(c.Body)) {
+			t.Errorf("%s: does not round trip to canonical bytes", c.Name)
+		}
+		rules, ok := p.HeartbeatRules()
+		if ok != c.Present || (rules != nil) != c.Present {
+			t.Errorf("%s: HeartbeatRules ok=%v rules=%v, want present=%v", c.Name, ok, rules != nil, c.Present)
+			continue
+		}
+		answered := []string{}
+		for _, ws := range file.Asked {
+			if p.AnswersHeartbeats(ws) {
+				answered = append(answered, ws)
+			}
+		}
+		if !slices.Equal(answered, c.Answered) {
+			t.Errorf("%s: answers %v, Python %v", c.Name, answered, c.Answered)
+		}
+		if c.Present {
+			present++
+		}
+		if len(answered) > 0 && len(answered) < len(file.Asked) {
+			some++
+		}
+	}
+	if accepted != 9 || refused != 27 || present != 8 || some != 5 || len(file.Asked) != 102 {
+		t.Fatalf("%d accepted (%d present, %d partial), %d refused, %d asked: want 9 (8, 5), 27, 102",
+			accepted, present, some, refused, len(file.Asked))
+	}
+}
+
+// TestEdgeHeartbeatsVerifyAndCanonicalOrder checks nil receivers, signed
+// manifest verification, canonical key ordering, and dormancy on the golden
+// policy for fastpath_edge_heartbeats.
+func TestEdgeHeartbeatsVerifyAndCanonicalOrder(t *testing.T) {
+	var nilPolicy *EdgePolicy
+	if rules, ok := nilPolicy.HeartbeatRules(); ok || rules != nil || nilPolicy.AnswersHeartbeats("ws-1") {
+		t.Fatal("nil EdgePolicy must have no heartbeat rules and answer no heartbeats")
+	}
+	m, goldenRaw := policyGolden(t)
+	golden, err := ParseEdgePolicy(goldenRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rules, ok := golden.HeartbeatRules(); ok || rules != nil || golden.AnswersHeartbeats("ws-synthetic-pilot-1") {
+		t.Fatal("golden body without fastpath_edge_heartbeats must have no heartbeat rules")
+	}
+	var file struct {
+		Cases []struct {
+			Name string `json:"name"`
+			Body string `json:"body"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(testdata(t, "edge_policy_heartbeats_v1.json"), &file); err != nil {
+		t.Fatal(err)
+	}
+	var sample []byte
+	for _, c := range file.Cases {
+		if c.Name == "publisher:answers:ws-synthetic-pilot-1:10" {
+			sample = []byte(c.Body)
+			break
+		}
+	}
+	if len(sample) == 0 {
+		t.Fatal("sample case not found")
+	}
+	s := testKeySigner(t, m)
+	verified, _, err := VerifyEdgePolicy(
+		s.signPolicy(t, sample), []TrustedKey{goldenKey(t, m)}, sample, policyOptions(m, policyIssuedAt),
+	)
+	if err != nil {
+		t.Fatalf("signed body with fastpath_edge_heartbeats failed to verify: %v", err)
+	}
+	if rules, ok := verified.HeartbeatRules(); !ok || rules == nil || !verified.AnswersHeartbeats("ws-synthetic-pilot-1") {
+		t.Fatalf("verified heartbeat rules unexpected: %+v, %v", rules, ok)
+	}
+	// Out-of-canonical-order at top level and inside fastpath_edge_heartbeats.
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(sample))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	hbRaw, err := json.Marshal(doc["fastpath_edge_heartbeats"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	withoutHB := bytes.Replace(sample, append([]byte(`"fastpath_edge_heartbeats":`), append(hbRaw, ',')...), nil, 1)
+	if bytes.Equal(withoutHB, sample) {
+		t.Fatal("failed to splice out fastpath_edge_heartbeats")
+	}
+	misplacedTop := bytes.Replace(withoutHB, []byte(`"fastpath_pilot_regions":`),
+		append([]byte(`"fastpath_edge_heartbeats":`), append(hbRaw, []byte(`,"fastpath_pilot_regions":`)...)...), 1)
+	if _, err := ParseEdgePolicy(misplacedTop); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("misplaced top-level fastpath_edge_heartbeats: %v", err)
+	}
+	misplacedInner := bytes.Replace(sample,
+		[]byte(`"answer_percent":10,"answer_workspaces":["ws-synthetic-pilot-1"]`),
+		[]byte(`"answer_workspaces":["ws-synthetic-pilot-1"],"answer_percent":10`), 1)
+	if bytes.Equal(misplacedInner, sample) {
+		t.Fatal("inner mutation did not apply")
+	}
+	if _, err := ParseEdgePolicy(misplacedInner); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("misplaced inner field: %v", err)
+	}
+}
+
+// TestTheNotStreamingMemberVectors holds Go's EdgePolicy.FreezesNotStreaming,
+// EdgePolicy.AnswersNotStreamingSettles and ParseEdgePolicy to
+// fastpath/testdata/edge_policy_not_streaming_v1.json (written by
+// scripts/fastpath/edge_policy_vectors.py).
+func TestTheNotStreamingMemberVectors(t *testing.T) {
+	var file struct {
+		Generator string   `json:"generator"`
+		Asked     []string `json:"asked"`
+		Cases     []struct {
+			Name                string   `json:"name"`
+			Body                string   `json:"body"`
+			Accept              bool     `json:"accept"`
+			Freezes             []string `json:"freezes"`
+			AnswersNotStreaming bool     `json:"answers_not_streaming"`
+		} `json:"cases"`
+		Shares json.RawMessage `json:"shares"` // package marks's
+		Steps  json.RawMessage `json:"steps"`  // package marks's
+	}
+	decoder := json.NewDecoder(bytes.NewReader(testdata(t, "edge_policy_not_streaming_v1.json")))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatal(err)
+	}
+	accepted, refused, partial, answeredOn := 0, 0, 0, 0
+	for _, c := range file.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Errorf("%s: accepted %v, Python's %v (%v)", c.Name, err == nil, c.Accept, err)
+			continue
+		}
+		if err != nil {
+			refused++
+			continue
+		}
+		accepted++
+		encoded, err := json.Marshal(p)
+		var generic any
+		dec := json.NewDecoder(bytes.NewReader(encoded))
+		dec.UseNumber()
+		if err != nil || dec.Decode(&generic) != nil || !bytes.Equal(canonical(generic), []byte(c.Body)) {
+			t.Errorf("%s: does not round trip to canonical bytes", c.Name)
+		}
+		freezes := []string{}
+		for _, ws := range file.Asked {
+			if p.FreezesNotStreaming(ws) {
+				freezes = append(freezes, ws)
+			}
+		}
+		if !slices.Equal(freezes, c.Freezes) {
+			t.Errorf("%s: freezes %v, Python %v", c.Name, freezes, c.Freezes)
+		}
+		if p.AnswersNotStreamingSettles() != c.AnswersNotStreaming {
+			t.Errorf("%s: AnswersNotStreamingSettles %v, want %v", c.Name, p.AnswersNotStreamingSettles(), c.AnswersNotStreaming)
+		}
+		if len(freezes) > 0 && len(freezes) < len(file.Asked) {
+			partial++
+		}
+		if c.AnswersNotStreaming {
+			answeredOn++
+		}
+	}
+	if accepted != 11 || refused != 21 || partial != 3 || answeredOn != 2 || len(file.Asked) != 102 {
+		t.Fatalf("%d accepted (%d partial, %d answeredOn), %d refused, %d asked: want 11 (3, 2), 21, 102",
+			accepted, partial, answeredOn, refused, len(file.Asked))
+	}
+	var nilPolicy *EdgePolicy
+	if nilPolicy.FreezesNotStreaming("ws-1") || nilPolicy.AnswersNotStreamingSettles() {
+		t.Fatal("nil EdgePolicy must neither freeze nor answer non-streaming settles")
+	}
+	_, published := policyGolden(t)
+	golden, err := ParseEdgePolicy(published)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if golden.FastpathNotStreamingPercent != nil || golden.FastpathEdgeSettleNotStreaming != nil ||
+		golden.FreezesNotStreaming("ws-synthetic-pilot-1") || golden.AnswersNotStreamingSettles() {
+		t.Fatalf("golden body must not freeze or answer non-streaming settles: %+v", golden)
 	}
 }

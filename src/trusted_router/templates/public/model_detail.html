@@ -1,18 +1,26 @@
 {% extends "public/_base.html" %}
+{% from "public/_optional_link.html" import optional_link %}
 {% from "public/_provider_identity.html" import publisher_identity %}
 {% from "public/_decide_example.html" import decide_curl %}
 {% from "public/_quickstart_box.html" import quickstart_box, chip_row %}
 {% set name = page.short_name %}
-{% set no_card_line %}No card required. Start with 1&nbsp;million free&nbsp;tokens.{% endset %}
+{% from "_free_tokens.html" import free_tokens_line %}{% set no_card_line = free_tokens_line() %}
 {% block head_extra %}<link rel="stylesheet" href="/static/model-detail.css?v={{ static_version|default('local') }}"><link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
 {% block body_attributes %}class="model-detail-page"{% endblock %}
 
-{% macro signup_button(extra_class="", catalog_cta=false) -%}
-<button class="btn primary md-cta{% if extra_class %} {{ extra_class }}{% endif %}" type="button" data-action="open-signin" data-signin-mode="signup"{% if catalog_cta %} data-catalog-cta{% endif %}>Create my API key</button>
+{% macro signup_button(track, extra_class="", catalog_cta=false) -%}
+<button class="btn primary md-cta{% if extra_class %} {{ extra_class }}{% endif %}" type="button" data-action="open-signin" data-signin-mode="signup"{% if catalog_cta %} data-catalog-cta{% endif %} data-track-element="{{ track }}">Start building</button>
 {%- endmacro %}
 
-{% macro positive_badges(row) -%}
-{% if row.confidential or row.zdr %}<span class="md-badges">{% if row.confidential %}<span class="md-badge md-badge-confidential" data-privacy="confidential" title="Verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).">Confidential</span>{% endif %}{% if row.zdr %}<span class="md-badge md-badge-zdr" data-privacy="zdr" title="Zero data retention is a provider retention commitment, separate from confidential compute.">Zero retention</span>{% endif %}</span>{% endif %}
+{# One privacy chip per row, the strongest level that applies
+   (docs/brand/copy-and-table-conventions.md). #}
+{% macro privacy_badges(row) -%}
+<span class="md-badges">
+  {% if row.trusted %}<span class="md-badge md-badge-trusted" data-privacy="trusted" title="Verified confidential inference from an operator selected by TrustedRouter for physical security and reliability history. Includes zero data retention (ZDR).">Trusted</span>
+  {% elif row.confidential %}<span class="md-badge md-badge-confidential" data-privacy="confidential" title="Verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).">Confidential</span>
+  {% elif row.zdr %}<span class="md-badge md-badge-zdr" data-privacy="zdr" title="Zero data retention (ZDR) is a provider retention commitment, separate from confidential compute.">ZDR</span>
+  {% else %}<span class="md-open" data-privacy="open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
+</span>
 {%- endmacro %}
 
 {% block hero %}
@@ -20,7 +28,7 @@
 <section class="md-hero" aria-labelledby="md-title"{% if offer %} data-launch-offer{% endif %}>
   {% if offer %}<span class="md-offer-tag">Launch offer</span>{% endif %}
   <div class="md-title-row">
-    {% if model.publisher_slug %}<a class="md-publisher-logo" href="/providers/{{ model.publisher_slug }}" title="{{ model.provider }}"><img src="{{ provider_logo_url(model.publisher_slug) }}" alt="{{ model.provider }}" width="60" height="60"></a>{% endif %}
+    {% if model.publisher_slug %}<a class="md-publisher-logo" href="/providers/{{ provider_page_slug(model.publisher_slug) }}" title="{{ model.provider }}"><img src="{{ provider_logo_url(model.publisher_slug) }}" alt="{{ model.provider }}" width="60" height="60"></a>{% endif %}
     <h1 id="md-title">{{ name }}</h1>
   </div>
   {% if offer and offer.lowest_claim %}
@@ -28,28 +36,49 @@
   {% else %}
   <p class="md-lead">{{ page.sentence }}</p>
   {% endif %}
+  {% if passed_retirement %}
+  <p class="md-note" data-passed-retirement><strong>Google's retirement date has passed.</strong> Google listed {{ passed_retirement.date }} as the retirement date for {{ name }} on Vertex AI. You can still use it here, but Google can turn it off without further notice.{% if passed_retirement.replacements %} Google suggests {% for other in passed_retirement.replacements %}{% if not loop.first %} or {% endif %}<a href="{{ other.href }}">{{ other.name }}</a>{% endfor %} instead.{% endif %}</p>
+  {% endif %}
+  {% if model.fetch %}
+  <p class="md-note"><strong>Looking for the DeepSeek API for chat?</strong> Use <a href="/models/deepseek/deepseek-v4.1-flash">V4.1 Flash for chat completions</a> to answer a question or summarize text. Fetch takes a public URL and returns the page title and Markdown. You pay per successful fetch. <a href="/docs#web-fetch">See the Fetch request format</a>.</p>
+  {% elif model.id == 'deepseek/deepseek-v4.1-flash' %}
+  <p class="md-note">For the DeepSeek chat API, set <code>model</code> to <code>{{ model.id }}</code> and send messages to <code>/v1/chat/completions</code>. To read a public URL first, use the separate <a href="/models/deepseek/fetch">DeepSeek Fetch API</a>. Check <a href="/deepseek-api-privacy">who can see each request</a> before sending sensitive text.</p>
+  {% elif model.id == 'stepfun/step-5-preview' %}
+  <p class="md-note">Use <code>{{ model.id }}</code> for the preview. <a href="#providers">Compare live provider quotes</a> before choosing a host. The <a href="/models/stepfun/step-5">Step 5 release</a> has its own API ID and availability.</p>
+  {% elif model.id == 'meta-models/muse-spark-open-spot' %}
+  <p class="md-note"><strong>Can I switch between Muse Spark and closed models?</strong> Yes, in your TrustedRouter client. Send one request with <code>{{ model.id }}</code> and a second with the other <a href="/models">model ID</a>. Check <a href="/providers/fireworks">Fireworks AI availability</a> for each. A Fireworks-only rule will stop a request if that model has no eligible Fireworks route. <a href="/docs/simple-start">See the single-model example</a>.</p>
+  {% endif %}
+  {% if model_search_aliases and model.id != 'dealignai/deepseek-v4.1-flash-1017-uncensored' %}
+  <p class="md-note">Looking for an uncensored model? Compare {{ name }} with other <a href="/uncensored-ai-models">uncensored and abliterated models</a> by provider, context window and token price.</p>
+  {% endif %}
   {% if model.id == 'abliteration/abliterated-model-large-flash' %}
   <p class="md-note"><strong>What is Abliterated Large Flash?</strong> Abliteration's chat model is available through the OpenAI-compatible API with the exact ID <code>abliteration/abliterated-model-large-flash</code>. Evaluate it for document analysis, drafting and analyst-assisted security reviews using your own representative tasks; the model name alone does not establish accuracy or a DeepSeek base model.</p>
-  <p class="md-note">Check the current context limit, supported features and provider retention policy below, then compare <a href="/models/abliteration/abliterated-model-large-flash/performance">measured Large Flash latency and availability</a>. Looking for the separate dealignai checkpoint served by Maple? See <a href="/abliterated-deepseek">abliterated DeepSeek for cyberdefense</a>.</p>
+  <p class="md-note">Check the current context limit, supported features and provider retention policy below, then compare {{ optional_link(model.performance_href, "measured Large Flash latency and availability") }}. Looking for the separate 1214 checkpoint served by Maple? See <a href="/abliterated-deepseek">abliterated DeepSeek for cyberdefense</a>.</p>
   {% endif %}
   {% if model.id == 'dealignai/deepseek-v4.1-flash-1017-uncensored' %}
+  <p class="md-note"><strong>Is the FP8 model free?</strong> FP8 describes weight precision. Use <code>{{ model.id }}</code> as shown, without a <code>:free</code> suffix. Starter credit pays for usage at the listed rates. <a href="/uncensored-ai-models">Compare uncensored models</a>.</p>
   <p class="md-note"><strong>Abliterated DeepSeek.</strong> A separate checkpoint by dealignai, not stock DeepSeek or a system-prompt wrapper. <a href="/abliterated-deepseek">Explore uncensored DeepSeek cyberdefense prompts and the Confidential API</a>.</p>
   {% endif %}
-  {% if model.id in ['deepseek/deepseek-v4-1-flash-1017-uncensored', 'deepseek/deepseek-v4-1-flash-uncensored', 'dealignai/deepseek-v4.1-flash-1017-uncensored-fp8'] %}
-  <p class="md-note"><strong>Uncensored DeepSeek for cyberdefense.</strong> <a href="/abliterated-deepseek">Read the abliterated DeepSeek guide for SOC triage, incident response and evaluation prompts</a>. The guide's Maple example uses its own model ID and qualified Confidential route. Check this page's providers and capabilities before choosing a route; similar names do not establish identical weights or privacy guarantees.</p>
+  {% if model.id == 'deepseek/deepseek-v4-1-flash-1017-uncensored' %}
+  <p class="md-note">Match the publisher prefix as well as the date. The <a href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored">1214 Maple release</a> uses a separate ID. For the undated ID, see <a href="/models/deepseek/deepseek-v4-1-flash-uncensored">DeepSeek V4.1 Flash Uncensored</a>.</p>
+  {% elif model.id == 'deepseek/deepseek-v4-1-flash-uncensored' %}
+  <p class="md-note">This undated API ID is <code>{{ model.id }}</code>. <a href="#first-request">Try a first request</a> or compare <a href="/abliterated-deepseek">1214, 1017 and undated DeepSeek releases</a>. Matching a request that specifies 1017? Use the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored">dated DeepSeek V4.1 Flash 1017 Uncensored listing</a>.</p>
   {% endif %}
   {% if model.id == 'trustedrouter/trusted' %}
-  <p class="md-note"><strong>Trusted.</strong> Confidential inference through <a href="/providers/tinfoil">Tinfoil</a> and <a href="/providers/privatemode">Privatemode</a> only, selected by TrustedRouter for operator physical security and reliability history. Every fallback remains in this tier. Also available as <code>nyte/trusted</code>. <a href="/docs#trusted-tier">API and qualification details</a></p>
+  <p class="md-note"><strong>Trusted.</strong> Confidential inference only through operators selected by TrustedRouter for operator physical security and reliability history. Every fallback remains in this tier. Also available as <code>nyte/trusted</code>. <a href="/docs#trusted-tier">API and qualification details</a></p>
+  {% endif %}
+  {% if model.id in ("deepseek/deepseek-v4-1-flash-uncensored", "moonshotai/kimi-k3-2-flash", "benthecarman/deepseek-v4.1-flash-1214-uncensored") %}
+  <p class="md-note">Compare <a href="/ultra-low-latency-llm-api">first-token delays</a> and <a href="/leaderboard/ultrafast">Ultrafast generation speeds</a> across measured routes.</p>
   {% endif %}
   <div class="md-stats">
     {% if page.lowest_input %}
     <div class="md-stat"><span class="md-label">Input / 1M</span><strong class="md-stat-value md-mint">{{ offer.input if offer else page.lowest_input }}</strong></div>
-    <div class="md-stat"><span class="md-label">Output / 1M</span><strong class="md-stat-value md-mint">{{ offer.output if offer else page.lowest_output }}</strong></div>
+    {% if not model.supports_rerank %}<div class="md-stat"><span class="md-label">Output / 1M</span><strong class="md-stat-value md-mint">{{ offer.output if offer else page.lowest_output }}</strong></div>{% endif %}
     {% elif page.price_label %}
     <div class="md-stat md-stat-wide"><span class="md-label">Price</span><strong class="md-stat-value md-mint">{{ page.price_label }}</strong></div>
     {% elif model.fixed_price %}
     <div class="md-stat"><span class="md-label">Input / 1M</span><strong class="md-stat-value md-mint">{{ model.prompt_price|replace('/1M', '') }}</strong></div>
-    <div class="md-stat"><span class="md-label">Output / 1M</span><strong class="md-stat-value md-mint">{{ model.completion_price|replace('/1M', '') }}</strong></div>
+    {% if not model.supports_rerank %}<div class="md-stat"><span class="md-label">Output / 1M</span><strong class="md-stat-value md-mint">{{ model.completion_price|replace('/1M', '') }}</strong></div>{% endif %}
     {% endif %}
     {% if page.context %}
     <div class="md-stat"><span class="md-label">Context</span><strong class="md-stat-value">{{ page.context }}</strong></div>
@@ -65,16 +94,17 @@
     {% endif %}
   </div>
   {% if offer %}
-  <p class="md-offer-compare" data-launch-offer-compare>{% if offer.others_input %}Other {{ offer.model_name }} routes start at {{ offer.others_input }} in &middot; {{ offer.others_output }} out. {% endif %}Intro price; it may change.</p>
+  <p class="md-offer-compare" data-launch-offer-compare>Offer ends {{ offer.end_label }}.{% if offer.others_input %} Other {{ offer.model_name }} routes start at {{ offer.others_input }} in &middot; {{ offer.others_output }} out.{% endif %}</p>
   {% endif %}
   <div class="md-actions">
-    {{ signup_button(catalog_cta=true) }}
+    {{ signup_button("hero", catalog_cta=true) }}
     {% if page.funded %}<p class="md-no-card">{{ no_card_line }}</p>{% endif %}
   </div>
 </section>
 {% endblock %}
 
 {% block body %}
+{% if model.supports_rerank %}<p>Use <a href="/docs#rerank">POST /v1/rerank</a> with prepaid credits on the GCP API hosts. Rerank is not yet served on the AWS or Azure API hosts.</p>{% endif %}
 {% set python_snippet %}{% if model.fetch %}import os
 import requests
 
@@ -109,9 +139,20 @@ with client.audio.speech.with_streaming_response.create(
     model="{{ model.id }}",
     input="Hello from TrustedRouter.",
     voice="{{ model.speech.supported_voices[0] }}",
-    response_format="{{ model.speech.default_response_format }}",
+    response_format="{{ model.speech.example_response_format }}",
 ) as response:
-    response.stream_to_file("speech.{{ model.speech.default_response_format }}")
+    response.stream_to_file("speech.{{ model.speech.example_response_format }}")
+{%- elif model.supports_rerank %}import os
+import requests
+
+response = requests.post(
+    "{{ api_base_url }}/rerank",
+    headers={"Authorization": f"Bearer {os.environ['TRUSTEDROUTER_API_KEY']}"},
+    json={"model": "{{ model.id }}", "query": "Which city is in France?",
+          "documents": ["Paris is in France.", "Tokyo is in Japan."], "top_n": 2},
+)
+response.raise_for_status()
+print(response.json())
 {%- elif model.supports_embeddings and not model.supports_chat %}import os
 from openai import OpenAI
 
@@ -163,8 +204,12 @@ print(response.choices[0].message.content)
 {%- elif model.speech %}curl {{ api_base_url }}/audio/speech \
   -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model": "{{ model.id }}", "input": "Hello from TrustedRouter.", "voice": "{{ model.speech.supported_voices[0] }}"}' \
-  --output speech.{{ model.speech.default_response_format }}
+  -d '{"model": "{{ model.id }}", "input": "Hello from TrustedRouter.", "voice": "{{ model.speech.supported_voices[0] }}", "response_format": "{{ model.speech.example_response_format }}"}' \
+  --output speech.{{ model.speech.example_response_format }}
+{%- elif model.supports_rerank %}curl {{ api_base_url }}/rerank \
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"{{ model.id }}","query":"Which city is in France?","documents":["Paris is in France.","Tokyo is in Japan."],"top_n":2}'
 {%- elif model.supports_embeddings and not model.supports_chat %}curl {{ api_base_url }}/embeddings \
   -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
   -H "Content-Type: application/json" \
@@ -182,15 +227,31 @@ print(response.choices[0].message.content)
   <div class="md-eyebrow">Overview</div>
   <h2 id="md-about-heading">About {{ name }}</h2>
   <p class="md-about">
-    {{ name }} is {{ 'an' if page.lead_kind[0] in 'aeiou' else 'a' }} {{ page.lead_kind }}{% if model.provider %} published by {% if model.publisher_slug %}<a href="/providers/{{ model.publisher_slug }}">{{ model.provider }}</a>{% else %}{{ model.provider }}{% endif %}{% endif %}{% if page.context %}, with a {{ model.context_length }}-token context window{% endif %}.
-    {% if model.ai_iq and model.ai_iq.url %}{% if model.ai_iq.iq is defined and model.ai_iq.iq is not none %}It scores {{ model.ai_iq.iq }} on <a class="md-ai-iq-link" href="{{ model.ai_iq.url }}" rel="nofollow noopener">AI IQ</a>{% if model.ai_iq.rank is defined and model.ai_iq.rank is not none %}, ranked #{{ model.ai_iq.rank }}{% endif %}.{% else %}See its <a class="md-ai-iq-link" href="{{ model.ai_iq.url }}" rel="nofollow noopener">AI IQ profile</a>.{% endif %}{% endif %}
+    {% if model.id == 'hixtube/peanut' and page.rows %}
+    <a href="/providers/hixtube">Hixtube</a> Peanut is a 15M-parameter text model for testing API clients, not factual answers.
+    In five short production streams in US West on December 23, 2026, median time to first text was <strong>378 ms</strong>.
+    Median throughput was <strong>83 output tokens/s</strong> over the full request, including setup and settlement.
+    These measurements used a 64-token output limit. Timing varies with prompt length, network and load.
+    {% elif model.id == 'hixtube/walnut' and page.rows %}
+    <a href="/providers/hixtube">Hixtube</a> Walnut runs TinyBrainBot 53M in pure 4-bit Q4_0 inside the attested GCP gateway.
+    This small text model is intended for testing chat and streaming clients, not factual answers.
+    {% else %}
+    {{ name }} is {{ 'an' if page.lead_kind[0] in 'aeiou' else 'a' }} {{ page.lead_kind }}{% if model.provider %} published by {% if model.publisher_slug %}<a href="/providers/{{ provider_page_slug(model.publisher_slug) }}">{{ model.provider }}</a>{% else %}{{ model.provider }}{% endif %}{% endif %}{% if page.context %}, with a {{ model.context_length }}-token context window{% endif %}.
     {% if model.is_meta and model.candidate_models and not model.configuration_hidden %}It routes across {{ model.candidate_models|length }} model{{ '' if model.candidate_models|length == 1 else 's' }} inside the attested prompt path.{% endif %}
     {% if page.rows %}Through TrustedRouter it runs on {{ model.endpoint_count }} provider{{ '' if model.endpoint_count == 1 else 's' }}{% if page.regions %}, with options in the {{ page.regions|join(' and ') }}{% endif %}{% if page.lowest_input %}, from {{ page.lowest_input }} per million input tokens{% elif page.price_label %}, from {{ page.price_label }}{% endif %}.{% endif %}
     {% if page.zdr_count %}{{ page.zdr_count_word|capitalize }} provider{{ '' if page.zdr_count == 1 else 's' }} offer{{ 's' if page.zdr_count == 1 else '' }} zero data retention{% if page.confidential_names %}, and {{ page.confidential_names|join(' and ') }} also run{{ 's' if page.confidential_names|length == 1 else '' }} it in a confidential enclave{% endif %}.{% endif %}
+    {% endif %}
   </p>
+  {% if model.id in ['deepseek/deepseek-v4-1-flash-1017-uncensored', 'deepseek/deepseek-v4-1-flash-uncensored', 'dealignai/deepseek-v4.1-flash-1017-uncensored-fp8'] %}
+  <p class="md-note"><strong>Uncensored DeepSeek for cyberdefense.</strong> <a href="/abliterated-deepseek">Read the abliterated DeepSeek guide for SOC triage, incident response and evaluation prompts</a>. The Maple example uses a separate model ID and requires confidential compute.</p>
+  {% endif %}
   <dl class="md-facts">
     <div><dt>Model ID</dt><dd><code class="md-model-id">{{ model.id }}</code></dd></div>
     <div><dt>Publisher</dt><dd>{{ publisher_identity(model) }}</dd></div>
+    {% set eci = epoch_eci(model.id) %}
+    {% if eci %}
+    <div data-epoch-eci><dt>Intelligence</dt><dd><a href="/models/{{ model.id }}/benchmarks#epoch-eci">Epoch AI ECI {{ eci.score }}</a></dd></div>
+    {% endif %}
     {% if model.transcription %}
     <div><dt>Input limit</dt><dd>7 MiB, up to 10 minutes</dd></div>
     <div><dt>Input formats</dt><dd>{{ model.transcription.input_formats|join(', ') }}</dd></div>
@@ -226,6 +287,7 @@ print(response.choices[0].message.content)
     {% set modes = [] %}
     {% if model.supports_chat %}{% set _ = modes.append('chat') %}{% endif %}
     {% if model.supports_messages %}{% set _ = modes.append('messages') %}{% endif %}
+    {% if model.supports_rerank %}{% set _ = modes.append('rerank') %}{% endif %}
     {% if model.supports_embeddings %}{% set _ = modes.append('embeddings') %}{% endif %}
     {% if model.supports_decide %}{% set _ = modes.append('decide') %}{% endif %}
     {% if model.speech %}{% set _ = modes.append('speech') %}{% endif %}
@@ -241,8 +303,23 @@ print(response.choices[0].message.content)
 <section class="md-section" id="quickstart" aria-labelledby="md-quickstart-heading">
   <div class="md-eyebrow">Quickstart</div>
   <h2 id="md-quickstart-heading">Set it up with your agent</h2>
+  {% if model.id in ['deepseek/deepseek-v4-1-flash-uncensored', 'deepseek/deepseek-v4-1-flash-1017-uncensored'] %}
+  <div id="first-request" class="md-first-request">
+    <p>Model ID <code>{{ model.id }}</code></p>
+    {% set first_curl %}curl {{ api_base_url }}/chat/completions \
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"{{ model.id }}","messages":[{"role":"user","content":"Say hello."}]}'{% endset %}
+    {{ quickstart_box(curl=first_curl, id_prefix="first-request", foot_text="Set TRUSTEDROUTER_API_KEY before running this request.") }}
+  </div>
+  {% endif %}
   <p class="md-intro">Paste this into Claude Code, Cursor or any coding agent.</p>
-  {% call quickstart_box(python=python_snippet, curl=curl_snippet, prompt_head=page.agent_prompt_head, prompt_tail=page.agent_prompt_tail, model_id=model.id) %}{{ signup_button("md-cta-small") }}{% endcall %}
+  {% set fetch_agent %}Use the DeepSeek Fetch API to retrieve a public web page.
+1. Read https://trustedrouter.com/docs#web-fetch.
+2. POST to {{ api_base_url }}/tools/fetch with a bearer token from TRUSTEDROUTER_API_KEY.
+3. Send a JSON body with a single "url" field. Read title and content from the response.
+4. Test with https://example.com and show the diff.{% endset %}
+  {% call quickstart_box(python=python_snippet, curl=curl_snippet, agent=fetch_agent if model.fetch else "", prompt_head=page.agent_prompt_head, prompt_tail=page.agent_prompt_tail, model_id=model.id) %}{{ signup_button("quickstart", "md-cta-small") }}{% endcall %}
 </section>
 
 <section class="md-section" id="providers" aria-labelledby="md-providers-heading">
@@ -292,45 +369,67 @@ print(response.choices[0].message.content)
   {% endif %}
   {% if page.rows %}
   {% if page.rows|length > 1 %}
-  {# model-detail.js reveals this and reorders the rows; Price is the server order. #}
-  <div class="md-sort" role="radiogroup" aria-label="Sort providers" data-md-sort hidden>
+  {# The initial selection matches the server order, even without script. #}
+  <div class="md-sort" role="radiogroup" aria-label="Sort providers" data-md-sort data-scroll-row hidden>
     <span class="md-sort-label" aria-hidden="true">Sort by</span>
-    <button type="button" role="radio" aria-checked="true" data-md-sort-key="price">Price</button>
-    {% if page.sort_speed %}<button type="button" role="radio" aria-checked="false" tabindex="-1" data-md-sort-key="throughput">Speed</button>{% endif %}
-    {% if page.sort_latency %}<button type="button" role="radio" aria-checked="false" tabindex="-1" data-md-sort-key="latency">Latency</button>{% endif %}
+    <button type="button" role="radio" aria-checked="true" data-track-element="provider_sort" data-md-sort-key="privacy">Privacy</button>
+    {% if page.token_priced and not model.supports_rerank %}
+    <button type="button" role="radio" aria-checked="false" tabindex="-1" data-track-element="provider_sort" data-md-sort-key="input">Input price</button>
+    <button type="button" role="radio" aria-checked="false" tabindex="-1" data-track-element="provider_sort" data-md-sort-key="output">Output price</button>
+    {% else %}
+    <button type="button" role="radio" aria-checked="false" tabindex="-1" data-track-element="provider_sort" data-md-sort-key="price">Price</button>
+    {% endif %}
+    <button type="button" role="radio" aria-checked="false" tabindex="-1" data-track-element="provider_sort" data-md-sort-key="speed" aria-controls="md-speed" hidden>Speed</button>
+  </div>
+  <div class="md-speed" id="md-speed" hidden>
+    <select aria-label="Speed metric" data-md-metric>
+      <option value="combined">Combined speed</option>
+      <option value="ttft">First token (TTFT)</option>
+      <option value="ttlt">Full answer (est. TTLT, 1K)</option>
+      <option value="throughput">Throughput (tokens/s)</option>
+    </select>
+    <select aria-label="Speed filter" data-md-filter></select>
+    <span data-md-weights>40% first token · 60% full answer (1K tokens)</span>
+    <span role="status" data-md-empty></span>
   </div>
   {% endif %}
-  {% set columns = 6 if page.token_priced else 4 %}
+  {% set columns = 3 if model.supports_rerank else (6 if page.token_priced else 4) %}
   <table class="md-provider-table{% if not page.token_priced %} md-providers-flat{% endif %}{% if page.rows|length > 10 %} md-provider-table--sticky{% endif %}" aria-label="Provider comparison" data-md-providers>
-    <caption class="md-sr">{{ name }} providers and prices per 1M tokens</caption>
+    <caption class="md-sr">{{ name }} providers and prices{% if page.token_priced %} per 1M tokens{% endif %}</caption>
     <thead>
       <tr>
         <th scope="col" class="md-col-provider">Provider</th>
-        <th scope="col" class="md-num">{% if page.token_priced %}Input{% else %}Price{% endif %}</th>
-        {% if page.token_priced %}<th scope="col" class="md-num">Cached</th>{% endif %}
-        <th scope="col" class="md-num">Output</th>
-        {% if page.token_priced %}<th scope="col" class="md-col-cost">Cost per 1M in + out</th>{% endif %}
+        <th scope="col" class="md-num">{% if page.token_priced and not model.supports_rerank %}Input{% else %}Price{% endif %}</th>
+        {% if page.token_priced and not model.supports_rerank %}<th scope="col" class="md-num">Cached</th>{% endif %}
+        {% if not model.supports_rerank %}<th scope="col" class="md-num">Output</th>{% endif %}
+        {% if page.token_priced and not model.supports_rerank %}<th scope="col" class="md-col-cost">Cost per 1M in + out</th>{% endif %}
         <th scope="col" class="md-col-toggle"><span class="md-sr">Details</span></th>
       </tr>
     </thead>
     <tbody>
     {% for row in page.rows %}
     {% set endpoint = row.endpoint %}
-    <tr class="md-provider{% if row.cheapest %} md-provider-cheapest{% endif %}" id="provider-{{ endpoint.provider_slug }}" data-sort-price="{{ row.sort_price }}"{% if row.sort_throughput is not none %} data-sort-throughput="{{ row.sort_throughput }}"{% endif %}{% if row.sort_latency is not none %} data-sort-latency="{{ row.sort_latency }}"{% endif %}>
+    <tr class="md-provider{% if row.cheapest %} md-provider-cheapest{% endif %}" data-track-element="provider_details" id="provider-{{ endpoint.provider_slug }}"
+        data-sort-privacy="{{ row.sort_privacy }}" data-sort-price="{{ row.sort_price }}" data-sort-input="{{ row.sort_input }}" data-sort-output="{{ row.sort_output }}"
+        {% if row.timing.tokens_per_second %}data-sort-throughput="{{ row.timing.tokens_per_second }}"{% endif %}
+        {% if row.timing.ttft_ms %}data-sort-ttft="{{ row.timing.ttft_ms }}"{% endif %}
+        {% if row.timing.estimated_ttlt_ms %}data-sort-ttlt="{{ row.timing.estimated_ttlt_ms }}"{% endif %}>
       <th scope="row" class="md-provider-cell">
         <span class="md-provider-name">
           <img src="{{ endpoint.provider_logo_url }}" alt="{{ endpoint.provider }} logo" width="32" height="32" loading="lazy" decoding="async">
           <span>{{ endpoint.provider }}</span>
           {% if row.cheapest %}<span class="md-cheapest-tag">Cheapest</span>{% endif %}
         </span>
-        {{ positive_badges(row) }}
-        {% if page.token_priced %}<span class="md-inout" aria-hidden="true">{{ row.input }} in · {{ row.output }} out</span>{% else %}<span class="md-inout" aria-hidden="true">{{ row.input }}</span>{% endif %}
+        {{ privacy_badges(row) }}
+        <span class="md-timing"></span>
+        {% if endpoint.long_prompt_prices %}<span class="md-tier-prices">{% for line in endpoint.long_prompt_prices %}<span>{{ line }}</span>{% endfor %}</span>{% endif %}
+        {% if page.token_priced and not model.supports_rerank %}<span class="md-inout" aria-hidden="true">{{ row.input }} in · {{ row.output }} out</span>{% else %}<span class="md-inout" aria-hidden="true">{{ row.input }}</span>{% endif %}
       </th>
       <td class="md-num md-col-input">{{ row.input }}</td>
-      {% if page.token_priced %}<td class="md-num md-col-cached md-dim">{{ row.cached }}</td>{% endif %}
-      <td class="md-num md-col-output">{{ row.output }}</td>
-      {% if page.token_priced %}
-      <td class="md-cost-cell"><span class="md-cost"><span class="md-bar" aria-hidden="true"><span style="width: {{ row.bar_pct }}%"></span></span><span class="md-total">{{ row.total }}</span></span></td>
+      {% if page.token_priced and not model.supports_rerank %}<td class="md-num md-col-cached md-dim">{{ row.cached }}</td>{% endif %}
+      {% if not model.supports_rerank %}<td class="md-num md-col-output">{{ row.output }}</td>{% endif %}
+      {% if page.token_priced and not model.supports_rerank %}
+      <td class="md-cost-cell"><span class="md-total">{{ row.total }}</span></td>
       {% endif %}
       <td class="md-toggle-cell"><button type="button" class="md-toggle" aria-expanded="false" aria-controls="provider-{{ endpoint.provider_slug }}-details"><span class="md-sr">{{ endpoint.provider }} details</span><span class="md-chev" aria-hidden="true"></span></button></td>
     </tr>
@@ -353,18 +452,18 @@ print(response.choices[0].message.content)
             {% if caveats %}<p>Verification: {{ caveats|unique|join(', ') }}.</p>{% endif %}
             {% endif %}
             <p>{{ endpoint.provider_policy or 'No reviewed retention declaration.' }}</p>
-            {% if endpoint.provider_policy_url %}<p><a href="{{ endpoint.provider_policy_url }}" target="_blank" rel="noopener noreferrer">Provider policy source</a></p>{% endif %}
+            {% if endpoint.provider_policy_url %}<p><a href="{{ endpoint.provider_policy_url }}" target="_blank" rel="{{ endpoint.provider_policy_url|provider_link_rel(true) }}">Provider policy source</a></p>{% endif %}
           </div>
           <div>
             <p class="md-detail-label">Location</p>
             <p>Operator country: {{ endpoint.geography.operator_country or 'Not verified' }}</p>
             <p>Headquarters / registered office: {{ endpoint.geography.headquarters.location or 'Not verified' }}.</p>
-            {% if endpoint.geography.headquarters.source_url %}<p><a href="{{ endpoint.geography.headquarters.source_url }}" target="_blank" rel="noopener noreferrer">Company location source</a> (reviewed {{ endpoint.geography.headquarters.reviewed_on }}).</p>{% endif %}
+            {% if endpoint.geography.headquarters.source_url %}<p><a href="{{ endpoint.geography.headquarters.source_url }}" target="_blank" rel="{{ endpoint.geography.headquarters.source_url|provider_link_rel(true) }}">Company location source</a> (reviewed {{ endpoint.geography.headquarters.reviewed_on }}).</p>{% endif %}
             <p>Inference: {{ endpoint.geography.inference.declaration }}</p>
             <p>{{ endpoint.geography.inference.scope }}</p>
             <p>Region pinning through TR: {{ endpoint.geography.inference.trustedrouter_pinning }}</p>
             {% if endpoint.geography.inference.reviewed_on %}<p>Reviewed {{ endpoint.geography.inference.reviewed_on }}.</p>{% endif %}
-            {% for title, url in endpoint.geography.inference.sources %}<p><a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ title }}</a></p>{% endfor %}
+            {% for title, url in endpoint.geography.inference.sources %}<p><a href="{{ url }}" target="_blank" rel="{{ url|provider_link_rel(true) }}">{{ title }}</a></p>{% endfor %}
             <p><a href="{{ endpoint.provider_href }}#inference-locations">Full location evidence</a></p>
           </div>
           <div>
@@ -374,19 +473,21 @@ print(response.choices[0].message.content)
             <p>{{ endpoint.precision.notes }}</p>
             <p>KV cache: {{ endpoint.precision.kv_cache_dtype or 'unspecified' }}.</p>
             {% for source in endpoint.precision.sources %}
-            <p><a href="{{ source.url }}" target="_blank" rel="noopener noreferrer">{{ source.title }}</a></p>
+            <p><a href="{{ source.url }}" target="_blank" rel="{{ source.url|provider_link_rel(true) }}">{{ source.title }}</a></p>
             {% endfor %}
             {% else %}<p>Unknown</p>{% endif %}
           </div>
           <div>
             <p class="md-detail-label">Price and speed</p>
-            <p>Input {{ endpoint.prompt_price }} · Cached input {{ endpoint.cached_prompt_price }} · Output {{ endpoint.completion_price }}</p>
+            <p>{% if page.token_priced %}Input {{ endpoint.prompt_price }}{% if not model.supports_rerank %} · Cached input {{ endpoint.cached_prompt_price }} · Output {{ endpoint.completion_price }}{% endif %}{% else %}Price {{ row.input }}{% endif %}</p>
+            {% if page.token_priced and not model.supports_rerank %}<p class="md-detail-total">1M in + 1M out: {{ row.total }}</p>{% endif %}
             {% set measured = endpoint.measured %}
-            {% if measured and measured.p50_ttft_ms is not none and measured.ttft_sample_count|default(0) >= 2 %}
-            <p>TTFT: {{ '%.2f'|format(measured.p50_ttft_ms / 1000) }} s</p>
+            {% if row.timing.ttft_ms %}
+            <p>TTFT: {{ '%.2f'|format(row.timing.ttft_ms / 1000) }} s</p>
             {% else %}<p>TTFT: insufficient data</p>{% endif %}
-            {% if measured and measured.p50_tokens_per_second is not none and measured.throughput_sample_count|default(0) >= 2 %}
-            <p>{{ '%.1f'|format(measured.p50_tokens_per_second) }} tokens/s</p>
+            {% if row.timing.estimated_ttlt_ms %}<p>Est. TTLT (1K tokens): {{ '%.1f'|format(row.timing.estimated_ttlt_ms / 1000) }} s</p>{% endif %}
+            {% if row.timing.tokens_per_second %}
+            <p>{{ '%.1f'|format(row.timing.tokens_per_second) }} tokens/s</p>
             {% else %}<p>Speed: insufficient data</p>{% endif %}
             {% if measured and measured.last_seen %}<p>Last sample: <time datetime="{{ measured.last_seen }}">{{ measured.last_seen }}</time></p>{% endif %}
             <p><a href="{{ endpoint.provider_href }}">{{ endpoint.provider }} provider page</a></p>
@@ -406,10 +507,18 @@ print(response.choices[0].message.content)
   {% endif %}
 </section>
 
-{% if model.id == 'dealignai/deepseek-v4.1-flash-1017-uncensored' and model.providers|selectattr('slug', 'equalto', 'maple')|selectattr('confidential_available')|list %}
-<div class="md-section md-legacy">{% include "public/_maple_api.html" %}</div>
+{% if model.id == 'benthecarman/deepseek-v4.1-flash-1214-uncensored' and model.providers|selectattr('slug', 'equalto', 'maple')|selectattr('confidential_available')|list %}
+<div class="md-section md-legacy">{% include "public/_maple_api.html" %}
+{% include "public/_app_security_guides.html" %}</div>
 {% endif %}
 
+{% if history_links %}
+<section class="md-section md-compare" aria-labelledby="md-history-heading">
+  <div class="md-eyebrow">Compare</div>
+  <h2 id="md-history-heading">Model availability comparisons</h2>
+  {{ chip_row(history_links) }}
+</section>
+{% endif %}
 {% if model.documentation %}
 <section class="md-section" aria-labelledby="model-usage-heading">
   <div class="md-eyebrow">Usage</div>
@@ -426,6 +535,27 @@ print(response.choices[0].message.content)
 </section>
 {% endif %}
 
+{% if model.id in ('amazon/ergo', 'z-ai/glm-5.4') %}
+<section class="panel" aria-labelledby="model-guides-heading">
+  <div class="panel-head"><h2 id="model-guides-heading">Guides for {{ name }}</h2></div>
+  <div class="panel-body">
+    <ul>
+      <li><a href="/notes/amazon-ergo-vs-glm-5-4">Amazon Ergo vs GLM 5.4 for coding</a></li>
+      <li><a href="/notes/amazon-ergo-api-quickstart">Amazon Ergo API quickstart</a></li>
+      <li><a href="/notes/glm-5-4-api-quickstart">GLM 5.4 API quickstart</a></li>
+      <li><a href="/notes/ergo-glm-5-4-token-pricing">Worked token pricing examples</a></li>
+      <li><a href="/notes/amazon-ergo-bedrock-or-self-host">Ergo on Bedrock, via an API or self-hosted</a></li>
+      <li><a href="/notes/glm-5-4-vision-ui-testing">UI screenshot testing with GLM 5.4</a></li>
+      <li><a href="/notes/glm-5-4-amazon-ergo-million-token-context">Test both million-token context windows</a></li>
+      {% if model.id == 'amazon/ergo' %}
+      <li><a href="/notes/amazon-ergo-maple-private-inference">Call Ergo on Maple’s confidential route</a> · <a href="https://maple.ai/blog/amazon-ergo-guide">Maple’s Amazon Ergo guide</a></li>
+      <li><a href="/notes/amazon-ergo-code-review">Review a pagination bug with Ergo</a></li>
+      <li><a href="/notes/amazon-ergo-release-notes">Draft customer release notes with Ergo</a></li>
+      {% endif %}
+    </ul>
+  </div>
+</section>
+{% endif %}
 {% endblock %}
 
 {% block faq %}
@@ -458,10 +588,27 @@ print(response.choices[0].message.content)
 <section class="md-closing" aria-labelledby="md-closing-heading">
   <h2 id="md-closing-heading">Start building with {{ name }}.</h2>
   <div class="md-actions">
-    {{ signup_button() }}
+    {{ signup_button("closing") }}
     {% if page.funded %}<p class="md-no-card">{{ no_card_line }}</p>{% endif %}
   </div>
 </section>
+
+{# The model, its price and one "Start building" button, for visitors reading
+   below the hero. model-detail.js shows it only while no other "Start
+   building" button is on screen; without script it stays hidden. #}
+<div class="md-bar" role="region" aria-label="Start building with {{ name }}" data-md-bar hidden>
+  <div class="md-bar-inner">
+    <p class="md-bar-text">
+      <strong>{{ name }}</strong>
+      {# One provider's own prices: the hero's lowest input and lowest output can
+         come from two providers. #}
+      {% set best = page.launch_offer or page.rows|selectattr("cheapest")|first or page.rows|first %}
+      {% if best and page.token_priced %}<span><span class="md-bar-wide">From </span>{{ best.input }} in{% if not model.supports_rerank %} · {{ best.output }} out{% endif %}<span class="md-bar-wide"> per 1M tokens</span><span class="md-bar-narrow"> / 1M</span></span>
+      {% elif page.price_label %}<span>{{ page.price_label }}</span>{% endif %}
+    </p>
+    {{ signup_button("model_bar", "md-cta-small") }}
+  </div>
+</div>
 {% endblock %}
 
 {% block body_scripts %}<script defer src="/static/quickstart.js?v={{ static_version|default('local') }}"></script><script defer src="/static/model-detail.js?v={{ static_version|default('local') }}"></script>{% endblock %}

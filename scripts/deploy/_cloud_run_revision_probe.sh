@@ -1,17 +1,35 @@
 # shellcheck shell=bash
 # Shared Cloud Run revision-tag helpers. Callers own traps and probe policy.
+export CLOUDSDK_CORE_LOG_HTTP=false
+
+if ! declare -F redact_addresses >/dev/null 2>&1; then
+  _tr_probe_had_helpers_only="${TR_LIB_HELPERS_ONLY+1}"
+  _tr_probe_prev_helpers_only="${TR_LIB_HELPERS_ONLY-}"
+  TR_LIB_HELPERS_ONLY=1
+  # shellcheck source=scripts/deploy/_lib.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_lib.sh"
+  if [ -n "$_tr_probe_had_helpers_only" ]; then
+    TR_LIB_HELPERS_ONLY="$_tr_probe_prev_helpers_only"
+  else
+    unset TR_LIB_HELPERS_ONLY
+  fi
+fi
 
 cloud_run_probe_tag_revision() {
   local service="$1"
   local region="$2"
   local project="$3"
   local tag="$4"
-  local document
+  local document status=0
 
   document="$(gcloud run services describe "$service" \
     --region="$region" \
     --project="$project" \
-    --format=json)" || return 1
+    --format=json 2>/dev/null)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "ERROR: cannot read service ${service} in ${region} (exit ${status})" >&2
+    return 1
+  fi
   printf '%s' "$document" | python3 -c '
 import json, sys
 tag = sys.argv[1]
@@ -42,7 +60,7 @@ cloud_run_probe_tag_reconcile() {
   local revision="$5"
   local resolved
 
-  gcloud run services update-traffic "$service" \
+  redact_addresses -- gcloud run services update-traffic "$service" \
     --region="$region" \
     --project="$project" \
     --update-tags="${tag}=${revision}" \
@@ -71,7 +89,7 @@ cloud_run_probe_tag_remove() {
       ;;
   esac
   while [ "$attempt" -le "$attempts" ]; do
-    if gcloud run services update-traffic "$service" \
+    if redact_addresses -- gcloud run services update-traffic "$service" \
         --region="$region" \
         --project="$project" \
         --remove-tags="$tag" \
@@ -112,10 +130,15 @@ cloud_run_probe_tagged_base_url() {
     echo "ERROR: probe tag ${tag} resolves to ${resolved:-<nothing>}, expected ${revision}" >&2
     return 1
   }
+  local status=0
   service_url="$(gcloud run services describe "$service" \
     --region="$region" \
     --project="$project" \
-    --format='value(status.url)')" || return 1
+    --format='value(status.url)' 2>/dev/null)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "ERROR: cannot read service ${service} in ${region} (exit ${status})" >&2
+    return 1
+  fi
   case "$service_url" in
     https://*.run.app)
       printf 'https://%s---%s\n' "$tag" "${service_url#https://}"
@@ -128,12 +151,16 @@ cloud_run_service_ingress() {
   local service="$1"
   local region="$2"
   local project="$3"
-  local document
+  local document status=0
 
   document="$(gcloud run services describe "$service" \
     --region="$region" \
     --project="$project" \
-    --format=json)" || return 1
+    --format=json 2>/dev/null)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "ERROR: cannot read service ${service} in ${region} (exit ${status})" >&2
+    return 1
+  fi
   printf '%s' "$document" | python3 -c '
 import json, sys
 try:
@@ -159,12 +186,16 @@ cloud_run_revision_capacity_ready() {
   local project="$3"
   local revision="$4"
   local minimum="$5"
-  local document
+  local document status=0
 
   document="$(gcloud run revisions describe "$revision" \
     --region="$region" \
     --project="$project" \
-    --format=json)" || return 1
+    --format=json 2>/dev/null)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "ERROR: cannot read revision ${revision} in ${region} (exit ${status})" >&2
+    return 1
+  fi
   printf '%s' "$document" | python3 -c '
 import json, sys
 revision, minimum_text = sys.argv[1:3]

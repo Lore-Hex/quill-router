@@ -1,13 +1,17 @@
 # Streams on the fast-path lease
 
-Status: design, no code. Amends [`fast-admission-pilot.md`](fast-admission-pilot.md)
+Status: built and on. Python's leased path takes streams since gate P
+(2026-11-01, `TR_FASTPATH_PILOT_STREAMS`), the Go edge decides them since
+gate E (2026-11-02, `TR_FASTPATH_EDGE_STREAMS`), and §12's ceiling beside the
+hold is on (`TR_FASTPATH_STREAM_CEILING`); each heartbeat still reaches
+Python, which forwards a leased stream's to its front door. Amends [`fast-admission-pilot.md`](fast-admission-pilot.md)
 and [`fast-admission-e2-decide.md`](fast-admission-e2-decide.md) §3 and §5
 ("The two figures", "Streams"), which keep every streaming authorize out of
 the lease cohort (Python `pilot_reason` "stream", Go `body.stream`). This
 document says why that exclusion no longer has its stated cause, what still
 keeps streams out, what Python and Go must change, how money stays bounded,
 how parity is measured, and in what order it ships. Nothing here changes a
-decision until §10's increment 4, behind a setting that is off.
+decision until §10's increment 4, behind a setting that was off until gate P.
 
 Line citations are against quill-router `origin/main` at `c06417b7f` and
 quill-cloud-proxy `origin/main` at `bb69aa0c` (prefixed `qcp:`, paths from
@@ -295,7 +299,24 @@ reasons from its closed set.
 | accepted | `deadline_passed` | 409 `already_terminal` (§11 item 4) |
 | accepted | `rejected` | 409 `out_of_cohort`, logged as `fastpath.heartbeat_divergence` |
 | accepted | `invalid` | 409 `out_of_cohort`, logged and alerted: the envelope's seal failed |
-| accepted | `retry`, or no answer in the budget | 503 `Retry-After: 1`, as the kill switch answers |
+| accepted | `retry` twice (below), or no answer in the budget | 503 `Retry-After: 1`, as the kill switch answers; a `retry` to the send and to its resend is marked `billing.heartbeat_owner_retry ... trace=<id>`, which the billing 5xx deploy gate pairs with the 503 and excuses, at most three per region in a rollout (2026-12-05); a `retry` with no resend, or no answer, is unmarked and counts |
+
+A `retry` is sent once more, the same bytes, within what remains of the
+same budget (§4.7), no sooner than 0.25 s after the first send and not with
+less than 0.1 s left; the resend's answer is the one mapped above. The owner
+answers a resend of a heartbeat it took as a replay, by the record already
+handed over, and takes one it refused as the first, so the resend adds no
+record (`requests.go`, the replay branch). It catches an acknowledgement
+that came after the front door's owner wait (2026-11-16: settle-log
+acknowledgements past 500 ms answered `retry`, and the route answered 503
+though the record landed moments later), and only one landing within
+roughly 0.5 to 1.3 s of the first send: the first `retry` comes at the
+owner wait (0.5 s) from the owner's own front door, or at about 0.75 s
+(owner wait plus peer wait) from another, and the resend's own owner wait
+must end inside the 1.5 s budget, so a second full cycle through another
+front door does not fit. A publish the server holds for seconds is beyond
+it; the settle log's hedge is the fix for that (the owner sends a held
+Publish call's batch again beside it, `settlelog.Settings.Hedge`, #2671).
 
 `cap_micro` is e on both paths (§2.2), so the enclave's mismatch log stays
 quiet. `expires_at_ms` becomes the owner's deadline (about 30 s ahead)
@@ -520,10 +541,10 @@ snapshot wins and a later terminal charges nothing more. `forward_terminal`
 with outcome `reaped_snapshot`, as a decision: `reaped_snapshot`, booked
 nothing in Python (the lease booked it), charge the lease's. The records
 are §6.4's, not the settle's, as today's reaper writes the snapshot's and a
-later settle answers `already_settled` with them. Only a row a stream's heartbeat reached has a snapshot: a closed
-lease's uncharged reap of a hold with no heartbeat keeps today's handling
-(§11 item 7). Shared by the route and
-the drain. This changes existing behaviour (§2.3 item 4): today a settle
+later settle answers `already_settled` with them. An uncharged reap, whose
+answer's snapshot sequence is 0, has no snapshot: it records a refund, and a
+settle's records at no cost (`fast-admission-terminals.md` section 4.4).
+Shared by the route and the drain. This changes existing behaviour (§2.3 item 4): today a settle
 answered `settled` with `reaped_snapshot` writes the settle's generation
 with outcome `settled`; after increment 3 it writes the snapshot's records
 with outcome `reaped_snapshot`. A refund answered `settled` with a booking
@@ -553,22 +574,50 @@ retry of the same sequence, its usual answer to a 503, closes it.
 
 Python's reaper:
 
-- never books a row with `fastpath_envelope` (the guard on
-  `snapshot_booked`, `storage_gcp_authorize.py:1463`);
-- finalizes a leased row with no `started_at` as today, `refunded`;
-- for a leased row with `started_at`, reads `/v1/disposition`:
-  `reaped_snapshot` with a cost writes today's snapshot records (the
-  generation from the row's `delivered_usage` and selected endpoint,
-  `finish_reason: reaped_snapshot`, `settled_from: heartbeat`,
-  `storage_gcp_authorize.py:1466-1531`) with the lease's cost, through
-  `typed_finalize_leased_result` with nothing booked; `refunded` or
-  `released` finalizes `refunded`; `settled` leaves it to the settle's
-  intent, and alerts when the row has no settle intent (a settle the lease
-  booked that Python never recorded); `pending` pushes the expiry out by
-  the grace and alerts once the hold's end of life plus the grace and the
-  drain's overdue allowance have passed. A front door that does not
+- never books or decides a row with `fastpath_envelope`: its scan skips rows
+  whose `tr_gateway_authorization` has `lease_id` set (a primary-key lookup).
+  The `lease_id` backfill must have run before this ships; if a row with an
+  envelope and no `lease_id` is still reached, the reaper returns
+  `SettleOutcome.LEASED`, writes nothing, logs a warning naming the
+  reservation id, and counts it;
+- in a separate background pass (`reconcile_expired_leases`, one at a time per
+  process) queued after the drain route answers, scans up to 200 expired
+  unguarded leased rows earliest expiry first on `tr_reservation_by_expiry`
+  and reads `/v1/disposition` for each, with or without
+  `started_at` (until #3329's step 4 it finalized one with no `started_at`
+  `refunded` without asking, which a settle the lease had won then found
+  closed):
+  `reaped_snapshot` with a snapshot writes today's snapshot records
+  (`finish_reason: reaped_snapshot`, `settled_from: heartbeat`) from the
+  answer's counts, endpoint and charge, never the row's, which may be a later
+  heartbeat the owner never logged, through `typed_finalize_leased_result`
+  with nothing booked; `refunded`, `released`, or a reap whose snapshot
+  sequence is 0 (the auditor's uncharged reap) finalizes `refunded`, the
+  last with `zero_reap_at` set; a reap with no sequence, or one that
+  disagrees with itself, is left pending; `settled` leaves it to the row's
+  intents, and alerts when none is pending or dead, a settle's or a refund's
+  (a settle the lease booked that Python never recorded); `pending` pushes the expiry out by
+  the grace and alerts once the hold's end of life
+  plus 2 h 40 min (`LEASED_REAP_OVERDUE`) has passed, for every leased row
+  (`started_at` is this control plane's own commit and shows nothing about
+  whether the lease ever learned of the hold, and an owner that stops without
+  listing a hold leaves its lease to close only at the lease's expiry plus a
+  hold's longest life and its grace). A front door that does not
   answer, answers an error, or does not serve `/v1/disposition` reads as
-  `pending`, never as `refunded`.
+  `pending`, never as `refunded`. Whatever it writes starts both rows'
+  retention, and it writes only while no intent of theirs is pending or dead,
+  read in the same commit: an intent written after the scan writes its own
+  records. The pass runs for up to
+  240 s before stopping; rows not started stay first for the next pass, and a
+  row whose reconcile raises has its expiry pushed out by the grace on a best-effort
+  basis. A row it records refunded counts on the same released-hold counters
+  and burst alert as the reaper's own, and is not counted in `gateway.reaped`.
+
+A terminal that reaches the lease after it refunded or released the hold
+records a refund, since no other intent would, and a settle never records its
+own charge over one. After the auditor's zero reap a refund records a
+refund, and a settle records that refund with its own generation at no cost
+(`fast-admission-terminals.md` section 4.4).
 
 It never sends a refund for a heartbeated stream: in a draining lease that
 refund could precede the auditor's reap in the drain log and charge
@@ -578,8 +627,9 @@ nothing where today's reaper charges the snapshot.
 
 No heartbeat issued, no settle (the enclave answers 503 and settles
 nothing, §3.2). The owner releases the hold uncharged at its end of life
-plus the grace; Python's reaper finalizes the row `refunded` at 2 h, as for
-a leased non-stream. Both agree with today, which refunds an unstarted
+plus the grace; Python's reaper, finding the row expired at 2 h, reads that
+from the lease (§6.4) and records the row `refunded`, as for a leased
+non-stream. Both agree with today, which refunds an unstarted
 stream. Until then the hold's e sits in the lease, not on the credit row: a
 lease without room answers `busy`, which is Python's path for the pilot and
 a pass for the edge, never a 402 or a 503 to the customer. The
@@ -630,9 +680,10 @@ Residual risks:
 2. **Row and owner can disagree by one snapshot.** The row commits first;
    if the front door then fails, the row holds seq k and the lease k-1
    until the enclave's retry, a replay, lands it. If the enclave dies in
-   between, the lease reaps at k-1's charge and Python's records carry k's
-   counts with k-1's cost: at most one heartbeat's tokens (10 s or 256
-   tokens) recorded uncharged, never charged twice.
+   between, the lease reaps at k-1's snapshot, and Python's records carry
+   that snapshot's counts and charge, not the row's: at most one heartbeat's
+   tokens (10 s or 256 tokens) are delivered and neither recorded nor
+   charged, and nothing is charged twice.
 3. **Heartbeat latency** grows by a front door round trip and a publish
    acknowledgement; the first heartbeat gates the response head, so
    time to first byte grows by the same. Measured in §8.3.
@@ -856,11 +907,10 @@ Decided by Joseph on 2026-10-30, on this design's first review:
    Non-stream holds are unchanged. Without it a late refund or settle
    inside the gap would be decided `reaped_snapshot` and §7's bound would
    not hold. A reap decides a terminal as `reaped_snapshot` (§6.3) only when
-   a stream's heartbeat reached the row: the auditor's uncharged reap of a
-   hold that never heartbeated (a non-stream hold, reaped at its end of life
-   plus the grace with no snapshot, cost 0) keeps today's handling, a settle
-   recording its own generation at the lease's cost, outcome `settled`, and
-   a refund left undecided (#2210).
+   the owner logged a heartbeat of the hold: the auditor's uncharged reap (no
+   snapshot, cost 0) records a refund, with a settle's records at no cost if
+   one comes (`fast-admission-terminals.md` section 4.4; until then #2210
+   recorded such a settle as `settled` and left a refund undecided).
 8. **The floor reaches the auditor in a second release, with the skew
    allowance** (§4.6 item 4, §10 increment 2b): #2207 reads the records'
    reap deadline and writes none; 2b writes it once every member reads it,

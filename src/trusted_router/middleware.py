@@ -38,15 +38,19 @@ from trusted_router.acquisition import (
     set_attribution_cookie,
 )
 from trusted_router.auth import get_authorization_bearer
+from trusted_router.authorize_refusal_log import AuthorizeRefusalLog
 from trusted_router.config import Settings, parse_settlement_inbound_tokens
 from trusted_router.domains import (
+    canonical_public_url,
     control_domain_for_hostname,
     is_status_hostname,
+    is_trust_hostname,
     is_www_hostname,
     request_hostname,
+    same_control_origin,
 )
 from trusted_router.errors import error_response
-from trusted_router.markdown_negotiation import MarkdownNegotiationMiddleware
+from trusted_router.markdown_negotiation import RELAYED_PAGE_PATHS, MarkdownNegotiationMiddleware
 from trusted_router.request_body_limit import (
     RequestBodyLimitMiddleware,
     UnreadRequestBodyCloseMiddleware,
@@ -58,6 +62,7 @@ from trusted_router.request_limits import (
     rate_limit_headers,
 )
 from trusted_router.security import constant_time_equal
+from trusted_router.services import turnstile
 from trusted_router.spend_windows import (
     SPEND_WINDOW_DECISION_STATE,
     KeyWindowLimitDecision,
@@ -86,7 +91,21 @@ HEALTH_PROBE_PATHS = frozenset({"/health", "/v1/health"})
 # keys or fetch release records, and where the route is not mounted the path
 # is a 404 page render.
 CONTROL_PLANE_EVIDENCE_PATH = "/trust/control-plane.json"
-CONTROL_PLANE_EVIDENCE_SURFACES = frozenset({"combined", "public", "observer"})
+CONTROL_PLANE_EVIDENCE_SURFACES = frozenset({"combined", "public", "observer", "control"})
+# The public status document every cloud's peer_monitor fetches
+# (synthetic/fleet.py), and the surfaces that mount it (the same
+# register_public_routes surfaces as the evidence route). It is metered in its
+# OWN bucket instead of the shared source bucket. In `untrusted` mode one
+# source bucket admits a whole deployment, so one client walking a path
+# wordlist (cheap 404s) spends it in seconds and every other request is
+# refused for the rest of the window: the AWS and Azure observers, which have
+# no front door to tell clients apart, then answer the fleet's watchers 429
+# and the cloud is reported down while serving fine. Its own bucket keeps the
+# document readable through traffic on other paths, and keeps it metered:
+# the body is served from the status response cache, and a flood of this one
+# path still exhausts only this one bucket.
+STATUS_DOCUMENT_PATH = "/status.json"
+STATUS_DOCUMENT_SURFACES = frozenset({"combined", "public", "observer"})
 STATUS_HOST_EXACT_PATHS = frozenset(
     {
         "/",
@@ -104,16 +123,49 @@ STATUS_HOST_EXACT_PATHS = frozenset(
     }
 )
 STATUS_HOST_PATH_PREFIXES = ("/static/", "/status/")
+# The trust host serves the trust page, its release records, and what that
+# page itself loads: assets, the status badge, the header model picker and
+# analytics. Everything else, sign-in included, belongs to the apex: control
+# accepts OAuth and wallet sign-in only for an apex origin, so on the trust
+# host those answered 400 and 403, and the marketing site was duplicated.
+TRUST_HOST_EXACT_PATHS = frozenset(
+    {
+        "/",
+        "/analytics/events",
+        "/favicon.ico",
+        "/health",
+        "/healthz",
+        "/og.png",
+        "/ready",
+        "/robots.txt",
+        "/status.json",
+        "/trust",
+        "/v1/analytics/events",
+        "/v1/health",
+        "/v1/healthz",
+        "/v1/models/picker",
+        "/v1/ready",
+    }
+)
+TRUST_HOST_PATH_PREFIXES = ("/static/", "/trust/")
 COOKIE_FREE_PUBLIC_ANALYTICS_PATHS = frozenset(
     {
         "/leaderboard",
+        "/leaderboard/ultrafast",
         "/leaderboard/video",
         "/leaderboard/video.json",
         "/status",
         "/status.json",
         "/status/history",
+        # Pages relayed for another site's host: never a cookie.
+        *RELAYED_PAGE_PATHS,
     }
 )
+# Regional cloud hosts (aws./azure.<domain>) run the observer surface, which
+# mounts every public page. They keep serving them, so each cloud stays
+# standalone, and their HTML answers carry noindex so search engines and
+# agents cite trustedrouter.com.
+CLOUD_MIRROR_HOST_LABELS = ("aws", "azure")
 CAMPAIGN_LANDING_PATHS = {
     # The original X creative accidentally pointed at the Bedrock group-buy
     # page. Keep its campaign identifier useful while sending future clicks to
@@ -223,6 +275,8 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
         crawlers discover the entire marketing site under the status host.
         Redirecting those escaped paths prevents duplicate pages and
         status-host 404s without changing the status API or static assets.
+        The trust hostname gets the same treatment, which also sends its
+        sign-in links to the apex, the only origin control signs in for.
         """
         hostname = request_hostname(request)
         path = request.url.path
@@ -236,10 +290,20 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
                 url=_apex_public_url(settings, request, hostname),
                 status_code=308,
             )
-        campaign_url = _canonical_campaign_url(request)
+        if is_trust_hostname(settings, hostname) and not _trust_host_path(path):
+            return RedirectResponse(
+                url=_apex_public_url(settings, request, hostname),
+                status_code=308,
+            )
+        campaign_url = _canonical_campaign_url(request, settings)
         if campaign_url is not None:
             return RedirectResponse(url=campaign_url, status_code=307)
-        return await call_next(request)
+        response = await call_next(request)
+        if _is_cloud_mirror_hostname(settings, hostname) and response.headers.get(
+            "content-type", ""
+        ).startswith("text/html"):
+            response.headers.setdefault("X-Robots-Tag", "noindex")
+        return response
 
     @app.middleware("http")
     async def public_pageview_middleware(
@@ -353,6 +417,12 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
             return limited
         return await call_next(request)
 
+    # The sign-in modal is on every public page. Where its MetaMask button
+    # runs the wallet handshake on this origin, the challenge may ask for a
+    # Turnstile check, so the policy allows that one origin (when, see
+    # services/turnstile.py). Nothing loads unless a challenge asks.
+    wallet_signup_origins = turnstile.wallet_signin_page_origins(settings)
+
     @app.middleware("http")
     async def security_headers_middleware(
         request: Request,
@@ -368,10 +438,21 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
         preload list is a one-way commitment."""
         nonce = secrets.token_urlsafe(16)
         token = _CSP_NONCE.set(nonce)
+        path = request.scope["path"]
+        console = path == "/console" or path.startswith("/console/")
+        response: Response
         try:
-            response = await call_next(request)
+            if (
+                console and request.method not in {"GET", "HEAD", "OPTIONS"}
+                and not same_control_origin(request, settings)
+            ):
+                response = error_response(403, "Same-origin request required.", "forbidden")
+            else:
+                response = await call_next(request)
         finally:
             _CSP_NONCE.reset(token)
+        if console:
+            response.headers["cache-control"] = "private, no-store"
         response.headers.setdefault(
             "strict-transport-security",
             "max-age=63072000; includeSubDomains",
@@ -402,17 +483,24 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
             # was exercised. Report-only lets real traffic prove those paths
             # before a blocked script can break a money path. Flip this to
             # "content-security-policy" once the violation reports are clean.
-            response.headers.setdefault(
-                "content-security-policy-report-only",
-                content_security_policy(nonce),
-            )
+            for header in CSP_HEADER_NAMES:
+                response.headers.setdefault(
+                    header, content_security_policy(nonce, extra_origins=wallet_signup_origins),
+                )
         return response
 
-    # Registered last, therefore outermost in Starlette. It never rejects or
+    # Registered last but one, therefore outermost in Starlette but for the
+    # authorize refusal log, which only watches. It never rejects or
     # admits a request itself: the source limiter still counts framing errors.
     # It only prevents early auth/rate/read-only/404 responses from leaving an
-    # unread request body on a reusable HTTP/1 backend connection.
+    # unread request body on a reusable HTTP/1 backend connection, or from being
+    # lost to the reset that closing over one sends.
     app.add_middleware(UnreadRequestBodyCloseMiddleware)
+    # Outside even that, so the status it logs is the one sent: an answer a
+    # layer replaced (a 413 or 408 from the body limit) is not logged as the
+    # 400 the application had built. Only where the authorize route is served.
+    if settings.service_surface in {"combined", "internal"}:
+        app.add_middleware(AuthorizeRefusalLog)
 
 
 #: Per-request CSP nonce. A ContextVar rather than a template global because
@@ -432,22 +520,31 @@ def current_csp_nonce() -> str:
     return _CSP_NONCE.get()
 
 
+#: The header(s) every HTML response carries the policy in: report-only for
+#: now (see security_headers_middleware). A route that extends the policy for
+#: one page writes the same names, read from here at request time, so moving
+#: to an enforcing header cannot leave such a page without its origins.
+CSP_HEADER_NAMES: tuple[str, ...] = ("content-security-policy-report-only",)
+
 #: The policy the site would have to satisfy before CSP can be enforced.
-#: Derived from what the templates actually reference today (jsdelivr for a
-#: couple of scripts, the trust and status subdomains, GitHub links), not from
-#: a generic template -- a policy nobody measured is one that gets switched to
-#: report-only forever.
-#: Script origins the templates actually load today: our own static files,
-#: four jsdelivr libraries, and Adyen's checkout SDK on the credits page.
+#: Chat libraries are served from 'self'. The credits page also uses Adyen.
 CSP_SCRIPT_ORIGINS = (
-    "https://cdn.jsdelivr.net",
     "https://checkoutshopper-live.cdn.adyen.com",
     "https://checkoutshopper-test.cdn.adyen.com",
 )
 
 
-def content_security_policy(nonce: str) -> str:
+def content_security_policy(nonce: str, *, extra_origins: tuple[str, ...] = ()) -> str:
     """Build the policy for one request.
+
+    ``extra_origins`` join script-src and frame-src. A route that renders a
+    third-party widget sets this header itself (the middleware below only
+    fills it in when absent), so the origin is allowed on that page and
+    nowhere else; the Turnstile check on the email form is one such page
+    (services/turnstile.py). The other is the wallet sign-up check: its
+    button is in the sign-in modal on every public page, so where that
+    button runs the wallet handshake the middleware adds the Turnstile origin
+    to every HTML response.
 
     ``script-src`` carries a nonce, which makes browsers IGNORE any
     ``'unsafe-inline'`` there -- that is the whole point, and why every inline
@@ -459,17 +556,18 @@ def content_security_policy(nonce: str) -> str:
     change with no security payoff next to script-src, so it is not bundled
     here. Said plainly rather than left looking like an oversight.
     """
+    extra = "".join(f" {origin}" for origin in extra_origins)
     return "; ".join(
         (
             "default-src 'self'",
-            f"script-src 'self' 'nonce-{nonce}' " + " ".join(CSP_SCRIPT_ORIGINS),
-            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+            f"script-src 'self' 'nonce-{nonce}' " + " ".join(CSP_SCRIPT_ORIGINS) + extra,
+            "style-src 'self' 'unsafe-inline'",
             "img-src 'self' data: https:",
-            "font-src 'self' data: https://cdn.jsdelivr.net",
+            "font-src 'self' data:",
             "connect-src 'self' https://api.trustedrouter.com "
             "https://trust.trustedrouter.com https://status.trustedrouter.com",
             "frame-src 'self' https://checkoutshopper-live.cdn.adyen.com "
-            "https://checkoutshopper-test.cdn.adyen.com",
+            "https://checkoutshopper-test.cdn.adyen.com" + extra,
             "frame-ancestors 'self'",
             "base-uri 'self'",
             "form-action 'self'",
@@ -480,6 +578,10 @@ def content_security_policy(nonce: str) -> str:
 
 def _status_host_path(path: str) -> bool:
     return path in STATUS_HOST_EXACT_PATHS or path.startswith(STATUS_HOST_PATH_PREFIXES)
+
+
+def _trust_host_path(path: str) -> bool:
+    return path in TRUST_HOST_EXACT_PATHS or path.startswith(TRUST_HOST_PATH_PREFIXES)
 
 
 def _internal_auth_before_body(
@@ -539,14 +641,20 @@ def _apex_public_url(settings: Settings, request: Request, hostname: str) -> str
     return f"https://{domain}{request.url.path}{suffix}"
 
 
-def _canonical_campaign_url(request: Request) -> str | None:
+def _is_cloud_mirror_hostname(settings: Settings, hostname: str) -> bool:
+    return any(
+        hostname == f"{label}.{settings.trusted_domain}" for label in CLOUD_MIRROR_HOST_LABELS
+    )
+
+
+def _canonical_campaign_url(request: Request, settings: Settings) -> str | None:
     if request.method.upper() not in {"GET", "HEAD"}:
         return None
     campaign = request.query_params.get("utm_campaign", "")
     target_path = CAMPAIGN_LANDING_PATHS.get(campaign)
     if target_path is None or request.url.path == target_path:
         return None
-    return str(request.url.replace(path=target_path))
+    return canonical_public_url(settings, target_path, query=request.url.query or None)
 
 
 async def _rate_limit_request(
@@ -591,7 +699,7 @@ async def _rate_limit_request(
 
     bearer = get_authorization_bearer(request)
     internal_token = request.headers.get("x-trustedrouter-internal-token")
-    source = normalized_client_identity(request, settings)
+    source = normalized_client_identity(request, settings, ingress=True)
     internal_path = path.startswith(("/internal/", "/v1/internal/"))
     trusted_internal = False
     if internal_path:
@@ -613,6 +721,14 @@ async def _rate_limit_request(
             namespace = "internal_ip"
             subject = fingerprint_subject(source)
             limit = settings.rate_limit_ip_per_window
+    elif (
+        request.method == "GET"
+        and routed_path == STATUS_DOCUMENT_PATH
+        and settings.service_surface in STATUS_DOCUMENT_SURFACES
+    ):
+        namespace = "status_document"
+        subject = fingerprint_subject(source)
+        limit = settings.rate_limit_status_document_per_window
     else:
         namespace = "ip"
         subject = fingerprint_subject(source)
@@ -724,8 +840,8 @@ def _log_public_page_view(request: Request, response: Response, *, latency_ms: f
     """Emit privacy-bounded public page analytics through the app logger.
 
     The Axiom integration subscribes to Python log records. We only log
-    metadata needed for public-site analytics and deliberately avoid raw IPs,
-    cookies, auth headers, full query strings, or user-agent strings.
+    metadata for public-site analytics. Attributed visits may include a
+    verified edge IP, never cookies, auth headers or raw user-agent strings.
     """
     if request.method.upper() != "GET":
         return
@@ -762,7 +878,7 @@ def _is_public_html_response(path: str, response: Response) -> bool:
         "/ready",
         "/openapi",
     )
-    if path.startswith(excluded) or path.endswith("_oauth_callback"):
+    if path.startswith(excluded) or path.endswith("_oauth_callback") or path in RELAYED_PAGE_PATHS:
         return False
     return "text/html" in response.headers.get("content-type", "").lower()
 

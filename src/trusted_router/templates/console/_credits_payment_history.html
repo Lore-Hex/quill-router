@@ -4,15 +4,36 @@
 {% elif payments %}
 <ul class="credits-payments">
   {% for p in payments %}
-  {% set credit_cents = p.get('credit_amount_cents') %}
-  {% set fee_cents = p.get('processing_fee_cents') %}
+  {% set amount_cents = p.get('amount_cents')|checkout_cents %}
+  {% set credit_cents = p.get('credit_amount_cents')|checkout_cents %}
+  {% set fee_cents = p.get('processing_fee_cents')|checkout_cents %}
+  {% set raw_status = p.get('status') if p.get('status') is string else '' %}
+  {% set pay_status = p.get('payment_status') if p.get('payment_status') is string else '' %}
+  {% set explicit_label = p.get('status_label') if p.get('status_label') is string else '' %}
+  {% set has_error = (p.get('last_payment_error') is mapping and p.get('last_payment_error')|length > 0) or (p.get('latest_charge') is mapping and p.get('latest_charge').get('status') == 'failed') %}
+  {% set raw_charge = p.get('latest_charge') %}
+  {% set has_charge = (raw_charge is string and raw_charge|trim|length > 0) or (raw_charge is mapping and raw_charge|length > 0) %}
+  {% set fallback_status = raw_status or pay_status %}
+  {% set is_succeeded = (raw_status == 'succeeded') or (not raw_status and pay_status == 'paid') %}
+  {% set is_failed = (not is_succeeded) and (raw_status == 'failed' or (raw_status == 'canceled' and (has_error or has_charge or pay_status == 'failed')) or (raw_status == 'requires_payment_method' and (has_error or pay_status == 'failed')) or (not raw_status and pay_status == 'failed')) %}
+  {% set is_canceled = (not is_succeeded) and (not is_failed) and (raw_status == 'canceled' or (not raw_status and pay_status == 'canceled')) %}
+  {% set is_verification = (not is_succeeded) and (not is_failed) and (raw_status in ('requires_action', 'requires_confirmation') or (not raw_status and pay_status in ('requires_action', 'requires_confirmation'))) %}
+  {% set is_authorised = (not is_succeeded) and (not is_failed) and (raw_status == 'requires_capture' or (not raw_status and pay_status in ('requires_capture', 'authorised'))) %}
+  {% set is_not_completed = (not is_succeeded) and (not is_failed) and (raw_status == 'requires_payment_method' or (not raw_status and pay_status == 'not_completed')) %}
+  {% set is_processing = (not is_succeeded) and (not is_failed) and (raw_status == 'processing' or (not raw_status and pay_status == 'processing')) %}
   <li class="credits-payment">
     <time class="credits-payment-date" datetime="{{ p.get('created_at')|datetime_iso8601 }}">{{ p.get('created_at')|datetime_date }}</time>
-    {% if credit_cents is not none and fee_cents is not none %}
-    <strong class="credits-payment-amount">${{ '%.2f'|format(credit_cents / 100) }} credit</strong>
-    <span class="credits-payment-fee">${{ '%.2f'|format(fee_cents / 100) }} fee<span class="credits-payment-charged"> · ${{ '%.2f'|format((p.amount_cents or 0) / 100) }} charged</span></span>
+    {% if is_succeeded and credit_cents is not none and credit_cents > 0 and fee_cents is not none and amount_cents is not none and credit_cents + fee_cents == amount_cents %}
+    <strong class="credits-payment-amount">${{ credit_cents // 100 }}.{{ '%02d'|format(credit_cents % 100) }} credit</strong>
+    <span class="credits-payment-fee">${{ fee_cents // 100 }}.{{ '%02d'|format(fee_cents % 100) }} fee<span class="credits-payment-charged"> · ${{ amount_cents // 100 }}.{{ '%02d'|format(amount_cents % 100) }} charged</span></span>
+    {% elif is_failed and amount_cents is not none %}
+    <strong class="credits-payment-amount">${{ amount_cents // 100 }}.{{ '%02d'|format(amount_cents % 100) }} attempted</strong>
+    <span class="credits-payment-fee"></span>
+    {% elif amount_cents is not none %}
+    <strong class="credits-payment-amount">${{ amount_cents // 100 }}.{{ '%02d'|format(amount_cents % 100) }}</strong>
+    <span class="credits-payment-fee"></span>
     {% else %}
-    <strong class="credits-payment-amount">${{ '%.2f'|format((p.amount_cents or 0) / 100) }}</strong>
+    <strong class="credits-payment-amount">Unknown</strong>
     <span class="credits-payment-fee"></span>
     {% endif %}
     <span class="credits-payment-method">
@@ -26,13 +47,24 @@
         USDC
       {%- endif -%}
     </span>
-    {% set status = p.payment_status or p.status or '' %}
-    {% if status == 'paid' %}
+    {% if is_succeeded %}
     <span class="credits-payment-status" data-status="paid"><i></i>Paid</span>
-    {% elif status in ('processing', 'unpaid') %}
-    <span class="credits-payment-status" data-status="pending"><i></i>{{ status|capitalize }}</span>
-    {% elif status %}
-    <span class="credits-payment-status" data-status="other"><i></i>{{ status|capitalize }}</span>
+    {% elif is_failed %}
+    <span class="credits-payment-status" data-status="other"><i></i>Didn't go through</span>
+    {% elif is_canceled %}
+    <span class="credits-payment-status" data-status="other"><i></i>Canceled</span>
+    {% elif is_verification %}
+    <span class="credits-payment-status" data-status="pending"><i></i>{{ 'Awaiting confirmation' if (raw_status == 'requires_confirmation' or (not raw_status and pay_status == 'requires_confirmation')) else 'Action required' }}</span>
+    {% elif is_authorised %}
+    <span class="credits-payment-status" data-status="pending"><i></i>Authorised</span>
+    {% elif is_not_completed %}
+    <span class="credits-payment-status" data-status="other"><i></i>Not completed</span>
+    {% elif is_processing %}
+    <span class="credits-payment-status" data-status="pending"><i></i>Processing</span>
+    {% elif fallback_status == 'unpaid' %}
+    <span class="credits-payment-status" data-status="pending"><i></i>Unpaid</span>
+    {% elif fallback_status %}
+    <span class="credits-payment-status" data-status="other"><i></i>{{ explicit_label or fallback_status.replace('_', ' ')|capitalize }}</span>
     {% else %}
     <span class="credits-payment-status"></span>
     {% endif %}

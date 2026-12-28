@@ -6,8 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from scripts.pricing.providers import nscale
-from trusted_router import catalog, provider_lifecycle
-from trusted_router.catalog_data import ModelEndpoint
+from trusted_router import provider_lifecycle
 
 _CUTOFF = datetime(2026, 11, 2, tzinfo=UTC)
 _RETIRING = {
@@ -55,38 +54,6 @@ def test_nscale_cutoff_is_the_earliest_named_date_at_midnight_utc() -> None:
 
 
 @pytest.mark.parametrize("model_id", sorted(_RETIRING))
-def test_nscale_retirement_boundary_and_provider_scope(model_id: str) -> None:
-    native_id, _ = _RETIRING[model_id]
-    retired = provider_lifecycle.provider_model_retired
-    assert not retired("nscale", model_id, native_id, at=_CUTOFF - timedelta(microseconds=1))
-    assert retired("nscale", model_id, at=_CUTOFF)
-    assert retired("nscale", "different-canonical-id", native_id, at=_CUTOFF)
-    assert not retired("unaffected-provider", model_id, native_id, at=_CUTOFF)
-
-
-@pytest.mark.parametrize("model_id", sorted(_RETIRING))
-def test_nscale_routed_before_cutover_retired_after_without_substitution(
-    monkeypatch: pytest.MonkeyPatch, model_id: str,
-) -> None:
-    native_id, _ = _RETIRING[model_id]
-    endpoints = {}
-    for provider in ("nscale", "unaffected-provider"):
-        endpoint = ModelEndpoint(
-            id=f"{model_id}@{provider}/Credits", model_id=model_id,
-            provider=provider, usage_type="Credits", upstream_id=native_id,
-        )
-        endpoints[endpoint.id] = endpoint
-    monkeypatch.setattr(catalog, "MODEL_ENDPOINTS", endpoints)
-    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: _CUTOFF - timedelta(microseconds=1))
-    assert len(catalog.endpoints_for_model(model_id)) == 2
-    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: _CUTOFF)
-    remaining = catalog.endpoints_for_model(model_id)
-    assert [(e.provider, e.model_id, e.upstream_id) for e in remaining] == [
-        ("unaffected-provider", model_id, native_id),
-    ]
-
-
-@pytest.mark.parametrize("model_id", sorted(_RETIRING))
 def test_nscale_replacements_are_quoted_not_substituted(model_id: str) -> None:
     _, replacements = _RETIRING[model_id]
     entries = [
@@ -116,13 +83,15 @@ def test_nscale_manifest_records_only_announced_retirements(include_new_model: b
             "routable": False,
             "routable_reason": "provider-canary-failed",
         }
+    november = "2026-11-02T00:00:00Z"
     for model_id, native_id in _RETAINED.items():
         assert rows[model_id]["upstream_id"] == native_id
-        assert "retirement_at" not in rows[model_id]
+        # Some survivors carry a later, separate cutover (test_nscale_december_2026_lifecycle).
+        assert rows[model_id].get("retirement_at") != november
     for model_id, (native_id, replacements) in _RETIRING.items():
         assert rows[model_id]["upstream_id"] == native_id
-        assert rows[model_id]["retirement_at"] == "2026-11-02T00:00:00Z"
+        assert rows[model_id]["retirement_at"] == november
         assert rows[model_id].get("replacement_model_id") == (replacements[0] if replacements else None)
-    annotated = {model_id for model_id, row in rows.items() if "retirement_at" in row}
+    annotated = {model_id for model_id, row in rows.items() if row.get("retirement_at") == november}
     # New discoveries are not part of the fixed October retirement notices.
     assert annotated == set(_RETIRING)

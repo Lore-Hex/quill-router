@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.patience import HANG
 from trusted_router.storage_errors import StoreUnavailable
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome, settle_atomic
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
@@ -233,10 +234,14 @@ def test_rebalance_negative_headroom_insufficient_returns_normal_outcome() -> No
 
     result = _rebalance(store, shard_count=3, target_shard=0, estimate=10)
 
+    # With what its locked read saw: the read a refusal stands on.
     assert result == {
         "outcome": RebalanceOutcome.INSUFFICIENT,
         "moved_micro": 0,
         "target_shard": 0,
+        "rows": 3,
+        "available_micro": -10,
+        "most_micro": 15,
     }
     assert database.typed[CREDIT_BALANCE_TABLE] == before
 
@@ -261,6 +266,9 @@ def test_rebalance_bystander_negative_shard_counts_against_affordability() -> No
         "outcome": RebalanceOutcome.INSUFFICIENT,
         "moved_micro": 0,
         "target_shard": 0,
+        "rows": 4,
+        "available_micro": 60,
+        "most_micro": 60,
     }
     assert database.typed[CREDIT_BALANCE_TABLE] == before
 
@@ -386,7 +394,7 @@ def test_concurrent_fragmentation_repair_preserves_cap_and_accepts_at_most_one()
     lock = threading.Lock()
 
     def worker(index: int) -> None:
-        start.wait(timeout=10)
+        start.wait(timeout=HANG)
         try:
             outcome, _authorization = _typed_authorize(
                 store,
@@ -402,9 +410,9 @@ def test_concurrent_fragmentation_repair_preserves_cap_and_accepts_at_most_one()
     threads = [threading.Thread(target=worker, args=(index,)) for index in range(2)]
     for thread in threads:
         thread.start()
-    start.wait(timeout=10)
+    start.wait(timeout=HANG)
     for thread in threads:
-        thread.join(timeout=15)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
 
     assert outcomes.count(AuthorizeOutcome.ACCEPTED) == 1

@@ -41,20 +41,15 @@ ALLOWED = {
     "storage_gcp_async_admission.py",
     # Native Spanner atomic async-intent enqueue and reservation admission fence.
     "storage_gcp_async_settle.py",
-    # Bounded native Spanner evidence adapter; no money-writing APIs.
-    "storage_gcp_async_settle_shadow.py",
     "storage_gcp_batch_dml.py",
     # Builds the SDK's own Spanner transport around a failover channel.
     "storage_gcp_channel_failover.py",
     "storage_gcp_google_ads.py",
     "storage_gcp_io.py",
-    # Opt-in v2 owns a separate native client, metadata adapter and GCS attachment transport.
-    # Read-only, bounded native export adapter; no money APIs.
-    "storage_gcp_shadow_v2_export.py",
-    "storage_gcp_shadow_io.py",
-    "storage_gcp_shadow_observation.py",
-    "storage_gcp_shadow_attachments.py",
     "storage_gcp_settle_outbox.py",
+    # The same store's table of the checks that follow a marked settle; a read by
+    # key needs the SDK's KeySet.
+    "storage_gcp_settle_followups.py",
     # Native Spanner implementation of the isolated, optional ShadowStore port.
     "storage_gcp_speculation_shadow.py",
     # The two explicit cloud ports. Both import lazily so a non-GCP deployment
@@ -64,14 +59,16 @@ ALLOWED = {
     # The portable Postgres adapter lazily imports boto3 only when its explicit
     # Aurora DSQL IAM-auth mode is selected.
     "storage_postgres.py",
+    # The exchange database's connection layer (token auction, PostgreSQL)
+    # lazily imports google.auth only when its explicit Cloud SQL IAM login
+    # mode (TR_AUCTION_DATABASE_AUTH=gcp-iam) is selected. Password login,
+    # the default, needs no cloud SDK.
+    "token_auction/service.py",
     # VENDOR PRODUCT APIs, not infrastructure — see the module docstring.
     # google.auth here mints an access token for Vertex AI as an upstream LLM
     # PROVIDER. Routing to Vertex requires Google credentials no matter which
     # cloud we run on, exactly as routing to OpenAI requires an OpenAI key.
     "providers.py",
-    # Google Ads reporting is a vendor-product adapter. google.auth mints the
-    # scoped OAuth token; aggregate reporting itself uses the portable REST API.
-    "google_ads_reporting.py",
     # boto3 talks to Amazon SES to send transactional mail. SES is reachable
     # from any cloud; this is a vendor choice, not a deployment coupling.
     "services/email.py",

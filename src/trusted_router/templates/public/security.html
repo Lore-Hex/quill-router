@@ -7,7 +7,7 @@
 <section class="public-proof-strip">
   <div><strong>No prompt or output logs</strong><span>Always.</span></div>
   <div><strong>Fail closed</strong><span>If attestation fails, the prompt path shuts down.</span></div>
-  <div><strong>Open source</strong><span>Backend, infrastructure, config, and UI.</span></div>
+  <div><strong>Open source</strong><span>Inspect the router and its <a href="https://github.com/Lore-Hex/quill-router/blob/main/LICENSE">Apache License 2.0</a>.</span></div>
   <div><strong>Verify</strong><span>Source commit, image reference, image digest.</span></div>
 </section>
 
@@ -16,14 +16,15 @@
     <span class="eyebrow">Trust boundary</span>
     <h2>What touches your prompt is the part you can verify.</h2>
     <p>Metadata rows are limited to generation ID, workspace, key hash, model, provider, token counts, cost, usage type, speed, finish reason, status, and region.</p>
-    <p>{{ content_handling_claim }} A workspace may explicitly send content through the attested gateway to its own configured Broadcast destination; that customer-directed export is not a TrustedRouter log.</p>
+    <p>{{ content_handling_claim }} Broadcast sends request metadata to destinations you configure. The gateway excludes prompts and outputs from those exports.</p>
     <p>The router can prove the hosted gateway code path and transport boundary. Provider compute policy is listed separately on provider pages.</p>
+    <p><a href="/who-can-see-your-data">Who can see your data</a>: the request path, retention table, and gateway verification steps.</p>
   </div>
   <div class="trust-diagram" aria-label="Prompt path trust boundary">
     <div>User app</div>
     <span>OpenAI compatible request</span>
     <div>Attested gateway</div>
-    <span>metadata only</span>
+    <span>inference request</span>
     <div>Provider</div>
   </div>
 </section>
@@ -55,7 +56,7 @@
   <div class="marketing-card">
     <span class="card-label">Fail closed</span>
     <h3>Attestation failure stops the API path.</h3>
-    <p>If the gateway cannot satisfy the attestation boundary, production prompt traffic should stop rather than fall back to a weaker path.</p>
+    <p>If attestation fails, the request is rejected. There is no fallback to an unverified gateway.</p>
   </div>
   <div class="marketing-card">
     <span class="card-label">Verify</span>
@@ -65,9 +66,21 @@
   </div>
 </section>
 
+<section class="quote-feature" id="gcp-tls-custody">
+  <div>
+    <span class="eyebrow">GCP gateway</span>
+    <h2>How we protect TLS keys</h2>
+  </div>
+  <div>
+    <p>TLS connections terminate inside the confidential computing enclave. Private keys are encrypted at rest, and access is restricted to <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/docs/runbooks/gcp-tls-cache-cutover.md">explicitly approved, attested gateway images</a>.</p>
+    <p>Cloud administrators cannot directly decrypt the keys under the current policy. Administrators who control that policy remain part of the trust model.</p>
+    <p>Review our <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/infra/gcp/tls-cache/deny-direct-decrypt.json">key access policy</a> and <a href="https://trust.trustedrouter.com/">verify the running gateway</a>.</p>
+  </div>
+</section>
+
 <section class="quote-feature">
   <div>
-    <span class="eyebrow">Open source standard</span>
+    <span class="eyebrow">Source inspection</span>
     <h2>Demand routers you can inspect.</h2>
   </div>
   <div>
@@ -87,10 +100,10 @@
 </section>
 
 <section class="limitation-band">
-  <span class="pill warn">Honest limitations</span>
+  <span class="pill">Provider privacy</span>
   <div>
-    <p>TrustedRouter can verify the hosted gateway path and reduce what the control plane can see. It cannot make every upstream model provider confidential. Provider retention and training claims remain provider specific.</p>
-    <p>The opt-in Batch API uses temporary encrypted artifact storage backed by GCS, Cloud KMS, and an image-pinned IAM policy. That is a different trust and retention boundary from ordinary content-stateless inference. <a href="/docs/batch">Review it before submitting sensitive batches.</a></p>
+    <p>TrustedRouter never logs your prompts or outputs. Choose Confidential or Trusted routes for verified confidential computing at the model provider, too.</p>
+    <p>Batch requests use temporary encrypted storage. See our <a href="/docs/batch">Batch API documentation</a> for retention details.</p>
   </div>
 </section>
 {% endblock %}

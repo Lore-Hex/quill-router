@@ -56,9 +56,37 @@ Structured metadata-only events are shipped through the existing Axiom logger:
 
 For per-page views and engagement, group by `page_path`, the same-site page
 that sent the event. `landing_path` remains the original campaign landing;
+a signed-out visitor who opens `/console` or `/console/api-keys` from an app or
+another site lands there, not on the home page it redirects to, even without campaign tags;
 `signup_path` is the page where sign-up started. Missing page referrers and
 historical events without `page_path` export as `(unknown)`, never as the
 campaign landing. Page paths use the exporter's existing privacy filters.
+Sign-in opens and mode switches carry `page_path` too, and every browser event
+carries `device_category` (desktop, mobile, tablet or unknown, from the user
+agent; the user agent itself is never kept).
+
+`acquisition.page.clicked` comes from one shared click tracker in
+`frontend/src/dashboard.ts` on every page that loads it. It records only fixed
+labels: `click_section` (site_menu, header, body, footer), `click_kind`
+(sign_in, sign_in_returning, link, outside_link, same_page, copy, expand,
+button), and for links
+`destination_path` (exported as a page name) or `destination_host`. Model page
+controls that would otherwise look alike also send `click_element`, from
+`data-track-element` in the template: hero, quickstart, closing (the three
+"Start building" buttons; hero is also the header button on the two
+uncensored-model guides), provider_sort, provider_details (opening or closing a
+provider row, on its toggle or anywhere on the row), code_tab and model_bar (the
+button in the bar that follows the reader). Clicks on bare
+provider rows were not recorded before this field existed, so compare
+provider_details only with later data. A row click that only selects text
+counts too. The three button names are for signed-out visitors: signed-in
+visitors get "Open console" links there, which log as plain links. Clicks from
+the hours around the first release can appear twice, once without a name, until
+the analytics worker is on the same version; start any baseline the day after. Adding a name means updating the lists in
+`dashboard.ts`, `routes/acquisition.py` and `scripts/axiom_growth/model.py`; a
+test keeps them equal. Never link
+text, queries or fragments. Clicks inside dialogs are skipped, and one page view
+sends at most 30 clicks.
 
 `public.page_view` is a server-request metric and is deliberately labeled
 `measurement_tier=server_request`. Paid-landing reports should use
@@ -159,32 +187,16 @@ remains integer microdollars until the final display conversion.
 
 For Google reports, the command distinguishes a UTM-labeled visit from a real
 Google Ads click. It counts only visits carrying `gclid`, `gbraid`, or `wbraid`
-as eligible for server-side conversion delivery. The report holds scale when
-those identifiers are absent, a click-backed signup was not durably encrypted,
-native spend is unavailable, or paid traffic has spend but no settled purchase
-in the window. Click persistence is reported separately from click capture so
-KMS permission regressions cannot silently empty the conversion outbox.
-
-Native spend uses Google's aggregate reporting API. Configure the report with:
-
-```text
-TR_GOOGLE_ADS_REPORTING_CUSTOMER_ID=<Google Ads customer ID>
-TR_GOOGLE_ADS_REPORTING_LOGIN_CUSTOMER_ID=<manager ID, when applicable>
-TR_GOOGLE_ADS_DEVELOPER_TOKEN=<Google Ads API developer token>
-TR_GOOGLE_ADS_REPORTING_TIME_ZONE=America/Los_Angeles
-```
-
-The reporting identity needs read access to the Google Ads customer. The API
-returns campaign name, impressions, clicks, and `cost_micros`; TrustedRouter
-does not request search text, user identifiers, or audience data. Spend and
-revenue remain integer microdollars. Use `--google-ads-spend required` in a
-decision report so missing credentials or permissions fail closed.
+as eligible for server-side conversion delivery. Click persistence is reported
+separately from click capture so missing identifiers and KMS permission issues
+remain visible. The funnel uses first-party events only: it does not query Google
+Ads for campaign data or spend. It reports spend, CAC, and ROAS as unavailable,
+not zero, and does not recommend increasing Google ad spend.
 
 Landing engagements from the isolated public service are written as native
 Cloud Logging JSON with an explicit metadata allowlist. The report merges those
 rows with conversion events from Axiom. The public service receives no Axiom
-credential, and Google Ads reporting remains read-only: no TrustedRouter user,
-signup, activation, or purchase data is uploaded to Google.
+credential.
 
 One `utm_content` value is one measurable creative cell. Multiple headlines
 inside one responsive search ad share that cell, so create separately tagged

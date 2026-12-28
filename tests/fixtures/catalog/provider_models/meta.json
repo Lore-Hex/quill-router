@@ -1,0 +1,159 @@
+{
+  "_about": "Direct Meta Model API Standard-tier chat models. Contributor variants are excluded. No-training is not a ZDR or confidential-compute guarantee.",
+  "provider": "meta",
+  "source": "https://api.meta.ai/v1/models",
+  "generated_at": "2026-12-16T15:08:31Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 6,
+  "models": [
+    {
+      "id": "meta/muse-spark-1.1",
+      "upstream_id": "muse-spark-1.1",
+      "display_name": "muse-spark-1.1",
+      "context_length": 1048576,
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_token_price_per_m": 1250000,
+      "output_token_price_per_m": 4250000,
+      "cached_input_token_price_per_m": 150000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "display_name": "muse-spark-1.2",
+      "title": "muse-spark-1.2",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta/muse-spark-1.2",
+      "upstream_id": "muse-spark-1.2",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 1250000,
+      "output_token_price_per_m": 4250000,
+      "cached_input_token_price_per_m": 150000
+    },
+    {
+      "display_name": "muse-spark-1.3",
+      "title": "muse-spark-1.3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta/muse-spark-1.3",
+      "upstream_id": "muse-spark-1.3",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 1250000,
+      "output_token_price_per_m": 4250000,
+      "cached_input_token_price_per_m": 150000
+    },
+    {
+      "display_name": "muse-ember-1.0",
+      "title": "muse-ember-1.0",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta/muse-ember",
+      "upstream_id": "muse-ember-1.0",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 4000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 200000,
+          "input_token_price_per_m": 100000,
+          "output_token_price_per_m": 500000,
+          "cached_input_token_price_per_m": 4000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 300000,
+          "output_token_price_per_m": 1500000,
+          "cached_input_token_price_per_m": 12000
+        }
+      ]
+    },
+    {
+      "display_name": "muse-wonder-1.0",
+      "title": "muse-wonder-1.0",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta/muse-wonder",
+      "upstream_id": "muse-wonder-1.0",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "muse-ember-1.1",
+      "title": "muse-ember-1.1",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta/muse-ember-1.1",
+      "upstream_id": "muse-ember-1.1",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 70000,
+      "output_token_price_per_m": 350000,
+      "cached_input_token_price_per_m": 2000
+    }
+  ],
+  "pricing_source": "https://dev.meta.ai/docs/pricing-rate-limits"
+}

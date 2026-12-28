@@ -7,10 +7,10 @@
     <h2>Compare Gemini Flash with the cheapest good routes.</h2>
     <p>Gemini Flash is strong for OCR, multimodal extraction, and low-latency application logic. TrustedRouter helps you keep Gemini available while testing cheaper or faster alternatives with the same API key.</p>
     <ul class="check-list">
-      <li>✓ Direct Gemini routes when you want Google models</li>
-      <li>✓ <code>trustedrouter/cheap</code> for low-cost paid fallback</li>
-      <li>✓ <code>trustedrouter/eu</code> for Europe-focused route selection</li>
-      <li>✓ Public measurements separate provider latency from router overhead</li>
+      <li>Direct Gemini routes when you want Google models</li>
+      <li><code>trustedrouter/cheap</code> for low-cost paid fallback</li>
+      <li><code>trustedrouter/eu</code> for Europe-focused route selection</li>
+      <li>Public measurements separate provider latency from router overhead</li>
     </ul>
     <p>
       <a class="btn primary" href="/models/google/gemini-3.6-flash">Gemini 3.6 Flash</a>
@@ -30,7 +30,10 @@
 </section>
 
 <section class="marketing-grid three">
-  <a class="marketing-card card-as-link" href="/models/google/gemini-3.6-flash/performance"><h3>Gemini measurements</h3><p>Check p50 TTFT, p95 TTFT, throughput, and route sample count.</p><span class="card-link">Open performance</span></a>
+  {% set href = performance_hrefs.get("google/gemini-3.6-flash") %}
+  {% if href %}<a class="marketing-card card-as-link" href="{{ href }}">{% else %}<div class="marketing-card">{% endif %}
+    <h3>Gemini measurements</h3><p>Check p50 TTFT, p95 TTFT, throughput, and route sample count.</p>{% if href %}<span class="card-link">Open performance</span>{% endif %}
+  {% if href %}</a>{% else %}</div>{% endif %}
   <a class="marketing-card card-as-link" href="/models/google/gemma-4-31b-it"><h3>Open Google family</h3><p>Compare Gemma routes when you need lower-cost open-weight behavior.</p><span class="card-link">Open Gemma</span></a>
   <a class="marketing-card card-as-link" href="/models/deepseek/deepseek-v4-flash"><h3>Cheap reasoning route</h3><p>Test DeepSeek Flash for cost-sensitive tasks where Gemini may be more than you need.</p><span class="card-link">Open DeepSeek</span></a>
 </section>

@@ -7,10 +7,10 @@ Only TEE rows are published by this adapter.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from decimal import ROUND_HALF_UP, Decimal, DecimalException
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -23,19 +23,15 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
-from scripts.pricing.manifest import write_discovered_chat_manifest
+from scripts.pricing.catalog_pages import catalog_get
+from scripts.pricing.manifest import published_price, write_discovered_chat_manifest
 from scripts.pricing.model_ids import canonicalize_native_model_id
+from trusted_router import refreshed_data
+from trusted_router.provider_contracts import CHUTES_UNAVAILABLE_MODEL_IDS
 
 SLUG = "chutes"
 URL = "https://llm.chutes.ai/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "chutes.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "chutes.json"
 EXPECTED_MODELS = ["z-ai/glm-5.2", "moonshotai/kimi-k2.6"]
 
 _NATIVE_TO_MODEL_ID = {
@@ -67,6 +63,7 @@ _OPERATOR_HOLD_REASONS = {
     "qwen/qwen3-235b-a22b-thinking-2507": "attestation-evidence-unavailable",
     # Repeated runtime 502s and absence from the authenticated TEE catalog.
     "mistralai/mistral-nemo": "provider-route-unavailable",
+    **dict.fromkeys(CHUTES_UNAVAILABLE_MODEL_IDS, "provider-route-unavailable"),
 }
 
 
@@ -101,6 +98,12 @@ def _dollars_per_m_to_micro_per_m(value: object) -> int | None:
         return None
 
 
+def _published_prices() -> dict[str, ModelPrice]:
+    rows = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))["models"] if MANIFEST_PATH.exists() else []
+    prices = {row["id"]: published_price(row) for row in rows}
+    return {model_id: price for model_id, price in prices.items() if price is not None}
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
@@ -123,13 +126,15 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=False,
         transport=transport,
     ) as client:
-        response = client.get(URL, headers=headers)
+        response = catalog_get(client, URL, headers=headers)
         response.raise_for_status()
         payload = response.json()
 
     rows = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
         rows = []
+    published = _published_prices()
+    holds: dict[str, str] = {}
     prices: dict[str, ModelPrice] = {}
     discovered: dict[str, dict[str, Any]] = {}
     for source in rows:
@@ -172,6 +177,14 @@ def fetch() -> ProviderPricingResult:
         if prompt is None or completion is None:
             continue
         cached = _dollars_per_m_to_micro_per_m(pricing.get("input_cache_read"))
+        if cached is None:
+            # Chutes states a cached price for every model. Without it, cached
+            # tokens would be charged as fresh input: the last full price stays,
+            # and a new model waits for its first.
+            if (last := published.get(model_id)) is not None:
+                prices[model_id] = last
+                holds[model_id] = f"kept the price of {model_id}: Chutes states no readable cached price now"
+            continue
         prices[model_id] = ModelPrice(
             prompt_micro_per_m=prompt,
             completion_micro_per_m=completion,
@@ -190,7 +203,8 @@ def fetch() -> ProviderPricingResult:
         prices=prices,
         source="api",
         fetched_url=URL,
-        notes=[f"discovered {len(discovered)} confidential-compute models"],
+        notes=[f"discovered {len(discovered)} confidential-compute models", *holds.values()],
+        price_holds=holds,
         price_index_model_ids=frozenset(prices.keys() - _OPERATOR_HOLD_REASONS.keys()),
     )
 

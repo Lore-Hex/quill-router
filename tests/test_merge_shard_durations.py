@@ -52,7 +52,7 @@ def test_profile_uses_independent_runs_and_does_not_mix_clocks(tmp_path: Path) -
     current = tmp_path / "current.json"
     current.write_text('{"unobserved": 7}')
     for run, value in enumerate((10, 12, 1000)):
-        for clock, duration in (("default", value), ("post-cutover", 1)):
+        for clock, duration in (("default", value), ("post-cutover", 1), ("oracle-default", value + 10)):
             directory = tmp_path / str(run) / f"durations-{clock}-1"
             directory.mkdir(parents=True)
             (directory / "durations-1.json").write_text(json.dumps({
@@ -63,6 +63,8 @@ def test_profile_uses_independent_runs_and_does_not_mix_clocks(tmp_path: Path) -
     assert json.loads(output.read_text()) == {"unobserved": 7, "test@conformance-postgres": 12}
     main([str(tmp_path), str(current), str(output), "--profile", "post-cutover"])
     assert json.loads(output.read_text())["test@conformance-postgres"] == 1
+    main([str(tmp_path), str(current), str(output), "--profile", "oracle-default"])
+    assert json.loads(output.read_text())["test@conformance-postgres"] == 22
 
 
 def test_profile_refuses_single_run_and_duplicate_shards(tmp_path: Path) -> None:
@@ -78,3 +80,17 @@ def test_profile_refuses_single_run_and_duplicate_shards(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="duplicate"):
         main(args)
     assert current.read_text() == '{}'
+
+
+def test_profile_drops_a_weight_only_when_its_file_ran_without_it(tmp_path: Path) -> None:
+    # A test that moved to another job left its weight behind, and the shards
+    # weigh whole files: gate_window's was 20,000 s for the 95 s that ran.
+    current = tmp_path / "current.json"
+    current.write_text(json.dumps({"tests/a.py::moved": 900, "tests/a.py::kept": 1, "tests/skipped.py::test": 5}))
+    for run in range(3):
+        directory = tmp_path / str(run) / "durations-default-1"
+        directory.mkdir(parents=True)
+        (directory / "durations-1.json").write_text(json.dumps({"tests/a.py::kept": 2}))
+    output = tmp_path / "output.json"
+    main([str(tmp_path), str(current), str(output), "--profile", "default"])
+    assert json.loads(output.read_text()) == {"tests/a.py::kept": 2, "tests/skipped.py::test": 5}

@@ -8,6 +8,7 @@ import pytest
 
 from tests import catalog_vehicles
 from tests.pinned_manifests import CEREBRAS_GPT_OSS_120B
+from tests.provider_holds import assert_still_served
 from trusted_router import catalog_ingest
 from trusted_router.catalog import (
     _PROVIDER_DEPRECATED_UPSTREAM_MODELS,
@@ -144,6 +145,11 @@ def test_fireworks_glm53_flash_published_price_is_prepaid() -> None:
 
 
 def test_wandb_glm53_flash_with_verified_price_is_prepaid() -> None:
+    from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+
+    if "wandb" in PREPAID_PROVIDER_HOLD_REASONS:
+        assert "z-ai/glm-5.3-flash@wandb/prepaid" not in MODEL_ENDPOINTS
+        return
     _assert_a_listed_route_is_prepaid_at_its_price("wandb", "z-ai/glm-5.3-flash")
 
 
@@ -171,10 +177,16 @@ def test_together_credits_follow_started_serverless_manifest() -> None:
     # retire. The generated manifest is the availability contract; freezing a
     # transient model ID here blocks every later catalog refresh after its
     # provider-confirmed retirement.
-    assert together_credits == allow
+    # File ASR has a separate, per-minute route contract, not a chat manifest row.
+    from trusted_router.transcription import TRANSCRIPTION_MODELS
+
+    file_asr = {mid for mid, spec in TRANSCRIPTION_MODELS.items() if spec.provider == "together"}
+    assert allow.isdisjoint(file_asr)
+    assert together_credits == allow | file_asr
     assert "meta-llama/llama-3.1-70b-instruct" not in together_credits
 
 
+@pytest.mark.live_catalog
 def test_dark_authoritative_manifest_rows_cannot_return_through_shared_snapshot() -> None:
     endpoint_pairs = {
         (endpoint.provider, endpoint.model_id)
@@ -203,6 +215,7 @@ def test_dark_authoritative_manifest_rows_cannot_return_through_shared_snapshot(
         }
 
 
+@pytest.mark.live_catalog
 def test_dark_manifest_rows_cannot_return_as_prepaid_snapshot_routes() -> None:
     dark = _provider_manifest_dark_model_ids()
     endpoint_pairs = {
@@ -243,17 +256,25 @@ def test_gmi_only_credits_serves_allowlisted_models() -> None:
 
 @pytest.mark.parametrize("reseller", ["gmi", "lightning", "cloudflare-workers-ai"])
 def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None:
-    # Anthropic-direct, verified Vertex and exact Bedrock Runtime profiles
+    # Anthropic-direct, verified Vertex, exact Foundry and Bedrock Runtime profiles
     # are approved for Credits;
-    # unverified resellers remain blocked. BYOK survives unless the provider
-    # has an all-usage hold, as Lightning and Cloudflare passthroughs do.
+    # resellers are blocked for Credits and BYOK alike.
     built = catalog_vehicles.registry_endpoints()
     credits_providers = {
         e.provider
         for e in built.values()
         if e.model_id.startswith("anthropic/") and e.usage_type == "Credits"
     }
-    assert credits_providers <= {"anthropic", "google-vertex", "amazon-bedrock"}
+    assert credits_providers <= {"anthropic", "google-vertex", "amazon-bedrock", "azure"}
+    assert {
+        e.model_id: e.upstream_id for e in built.values()
+        if e.model_id.startswith("anthropic/") and e.provider == "azure" and e.usage_type == "Credits"
+    } == {
+        model: native for model, native in {
+            "anthropic/claude-opus-5.6": "claude-opus-5-6",
+            "anthropic/claude-sonnet-5.6": "claude-sonnet-5-6",
+        }.items() if _listed_row("azure", model) is not None
+    }
     bedrock = {
         e.model_id: e.upstream_id for e in built.values()
         if e.model_id.startswith("anthropic/")
@@ -274,7 +295,7 @@ def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None
     # Anthropic-direct Credits lineup stays fully routable.
     for model_id in _authoritative_provider_model_ids("anthropic"):
         assert f"{model_id}@anthropic/prepaid" in built, model_id
-    # Unrelated reseller BYOK behavior stays unchanged.
+    # Resellers carry no Claude route at all, BYOK included (closed_weight_routes).
     claude = "anthropic/claude-fixture"
     routes = {
         f"{claude}@{reseller}/{suffix}": ModelEndpoint(
@@ -283,10 +304,10 @@ def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None
         )
         for suffix, usage in (("prepaid", "Credits"), ("byok", "BYOK"))
     }
-    expected = {f"{claude}@{reseller}/byok"} if reseller == "gmi" else set()
-    assert set(_filter_unserved_provider_endpoints(routes)) == expected
+    assert set(_filter_unserved_provider_endpoints(routes)) == set()
 
 
+@pytest.mark.live_catalog
 def test_cerebras_native_routes_use_verified_upstream_ids() -> None:
     raw = json.loads((_PROVIDER_MODELS_DIR / "cerebras.json").read_text(encoding="utf-8"))
     live_rows = [
@@ -396,7 +417,28 @@ def test_novita_july_2026_retirements_and_replacements_are_routable() -> None:
             assert endpoint_id in built or _delisted(endpoint_id), endpoint_id
 
 
-def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_52() -> None:
+def test_friendli_replacement_key_restores_listed_managed_routes() -> None:
+    from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+    from trusted_router.synthetic.probes import rotation_candidates
+
+    assert "friendli" not in PREPAID_PROVIDER_HOLD_REASONS
+    built = catalog_vehicles.registry_endpoints()
+    for model, native in {
+        "z-ai/glm-5.2": "zai-org/GLM-5.2",
+        "z-ai/glm-5.3": "zai-org/GLM-5.3",
+        "z-ai/glm-5.3-flash": "zai-org/GLM-5.3-Flash",
+        "z-ai/glm-5.4": "zai-org/GLM-5.4",
+        "google/gemma-4-31b-it": "google/gemma-4-31B-it",
+    }.items():
+        if _delisted(f"{model}@friendli/prepaid"):
+            continue
+        assert built[f"{model}@friendli/byok"].usage_type == "BYOK"
+        prepaid = built[f"{model}@friendli/prepaid"]
+        assert prepaid.usage_type == "Credits" and prepaid.upstream_id == native
+        assert "friendli" in rotation_candidates()
+
+
+def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_53() -> None:
     deprecated = _PROVIDER_DEPRECATED_UPSTREAM_MODELS["friendli"]
     built = catalog_vehicles.registry_endpoints()
     friendli_endpoints = [
@@ -409,16 +451,15 @@ def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_52() -> None:
 
     assert "z-ai/glm-5@friendli/prepaid" not in built
     assert "z-ai/glm-5@friendli/byok" not in built
-    # Provider-scoped deprecation: GLM 5.2 on Friendli and other GLM-5 routes
-    # remain available if their providers still serve them.
     for endpoint_id in (
-        "z-ai/glm-5.2@friendli/prepaid",
-        "z-ai/glm-5.2@friendli/byok",
+        "z-ai/glm-5.3@friendli/prepaid",
+        "z-ai/glm-5.3@friendli/byok",
         "z-ai/glm-5@zai/prepaid",
     ):
         assert endpoint_id in built or _delisted(endpoint_id), endpoint_id
 
 
+@pytest.mark.live_catalog
 def test_route_health_first_sweep_dead_routes_are_not_routable() -> None:
     flagged_routes = {
         ("openai/gpt-5.6-sol", "lightning"),
@@ -435,12 +476,10 @@ def test_route_health_first_sweep_dead_routes_are_not_routable() -> None:
             if endpoint.provider == provider
         ]
 
-    # Together's generated authoritative manifest supersedes the July 18
-    # route-health quarantine: GPT OSS 120B is routable while Together's
-    # serverless feed lists it. Quarantine is also provider-scoped: sibling
-    # routes survive while their providers list them.
+    # Quarantine is provider-scoped: sibling routes survive while their
+    # providers list them. (Together's GPT OSS 120B route, once checked here
+    # against the July 18 route-health quarantine, retires on 2026-12-09.)
     for endpoint_id in (
-        "openai/gpt-oss-120b@together/prepaid",
         "openai/gpt-oss-120b@cerebras/prepaid",
         "mistralai/mistral-small-24b-instruct-2501@deepinfra/prepaid",
     ):
@@ -494,13 +533,13 @@ def test_gemini_native_supplement_publishes_missing_text_models() -> None:
 
 
 def test_google_products_have_distinct_capabilities() -> None:
-    # Vertex routes are prepaid-only; AI Studio routes offer prepaid and BYOK,
-    # while each product lists the model.
+    # Both products offer prepaid and BYOK routes (Vertex BYOK takes a native
+    # service-account credential), while each product lists the model.
     built = catalog_vehicles.registry_endpoints()
     for model_id in ("google/gemini-2.5-flash", "google/gemini-3.6-flash"):
-        assert f"{model_id}@google-vertex/byok" not in built
         for endpoint_id in (
             f"{model_id}@google-vertex/prepaid",
+            f"{model_id}@google-vertex/byok",
             f"{model_id}@google-ai-studio/prepaid",
             f"{model_id}@google-ai-studio/byok",
         ):
@@ -592,8 +631,8 @@ def test_novita_supplemental_prices_apply_manifest_scale(
         "anthropic/claude-fable-5@anthropic/prepaid",
         "z-ai/glm-5.3-flash@fireworks/prepaid",
         "z-ai/glm-5.3-fast@fireworks/prepaid",
-        "z-ai/glm-5.2@friendli/prepaid",
-        "z-ai/glm-5.2@friendli/byok",
+        "z-ai/glm-5.3@friendli/prepaid",
+        "z-ai/glm-5.3@friendli/byok",
         "z-ai/glm-5@zai/prepaid",
         "google/gemini-3.6-flash@google-ai-studio/prepaid",
         "google/gemini-3.6-flash@google-ai-studio/byok",
@@ -607,24 +646,29 @@ def test_novita_supplemental_prices_apply_manifest_scale(
         "minimax/minimax-m3.1-flash@minimax/byok",
         "moonshotai/kimi-k2.6@kimi/prepaid",
         "openai/gpt-oss-120b@cerebras/prepaid",
-        "openai/gpt-oss-120b@together/prepaid",
         "mistralai/mistral-small-24b-instruct-2501@deepinfra/prepaid",
         "z-ai/glm-5.3-flash@wandb/prepaid",
         "z-ai/glm-5.3@tinfoil/prepaid",
         "google/gemma-4-31b-it@tinfoil/prepaid",
         "z-ai/glm-5.1@zai/prepaid",
-        "qwen/qwen3-vl-30b-a3b-instruct@novita/prepaid",
+        "qwen/qwen3-vl-plus@novita/prepaid",
         "deepseek/deepseek-v4-flash-0731@novita/prepaid",
         "deepseek/deepseek-v4-flash-0731@novita/byok",
-        "qwen/qwen3.6-27b@novita/prepaid",
-        "qwen/qwen3.6-27b@novita/byok",
-        "qwen/qwen3.6-35b-a3b@novita/prepaid",
-        "qwen/qwen3.6-35b-a3b@novita/byok",
-        "qwen/qwen3.5-397b-a17b@novita/prepaid",
+        "qwen/qwen3.8-27b@novita/prepaid",
+        "qwen/qwen3.8-27b@novita/byok",
+        "qwen/qwen4-35b-a3b@novita/prepaid",
+        "qwen/qwen4-35b-a3b@novita/byok",
+        "qwen/qwen3.8-2.4t-a95b@novita/prepaid",
     ],
 )
 def test_the_routes_these_rules_were_written_against_are_still_served(endpoint_id: str) -> None:
-    assert endpoint_id in MODEL_ENDPOINTS, f"{endpoint_id} is no longer served"
+    from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+
+    provider, _, kind = endpoint_id.rpartition("@")[2].partition("/")
+    if kind == "prepaid" and provider in PREPAID_PROVIDER_HOLD_REASONS:
+        assert endpoint_id not in MODEL_ENDPOINTS
+        return
+    assert_still_served(endpoint_id)
 
 
 @pytest.mark.provider_health

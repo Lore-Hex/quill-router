@@ -39,7 +39,7 @@ class MemberBadgeTests(unittest.TestCase):
         self.assertNotIn('name="role"', self.page)
         self.assertNotIn('nyte-provider-', self.page)
         self.assertNotIn("Privacy Secured", self.page)
-        self.assertIn("<title>NYTE Verified Secure badge | New York Token Exchange</title>", self.page)
+        self.assertIn("<title>NYTE Verified Secure badge | NY Token Exchange</title>", self.page)
         self.assertIn('for enterprise buyers to display to their customers', self.page)
         self.assertIn('Downloading the artwork does not verify your product', self.page)
         for name in VERIFIED_SECURE:

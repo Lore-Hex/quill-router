@@ -1,9 +1,12 @@
 """Reviewed model equivalences, independent of provider-native request IDs."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 
 from trusted_router.catalog_data import Model, ModelEndpoint
+from trusted_router.model_names import clean_model_name
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 
 MODEL_LISTING_ALIASES = {
     "qwen/qwen-3-8-27b": "qwen/qwen3.8-27b",
@@ -20,9 +23,41 @@ MODEL_LISTING_ALIASES = {
     "zai-org/GLM-5.1": "z-ai/glm-5.1",
     "zai-org/glm-5.1": "z-ai/glm-5.1",
     "zai-org/GLM-5.2": "z-ai/glm-5.2",
+    # Keep BytePlus's dated endpoint valid for pinned clients and existing holds.
+    "bytedance/glm-5-4-261123": "z-ai/glm-5.4",
     "MiniMaxAI/MiniMax-M3": "minimax/minimax-m3",
     "deepseek-ai/DeepSeek-V4-Pro": "deepseek/deepseek-v4-pro",
+    # Venice uses dashes in the version. Keep that ID valid for existing callers.
+    "deepseek/deepseek-v4-1-flash-1214": DEEPSEEK_FLASH_1214,
 }
+
+
+def model_search_aliases(model_id: str, name: str) -> str:
+    """Discovery vocabulary for explicitly named variants, independent of serving provider."""
+    identity = f"{model_id.rsplit('/', 1)[-1]} {name.rsplit('/', 1)[-1]}".casefold()
+    if "abliterate" in identity or "uncensored" in identity:
+        return "abliterated uncensored AI models"
+    return ""
+
+
+# The DeepSeek guide cites the publisher's ABLITERATED alias for these checkpoints.
+_DOCUMENTED_ABLITERATED_IDS = {
+    "dealignai/deepseek-v4.1-flash-1017-uncensored",
+    "dealignai/deepseek-v4.1-flash-1017-uncensored-fp8",
+}
+
+
+def model_display_name(model: Model) -> str:
+    """Clean a raw model name and pair discovery terms on abliterated variants."""
+    name = clean_model_name(model.id, model.name)
+    identity = f"{model.id.rsplit('/', 1)[-1]} {name.rsplit('/', 1)[-1]}".casefold()
+    if "abliterate" not in identity and model.id not in _DOCUMENTED_ABLITERATED_IDS:
+        return name
+    if "abliterated/uncensored" in name.casefold():
+        return name
+    label = "Abliterated/Uncensored"
+    updated, count = re.subn(r"\b(?:abliterated|uncensored)\b", label, name, count=1, flags=re.I)
+    return updated if count else f"{name} ({label})"
 
 
 def canonical_listing_id(model_id: str, models: Mapping[str, object]) -> str:

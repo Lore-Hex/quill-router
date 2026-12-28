@@ -16,7 +16,7 @@ import (
 // dict with an empty default factory (tags when the merged map is empty);
 // a field with any other default is always written. The order here is
 // immaterial: Canonical sorts.
-func payloadMembers(in ComposeInput, tags []ComposeTag, stream *streamPricing) pyjson.Object {
+func payloadMembers(in ComposeInput, tags []ComposeTag, stageDReason, pricingSnapshot string) pyjson.Object {
 	first := in.Candidates[0]
 	models := make([]string, len(in.Candidates))
 	endpoints := make([]string, len(in.Candidates))
@@ -50,7 +50,7 @@ func payloadMembers(in ComposeInput, tags []ComposeTag, stream *streamPricing) p
 		{Key: "additional_cost_reservation_microdollars", Value: int64(0)},
 		{Key: "native_batch_eligible", Value: false},
 		{Key: "settlement", Value: "local"},
-		{Key: "stage_d_reason", Value: in.StageDReason},
+		{Key: "stage_d_reason", Value: stageDReason},
 		{Key: "stage_d_prompt_tokens", Value: in.EstimatedInputTokens},
 		{Key: "stage_d_max_output_tokens", Value: in.OutputEstimate},
 		{Key: "stage_d_boot_kid", Value: in.BootKid},
@@ -64,11 +64,12 @@ func payloadMembers(in ComposeInput, tags []ComposeTag, stream *streamPricing) p
 	if in.GatewayRequestID != nil {
 		p = append(p, pyjson.Member{Key: "gateway_request_id", Value: *in.GatewayRequestID})
 	}
-	if stream != nil {
-		// A stream Stage D lets in: the row's pricing snapshot, and its
-		// heartbeat_seq, 0 until the first heartbeat.
+	if pricingSnapshot != "" {
+		// Frozen pricing on the row (StageDOK stream or step 17 non-streaming):
+		// pricing_snapshot and heartbeat_seq 0 (storage_gcp.py sets heartbeat_seq
+		// to 0 whenever pricing_snapshot is written).
 		p = append(p,
-			pyjson.Member{Key: "pricing_snapshot", Value: stream.snapshot},
+			pyjson.Member{Key: "pricing_snapshot", Value: pricingSnapshot},
 			pyjson.Member{Key: "heartbeat_seq", Value: int64(0)},
 		)
 	}

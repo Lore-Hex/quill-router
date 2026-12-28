@@ -3,15 +3,18 @@ package gwauth
 // The authorize request as Python's route reads it
 // (docs/design/fast-admission-e2-decide.md, §3, §7 and §8.2): the body
 // parsed strictly as schemas.GatewayAuthorizeRequest, and the headers the
-// route reads. Whatever Go cannot hold exactly as Python would (a float, a
-// duplicate key, a value pydantic would coerce, a string whose whitespace
-// Python strips differently) is a Pass with its §3 reason, never a guess.
+// route reads. Whatever Go cannot hold exactly as Python would (a float
+// other than provider.max_price's limits, a duplicate key, a value pydantic
+// would coerce, a string whose whitespace Python strips differently) is a
+// Pass with its §3 reason, never a guess.
 
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"math/big"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
@@ -33,8 +36,8 @@ type Request struct {
 	// Dump is §7 step 1: the declared fields present and not null, with
 	// their defaults, strings stripped, then the extras whose value is not
 	// null; body order, defaults last. cache_affinity_key,
-	// cache_affinity_explicit, idempotency_key_source and gateway_request_id
-	// are excluded, as the schema excludes them.
+	// cache_affinity_explicit, idempotency_key_source, gateway_request_id
+	// and peanut_open_ms are excluded, as the schema excludes them.
 	Dump    pyjson.Object
 	Routing routingsnapshot.Request
 	// Model is body.model stripped (identity under
@@ -73,9 +76,12 @@ type Request struct {
 	inferenceReceipt bool
 }
 
-// Pass is why a request goes to Python; "" is none.
+// Pass is why a request goes to Python; "" is none. FloatAt is where the
+// first float is of a request passed as body.float (float_at.go), "" for
+// any other reason: the decide line counts it, and nothing decides on it.
 type Pass struct {
-	Reason string
+	Reason  string
+	FloatAt string
 }
 
 // Passed reports whether the request goes to Python.
@@ -146,7 +152,7 @@ func parseBody(body []byte, h Headers) (Request, pyjson.Object, Pass) {
 	case errors.Is(err, pyjson.ErrDuplicateKey):
 		return Request{}, nil, passFor(ReasonDuplicateKey)
 	case errors.Is(err, pyjson.ErrNonFinite):
-		return Request{}, nil, passFor(ReasonFloat)
+		return Request{}, nil, Pass{Reason: ReasonFloat, FloatAt: FloatAtNonFinite}
 	case err != nil:
 		return Request{}, nil, passFor(ReasonUnparseable)
 	}
@@ -154,8 +160,22 @@ func parseBody(body []byte, h Headers) (Request, pyjson.Object, Pass) {
 	if !ok {
 		return Request{}, nil, passFor(ReasonUnparseable)
 	}
-	if hasFloat(object) {
-		return Request{}, nil, passFor(ReasonFloat)
+	for _, field := range object {
+		switch field.Key {
+		case "peanut_delivery_v1":
+			// Only the control plane can issue delivery without a hold.
+			// Do not turn this opt-in into a reserve or fingerprint it.
+			return Request{}, nil, passFor(ReasonPricedExtra)
+		case "rampart_applied", "aligned_only":
+			// The control plane prices and reserves both BYOK amounts, and
+			// it alone knows which models the aligned-only path may serve.
+			return Request{}, nil, passFor(ReasonPricedExtra)
+		}
+	}
+	if passingFloat(object) {
+		// Located only once the request passes: the requests that do not
+		// pass here pay nothing for it.
+		return Request{}, nil, Pass{Reason: ReasonFloat, FloatAt: floatAt(object)}
 	}
 	r, p := parseSchema(object)
 	r.Async.V1 = exactlyAsyncV1(h.SettlementMode)
@@ -202,7 +222,9 @@ func shallowAndShort(body []byte) bool {
 }
 
 // hasFloat reports a number with a fraction or an exponent anywhere: Python
-// reads it as a float, whose repr Go does not hold to the fingerprint.
+// reads it as a float. The body's one place a float does not pass is
+// provider.max_price's limits (passingFloat); everywhere else Go passes
+// rather than decide on a float.
 func hasFloat(v any) bool {
 	switch v := v.(type) {
 	case json.Number:
@@ -256,7 +278,10 @@ var requestLogID = regexp.MustCompile(`^rlog_[0-9a-f]{32}$`)
 
 // declared is every field of schemas.GatewayAuthorizeRequest.
 var declared = map[string]field{
+	"peanut_delivery_v1":        {kind: kindBool, strict: true, exclude: true},
+	"peanut_open_ms":            {kind: kindInt, optional: true, bounded: true, min: 1, max: math.MaxInt64, strict: true, exclude: true},
 	"speech_input_characters":   {kind: kindInt, optional: true, bounded: true, min: 1, max: 60_000},
+	"speech_input_bytes":        {kind: kindInt, optional: true, bounded: true, min: 1, max: 1024, strict: true},
 	"transcription_duration_ms": {kind: kindInt, optional: true, bounded: true, min: 1, max: 600_000, strict: true},
 	"video_resolution":          {kind: kindStr, optional: true},
 	"cache_affinity_key":        {kind: kindStr, optional: true, exclude: true, pattern: hex64},
@@ -291,6 +316,8 @@ var declared = map[string]field{
 	"route_failures":            {kind: kindStrList, optional: true},
 	"route_type":                {kind: kindStr, optional: true},
 	"inference_receipt":         {kind: kindBool, dflt: false},
+	"rampart_applied":           {kind: kindBool},
+	"aligned_only":              {kind: kindBool},
 	"additional_cost_reservation_microdollars": {kind: kindInt, dflt: json.Number("0"), bounded: true, min: 0,
 		max: 100_000_000},
 	"invocation_nonce": {kind: kindStr, optional: true, max: 64},
@@ -330,7 +357,7 @@ func typeOf(f field, v any) verdict {
 	case kindInt:
 		switch v := v.(type) {
 		case json.Number:
-			return exact // hasFloat already passed fractions and exponents
+			return exact // passingFloat already passed fractions and exponents
 		case bool:
 			return laxUnlessStrict(f)
 		case string:
@@ -483,6 +510,10 @@ func build(object pyjson.Object, values map[string]any) (Request, Pass) {
 		f, isDeclared := declared[m.Key]
 		if m.Key == "input_modalities" {
 			r.Async.InputModalities = true // model_fields_set: present, null included
+			names := stringsOf(m.Value)
+			r.Async.TextAndImages = len(names) > 0 && !slices.ContainsFunc(names, func(name string) bool {
+				return name != "text" && name != "image"
+			})
 		}
 		if !isDeclared {
 			// body.model_extra holds a null extra too.
@@ -603,14 +634,20 @@ func build(object pyjson.Object, values map[string]any) (Request, Pass) {
 		return Request{}, p
 	}
 	r.Routing = routing
-	r.Async.Streamed = r.Streamed()
+	r.Async.InvocationNonce = r.InvocationNonce
+	r.Async.Streamed = r.Streamed() && (r.Async.RouteType == nil || *r.Async.RouteType != "decide")
 	r.EstimatedInputTokens = 1
 	if routing.EstimatedInputTokens != nil {
 		r.EstimatedInputTokens = *routing.EstimatedInputTokens
 	}
 	r.OutputEstimate = 512
+	var limit *int64
 	for _, v := range []*int64{routing.MaxOutputTokens, routing.MaxCompletionTokens, routing.MaxTokens} {
 		if v != nil {
+			if limit != nil && *limit != *v {
+				return refuse()
+			}
+			limit = v
 			r.OutputEstimate = *v
 		}
 	}
@@ -618,8 +655,10 @@ func build(object pyjson.Object, values map[string]any) (Request, Pass) {
 }
 
 // routingOf is the evaluator's input: the body's routing fields as sent
-// (Evaluate strips them itself). An integer beyond int64, which Python
-// holds and Go's evaluator does not, passes.
+// (Evaluate strips them itself), each number literal as the body spelled it
+// (pyjson's NumbersAsWritten): the evaluator reads provider.max_price's
+// limits from their literals, never from a float. An integer beyond int64,
+// which Python holds and Go's evaluator does not, passes.
 func routingOf(values, dumped map[string]any) (routingsnapshot.Request, Pass) {
 	var req routingsnapshot.Request
 	req.Model = values["model"].(string)
@@ -637,7 +676,7 @@ func routingOf(values, dumped map[string]any) (routingsnapshot.Request, Pass) {
 		if !present || v == nil {
 			continue
 		}
-		raw, err := pyjson.Dumps(v, pyjson.Options{})
+		raw, err := pyjson.Dumps(v, pyjson.Options{NumbersAsWritten: true})
 		if err != nil {
 			return req, passFor(ReasonEvaluatorInput)
 		}

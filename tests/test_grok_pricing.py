@@ -152,3 +152,43 @@ def test_write_provider_manifest_preserves_grok_46_price_tiers(
     ]
     assert "price_tiers" not in rows["x-ai/grok-4.5"]
     assert notes == ["grok: refreshed provider_models/grok.json (2 priced rows)"]
+
+
+LONG_CONTEXT = {
+    "long_context_threshold": 200_000,
+    "prompt_text_token_price_long_context": 40_000,
+    "completion_text_token_price_long_context": 120_000,
+    "cached_prompt_text_token_price_long_context": 10_000,
+}
+
+
+@pytest.mark.parametrize("stated", [
+    ["long_context_threshold"],
+    ["prompt_text_token_price_long_context"],
+    ["completion_text_token_price_long_context"],
+    ["cached_prompt_text_token_price_long_context"],
+    ["prompt_text_token_price_long_context", "completion_text_token_price_long_context"],
+])
+def test_half_a_long_context_tariff_is_not_a_flat_price(stated: list[str]) -> None:
+    row = {"id": "grok-4.6", "prompt_text_token_price": 20_000, "completion_text_token_price": 60_000}
+    price = grok._price(row)
+    assert price is not None and len(price.tiers) == 1
+    price = grok._price(row | LONG_CONTEXT)
+    assert price is not None and len(price.tiers) == 2
+    with pytest.raises(RuntimeError, match="only part of the long-context tariff of grok-4.6"):
+        grok._price(row | {name: LONG_CONTEXT[name] for name in stated})
+
+
+def test_a_long_context_tariff_without_its_cached_price_is_half_a_tariff() -> None:
+    row = {"id": "grok-4.6", "prompt_text_token_price": 20_000, "completion_text_token_price": 60_000,
+           "cached_prompt_text_token_price": 5_000, **LONG_CONTEXT}
+    price = grok._price(row)
+    assert price is not None
+    assert [tier.prompt_cached_micro_per_m for tier in price.tiers] == [500_000, 1_000_000]
+    del row["cached_prompt_text_token_price_long_context"]
+    with pytest.raises(RuntimeError, match="only part of the long-context tariff of grok-4.6"):
+        grok._price(row)
+    del row["cached_prompt_text_token_price"]
+    price = grok._price(row)
+    assert price is not None
+    assert [tier.prompt_cached_micro_per_m for tier in price.tiers] == [None, None]

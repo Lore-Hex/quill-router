@@ -1,0 +1,762 @@
+{
+  "version": 1,
+  "description": "Shared hold snapshot_usage and logical Snapshot.Usage test cases for fastpath/internal/record and fastpath/internal/store. raw_hex is null for a nil slice (SQL NULL) and empty string for a non-nil empty slice. accept_commit reflects CommitRequest.validate with snapshot sequence columns set for non-nil inputs.",
+  "cases": [
+    {
+      "name": "nil_null",
+      "raw_hex": null,
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "SQL NULL (nil slice): refused as logical usage, accepted as empty stored hold usage and commit row."
+    },
+    {
+      "name": "empty_non_nil",
+      "raw_hex": "",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": false,
+      "reason": "Non-nil empty byte slice: refused as logical usage; ValidateStoredHoldUsage checks len==0, while CommitRequest.validate separately rejects non-nil empty bytes."
+    },
+    {
+      "name": "letter_u",
+      "raw_hex": "75",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Leading byte 'u' is neither '{' nor wrapper prefix 0x01."
+    },
+    {
+      "name": "json_array",
+      "raw_hex": "5b315d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "JSON array does not start with '{' or wrapper prefix 0x01."
+    },
+    {
+      "name": "json_number",
+      "raw_hex": "313233",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "JSON number does not start with '{' or wrapper prefix 0x01."
+    },
+    {
+      "name": "json_string",
+      "raw_hex": "227822",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "JSON string does not start with '{' or wrapper prefix 0x01."
+    },
+    {
+      "name": "json_bool",
+      "raw_hex": "74727565",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "JSON boolean does not start with '{' or wrapper prefix 0x01."
+    },
+    {
+      "name": "json_null_text",
+      "raw_hex": "6e756c6c",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "JSON null literal does not start with '{' or wrapper prefix 0x01."
+    },
+    {
+      "name": "space",
+      "raw_hex": "20",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Single space byte is not a valid legacy object or wrapper."
+    },
+    {
+      "name": "leading_space_object",
+      "raw_hex": "207b7d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Leading whitespace before '{' fails strict first-byte check."
+    },
+    {
+      "name": "zero_byte",
+      "raw_hex": "00",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Reserved NUL leading byte 0x00 is rejected in all domains."
+    },
+    {
+      "name": "byte_0x02",
+      "raw_hex": "02",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Unknown leading byte 0x02 is rejected in all domains."
+    },
+    {
+      "name": "high_byte_0xff",
+      "raw_hex": "ff",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Invalid UTF-8 leading byte 0xff is rejected in all domains."
+    },
+    {
+      "name": "utf8_bom_object",
+      "raw_hex": "efbbbf7b7d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "UTF-8 BOM before '{' fails strict first-byte check."
+    },
+    {
+      "name": "bare_magic_0x01",
+      "raw_hex": "01",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Truncated wrapper missing its version byte."
+    },
+    {
+      "name": "unknown_version_0x01_0x00",
+      "raw_hex": "01007b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper version 0x00 is unsupported."
+    },
+    {
+      "name": "unknown_version_0x01_0x02",
+      "raw_hex": "0102",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper version 0x02 is unsupported."
+    },
+    {
+      "name": "unknown_version_0x01_0x02_with_body",
+      "raw_hex": "01027b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper version 0x02 is unsupported even with a valid v1 body."
+    },
+    {
+      "name": "wrapper_empty_body",
+      "raw_hex": "0101",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 prefix with no JSON payload."
+    },
+    {
+      "name": "wrapper_corrupt_json",
+      "raw_hex": "01017b22636f756e7473223a",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 with truncated JSON object."
+    },
+    {
+      "name": "wrapper_non_object_array",
+      "raw_hex": "01015b5d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 payload must be a JSON object, not an array."
+    },
+    {
+      "name": "wrapper_non_object_null",
+      "raw_hex": "01016e756c6c",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 payload must be a JSON object, not null."
+    },
+    {
+      "name": "wrapper_noncanonical_html_escape_lt",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a225c7530303363222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 is encoded without HTML escaping, so \\u003c is non-canonical."
+    },
+    {
+      "name": "wrapper_noncanonical_html_escape_gt",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a225c7530303365222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 is encoded without HTML escaping, so \\u003e is non-canonical."
+    },
+    {
+      "name": "wrapper_noncanonical_html_escape_amp",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a225c7530303236222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 is encoded without HTML escaping, so \\u0026 is non-canonical."
+    },
+    {
+      "name": "wrapper_noncanonical_surrogate_pair",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a225c75443833445c7544453030222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Escaped surrogate pair in wrapper v1 is non-canonical; raw UTF-8 is required."
+    },
+    {
+      "name": "wrapper_noncanonical_key_order",
+      "raw_hex": "01017b22746f6b656e73223a302c22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261227d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 keys out of canonical struct order."
+    },
+    {
+      "name": "wrapper_noncanonical_counts_key_order",
+      "raw_hex": "01017b22636f756e7473223a7b22726561736f6e696e675f746f6b656e73223a302c2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 nested counts keys out of canonical alphabetical order."
+    },
+    {
+      "name": "wrapper_noncanonical_trailing_newline",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d0a",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 with trailing newline from json.Encoder fails canonical equality."
+    },
+    {
+      "name": "wrapper_noncanonical_leading_space",
+      "raw_hex": "0101207b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 with leading space before '{' fails canonical equality."
+    },
+    {
+      "name": "wrapper_noncanonical_inner_whitespace",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a20307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 with interior space fails canonical equality."
+    },
+    {
+      "name": "wrapper_trailing_bytes",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d78",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 with trailing token after JSON object."
+    },
+    {
+      "name": "wrapper_utf8_bom",
+      "raw_hex": "0101efbbbf7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 with UTF-8 BOM before JSON object."
+    },
+    {
+      "name": "wrapper_extra_key",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a302c226578747261223a317d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 must have exactly the 3 keys counts, endpoint, tokens."
+    },
+    {
+      "name": "wrapper_missing_tokens_key",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261227d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 missing required tokens key."
+    },
+    {
+      "name": "wrapper_missing_endpoint_key",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 missing required endpoint key."
+    },
+    {
+      "name": "wrapper_missing_counts_key",
+      "raw_hex": "01017b22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 missing required counts key."
+    },
+    {
+      "name": "wrapper_missing_count_field",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 counts object missing reasoning_tokens."
+    },
+    {
+      "name": "wrapper_extra_count_field",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a302c226578747261223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 counts object has an unexpected extra key."
+    },
+    {
+      "name": "wrapper_duplicate_key",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a302c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 has duplicate tokens key."
+    },
+    {
+      "name": "wrapper_duplicate_count_key",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a302c22696e7075745f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 counts object has duplicate input_tokens key."
+    },
+    {
+      "name": "wrapper_wrong_case_key",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22546f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 has wrong-case key Tokens."
+    },
+    {
+      "name": "wrapper_wrong_case_count_key",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22496e7075745f546f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 counts object has wrong-case key Input_Tokens."
+    },
+    {
+      "name": "wrapper_null_counts",
+      "raw_hex": "01017b22636f756e7473223a6e756c6c2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 counts cannot be null."
+    },
+    {
+      "name": "wrapper_null_endpoint",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a6e756c6c2c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 endpoint cannot be null."
+    },
+    {
+      "name": "wrapper_null_tokens",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a6e756c6c7d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 tokens cannot be null."
+    },
+    {
+      "name": "wrapper_negative_count",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a2d312c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 count cannot be negative."
+    },
+    {
+      "name": "wrapper_negative_zero_tokens",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a2d307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 tokens rejects -0."
+    },
+    {
+      "name": "wrapper_negative_tokens",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a2d357d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "A wrapped token count below zero, in its canonical spelling: refused for its value, since the bytes match their own re-encoding."
+    },
+    {
+      "name": "wrapper_overflow_tokens",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a393232333337323033363835343737353830387d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 tokens rejects MaxInt64 + 1."
+    },
+    {
+      "name": "wrapper_leading_zero_tokens",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a30317d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 tokens rejects leading zero."
+    },
+    {
+      "name": "wrapper_float_tokens",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a312e307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 tokens rejects floating-point spelling."
+    },
+    {
+      "name": "wrapper_empty_endpoint",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a22222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 endpoint cannot be empty."
+    },
+    {
+      "name": "wrapper_unstripped_endpoint",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a22206570222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 endpoint cannot have leading whitespace."
+    },
+    {
+      "name": "wrapper_lone_surrogate_endpoint",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a225c7544383030222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 endpoint cannot contain an unpaired surrogate."
+    },
+    {
+      "name": "wrapper_invalid_utf8_endpoint",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a22ff222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 endpoint cannot contain raw invalid UTF-8."
+    },
+    {
+      "name": "wrapper_oversized_padded",
+      "raw_hex": "010120202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020207b7d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": false,
+      "accept_commit": false,
+      "reason": "Wrapper v1 exceeds MaxWrappedUsageBytes (1077)."
+    },
+    {
+      "name": "wrapper_valid_min",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a2261222c22746f6b656e73223a307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Valid canonical 184-byte wrapper v1: refused in logical Snapshot.Usage (even without pair), accepted as stored hold usage and commit row."
+    },
+    {
+      "name": "wrapper_valid_typical",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a3130302c22696e7075745f746f6b656e73223a3530302c226f75747075745f746f6b656e73223a3530302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a22656565656565656565656565656565656565656565656565222c22746f6b656e73223a313030307d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Valid canonical 216-byte wrapper v1: refused in logical Snapshot.Usage, accepted as stored hold usage and commit row."
+    },
+    {
+      "name": "wrapper_valid_unescaped_html",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a22613c623e2663222c22746f6b656e73223a357d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Valid canonical wrapper v1 with raw unescaped <, >, &: refused in logical Snapshot.Usage, accepted as stored hold usage and commit row."
+    },
+    {
+      "name": "wrapper_valid_non_bmp_raw_utf8",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a302c2263616368655f726561645f696e7075745f746f6b656e73223a302c22696e7075745f746f6b656e73223a302c226f75747075745f746f6b656e73223a302c2270726963655f746965725f696e7075745f746f6b656e73223a302c22726561736f6e696e675f746f6b656e73223a307d2c22656e64706f696e74223a22f09f9880222c22746f6b656e73223a357d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Valid canonical wrapper v1 with raw 4-byte UTF-8 non-BMP rune: refused in logical Snapshot.Usage, accepted as stored hold usage and commit row."
+    },
+    {
+      "name": "wrapper_valid_max_size",
+      "raw_hex": "01017b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a393232333337323033363835343737353830372c2263616368655f726561645f696e7075745f746f6b656e73223a393232333337323033363835343737353830372c22696e7075745f746f6b656e73223a393232333337323033363835343737353830372c226f75747075745f746f6b656e73223a393232333337323033363835343737353830372c2270726963655f746965725f696e7075745f746f6b656e73223a393232333337323033363835343737353830372c22726561736f6e696e675f746f6b656e73223a393232333337323033363835343737353830377d2c22656e64706f696e74223a225c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c75303031635c7530303163222c22746f6b656e73223a393232333337323033363835343737353830377d",
+      "accept_logical_no_pair": false,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Valid canonical 1077-byte worst-case wrapper v1 (128 C0 control runes, MaxInt64 counts and tokens): refused in logical Snapshot.Usage, accepted as stored hold usage and commit row."
+    },
+    {
+      "name": "legacy_empty_object",
+      "raw_hex": "7b7d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Empty JSON object starts with '{': accepted as legacy/unpaired and stored, refused when counts/endpoint pair is present."
+    },
+    {
+      "name": "legacy_out_40",
+      "raw_hex": "7b226f7574223a34307d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Legacy non-tokens JSON object: accepted without pair and stored, refused when pair is present."
+    },
+    {
+      "name": "legacy_tokens_zero",
+      "raw_hex": "7b22746f6b656e73223a307d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": true,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Canonical tokens object with zero: accepted in all domains."
+    },
+    {
+      "name": "legacy_tokens_5",
+      "raw_hex": "7b22746f6b656e73223a357d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": true,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Canonical tokens object with 5: accepted in all domains."
+    },
+    {
+      "name": "legacy_tokens_max_int64",
+      "raw_hex": "7b22746f6b656e73223a393232333337323033363835343737353830377d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": true,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Canonical tokens object with MaxInt64: accepted in all domains."
+    },
+    {
+      "name": "legacy_tokens_space",
+      "raw_hex": "7b22746f6b656e73223a20357d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but space after colon is non-canonical when pair is present."
+    },
+    {
+      "name": "legacy_tokens_trailing_space",
+      "raw_hex": "7b22746f6b656e73223a357d20",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but trailing space is non-canonical when pair is present."
+    },
+    {
+      "name": "legacy_tokens_leading_zero",
+      "raw_hex": "7b22746f6b656e73223a30357d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but leading zero is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_neg_zero",
+      "raw_hex": "7b22746f6b656e73223a2d307d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but -0 is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_negative",
+      "raw_hex": "7b22746f6b656e73223a2d317d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but negative integer is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_plus",
+      "raw_hex": "7b22746f6b656e73223a2b357d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but leading plus is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_float",
+      "raw_hex": "7b22746f6b656e73223a352e307d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but float spelling is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_exp",
+      "raw_hex": "7b22746f6b656e73223a3165327d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but exponent spelling is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_overflow",
+      "raw_hex": "7b22746f6b656e73223a393232333337323033363835343737353830387d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but MaxInt64 + 1 is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_extra_key",
+      "raw_hex": "7b22746f6b656e73223a352c226f7574223a317d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but extra key is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_wrong_case",
+      "raw_hex": "7b22546f6b656e73223a357d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but wrong-case key is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_escaped_key",
+      "raw_hex": "7b225c75303037346f6b656e73223a357d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but escaped key is non-canonical when pair is present."
+    },
+    {
+      "name": "legacy_tokens_null",
+      "raw_hex": "7b22746f6b656e73223a6e756c6c7d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but null value is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_string",
+      "raw_hex": "7b22746f6b656e73223a2235227d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but string value is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_bool",
+      "raw_hex": "7b22746f6b656e73223a747275657d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but bool value is rejected when pair is present."
+    },
+    {
+      "name": "legacy_tokens_duplicate",
+      "raw_hex": "7b22746f6b656e73223a352c22746f6b656e73223a357d",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Starts with '{' so valid legacy/stored, but duplicate tokens key is rejected when pair is present."
+    },
+    {
+      "name": "legacy_bare_open_brace",
+      "raw_hex": "7b",
+      "accept_logical_no_pair": true,
+      "accept_logical_with_pair": false,
+      "accept_stored": true,
+      "accept_commit": true,
+      "reason": "Single '{' byte: legacy unpaired and stored checks only inspect the leading '{', while paired logical usage requires canonical tokens JSON."
+    }
+  ]
+}

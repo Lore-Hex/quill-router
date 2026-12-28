@@ -4,6 +4,8 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
 
 from trusted_router.adapter import (
     messages_to_chat_body,
@@ -33,22 +35,17 @@ def test_resolve_max_output_tokens_accepts_all_spellings(
     assert resolve_max_output_tokens(body) == expected
 
 
-def test_resolve_max_output_tokens_precedence() -> None:
-    assert (
-        resolve_max_output_tokens({
-            "max_tokens": 100,
-            "max_completion_tokens": 200,
-            "max_output_tokens": 300,
-        })
-        == 100
-    )
-    assert (
-        resolve_max_output_tokens({
-            "max_completion_tokens": 200,
-            "max_output_tokens": 300,
-        })
-        == 200
-    )
+@pytest.mark.parametrize("fields", [
+    {"max_tokens": 100, "max_completion_tokens": 200},
+    {"max_tokens": 100, "max_output_tokens": 200},
+    {"max_completion_tokens": 100, "max_output_tokens": 200},
+])
+def test_conflicting_caps_refused_before_reserving(fields: dict[str, int]) -> None:
+    with pytest.raises(HTTPException) as exc:
+        resolve_max_output_tokens(fields)
+    assert exc.value.status_code == 400
+    with pytest.raises(ValidationError, match="output token limits must agree"):
+        GatewayAuthorizeRequest.model_validate({"api_key_hash": "hash", "model": "x", **fields})
 
 
 def test_gateway_authorize_request_uses_max_completion_tokens_for_output_estimate() -> None:
@@ -61,15 +58,17 @@ def test_gateway_authorize_request_uses_max_completion_tokens_for_output_estimat
     assert body.output_estimate == 8000
 
 
-def test_gateway_authorize_request_prefers_max_tokens_for_output_estimate() -> None:
+def test_equal_aliases_produce_one_output_estimate() -> None:
     body = GatewayAuthorizeRequest(
         api_key_hash="hash",
         model="openai/gpt-5.4-nano",
         max_tokens=100,
-        max_completion_tokens=8000,
+        max_completion_tokens=100,
+        max_output_tokens=100,
     )
 
     assert body.output_estimate == 100
+    assert resolve_max_output_tokens(body.model_dump()) == 100
 
 
 @pytest.mark.parametrize(

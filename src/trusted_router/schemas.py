@@ -171,8 +171,16 @@ class CreateKeyRequest(_Lenient):
     limit_monthly: Decimal | None = None
     # False = hard-limit (429, default); True = alert by email without blocking.
     budget_alert_only: bool = False
-    budget_strict: bool = False
+    budget_strict: bool = Field(
+        default=False,
+        description=(
+            "Strict estimated-cost admission, fixed for the key's lifetime. Set the key's "
+            "limits here: a strict key created with no limit can never gain one."
+        ),
+    )
     include_byok_in_limit: bool = True
+    # Drop unknown and unsupported request parameters instead of refusing.
+    lenient: bool = False
     expires_at: str | None = None
     workspace_id: str | None = None
     management: bool = False
@@ -200,6 +208,7 @@ class PatchKeyRequest(_Lenient):
     limit_monthly: Decimal | None = None
     budget_alert_only: bool | None = None
     include_byok_in_limit: bool | None = None
+    lenient: bool | None = None
     tags: dict[str, Any] | None = None
 
     @field_validator("limit", "limit_daily", "limit_weekly", "limit_monthly", mode="before")
@@ -211,6 +220,8 @@ class PatchKeyRequest(_Lenient):
 class UpsertByokRequest(_Strict):
     api_key: str | None = None
     key: str | None = None
+    # A native credential object, for amazon-bedrock, google-vertex and azure.
+    credential: dict[str, Any] | None = None
     secret_ref: str | None = None
     key_hint: str | None = Field(default=None, max_length=80)
 
@@ -339,6 +350,9 @@ class GatewayBootCapabilities(BaseModel):
     # terminals and redelivers them until the control plane answers. Stored
     # and exposed on the authorize boot context; nothing gates on it yet.
     settle_outbox: StrictBool = False
+    # Step 15. The enclave implements the /v1/messages heartbeat and settlement
+    # contract. Stored only in increment 1; nothing gates on it yet.
+    messages_heartbeat: StrictBool = False
 
 
 class GatewayBootRegistrationRequest(_Strict):
@@ -409,7 +423,11 @@ class RequestBillingResponse(BaseModel):
 
 
 class GatewayAuthorizeRequest(_Lenient):
+    # Per-invocation offer in the boot-signed body, not request identity.
+    peanut_open_ms: int | None = Field(default=None, strict=True, ge=1, le=2**63-1, exclude=True)
+    peanut_delivery_v1: bool = Field(default=False, strict=True, exclude=True)
     speech_input_characters: int | None = Field(default=None, ge=1, le=60_000)
+    speech_input_bytes: int | None = Field(default=None, strict=True, ge=1, le=1024)
     transcription_duration_ms: int | None = Field(default=None, ge=1, le=600_000, strict=True)
     video_resolution: str | None = None
     # Enclave-derived opaque routing hints; never persist them with activity.
@@ -460,6 +478,11 @@ class GatewayAuthorizeRequest(_Lenient):
     # Set only by the attested gateway after validating x-inference-receipt.
     # The control plane freezes the resulting total fee on the authorization.
     inference_receipt: bool = False
+    rampart_applied: bool = Field(default=False, strict=True, exclude_if=lambda applied: not applied)
+    # Set only by the attested gateway for its /v1/standard path, which was
+    # named /v1/aligned at first; the field keeps that name. It is part of
+    # the idempotency fingerprint, so a key cannot be replayed across the two.
+    aligned_only: bool = Field(default=False, strict=True, exclude_if=lambda only: not only)
     # Attested hosted tools may reserve a bounded non-token cost on the same
     # atomic hold as their planner model call. This is internal-only and is
     # accepted only for enclave-owned hosted tools and asynchronous media.
@@ -478,6 +501,9 @@ class GatewayAuthorizeRequest(_Lenient):
 
     @model_validator(mode="after")
     def key_identifier_required(self) -> GatewayAuthorizeRequest:
+        limits = (self.max_tokens, self.max_completion_tokens, self.max_output_tokens)
+        if len({limit for limit in limits if limit is not None}) > 1:
+            raise ValueError("output token limits must agree")
         if not self.api_key_hash and not self.api_key_lookup_hash:
             raise ValueError("api_key_hash or api_key_lookup_hash is required")
         self.model = canonical_router_model_id(self.model)
@@ -578,6 +604,9 @@ class GatewayValidateRequest(_Lenient):
     api_key_lookup_hash: str | None = Field(default=None, min_length=1)
     route_type: str | None = None
     contract_rejection: GatewayContractRejection | None = None
+    # The gateway asking whether the key is lenient before it drops a
+    # parameter, not a request that already failed.
+    lenience_probe: bool = False
 
     @model_validator(mode="after")
     def key_identifier_required(self) -> GatewayValidateRequest:
@@ -643,6 +672,7 @@ class GatewaySettleRequest(_Lenient):
     # and Gemini prompt counts INCLUDE the cached subset.
     cache_read_input_tokens: int | None = Field(default=None, ge=0)
     cache_creation_input_tokens: int | None = Field(default=None, ge=0)
+    cache_creation_1h_input_tokens: int | None = Field(default=None, ge=0)
     # Provider-reported initial context used only to choose a context-priced
     # tier. actual_input_tokens remains the complete billable input count.
     price_tier_input_tokens: int | None = Field(default=None, ge=0)
@@ -698,6 +728,10 @@ class GatewaySettleRequest(_Lenient):
     @property
     def cache_creation_count(self) -> int:
         return self.cache_creation_input_tokens or 0
+
+    @property
+    def cache_creation_1h_count(self) -> int:
+        return min(self.cache_creation_1h_input_tokens or 0, self.cache_creation_count)
 
     @property
     def selected_model_id(self) -> str | None:

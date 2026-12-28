@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import Request, Response
 
 from trusted_router.ai_referrals import ai_referral_platform
+from trusted_router.auth import SESSION_COOKIE_NAME
 from trusted_router.config import Settings
 from trusted_router.exchange_analytics import EXCHANGE_MARKET_SLUGS, HOST_RE, PAGE_RE, market_for
 from trusted_router.google_ads_conversions import encrypt_google_ads_click_id
@@ -35,6 +36,10 @@ from trusted_router.marketing_experiments import (
     ONBOARDING_EXPERIMENT_ID,
     assigned_onboarding_cell,
     valid_experiment_identity,
+)
+from trusted_router.request_limits import (
+    UNTRUSTED_LOAD_BALANCER_SUBJECT,
+    normalized_client_identity,
 )
 from trusted_router.storage import STORE
 from trusted_router.storage_models import AcquisitionAttribution, iso_now
@@ -50,6 +55,16 @@ _MAX_COOKIE_BYTES = 3_800
 _ANONYMOUS_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 _CLICK_ID_RE = re.compile(r"^[A-Za-z0-9._~-]{1,256}$")
 _RAW_CLICK_ID_FIELDS = ("gclid", "gbraid", "wbraid", "twclid")
+# Sign-in starts the exchange sites link to directly. Only a tagged visit is
+# captured; every other /auth request stays excluded.
+_TAGGED_SIGN_IN_PATHS = frozenset({"/auth/google/login", "/auth/github/login"})
+# Apps link people straight to the keys page. Signed out, it redirects to the
+# home page, which would otherwise be recorded as where they landed. /console
+# redirects to the keys page, so it is recorded as itself.
+_CONSOLE_ENTRY_PATHS = frozenset({"/console", "/console/api-keys"})
+# A quicker second click from the same site looks just like the redirect, so it
+# keeps the earlier landing. Long enough for a slow page, short enough to be rare.
+_CONSOLE_REDIRECT_SECONDS = 15
 _GOOGLE_CLICK_ID_FIELDS = ("gclid", "gbraid", "wbraid")
 _CLICK_FINGERPRINT_FIELDS = tuple(f"{name}_fingerprint" for name in _RAW_CLICK_ID_FIELDS)
 _AUTOMATED_USER_AGENT_TOKENS = (
@@ -127,8 +142,11 @@ def prepare_request_attribution(
     now = iso_now()
     if context is None:
         anonymous_id = uuid.uuid4().hex
-        if (request.url.path == '/' and not _has_explicit_campaign_touch(request)
-                and 'tr_exp' not in request.query_params and 'tr_cell' not in request.query_params):
+        # Console entries reach the home page next, without their query, so they stay in the experiment.
+        joins_onboarding = request.url.path in _CONSOLE_ENTRY_PATHS or (
+            request.url.path == '/' and 'tr_exp' not in request.query_params and 'tr_cell' not in request.query_params
+        )
+        if joins_onboarding and not _has_explicit_campaign_touch(request):
             touch['experiment_id'] = ONBOARDING_EXPERIMENT_ID
             touch['experiment_cell_id'] = assigned_onboarding_cell(anonymous_id)
         context = AttributionContext(
@@ -140,7 +158,9 @@ def prepare_request_attribution(
             google_click_id=google_click_id,
         )
         changed = True
-    elif _has_explicit_campaign_touch(request) or ai_referral_platform(_external_referer_host(request)):
+    elif _has_explicit_campaign_touch(request) or (
+        ai_referral_platform(_external_referer_host(request)) and not _follows_console_redirect(request, context)
+    ):
         first_touch = dict(context.first_touch)
         # The experiment redirect happens after the first landing. Freeze its
         # first actual assignment while retaining the original acquisition touch.
@@ -287,6 +307,22 @@ def request_attribution(request: Request) -> AttributionContext | None:
     return value if isinstance(value, AttributionContext) else None
 
 
+def _website_network_fields(request: Request) -> dict[str, str]:
+    """Only the gateway-overwritten, public peer of this website request."""
+    app = request.scope.get("app")
+    settings = getattr(getattr(app, "state", None), "settings", None)
+    if (not isinstance(settings, Settings) or settings.rate_limit_client_ip_mode != "edge_header"
+            or settings.environment.casefold() in {"test", "local"} or _privacy_signal_enabled(request)):
+        return {}
+    peer = normalized_client_identity(request, settings)
+    if peer == UNTRUSTED_LOAD_BALANCER_SUBJECT:
+        return {}
+    address = ipaddress.ip_address(peer)
+    if address.is_global and not address.is_multicast:
+        return {"website_client_ip": address.compressed}
+    return {}
+
+
 def record_signup_attribution(
     request: Request,
     *,
@@ -311,7 +347,7 @@ def record_signup_attribution(
                 attribution_id=context.anonymous_id,
             )
         except Exception as exc:  # noqa: BLE001 - attribution never blocks signup.
-            log.warning(
+            _safe_warn(
                 "acquisition.google_click_encrypt_failed",
                 extra={
                     "event": "acquisition.google_click_encrypt_failed",
@@ -340,7 +376,7 @@ def record_signup_attribution(
     try:
         created = STORE.create_acquisition_attribution(record)
     except Exception as exc:  # noqa: BLE001 - analytics must never block signup.
-        log.warning(
+        _safe_warn(
             "acquisition.signup_write_failed",
             extra={
                 "workspace_fingerprint": _fingerprint(workspace_id),
@@ -351,7 +387,7 @@ def record_signup_attribution(
     if not created:
         return
     _clear_usage_check(workspace_id)
-    domain = _verified_email_domain(verified_email)
+    domain = email_domain(verified_email)
     identity: dict[str, object] = {
         # Preserve the namespace used by the original historical export.
         "account_fingerprint": _fingerprint("tr-account:" + user_id) if user_id else "",
@@ -361,6 +397,7 @@ def record_signup_attribution(
         "customer_domain_verified": bool(domain),
         "customer_domain_basis": "verified_oauth_email" if domain else "not_linked",
         "domain_observed_at": occurred_at if domain else "",
+        **(_website_network_fields(request) if signup_provider != "email" else {}),
         # The page the sign-in started on (path only), so sign-ups can be
         # counted per page. Empty when the browser sent no same-site referer.
         "signup_path": signup_path or "",
@@ -369,11 +406,12 @@ def record_signup_attribution(
     _log_conversion("acquisition.api_key_created", record, extra=identity)
 
 
-def _verified_email_domain(email: str | None) -> str:
+def email_domain(email: str | None) -> str:
+    """Project the DNS name only; verification depends on the source of the email."""
     if not email or email.count("@") != 1:
         return ""
     host = email.rsplit("@", 1)[1].lower()
-    if len(host) > 253 or "." not in host or host.endswith((".local", ".internal", ".test", ".invalid")):
+    if len(host) > 253 or "." not in host or host.endswith((".local", ".internal", ".test", ".invalid", ".localhost")):
         return ""
     if not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", p) for p in host.split(".")):
         return ""
@@ -413,13 +451,21 @@ def record_successful_api_call(
     occurred_at: str | None = None,
 ) -> AcquisitionAttribution | None:
     """Claim first-use and seven-day retained-use milestones atomically."""
+    # A call with no time of its own was made now. It is dated to the whole
+    # second, as every milestone written here is, and its age is read to
+    # the fraction, as a call that brings its time is and as the gate
+    # opens: dated back to the start of its second, a call made just past
+    # the seventh day of a signup with a fraction would not count.
+    made_at = occurred_at or _wall_now().isoformat()
     occurred_at = occurred_at or iso_now()
     record = STORE.get_acquisition_attribution(workspace_id)
     if record is None:
         return None
     milestones = ["first_successful_api_call"]
-    if _age_seconds(record.signup_at, occurred_at) >= RETENTION_MILESTONE_SECONDS:
+    if _age_seconds(record.signup_at, made_at) >= RETENTION_MILESTONE_SECONDS:
         milestones.append("retained_api_usage_7d")
+    if record.milestones.keys() >= set(milestones):
+        return record
     record, claimed = STORE.claim_acquisition_milestones(
         workspace_id,
         milestones,
@@ -433,11 +479,20 @@ def record_successful_api_call(
     return record
 
 
+def usage_check_due(workspace_id: str) -> bool:
+    """Whether this process would claim the workspace's usage milestones
+    now: a read of the in-memory gate, which it leaves as it is."""
+    with _usage_check_lock:
+        check_after = _usage_check_after.get(workspace_id)
+        return check_after is None or check_after <= time.monotonic()
+
+
 def record_successful_api_call_safely(
     workspace_id: str,
     *,
     model: str,
     provider: str,
+    occurred_at: str | None = None,
 ) -> None:
     if not _usage_check_due(workspace_id):
         return
@@ -446,9 +501,10 @@ def record_successful_api_call_safely(
             workspace_id,
             model=model,
             provider=provider,
+            occurred_at=occurred_at,
         )
     except Exception as exc:  # noqa: BLE001 - analytics must never affect inference.
-        log.warning(
+        _safe_warn(
             "acquisition.milestone_write_failed",
             extra={
                 "workspace_fingerprint": _fingerprint(workspace_id),
@@ -463,8 +519,28 @@ def record_successful_api_call_safely(
     if "retained_api_usage_7d" in record.milestones:
         _defer_usage_check(workspace_id, 60 * 60 * 24 * 7)
         return
-    remaining = RETENTION_MILESTONE_SECONDS - _age_seconds(record.signup_at, iso_now())
-    _defer_usage_check(workspace_id, max(60, int(remaining)))
+    # The gate's clock is read before the wall's, so whatever passes between
+    # this and the gate's closing opens it that much early, never late.
+    anchor = time.monotonic()
+    remaining = _seconds_to_retention(record.signup_at, _wall_now())
+    if remaining <= 0:
+        # The seventh day has come and this call did not claim it: it was
+        # made before that day and recorded after (occurred_at). The gate
+        # stays open, so the workspace's next call claims it.
+        return
+    # To the seventh day and no further: a call made a moment past it finds
+    # the gate open.
+    _defer_usage_check(workspace_id, remaining, anchor=anchor)
+
+
+def _safe_warn(event: str, *, extra: dict[str, object] | None = None) -> None:
+    try:
+        if extra is None:
+            log.warning(event)
+        else:
+            log.warning(event, extra=extra)
+    except Exception:  # noqa: S110 - analytics logging must never interrupt callers.
+        pass
 
 
 def record_credit_purchase(
@@ -472,35 +548,50 @@ def record_credit_purchase(
     *,
     amount_microdollars: int,
     payment_method: str,
+    log_amount: bool = True,
 ) -> None:
-    """Record a credited purchase. Call only after payment-ledger dedupe wins."""
-    occurred_at = iso_now()
+    """Record a credited purchase. Call only after payment-ledger dedupe wins.
+
+    ``log_amount=False`` leaves the amount out of the log event when the payment
+    provider's charge does not confirm it.
+    """
     try:
-        record = STORE.record_acquisition_purchase(
-            workspace_id,
-            amount_microdollars=amount_microdollars,
-            occurred_at=occurred_at,
-        )
-    except Exception as exc:  # noqa: BLE001 - payment already committed; never fail webhook.
-        log.warning(
-            "acquisition.purchase_write_failed",
-            extra={
-                "workspace_fingerprint": _fingerprint(workspace_id),
-                "error": type(exc).__name__,
-            },
-        )
-        return
-    if record is None:
-        return
-    _log_conversion(
-        "acquisition.credit_purchase_completed",
-        record,
-        extra={
-            "amount_microdollars": amount_microdollars,
+        occurred_at = iso_now()
+        try:
+            record = STORE.record_acquisition_purchase(
+                workspace_id,
+                amount_microdollars=amount_microdollars,
+                occurred_at=occurred_at,
+            )
+        except Exception as exc:  # noqa: BLE001 - payment already committed; never fail webhook.
+            _safe_warn(
+                "acquisition.purchase_write_failed",
+                extra={
+                    "workspace_fingerprint": _fingerprint(workspace_id),
+                    "error": type(exc).__name__,
+                },
+            )
+            return
+        if record is None:
+            return
+        extra: dict[str, object] = {
             "payment_method": payment_method[:32],
             "purchase_number": record.purchase_count,
-        },
-    )
+        }
+        if log_amount:
+            extra["amount_microdollars"] = amount_microdollars
+        try:
+            _log_conversion("acquisition.credit_purchase_completed", record, extra=extra)
+        except Exception as exc:  # noqa: BLE001 - payment already committed; never fail webhook.
+            _safe_warn(
+                "acquisition.purchase_log_failed",
+                extra={
+                    "workspace_fingerprint": _fingerprint(workspace_id),
+                    "error": type(exc).__name__,
+                },
+            )
+    except Exception:  # noqa: S110 - analytics must never interrupt webhook callers.
+        pass
 
 
 def record_checkout_started(
@@ -508,17 +599,25 @@ def record_checkout_started(
     *,
     amount_microdollars: int,
     payment_method: str,
+    checkout_link_arm: str | None = None,
 ) -> bool:
     """Record the first successfully-created credit checkout for a workspace."""
-    record_free_credit_exhausted_safely(workspace_id)
-    return _record_post_signup_milestone_safely(
-        workspace_id,
-        "checkout_started",
-        extra={
+    try:
+        record_free_credit_exhausted_safely(workspace_id)
+        extra: dict[str, object] = {
             "amount_microdollars": max(0, amount_microdollars),
             "payment_method": payment_method[:32],
-        },
-    )
+        }
+        if checkout_link_arm:
+            extra["checkout_link_arm"] = checkout_link_arm
+        return _record_post_signup_milestone_safely(
+            workspace_id,
+            "checkout_started",
+            extra=extra,
+        )
+    except Exception:  # noqa: S110 - analytics must never interrupt checkout callers.
+        pass
+    return False
 
 
 def record_payment_method_saved(
@@ -527,11 +626,15 @@ def record_payment_method_saved(
     payment_method: str,
 ) -> bool:
     """Record the first reusable payment method confirmed by the processor."""
-    return _record_post_signup_milestone_safely(
-        workspace_id,
-        "payment_method_saved",
-        extra={"payment_method": payment_method[:32]},
-    )
+    try:
+        return _record_post_signup_milestone_safely(
+            workspace_id,
+            "payment_method_saved",
+            extra={"payment_method": payment_method[:32]},
+        )
+    except Exception:  # noqa: S110 - analytics must never interrupt billing callers.
+        pass
+    return False
 
 
 def record_free_credit_exhausted_safely(workspace_id: str) -> bool:
@@ -542,36 +645,40 @@ def record_free_credit_exhausted_safely(workspace_id: str) -> bool:
     successful inference hot path.
     """
     try:
-        record = STORE.get_acquisition_attribution(workspace_id)
-        if (
-            record is None
-            or record.starter_credit_microdollars <= 0
-            or "free_credit_exhausted" in record.milestones
-        ):
-            return False
-        from trusted_router.typed_balance import live_credit_summary
+        try:
+            record = STORE.get_acquisition_attribution(workspace_id)
+            if (
+                record is None
+                or record.starter_credit_microdollars <= 0
+                or "free_credit_exhausted" in record.milestones
+            ):
+                return False
+            from trusted_router.typed_balance import live_credit_summary
 
-        summary = live_credit_summary(workspace_id)
-        if summary is None:
+            summary = live_credit_summary(workspace_id)
+            if summary is None:
+                return False
+            if int(summary["total_usage"]) < record.starter_credit_microdollars:
+                return False
+        except Exception as exc:  # noqa: BLE001 - analytics never blocks billing.
+            _safe_warn(
+                "acquisition.free_credit_check_failed",
+                extra={
+                    "workspace_fingerprint": _fingerprint(workspace_id),
+                    "error": type(exc).__name__,
+                },
+            )
             return False
-        if int(summary["total_usage"]) < record.starter_credit_microdollars:
-            return False
-    except Exception as exc:  # noqa: BLE001 - analytics never blocks billing.
-        log.warning(
-            "acquisition.free_credit_check_failed",
+        return _record_post_signup_milestone_safely(
+            workspace_id,
+            "free_credit_exhausted",
             extra={
-                "workspace_fingerprint": _fingerprint(workspace_id),
-                "error": type(exc).__name__,
+                "starter_credit_microdollars": record.starter_credit_microdollars,
             },
         )
-        return False
-    return _record_post_signup_milestone_safely(
-        workspace_id,
-        "free_credit_exhausted",
-        extra={
-            "starter_credit_microdollars": record.starter_credit_microdollars,
-        },
-    )
+    except Exception:  # noqa: S110 - analytics never blocks billing or checkout.
+        pass
+    return False
 
 
 def _record_post_signup_milestone_safely(
@@ -590,7 +697,7 @@ def _record_post_signup_milestone_safely(
             occurred_at=occurred_at,
         )
     except Exception as exc:  # noqa: BLE001 - analytics never blocks product flows.
-        log.warning(
+        _safe_warn(
             "acquisition.milestone_write_failed",
             extra={
                 "workspace_fingerprint": _fingerprint(workspace_id),
@@ -601,19 +708,59 @@ def _record_post_signup_milestone_safely(
         return False
     if record is None or milestone not in claimed:
         return False
-    _log_conversion(f"acquisition.{milestone}", record, extra=extra)
+    try:
+        _log_conversion(f"acquisition.{milestone}", record, extra=extra)
+    except Exception as exc:  # noqa: BLE001 - analytics never blocks product flows.
+        _safe_warn(
+            "acquisition.milestone_log_failed",
+            extra={
+                "workspace_fingerprint": _fingerprint(workspace_id),
+                "milestone": milestone,
+                "error": type(exc).__name__,
+            },
+        )
     return True
+
+
+# Browser events whose page is the one the visitor is on, so views and sign-in opens count per page.
+PAGE_SCOPED_BROWSER_EVENTS = frozenset({
+    "landing_viewed", "landing_engaged", "sign_in_opened", "signin_mode_switched", "signup_mode_switched",
+    "page.clicked",
+})
+# Signed-in and sign-in paths can carry IDs; a click toward them keeps the first segment only.
+_PRIVATE_DESTINATION_PREFIXES = ("/console", "/auth")
+
+
+def _click_log_fields(click: dict[str, str]) -> dict[str, str]:
+    fields = {"click_section": click["section"], "click_kind": click["kind"]}
+    if element := click.get("element"):
+        fields["click_element"] = element
+    if path := click.get("destination_path"):
+        prefix = next((p for p in _PRIVATE_DESTINATION_PREFIXES if path == p or path.startswith(p + "/")), None)
+        fields["destination_path"] = prefix or path
+    if host := click.get("destination_host"):
+        fields["destination_host"] = host
+    return fields
 
 
 def log_browser_funnel_event(
     request: Request, event: str, *, attempt_id: str | None = None,
     http_status: int | None = None, elapsed_ms: int | None = None,
     failure_reason: str | None = None, finish_reason: str | None = None,
+    requester_domain: str = "",
+    catalog: dict[str, object] | None = None,
+    click: dict[str, str] | None = None,
 ) -> None:
     _log_attributed_event(request, event, {
+        **(_click_log_fields(click) if click else {}),
+        **({"requester_domain": requester_domain} if requester_domain and
+           event in {"enterprise_brief_delivered", "enterprise_security_pack_delivered"} else {}),
+        **({"page_path": "/models", **{f"catalog_{key}": value for key, value in (catalog or {}).items()}}
+           if event.startswith("models.") else {}),
         # Page counts describe the sender, not the visitor's original landing.
         **({"page_path": same_site_referer_path(request) or ""}
-           if event in {"landing_viewed", "landing_engaged"} else {}),
+           if event in PAGE_SCOPED_BROWSER_EVENTS else {}),
+        "device_category": device_category(request.headers.get("user-agent", "")),
         **({
             "attempt_id": attempt_id, "flow": "welcome_test",
             "http_status": http_status, "elapsed_ms": elapsed_ms,
@@ -625,7 +772,7 @@ def log_browser_funnel_event(
 def _log_attributed_event(request: Request, event: str, fields: dict[str, object]) -> None:
     """Shared envelope for validated, first-party observations; never pass raw bodies."""
     context = request_attribution(request)
-    if context is None:
+    if context is None or _privacy_signal_enabled(request):
         return
     touch = context.last_touch
     log.info(f"acquisition.{event}", extra={
@@ -633,6 +780,7 @@ def _log_attributed_event(request: Request, event: str, fields: dict[str, object
         "anonymous_fingerprint": _fingerprint(context.anonymous_id),
         **_safe_touch_log_fields(touch),
         **_click_id_log_fields(touch),
+        **_website_network_fields(request),
         **fields,
     })
 
@@ -665,7 +813,7 @@ def track_console(
             'observation_id': observation_id or str(uuid.uuid4()),
         })
     except Exception:  # noqa: BLE001 - observational analytics must fail open.
-        log.warning('console.telemetry_failed')
+        _safe_warn('console.telemetry_failed')
 
 
 def exchange_site_campaign(request: Request, campaign: object) -> dict[str, str]:
@@ -728,6 +876,7 @@ def log_exchange_site_funnel_event(
         "page_path": touch.get("landing_path", "/"),
         "device_category": device_category(request.headers.get("user-agent", "")),
         **(properties or {}),
+        **_website_network_fields(request),
         **_safe_touch_log_fields(touch),
     }
     # The join key is only meaningful when the browser supplied its ID.
@@ -751,6 +900,7 @@ def onboarding_exposure(request: Request, *, user_id: str, workspace_id: str, re
         'account_fingerprint': _fingerprint('tr-account:' + user_id),
         'workspace_fingerprint': _fingerprint(workspace_id),
         **_safe_touch_log_fields(context.first_touch),
+        **_website_network_fields(request),
     })
     return cell
 
@@ -763,6 +913,7 @@ def pageview_attribution_fields(request: Request) -> dict[str, object]:
         "anonymous_fingerprint": _fingerprint(context.anonymous_id),
         **_safe_touch_log_fields(context.last_touch),
         **_click_id_log_fields(context.last_touch),
+        **_website_network_fields(request),
     }
 
 
@@ -930,10 +1081,14 @@ def _should_capture_request(request: Request) -> bool:
     ):
         return False
     path = request.url.path
-    if path.startswith("/console") and _has_explicit_campaign_touch(request):
-        # The exchange sites hand visitors straight to the console with campaign tags;
-        # keep that touch instead of counting the sign-up as direct.
+    if (path.startswith("/console") or path in _TAGGED_SIGN_IN_PATHS) and _has_explicit_campaign_touch(request):
+        # The exchange sites hand visitors straight to the console or to a
+        # sign-in provider with campaign tags; keep that touch instead of
+        # counting the sign-up as direct.
         return True
+    if path in _CONSOLE_ENTRY_PATHS:
+        # Only an arrival: not a signed-in visit, nor a click from our own pages.
+        return SESSION_COOKIE_NAME not in request.cookies and same_site_referer_path(request) is None
     excluded = (
         "/auth",
         "/console",
@@ -946,6 +1101,21 @@ def _should_capture_request(request: Request) -> bool:
     if path.startswith(excluded) or path.endswith("_oauth_callback"):
         return False
     return True
+
+
+def _follows_console_redirect(request: Request, context: AttributionContext) -> bool:
+    """The next hop of a console entry's own redirect, which repeats the original referrer."""
+    landing = context.last_touch.get("landing_path")
+    if request.url.path == "/":
+        next_hop = request.query_params.get("reason") == "signin" and landing in _CONSOLE_ENTRY_PATHS
+    else:
+        next_hop = request.url.path == "/console/api-keys" and landing == "/console"
+    return (
+        next_hop
+        and _external_referer_host(request) == context.last_touch.get("referer_host")
+        # A later visit from the same place is a new touch.
+        and _age_seconds(context.last_touch.get("captured_at", ""), iso_now()) <= _CONSOLE_REDIRECT_SECONDS
+    )
 
 
 def acquisition_request_is_automated(request: Request) -> bool:
@@ -1104,6 +1274,31 @@ def _age_seconds(earlier: str, later: str) -> float:
     return max(0.0, (end - start).total_seconds())
 
 
+def _wall_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def _seconds_to_retention(signup_at: str, now: dt.datetime) -> float:
+    """Seconds from `now` until a call made then claims retained usage: to
+    the fraction of a second, on either wire, since a gate closed any
+    longer would shut out a call that counts."""
+    try:
+        signup = dt.datetime.fromisoformat(signup_at.replace("Z", "+00:00"))
+        if signup.tzinfo is None:
+            signup = signup.replace(tzinfo=dt.UTC)
+        eligible = signup + dt.timedelta(seconds=RETENTION_MILESTONE_SECONDS)
+    except (ValueError, OverflowError):
+        # A claim reads a signup it cannot use as just made (_age_seconds).
+        return float(RETENTION_MILESTONE_SECONDS)
+    return (eligible - now).total_seconds()
+
+
+def request_visitor_fingerprint(request: Request) -> str | None:
+    """The anonymous_fingerprint this visitor's events carry, or None when we do not track them."""
+    context = getattr(request.state, "acquisition_attribution", None)
+    return None if context is None else _fingerprint(context.anonymous_id)
+
+
 def _fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -1128,9 +1323,12 @@ def _usage_check_due(workspace_id: str) -> bool:
         return True
 
 
-def _defer_usage_check(workspace_id: str, seconds: int) -> None:
+def _defer_usage_check(workspace_id: str, seconds: float, *, anchor: float | None = None) -> None:
+    """Close the gate for `seconds` from `anchor`, a time.monotonic() reading
+    taken when they were measured, or from now."""
     with _usage_check_lock:
-        _usage_check_after[workspace_id] = time.monotonic() + max(seconds, 1)
+        start = time.monotonic() if anchor is None else anchor
+        _usage_check_after[workspace_id] = start + (seconds if seconds > 0 else 1)
         _usage_check_after.move_to_end(workspace_id)
         while len(_usage_check_after) > _USAGE_CHECK_CACHE_MAX:
             _usage_check_after.popitem(last=False)

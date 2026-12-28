@@ -135,8 +135,10 @@ by. It stops nothing, and needs logging read access only:
 fastpathwatch edge -project quill-cloud-proxy -since 2026-10-24T00:00:00Z
 ```
 
-`-since` is the start of the sample the gates read, in RFC 3339, and
-`-until` is now when not given. The counts from before a node re-pin or a
+It sums the lines of us-central1's nodes, told by their zones. `-region` names
+another region, whose nodes have a front door and traffic of their own. `-since`
+is the start of the sample the gates read, in RFC 3339, and `-until` is now when
+not given. The counts from before a node re-pin or a
 route weight change are kept apart and do not count (§11), and `-since`
 selects lines by their timestamp while each line carries the period (a
 minute) before it, so the period that crosses a change is not the
@@ -175,7 +177,10 @@ lines, summed, are its counts. It prints JSON:
   `inflight_unchecked.*`, the same 429 to a request it passed at any other
   step, or did not decide, and `funding_unchecked.*`, Python's credit 402
   to a workspace whose credit rows, read by the shadow, are unmarked and
-  short of the request's hold). Then
+  short of the request's hold, and `funding_race.*`, the same 402 to rows
+  that covered the hold by the shadow's read but not by the read Python's
+  refusal names, and `funding_lag.*`, the same 402 to rows marked in debt
+  only since Go read the facts it decided on). Then
   `differ` and `differ_by_field` (every `differ.*` and `row.*` field),
   `differ_affinity_warm` (the differs whose Python 200 is Go's decision
   re-ranked for an endpoint a Python process remembered for the request's
@@ -197,6 +202,23 @@ lines, summed, are its counts. It prints JSON:
   `cache_affinity_key`, then measured apart); the report sums it under
   `decide_shadow.by_name.affinity` and no figure reads it, so read a span
   from the first line of a node on this release.
+- `hosted_decide.off`: the hosted answer is composed for comparison, but
+  Python answers because the policy does not permit the edge to answer.
+- `hosted_decide.async_unknown`: async-v1 hosted decide passes without a
+  decision because the policy does not publish Python's decide support.
+  This counts as `python_answered_go_passed`, with no difference fields.
+
+  `TR_FASTPATH_EDGE_HOSTED_DECIDE` has three values. Keep `off` until every
+  fast-path node reads the new members: neither member is published and the
+  policy bytes remain unchanged. Then use `shadow` until agreement: publish
+  `async_settle.decide_route: true` when Python's decide setting is on, but
+  leave the top-level member absent. Finally use `on`: also publish
+  `fastpath_edge_hosted_decide: true`, permitting the hosted answer after the
+  remaining gates. With neither member, a hosted request without async-v1
+  still composes for the shadow; with async-v1 it passes without a decision.
+  In `shadow`, if Python's decide setting is off, the member remains absent
+  and async-v1 still passes without a decision. Native decide keeps its
+  existing routing; its async shape follows the published `decide_route`.
 - `i3`: the I3 gate's figures (`docs/design/fast-admission-e2-g15-async.md`
   §4.4, §6.2), each one number. From G15c the shadow composes every
   request whose `X-TR-Settlement-Mode` is exactly `async-v1` and, while
@@ -290,7 +312,7 @@ above 0): a pair whose lines carried none is no evidence, and a line of a minute
 counted apart, over the report's exact window:
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge decide shadow: snapshot=" AND timestamp>="2026-10-24T00:00:00Z" AND timestamp<"2026-10-26T00:00:00Z"' \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-central1-" AND jsonPayload.MESSAGE:"fastpath edge decide shadow: snapshot=" AND timestamp>="2026-10-24T00:00:00Z" AND timestamp<"2026-10-26T00:00:00Z"' \
   --project=quill-cloud-proxy --format='value(jsonPayload.MESSAGE)' \
   | awk '{ split("", f); for (i = 1; i <= NF; i++) { n = index($i, "="); if (n) f[substr($i, 1, n - 1)] = substr($i, n + 1) }
            if (f["agree_full"] + f["differ"] > 0) { s[f["snapshot"]] += f["agree_full"] + f["differ"]; p[f["policy"]] += f["agree_full"] + f["differ"] } }
@@ -327,6 +349,7 @@ ceiling:
 | The ticker's scan for leases draining | `fastpath-scan-draining` | 1/s | 1.5/s |
 | The pending work's sweep | `fastpath-pending-packs` | 0.2/s | 0.3/s |
 | Its scan for retired leases' staged records, at the first sweep and then once a minute | the staging tag | once a minute | 0.06/s |
+| The auditor's retirement sweep for closed leases not yet retired, once a minute | `fastpath-scan-unretired` | once a minute | 0.06/s |
 | Sessions kept up | | now and then | 0.5/s |
 
 About 6 small calls a second a node, each a point read, a keyed write or

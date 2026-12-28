@@ -31,7 +31,8 @@ from trusted_router.billing_snapshot import (
     require_eligible,
 )
 from trusted_router.catalog_data import PARASAIL_LIBERTY_2_0_MODEL_ID, ModelEndpoint
-from trusted_router.config import Settings, in_v2_cohort
+from trusted_router.config import Settings
+from trusted_router.design_billing import MODEL as DESIGN_MODEL
 from trusted_router.detached_jws import TrustedKey, b64encode
 from trusted_router.model_aliases import (
     ROUTER_MODEL_NAMESPACE,
@@ -268,10 +269,22 @@ class Runtime:
     # Direct constructors predating serving-region labels use region for both.
     journal_region: str | None = None
     memory: HandoffQueue | None = None
+    # Keys whose tickets are taken beside the signer's (settings
+    # .async_settle_ticket_public_keys).
+    other_ticket_keys: tuple[TrustedKey, ...] = ()
 
     @property
     def effective_journal_region(self) -> str:
         return self.region if self.journal_region is None else self.journal_region
+
+    @property
+    def ticket_keys(self) -> tuple[TrustedKey, ...]:
+        """The keys whose tickets are taken; none without a signer. The signer's
+        own is the one by its kid, whatever the list says of that kid."""
+        if self.signer is None:
+            return ()
+        own = self.signer.trusted
+        return (own, *(key for key in self.other_ticket_keys if key.kid != own.kid))
 
 
 def load_runtime(settings: Settings, backend: Any) -> Runtime:
@@ -314,7 +327,10 @@ def load_runtime(settings: Settings, backend: Any) -> Runtime:
                                    health_read=health_read)
         admission.lock = cast(Any, timing.AdmissionLock(admission.lock))
     return Runtime(signer, admission, settings.effective_serving_region,
-                   settings.async_settle_authority_epoch, journal_region=settings.primary_region)
+                   settings.async_settle_authority_epoch, journal_region=settings.primary_region,
+                   other_ticket_keys=tuple(
+                       TrustedKey(kid, PURPOSE, key, issuer, settings.async_settle_ticket_audience)
+                       for kid, (issuer, key) in settings.async_settle_ticket_public_keys_by_kid.items()))
 
 
 def projection(*, authorization: GatewayAuthorization, endpoints: Iterable[ModelEndpoint],
@@ -335,6 +351,8 @@ def snapshot_projection(*, authorization: GatewayAuthorization, snapshot: Billin
     """Sign a validated detached DTO; caller has already frozen effective prices."""
     result: dict[str, Any] = {"async_eligible": False}
     try:
+        if requested.route_type == "decide" and not settings.async_settle_decide_route:
+            return result
         require_eligible(requested)
         # Missing authority facts must not be invented from defaults or routing.
         if (runtime is None or runtime.signer is None or runtime.epoch < 1
@@ -414,6 +432,9 @@ def edge_ticket(*, body: EdgeTicketRequest, settings: Settings, runtime: Runtime
     reason, outcome, eligible_label = "error", "refused", "na"
     refused: dict[str, Any] = {"async_eligible": False}
     try:
+        if body.route_type == "decide" and not settings.async_settle_decide_route:
+            reason = "decide_route_off"
+            return refused
         if not settings.fastpath_edge_async_ticket_allows(body.workspace_id):
             reason = "workspace"
             return refused
@@ -488,11 +509,11 @@ def edge_ticket(*, body: EdgeTicketRequest, settings: Settings, runtime: Runtime
 # output and cache reads and writes at their own rates, with or without the
 # parameter. What does carry its own price stays out by its own fact,
 # whatever parameters are named: a hosted web search or an orchestration
-# call authorizes under its own route type and with a cost reservation
-# (route_type, tool_cost), a service tier besides default by service_tier,
-# and image, audio or video input by input_modalities. A name outside this
-# set is one no adapter reports today; it stays ineligible until it is
-# added here and to the edge's copy.
+# call authorizes under its own route type (route_type; the search's
+# planner call with a cost reservation besides, tool_cost), a service tier
+# besides default by service_tier, and image, audio or video input by
+# input_modalities. A name outside this set is one no adapter reports
+# today; it stays ineligible until it is added here and to the edge's copy.
 ORDINARY_PARAMETERS: frozenset[str] = frozenset({
     "temperature", "top_p", "max_tokens", "max_completion_tokens", "max_output_tokens",
     "stop", "seed", "frequency_penalty", "presence_penalty", "logit_bias",
@@ -557,19 +578,22 @@ def requested_facts(*, body: Any, authorization: GatewayAuthorization, endpoints
     cost branches and holds each to its fact here.
     """
     candidates = list(endpoints)
+    # Decide returns one answer; stream only describes its internal native inference.
     return Eligibility(
         typed=typed, usage_type=authorization.usage_type.value,
         authority="federated" if federated else authorization.settlement,
-        route_type=body.route_type, streamed=body.stream is True,
+        route_type=body.route_type, streamed=body.stream is True and body.route_type != "decide",
         service_tier=body.service_tier,
         app_markup=authorization.app_markup_basis_points,
         custom_markup=authorization.custom_model_markup_basis_points,
-        receipt_fee=max(int(body.inference_receipt), authorization.receipt_fee_basis_points),
+        receipt_fee=max(int(body.inference_receipt), authorization.receipt_fee_basis_points,
+                        authorization.rampart_fee_basis_points or 0),
         custom_model=bool(authorization.custom_model_id),
         user_model=bool(authorization.user_provided_model_id),
         tool_cost=(
             bool(authorization.additional_cost_reservation_microdollars)
-            or authorization.model_id == FETCH_MODEL_ID
+            or authorization.model_id in {FETCH_MODEL_ID, DESIGN_MODEL}
+            or any(candidate.model_id == DESIGN_MODEL for candidate in candidates)
             or authorization.model_id in TRANSCRIPTION_MODELS
             or authorization.model_id in SPEECH_MODELS
         ),
@@ -590,17 +614,22 @@ def requested_facts(*, body: Any, authorization: GatewayAuthorization, endpoints
     )
 
 
-def has_authorize_feature_extras(body: Any, *, shadow_v2: bool = False) -> bool:
-    """Separate the enclave's advisory lease echo from inference features.
+def has_authorize_feature_extras(body: Any) -> bool:
+    """Any member the authorize schema does not name makes the request unsupported."""
+    return bool(body.model_extra)
 
-    spend_lease.go adds this observation after chatAuthorizeBody. It supplies
-    no billing authority or eligibility facts here. Consequential admission
-    and every other unknown member remain unsupported. Keep v1 unchanged.
-    """
-    extras = body.model_extra
-    if shadow_v2 and extras:
-        return bool(extras.keys() - {"spend_lease_echo"})
-    return bool(extras)
+
+def modalities_keep_a_ticket(body: Any, settings: Settings) -> bool:
+    """Whether the request's input_modalities keep a ticket from it. Any that
+    is there does, null too, unless async_settle_image_input is on and a chat or
+    responses request names nothing but text and images: those routes charge the
+    tokens that the provider reports, an image's among them, at the endpoint's
+    rates, and no settle reads the list."""
+    if "input_modalities" not in body.model_fields_set:
+        return False
+    named = set(body.input_modalities or ())
+    return not (settings.async_settle_image_input and body.route_type in {"chat.completions", "responses"}
+                and named and named <= {"text", "image"})
 
 
 def authorize_additions(*, request: Any, body: Any, authorization: GatewayAuthorization,
@@ -614,16 +643,12 @@ def authorize_additions(*, request: Any, body: Any, authorization: GatewayAuthor
 
         # Replays lack a persisted async snapshot in PR B. Never re-freeze a
         # newer catalog against an older authorization. PR C owns retry storage.
-        shadow_v2 = (
-            in_v2_cohort(settings.effective_async_settle_shadow_policy(), authorization.workspace_id,
-                         settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids)
-            and request.headers.getlist("X-TR-Settlement-Shadow-Policy") == ["shadow-v2"]
+        supported_route = body.route_type in {"chat.completions", "responses"} or (
+            body.route_type == "decide" and settings.async_settle_decide_route
         )
-        if replay or has_authorize_feature_extras(body, shadow_v2=shadow_v2) or body.route_type not in {"chat.completions", "responses"}:
+        if replay or has_authorize_feature_extras(body) or not supported_route:
             return {"async_eligible": False}
-        # Recognizing the enclave's modality field must not expand the
-        # text-only settlement optimization's previous eligibility boundary.
-        if "input_modalities" in body.model_fields_set:
+        if modalities_keep_a_ticket(body, settings):
             return {"async_eligible": False}
         # Unknown adapter features must not silently acquire an exact total.
         if set(body.requested_parameters or ()) - ORDINARY_PARAMETERS:

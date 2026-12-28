@@ -93,6 +93,7 @@ def test_sns_certificate_verification_runs_off_the_event_loop(
         json={
             "Type": "Notification",
             "MessageId": "thread-check",
+            "TopicArn": "arn:aws:sns:us-east-1:330422590279:ses-feedback",
             "Message": "not-json-so-no-store-work-runs",
         },
     )
@@ -314,7 +315,8 @@ def test_sns_subscription_confirmation_concurrency_refuses_before_outbound(
             json={
                 "Type": "SubscriptionConfirmation",
                 "MessageId": "capacity-confirmation",
-                "TopicArn": "arn:aws:sns:us-east-1:123:ses-feedback",
+                # An allowlisted topic: the concurrency cap, not the topic, refuses it.
+                "TopicArn": "arn:aws:sns:us-east-1:330422590279:ses-feedback",
                 "SubscribeURL": "https://sns.us-east-1.amazonaws.com/confirm",
             },
         )

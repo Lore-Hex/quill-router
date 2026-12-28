@@ -183,9 +183,10 @@ def main(names: set[str] | None = None) -> None:
     results = []
     with tempfile.TemporaryDirectory(prefix="astra-r3-mutations-", dir="/private/tmp") as directory:
         copied = Path(directory)
-        for name in ("src", "tests", "scripts", "docs", ".github"):
+        for name in ("src", "tests", "scripts", "docs", "ops", ".github"):
             shutil.copytree(ROOT / name, copied / name, ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copy2(ROOT / "pyproject.toml", copied / "pyproject.toml")
+        for name in ("pyproject.toml", ".python-version"):
+            shutil.copy2(ROOT / name, copied / name)
         env = {**os.environ, "PYTHONPATH": str(copied / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
         def run(test: str) -> tuple[str, str]:
             command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", test,

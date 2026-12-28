@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -15,28 +14,24 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import (
     apply_canary_results,
     models_requiring_canary,
+    routable_models_to_recheck,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.openai_catalog import probe_openai_chat
 from scripts.pricing.provider_contract_catalog import (
     discover_provider_contract_catalog,
 )
+from trusted_router import refreshed_data
 from trusted_router.provider_contract import PROVIDER_MODEL_DOCUMENTATION_EXAMPLE
 
 SLUG = "neurometric"
 BASE_URL = "https://wharf.neurometric.ai/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "neurometric.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "neurometric.json"
 DOCUMENT_STRUCTURED_EXTRACTION_MODEL = "neurometric/document-structured-extraction"
 GROUNDED_DOCUMENT_QA_MODEL = "neurometric/grounded-document-qa"
 CONVERSATION_SUMMARY_MODEL = "neurometric/conversation-summary"
@@ -109,6 +104,17 @@ TASK_DOCUMENTATION = {
     },
 }
 TOOL_CHOICE_MODELS = frozenset({"neurometric/tool-choice"})
+# Neurometric's task models run on its own backend model groups, and a broken
+# group leaves the task listed in /v1/models while every request for it 404s
+# (neurometric/classification-router and neurometric/tool-choice from
+# 2026-11-18 05:00Z, Sentry QUILL-ROUTER-HF and QUILL-ROUTER-HC). The canary
+# alone used to run only for new and held routes, so a route that passed once
+# stayed live while it failed. Every refresh therefore also re-canaries live
+# routes: three failures in a row (manifest.CANARY_FAILURES_BEFORE_HOLD) hold
+# the route as provider-canary-failed and the next passing canary lifts it. The
+# cap bounds the probes one hourly refresh adds; past it the window rotates so
+# each live route is still rechecked.
+MAX_LIVE_RECHECKS_PER_RUN = 16
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
 _LIVE_CANARY_OK = False
@@ -126,7 +132,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(
+        response = catalog_get(client,
             URL,
             headers={
                 "Authorization": f"Bearer {api_key}",
@@ -146,7 +152,11 @@ def fetch() -> ProviderPricingResult:
             discovered[model_id].setdefault("documentation", documentation)
     for model_id in TOOL_CHOICE_MODELS & discovered.keys():
         discovered[model_id]["supported_parameters"] = ["tool_choice"]
-    checked = models_requiring_canary(MANIFEST_PATH, discovered)
+    checked = models_requiring_canary(MANIFEST_PATH, discovered) | routable_models_to_recheck(
+        MANIFEST_PATH,
+        discovered,
+        limit=MAX_LIVE_RECHECKS_PER_RUN,
+    )
     healthy = {
         model_id
         for model_id in checked
@@ -174,7 +184,7 @@ def fetch() -> ProviderPricingResult:
         fetched_url=URL,
         notes=[
             f"validated canonical provider contract with {len(discovered)} active chat models",
-            f"canaried {len(checked)} new or unhealthy routes; {len(healthy)} passed",
+            f"canaried {len(checked)} new, held or live routes; {len(healthy)} passed",
         ],
     )
 

@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from trusted_router.catalog import MODELS
-from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
+from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES, model_search_aliases
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes import catalog as catalog_routes
@@ -53,15 +53,16 @@ def test_v1_models_is_publicly_cacheable_and_revalidates_with_etag(client: TestC
         headers={"if-none-match": f"W/{etag}"},
     )
     assert weak_validator.status_code == 304
-    schema = client.get("/openapi.json").json()["paths"]["/v1/models"]["get"]
+    document = client.get("/openapi.json").json()
+    schema = document["paths"]["/v1/models"]["get"]
     assert schema["responses"]["200"]["content"]["application/json"]["schema"] == {
-        "additionalProperties": {
-            "items": {"additionalProperties": True, "type": "object"},
-            "type": "array",
-        },
-        "type": "object",
-        "title": "Response Models V1 Models Get",
+        "$ref": "#/components/schemas/ModelListResponse",
     }
+    # OpenAI's list envelope: strict OpenAI-compatible clients require `object`.
+    envelope = document["components"]["schemas"]["ModelListResponse"]
+    assert envelope["required"] == ["object", "data"]
+    assert envelope["properties"]["object"] == {"type": "string", "const": "list", "title": "Object"}
+    assert envelope["properties"]["data"]["type"] == "array"
 
 
 def test_v1_models_varies_strong_etag_by_content_encoding(client: TestClient) -> None:
@@ -110,6 +111,7 @@ def test_picker_projection_preserves_picker_contract_at_a_fraction_of_the_wire_s
         int(full.headers["content-length"]) // 4
     )
     for row in picker_rows:
+        aliases = model_search_aliases(row["id"], row["name"])
         assert set(row) == {
             "id",
             "name",
@@ -117,7 +119,7 @@ def test_picker_projection_preserves_picker_contract_at_a_fraction_of_the_wire_s
             "context_length",
             "pricing",
             "trustedrouter",
-        }
+        } | ({"search_aliases"} if aliases else set())
         assert set(row["pricing"]) == {"prompt", "completion"}
         assert set(row["trustedrouter"]) == {
             "capabilities",
@@ -143,7 +145,9 @@ def test_picker_projection_preserves_normalized_capability_metadata(
     picker_rows = client.get("/v1/models/picker").json()["data"]
 
     for full, picker in zip(full_rows, picker_rows, strict=True):
+        aliases = model_search_aliases(full["id"], full["name"])
         assert picker == {
+            **({"search_aliases": aliases} if aliases else {}),
             "id": full.get("id"),
             "name": full.get("name"),
             "description": full.get("description"),

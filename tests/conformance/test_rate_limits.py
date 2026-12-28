@@ -56,3 +56,47 @@ def test_rate_limit_concurrent_initial_requests_share_allowance(store: Store, un
     assert sum(result.allowed for result in results) == 5
     assert sorted(result.remaining for result in results if result.allowed) == [0, 1, 2, 3, 4]
     assert not hit(0).allowed
+
+
+def test_ephemeral_marker_lives_until_its_ttl_then_reads_absent(store: Store, unique: str) -> None:
+    now = dt.datetime(2026, 12, 2, 10, 15, tzinfo=dt.UTC)
+    assert store.get_ephemeral_marker(namespace="email_verify_breaker", subject=unique, now=now) is None
+    store.put_ephemeral_marker(
+        namespace="email_verify_breaker", subject=unique, value="open", ttl_seconds=3600, now=now,
+    )
+    assert store.get_ephemeral_marker(namespace="email_verify_breaker", subject=unique, now=now) == "open"
+    almost = now + dt.timedelta(seconds=3599)
+    assert store.get_ephemeral_marker(namespace="email_verify_breaker", subject=unique, now=almost) == "open"
+    expired = now + dt.timedelta(seconds=3600)
+    assert store.get_ephemeral_marker(namespace="email_verify_breaker", subject=unique, now=expired) is None
+
+
+def test_ephemeral_marker_overwrites_and_keys_are_independent(store: Store, unique: str) -> None:
+    now = dt.datetime(2026, 12, 2, 10, 15, tzinfo=dt.UTC)
+
+    def put(namespace: str, subject: str, value: str, ttl: int, at: dt.datetime = now) -> None:
+        store.put_ephemeral_marker(namespace=namespace, subject=subject, value=value, ttl_seconds=ttl, now=at)
+
+    def get(namespace: str, subject: str, at: dt.datetime = now) -> str | None:
+        return store.get_ephemeral_marker(namespace=namespace, subject=subject, now=at)
+
+    put("email_verify_sent_to", unique, "first", 60)
+    put("email_verify_sent_to", unique, "second", 7200)
+    later = now + dt.timedelta(seconds=120)
+    # The second write replaced both the value and the expiry.
+    assert get("email_verify_sent_to", unique, later) == "second"
+    assert get("email_verify_sent_to", unique + "-other") is None
+    assert get("email_verify_bounced_account", unique) is None
+    put("email_verify_bounced_account", unique, "bounced", 60)
+    assert get("email_verify_bounced_account", unique) == "bounced"
+    assert get("email_verify_sent_to", unique) == "second"
+
+
+def test_ephemeral_marker_never_aliases_a_rate_limit_counter(store: Store, unique: str) -> None:
+    now = dt.datetime(2026, 12, 2, 10, 15, tzinfo=dt.UTC)
+    store.put_ephemeral_marker(namespace="email_verify_bounces", subject=unique, value="x", ttl_seconds=60, now=now)
+    first = store.hit_rate_limit(
+        namespace="email_verify_bounces", subject=unique, limit=1, window_seconds=60, now=now,
+    )
+    assert first.allowed and first.remaining == 0
+    assert store.get_ephemeral_marker(namespace="email_verify_bounces", subject=unique, now=now) == "x"

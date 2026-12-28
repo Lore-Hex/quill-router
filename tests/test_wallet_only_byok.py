@@ -54,6 +54,7 @@ def test_wallet_only_console_cannot_register_byok_key() -> None:
     with _wallet_client() as (client, _user, workspace, _session):
         response = client.post(
             "/console/byok",
+            headers={"Origin": "http://testserver"},
             data={"provider": "openai", "api_key": "sk-test-0123456789abcdef"},
             follow_redirects=False,
         )
@@ -75,6 +76,7 @@ def test_wallet_user_with_verified_email_can_register_byok_key() -> None:
     ):
         response = client.post(
             "/console/byok",
+            headers={"Origin": "http://testserver"},
             data={"provider": "openai", "api_key": "sk-test-0123456789abcdef"},
             follow_redirects=False,
         )

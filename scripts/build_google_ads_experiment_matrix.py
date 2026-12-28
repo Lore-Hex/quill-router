@@ -25,7 +25,7 @@ _AD_HEADLINES = {
     "migrate": "Switch Routers In One Line",
     "privacy": "Verify Your LLM Gateway",
     "uptime": "Automatic LLM Failover",
-    "models": "550+ Models. One API.",
+    "models": "1,000+ Models. One API.",
     "price": "No AI Router Subscription",
     "speed": "Route To Faster AI Models",
     "nolog": "Prompt Content Stays Private",

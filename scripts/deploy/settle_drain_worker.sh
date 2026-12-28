@@ -36,12 +36,25 @@ SOURCE_REVISION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["env"
 if [ "$HOTFIX" = true ]; then
   echo "::warning::HOTFIX MODE — skipping the CI-green gate."
 else
-  CI_RUNS="$(gh run list --repo Lore-Hex/quill-router --workflow ci.yml \
-    --commit "$SOURCE_REVISION" --limit 1 --json headSha,status,conclusion)"
+  # The newest push or dispatch run decides: a pull_request run checks a
+  # merge commit and skips the jobs its pull request did not change. This
+  # check runs an hour after the release's own CI gate, so newest runs that
+  # are first attempts of this commit still running (CI dispatched again
+  # meanwhile) have no result yet and are passed over; the listing is then
+  # decided as it was before they started. A re-run still running hides the
+  # result of the attempt before it, so it refuses, as does any row that
+  # does not read as a first attempt still running.
+  CI_RUNS="$(gh run list --repo Lore-Hex/quill-router --workflow ci.yml --limit 50 \
+    --commit "$SOURCE_REVISION" --json headSha,status,conclusion,event,attempt)"
   python3 -c '
 import json,sys
-runs=json.load(sys.stdin)
-assert len(runs)==1 and runs[0]["headSha"]==sys.argv[1]
+runs=[run for run in json.load(sys.stdin) if run.get("event") in ("push", "workflow_dispatch")]
+unfinished=("requested", "queued", "pending", "waiting", "in_progress")
+while (runs and runs[0].get("headSha")==sys.argv[1] and runs[0].get("status") in unfinished
+       and type(runs[0].get("attempt")) is int and runs[0]["attempt"]==1
+       and "conclusion" in runs[0] and runs[0]["conclusion"] in (None, "")):
+    runs.pop(0)
+assert runs and runs[0]["headSha"]==sys.argv[1]
 assert runs[0]["status"]=="completed" and runs[0]["conclusion"]=="success"
 ' "$SOURCE_REVISION" <<<"$CI_RUNS"
 fi
@@ -52,12 +65,13 @@ SET_SECRETS="$(python3 -c 'import json,sys; s=json.load(sys.stdin)["secrets"]["T
 deploy_mutex_assert
 # Only Sentry paging; no network reader credentials, LB routes, scheduler edits,
 # router env writes or unauthenticated invoker grants.
-gc run deploy "$WORKER_SERVICE" --region "$REGION" --image "$IMAGE" \
+redact_addresses -- gc run deploy "$WORKER_SERVICE" --region "$REGION" --image "$IMAGE" \
   --service-account "$RUNTIME_SA" --port 8080 --cpu 1 --memory 2Gi \
   --min 1 --max 1 --min-instances 1 --max-instances 1 --no-cpu-throttling \
   --concurrency 1 --timeout 10 --ingress internal --no-allow-unauthenticated \
   --network "${TR_CLOUD_RUN_NETWORK:-default}" \
   --subnet "${TR_CLOUD_RUN_SUBNET:-default}" \
+  --network-tags tr-fastpath-client \
   --vpc-egress private-ranges-only \
   --set-secrets "$SET_SECRETS" --set-env-vars "$SET_ENV_VARS" \
   --startup-probe 'httpGet.path=/health,httpGet.port=8080,periodSeconds=5,timeoutSeconds=2,failureThreshold=12' \
@@ -70,12 +84,13 @@ import json,sys
 actual=json.loads(sys.argv[1]); plan=json.load(sys.stdin)
 spec=actual["spec"]; [container]=spec["containers"]
 assert container["image"]==plan["image"] and spec["serviceAccountName"]==plan["service_account"]
-assert {e["name"]: e["value"] for e in container["env"] if "value" in e}==plan["env"]
+# Cloud Run gives a plain entry that is empty with no "value" member at all.
+assert {e["name"]: e.get("value", "") for e in container["env"] if "valueFrom" not in e}==plan["env"]
 assert {e["name"]: e["valueFrom"]["secretKeyRef"] for e in container["env"] if "valueFrom" in e}==plan["secrets"]
 assert len(container["env"])==len(plan["env"])+len(plan["secrets"])
 assert not spec.get("volumes")
 ' "$ACTUAL" <<<"$PLAN"
-POLICY="$(gc run services get-iam-policy "$WORKER_SERVICE" --region "$REGION" --format=json)"
+POLICY="$(redact_addresses --stderr gc run services get-iam-policy "$WORKER_SERVICE" --region "$REGION" --format=json)"
 python3 -c '
 import json,sys
 assert not any(m in {"allUsers","allAuthenticatedUsers"}

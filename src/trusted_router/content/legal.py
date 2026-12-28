@@ -20,10 +20,28 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
         "policy_url": "https://cloud.google.com/security/compliance",
     },
     {
+        "name": "Microsoft Azure",
+        "purpose": "Cloud hosting for the Azure gateway and control plane, including PostgreSQL and Key Vault.",
+        "data_access": "Encrypted serving workloads, control-plane records and operational metadata.",
+        "policy_url": "https://www.microsoft.com/en-us/privacy/privacystatement",
+    },
+    {
+        "name": "Amazon Web Services",
+        "purpose": "Cloud hosting for the AWS gateway and control plane, including Nitro Enclaves, PostgreSQL and Secrets Manager.",
+        "data_access": "Encrypted serving workloads, control-plane records and operational metadata. Email delivery is listed separately below.",
+        "policy_url": "https://aws.amazon.com/privacy/",
+    },
+    {
         "name": "Cloudflare",
         "purpose": "DNS, public-site caching, status/trust hosting support, and edge protection for non-prompt surfaces.",
         "data_access": "Public website traffic and DNS metadata. Production prompt TLS is designed to terminate inside the attested gateway, not inside the control-plane site.",
         "policy_url": "https://www.cloudflare.com/trust-hub/",
+    },
+    {
+        "name": "Cloudflare Turnstile",
+        "purpose": "Human check on MetaMask sign-in and on the email verification form for wallet sign-ins, when it is switched on.",
+        "data_access": "Browser connection data and device signals the widget collects while the check runs; the widget loads only after a visitor chooses MetaMask or opens that form. TrustedRouter's own check sends Cloudflare only the one-time token, never the visitor's IP address, email address or wallet address. No API prompts or outputs.",
+        "policy_url": "https://www.cloudflare.com/privacypolicy/",
     },
     {
         "name": "Stripe",
@@ -38,10 +56,40 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
         "policy_url": "https://www.paypal.com/us/legalhub/privacy-full",
     },
     {
+        "name": "Calendly",
+        "purpose": "Optional call scheduling on the NYTE token exchange. The booking frame loads only when the visitor continues to scheduling; visitors can also open the booking link directly.",
+        "data_access": "Browser connection data, booking details and any supplied name, email, company and capacity request summary. No API prompts or outputs.",
+        "policy_url": "https://calendly.com/legal/privacy-notice",
+    },
+    {
+        "name": "Adyen",
+        "purpose": "Optional payment processing for prepaid credits where Adyen checkout is enabled.",
+        "data_access": "Payment details, billing and transaction references for that checkout. No API prompts or outputs.",
+        "policy_url": "https://www.adyen.com/privacy-policy",
+    },
+    {
         "name": "Amazon Web Services SES/SNS",
         "purpose": "Transactional email delivery, bounce handling, complaint handling, and email-domain verification.",
-        "data_access": "Email address and transactional email metadata. No prompt/output content.",
+        "data_access": "Email address and transactional email metadata, and the subject and body of each /v1/notify email, which the customer's agent writes and which can include content from its prompts or outputs.",
         "policy_url": "https://aws.amazon.com/privacy/",
+    },
+    {
+        "name": "Telnyx",
+        "purpose": "SMS and voice delivery for /v1/notify and phone-number verification: the default voice carrier and the SMS fallback. A request can choose either carrier, and each is tried when the other fails.",
+        "data_access": "Phone numbers submitted for verification and verified notification numbers, one-time verification codes, and the text of each notification, which the customer's agent writes and which can include content from its prompts or outputs. For voice calls, Telnyx fetches that text from a TrustedRouter callback URL. Only for customers who use phone verification or notifications. Telnyx's model inference, a separate service, is listed with the model providers.",
+        "policy_url": "https://telnyx.com/privacy-policy",
+    },
+    {
+        "name": "Twilio",
+        "purpose": "SMS and voice delivery for /v1/notify and phone-number verification: the default SMS carrier and the voice fallback. A request can choose either carrier, and each is tried when the other fails.",
+        "data_access": "Phone numbers submitted for verification and verified notification numbers, one-time verification codes, and the text of each notification, which the customer's agent writes and which can include content from its prompts or outputs; for voice calls, inline instructions carrying that text. Only for customers who use phone verification or notifications.",
+        "policy_url": "https://www.twilio.com/en-us/legal/privacy",
+    },
+    {
+        "name": "Veriff",
+        "purpose": "Identity verification of account owners, for features that require it, such as offering a custom model.",
+        "data_access": "TrustedRouter sends Veriff an opaque user identifier and a callback URL to start a session. The person being verified gives their identity document and photos to Veriff directly, in Veriff's own flow. TrustedRouter keeps the verified first and last name, the decision with its reason and codes, the session identifier and link, timestamps, the attempt count and the verification fee record, and logs decision status and codes; the document images and photos stay with Veriff. No API prompts or outputs.",
+        "policy_url": "https://www.veriff.com/privacy-notice",
     },
     {
         "name": "Sentry",
@@ -58,13 +106,19 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
     {
         "name": "Exa",
         "purpose": "Optional hosted web search for Responses API requests that explicitly enable the web_search tool.",
-        "data_access": "A model-generated search query, requested domain and country filters, and search metadata. Search runs only inside the attested gateway. Exa does not receive the original prompt or model output directly, but a generated query can reflect prompt content. Web search is blocked on ZDR, E2E/confidential, and EU privacy routes until a compatible contractual posture is approved.",
+        "data_access": "A model-generated search query, requested domain and country filters, and search metadata. Search runs only inside the attested gateway. Exa does not receive the original prompt or model output directly, but a generated query can reflect prompt content. Direct Exa search is blocked on ZDR, E2E/confidential, and EU privacy routes.",
         "policy_url": "https://exa.ai/privacy",
+    },
+    {
+        "name": "Nimble",
+        "purpose": "Optional hosted web search for Chat Completions and Responses requests that explicitly select Nimble Search Lite or WebRouter.",
+        "data_access": "A model-generated search query, optional domain and country filters, and search metadata. Queries can reflect prompt content. Our agreement with Nimble covers zero data retention (ZDR) for WebRouter, including downstream search providers and retries. Only explicitly selected WebRouter is available on ZDR routes. TrustedRouter does not claim ZDR for direct Nimble Search Lite. Both engines are blocked on E2E/confidential, Trusted and EU privacy routes.",
+        "policy_url": "https://www.nimbleway.com/privacy-policy",
     },
     {
         "name": "context.dev",
         "purpose": "Optional hosted web search for Chat Completions and Responses requests that explicitly select the context engine.",
-        "data_access": "A model-generated search query, requested domain and country filters, and search metadata. Queries are sent from inside the attested gateway and can reflect prompt content. The standard provider policy permits retention and use for model training; this integration does not claim ZDR. Web search is blocked on ZDR, E2E/confidential, and EU privacy routes until a compatible contractual posture is approved.",
+        "data_access": "A model-generated search query, requested domain and country filters, and search metadata. Queries are sent from inside the attested gateway and can reflect prompt content. The standard provider policy permits retention and use for model training; this integration does not claim ZDR. Direct context.dev search is blocked on ZDR, E2E/confidential, and EU privacy routes.",
         "policy_url": "https://www.context.dev/privacy",
     },
     {
@@ -312,6 +366,12 @@ def subprocessor_packet() -> dict[str, Any]:
     return {
         "system_subprocessors": list(SYSTEM_SUBPROCESSORS),
         "model_provider_subprocessors": provider_subprocessor_rows(),
+        "customer_directed_destinations": (
+            "Broadcast destinations a workspace configures, such as PostHog, receive that "
+            "workspace's generation metadata, and content where it enables content, under the "
+            "customer's own account and keys. They act for the customer and are not "
+            "TrustedRouter subprocessors."
+        ),
         "routing_note": (
             "Model providers are subprocessors only for traffic routed to them. "
             "Use trustedrouter/zdr, trustedrouter/e2e, or explicit provider allowlists "
@@ -398,7 +458,8 @@ def procurement_packet(settings: Settings) -> dict[str, Any]:
         "agent_instruction": (
             "Report which of {DPA, named entity, subprocessor list, SOC 2, HIPAA/BAA} are obtained. "
             "If DPA, SOC 2, HIPAA, or BAA are required by the matter policy and still missing, "
-            "stop before production traffic. For legal or healthcare workloads, default to "
+            "stop before production traffic. For healthcare, evaluate trustedrouter/trusted and "
+            "require a signed BAA and written approval of every eligible route before PHI. For legal work, default to "
             "trustedrouter/zdr unless the customer approved a narrower provider allowlist. "
             "Verify the running gateway at https://trust.trustedrouter.com/."
         ),
@@ -490,11 +551,11 @@ def hipaa_readiness_packet(settings: Settings) -> dict[str, Any]:
             "content export is disabled or separately approved, and PHI subprocessors are accepted in writing."
         ),
         "default_route_policy": {
-            "default_sensitive_alias": "trustedrouter/zdr",
+            "default_sensitive_alias": "trustedrouter/trusted",
             "content_export_requires_written_approval": True,
             "meaning": (
-                "PHI can use only customer-approved routes. The default candidate is trustedrouter/zdr; "
-                "trustedrouter/e2e or named provider allowlists may be approved per customer. "
+                "For healthcare, start with Trusted (trustedrouter/trusted). A retention policy alone is not sufficient. "
+                "No PHI until a BAA is signed and every possible provider and fallback is approved in writing. "
                 "Unrestricted trustedrouter/auto is not approved for PHI."
             ),
         },

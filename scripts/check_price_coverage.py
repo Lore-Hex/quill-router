@@ -32,7 +32,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from scripts.pricing.base import (
-    fetch_json as fetch_provider_json,
+    fetch_catalog_json as fetch_provider_json,
 )
 from scripts.pricing.base import (
     read_stale_provider_manifest,
@@ -48,24 +48,36 @@ from scripts.pricing.providers import (
     akashml,
     amazon_bedrock,
     arcee,
+    atlas_cloud,
     bfl,
     boundless,
     byteplus,
+    chutes,
     confidential_ai,
     coralbricks,
     decart,
+    deepinfra,
+    digitalocean,
+    doubleword,
     fal,
     featherless,
+    general_reasoning,
     greenference,
+    hetzner,
     hixtube,
     inception,
+    inceptron,
     io_net,
     jina,
     krea,
+    liquid,
+    lithosai,
+    lyber,
     lyceum,
     mancer,
     maple,
     meta,
+    morph,
     muna,
     near_ai,
     negbeta,
@@ -73,23 +85,31 @@ from scripts.pricing.providers import (
     nextbit_eu,
     nscale,
     nvidia_nim,
+    onton,
+    particle,
+    perceptron_inc,
     perplexity,
     phala,
+    primalabs,
     privatemode,
     recraft,
     regolo,
     reka,
     relace,
+    river,
     sail_research,
     sakana,
     sambanova,
     scaledown,
     scaleway,
+    siliconflow,
     stepfun,
     streamlake,
+    subquadratic,
     system1models,
     system1models_eu,
     tencent,
+    tinfoil,
     upstage,
     wandb,
     zro,
@@ -98,16 +118,19 @@ from scripts.pricing.video_sources import (
     VIDEO_PRICE_PROVIDER_SLUGS,
     audit_video_price_sources,
 )
+from trusted_router import refreshed_data
+from trusted_router.model_aliases import canonical_router_model_id
 from trusted_router.provider_manifest_policy import (
     EXPIRED_PROVIDER_MANIFEST,
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
     provider_manifest_canary_quarantine_valid_until,
+    provider_manifest_row_pricing_deadlines,
     provider_manifest_valid_until,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
 PROVIDERS_DIR = ROOT / "scripts" / "pricing" / "providers"
-MANIFEST_DIR = ROOT / "src" / "trusted_router" / "data" / "provider_models"
+MANIFEST_DIR = refreshed_data.PROVIDER_MODELS
 DEFAULT_MAX_AGE_DAYS = 14
 ZAI_MODEL_DISCOVERY_URL = "https://docs.z.ai/devpack/latest-model.md"
 _ZAI_MODEL_RE = re.compile(r"\bglm-\d+(?:\.\d+)?(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?(?:\[1m\])?\b", re.I)
@@ -122,6 +145,8 @@ _SHARED_LIVE_SCRAPER_OWNERS = {
 # chat-token manifest. Keep coverage tied to the actual refresher file.
 _DEDICATED_LIVE_SCRAPERS = {
     "elevenlabs": ROOT / "scripts" / "pricing" / "speech.py",
+    "fish-audio": ROOT / "scripts" / "pricing" / "transcription.py",
+    "google-cloud-speech": ROOT / "scripts" / "pricing" / "transcription.py",
 }
 
 
@@ -517,11 +542,23 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
         nscale._canonical_id,
     ),
     ("lyceum", lyceum.URL, ("LYCEUM_API_KEY",), lyceum.canonical_model_id),
+    ("atlas-cloud", atlas_cloud.URL, ("ATLAS_CLOUD_API_KEY",), _identity_model_id),
+    ("chutes", chutes.URL, ("CHUTES_API_KEY",), _identity_model_id),
+    ("deepinfra", deepinfra.URL, ("DEEPINFRA_API_KEY",), _identity_model_id),
+    ("digitalocean", digitalocean.URL, ("DIGITAL_OCEAN_API_KEY",), _identity_model_id),
+    ("jina", jina.URL, ("JINA_API_KEY",), _identity_model_id),
+    ("morph", morph.MODELS_URL, ("MORPH_API_KEY",), _identity_model_id),
+    ("nvidia-nim", nvidia_nim.CATALOG_URL, ("NVIDIA_NIM_API_KEY",), _identity_model_id),
+    ("siliconflow", siliconflow.MODELS_URL, ("SILICON_FLOW_API_KEY", "SILICONFLOW_API_KEY"), siliconflow.canonical_model_id),
+    ("stepfun", stepfun.URL, ("STEPFUN_API_KEY",), _identity_model_id),
+    ("tinfoil", tinfoil.URL, (), _identity_model_id),
     ("amazon-bedrock", amazon_bedrock.URL, ("BEDROCK_API_KEY",), amazon_bedrock.canonical_model_id),
     ("greenference", greenference.URL, ("GREENFERENCE_API_KEY",), greenference.canonical_model_id),
     ("hixtube", hixtube.URL, ("HIXTUBE_API_KEY",), hixtube.canonical_model_id),
     ("muna", muna.URL, ("MUNA_API_KEY",), muna.canonical_model_id),
     ("negbeta", negbeta.URL, ("NEGBETA_API_KEY",), negbeta.canonical_model_id),
+    ("general-reasoning", general_reasoning.URL, (), general_reasoning.canonical_model_id),
+    ("onton", onton.URL, ("ONTON_API_KEY",), onton.canonical_model_id),
     ("boundless", boundless.URL, ("BOUNDLESS_API_KEY",), boundless.canonical_model_id),
     ("zro", zro.URL, ("ZRO_API_KEY",), zro.canonical_model_id),
     ("byteplus", byteplus.URL, ("BYTEPLUS_API_KEY",), byteplus.canonical_model_id),
@@ -533,6 +570,15 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
 # available to the hourly refresh workflow, so a missing workflow secret is a
 # deployment error, not an intentionally skipped discovery check.
 _CI_DIRECT_OPENAI_DISCOVERY_MODULES = (
+    doubleword,
+    hetzner,
+    lithosai,
+    river,
+    subquadratic,
+    lyber,
+    liquid,
+    particle,
+    primalabs,
     abliteration,
     coralbricks,
     meta,
@@ -549,6 +595,7 @@ _CI_DIRECT_OPENAI_DISCOVERY_MODULES = (
     arcee,
     inception,
     confidential_ai,
+    perceptron_inc,
     perplexity,
     regolo,
     scaleway,
@@ -572,10 +619,12 @@ _STALE_MANIFEST_PROVIDER_MODULES = (
     nvidia_nim,
     lyceum,
     amazon_bedrock,
+    general_reasoning,
     greenference,
     hixtube,
     muna,
     negbeta,
+    onton,
     boundless,
     zro,
     byteplus,
@@ -603,7 +652,7 @@ _DISCOVERABLE_MANIFEST_PROVIDERS = _DISCOVERABLE_MANIFEST_PROVIDERS_BASE + tuple
         module.CATALOG.api_key_envs,
         module.CATALOG.model_id,
     )
-    for module in _CI_DIRECT_OPENAI_DISCOVERY_MODULES
+    for module in (*_CI_DIRECT_OPENAI_DISCOVERY_MODULES, inceptron)
 )
 
 _GLM_DISCOVERABLE_PROVIDER_APIS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -724,6 +773,12 @@ def _fetch_json(url: str, env_names: tuple[str, ...]) -> Any:
         "User-Agent": "TrustedRouterModelDiscovery/1.0",
     }
     token = next((os.environ.get(name) for name in env_names if os.environ.get(name)), None)
+    if url == featherless.URL:
+        if not token:
+            raise ValueError("Featherless current-plan inventory requires its account credential")
+        # Its account API allows overlapping short pages and also has curated
+        # model-detail overrides. Read metadata only; fetch() would run paid canaries.
+        return {"data": featherless._load_rows(token)}
     is_gemini = "generativelanguage.googleapis.com" in url
     if token:
         if is_gemini:
@@ -833,6 +888,12 @@ _STANDARD_GEMINI_TEXT_ID_RE = re.compile(r"^google/gemini-\d+(?:\.\d+)?-(?:pro|f
 
 
 def _required_discovery_model(slug: str, model_id: str) -> bool:
+    if slug == "general-reasoning":
+        return model_id == general_reasoning.RELIC_MODEL
+    if slug == "doubleword":
+        return True
+    if slug == "lyber":
+        return model_id.startswith("lyber/")
     if slug == "google-ai-studio":
         return _STANDARD_GEMINI_TEXT_ID_RE.fullmatch(model_id) is not None
     return slug in {
@@ -911,6 +972,14 @@ _REVIEWED_UNPRICED_PROVIDER_GLM_IDS: frozenset[tuple[str, str]] = frozenset({
     # the GLM-5.3 Flash Parasail already serves; its pricing page lists no rate
     # for it (2026-11-02). It blocked every provider's catalog publication.
     ("parasail", "z-ai/glm-5.3-flash-fast"),
+    # GLM-5.4 at Z.AI itself: listed by the account's model API, but sold only
+    # inside the GLM Coding Plan subscription. Z.AI's model page says "The
+    # Model API will be made available upon completion of the security
+    # assessment" (docs.z.ai/guides/llm/glm-5.4), and its pricing page has no
+    # GLM-5.4 row (docs.z.ai/guides/overview/pricing), both checked
+    # 2026-11-28. There is no per-token price to publish. When the pricing
+    # page gains the row, the Z.AI parser reads it and the model publishes.
+    ("zai", "z-ai/glm-5.4"),
 })
 
 
@@ -993,7 +1062,7 @@ def _model_discovery_audit(
         # Provider-specific manifests are authoritative for provider route
         # coverage.  The global catalog can contain the same model through a
         # different provider and must not hide this provider's unresolved row.
-        published = routable or published_model_ids
+        published = routable
         try:
             payload = fetch_json(url, env_names)
         except Exception as exc:  # noqa: BLE001
@@ -1003,7 +1072,15 @@ def _model_discovery_audit(
         catalog_rows = _json_model_rows(payload)
         zro_bare_ids = {row.get("id") for row in catalog_rows if isinstance(row.get("id"), str)} if slug == "zro" else set()
         for row in catalog_rows:
-            if not _active_discovery_row(row):
+            if slug == "doubleword" and not doubleword.eligible_inventory_row(row):
+                continue
+            if slug == "particle":
+                # Particle represents modalities as objects and repeats IDs by tier.
+                if row.get("is_ready") is not True or row.get("service_tier") is not None:
+                    continue
+            elif not _active_discovery_row(row):
+                continue
+            if slug == "lyber" and not lyber.eligible_checkpoint(row):
                 continue
             raw_id = row.get("id") or row.get("name")
             if slug == "regolo":
@@ -1097,7 +1174,10 @@ def _model_discovery_audit(
         if not discovered:
             info.append(f"{slug}: live model catalog currently lists no GLM routes ✓")
             continue
-        missing = sorted(discovered - published)
+        # Only accept aliases the request router actually recognizes, and only
+        # against this provider's manifest (not another host or the stock GLM).
+        published_routes = {canonical_router_model_id(model_id) for model_id in published}
+        missing = sorted(model_id for model_id in discovered if canonical_router_model_id(model_id) not in published_routes)
         required_missing = [
             model_id for model_id in missing if _is_required_provider_glm_model_id(model_id, slug)
         ]
@@ -1173,6 +1253,18 @@ def _audit_fallback_manifest(
             f"{slug}: {source_label} fresh; all priced routes remain safely "
             "quarantined after provider canaries ✓",
         )
+    row_deadlines = provider_manifest_row_pricing_deadlines(slug, raw)
+    if row_deadlines:
+        routable_ids = [
+            row["id"]
+            for row in raw.get("models") or ()
+            if isinstance(row, dict)
+            and row.get("routable", True)
+            and isinstance(row.get("id"), str)
+            and row["id"]
+        ]
+        if routable_ids and all(model_id in row_deadlines for model_id in routable_ids):
+            deadline = min(deadline, max(row_deadlines[model_id] for model_id in routable_ids))
     remaining_days = (deadline - now).total_seconds() / 86_400
     age = max_age_days - remaining_days
     if deadline <= now:
@@ -1240,7 +1332,9 @@ def _run_audit(
         hard_fail_warnings.append(warning)
 
     if check_model_discovery:
-        video_prices = audit_video_price_sources(fetch_text)
+        video_prices = audit_video_price_sources(
+            fetch_text, on_sale={endpoint.provider for endpoint in MODEL_ENDPOINTS.values()},
+        )
         warnings.extend(video_prices.warnings)
         info.extend(video_prices.info)
         hard_fail_warnings.extend(video_prices.hard_failures)
@@ -1280,6 +1374,15 @@ def _run_audit(
                     and launch_tariff_matches(MODELS[MODEL_ID], public_routes[0])):
                 info.append("fortanix: exact operator-confirmed zero-cost launch tariff (2026-11-10); customer $0.01/M input and output; not a live supplier quote")
                 continue
+            from trusted_router.fortanix_launch import NATIVE_ID
+            from trusted_router.provider_lifecycle import provider_model_retired
+
+            # Fortanix's temporary GLM-5.3-Flash suspension (from 2026-11-27,
+            # expected back around early January 2027) leaves nothing to bill.
+            if (public_models == {MODEL_ID} and not public_routes
+                    and provider_model_retired(slug, MODEL_ID, NATIVE_ID)):
+                info.append("fortanix: GLM-5.3-Flash suspended by the provider from 2026-11-27; no public route to price")
+                continue
             warning = "fortanix: public routes differ from the exact operator-approved launch tariff; price review required"
             warnings.append(warning)
             hard_fail_warnings.append(warning)
@@ -1288,6 +1391,9 @@ def _run_audit(
             if not check_model_discovery:
                 info.append(f"{slug}: official fixed-cost video price gate (network skipped) ✓")
             continue
+        # The preview uses the same native price source and expiry checks.
+        if slug == "stealth":
+            slug = "onton"
         uses_stale_manifest_fallback = slug in _OPTIONAL_STALE_MANIFEST_PROVIDER_SLUGS
         if slug in scrapers and not uses_stale_manifest_fallback:
             info.append(f"{slug}: live scraper ✓")
@@ -1358,6 +1464,15 @@ def _run_audit(
         warnings.extend(discovery_warnings)
         hard_fail_warnings.extend(filter(_is_discovery_gap, discovery_warnings))
         info.extend(discovery_info)
+        general = {item[0] for item in _DISCOVERABLE_MANIFEST_PROVIDERS}
+        glm_only = {item[0] for item in _GLM_DISCOVERABLE_PROVIDER_APIS} - general
+        serving = {endpoint.provider for endpoint in MODEL_ENDPOINTS.values()}
+        for label, slugs in (
+            ("general model-list comparison", serving & general),
+            ("GLM-only comparison", serving & glm_only),
+            ("provider-specific source; no independent full-list comparison", serving - general - glm_only),
+        ):
+            info.append(f"Inventory audit scope ({label}): {', '.join(sorted(slugs)) or 'none'}")
 
     return warnings, info, hard_fail_warnings
 
@@ -1450,4 +1565,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(main())

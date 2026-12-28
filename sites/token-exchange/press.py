@@ -73,7 +73,7 @@ def build_press(output: Path) -> None:
     (assets / "nyte-fact-sheet.json").write_text(json.dumps(data, indent=2) + "\n")
     (assets / "README.txt").write_text(
         f"NY TOKEN EXCHANGE - PUBLIC PRESS KIT\nUpdated: {data['updated']}\n\n"
-        "Source: https://nytokenexchange.com/media-kit\nContact: help@trustedrouter.com\n\n"
+        f"Source: https://nytokenexchange.com/media-kit\nContact: {data['contact']}\n\n"
         "November 5, 2026 logo exports from NYTE Brand Guidelines V1, page 14.\n"
         "Seven configurations: outlined SVG/PDF and transparent PNG, 2400 pixels wide.\n"
         "Original exported artwork is preserved without tracing or font substitution.\n"
@@ -128,6 +128,7 @@ def build_press(output: Path) -> None:
     values = {key: escape(value) for key, value in data.items() if isinstance(value, str)}
     values.update(
         version=version,
+        font_version=hashlib.sha256((HERE / "nyte-v2/fonts.css").read_bytes()).hexdigest()[:12],
         kit_size=f"{archive_path.stat().st_size / 1024 / 1024:.1f} MB",
         asset_cards="".join(cards),
         editorial_cards="".join(editorial_cards),

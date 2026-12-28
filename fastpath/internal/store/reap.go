@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 )
 
 // Why a reap or a close is refused, beyond the version and the gap.
@@ -57,7 +56,7 @@ type ReapRow struct {
 // its door_raise. It does not advance the version: the commit that applies
 // the row books it. It returns the refusal, if any, and the row's commit.
 func (s *Store) Reap(ctx context.Context, ref LeaseRef, readVersion int64, tick time.Time, r ReapRow) (Refusal, time.Time, error) {
-	if r.AuthorizationID == "" || r.RecordID == "" || r.Estimate < 0 || r.Charge < 0 ||
+	if r.AuthorizationID == "" || r.RecordID == "" || r.Estimate < 0 || r.Charge < 0 || r.SnapshotOwnerSeq < 0 ||
 		(r.Ceiling != 0 && r.Ceiling <= r.Estimate) || r.Charge > max(r.Ceiling, r.Estimate) || len(r.Money) == 0 ||
 		len(r.Digest) == 0 {
 		return "", time.Time{}, errors.New("store: a reap names its authorization, its record and the record's digest, " +
@@ -68,7 +67,7 @@ func (s *Store) Reap(ctx context.Context, ref LeaseRef, readVersion int64, tick 
 		refused = ""
 		row, err := txn.ReadRowWithOptions(ctx, "tr_lease", ref.key(), []string{"commit_version", "state", "gap_seq", "boundary_seq"},
 			&spanner.ReadOptions{RequestTag: tag("reap")})
-		if spanner.ErrCode(err) == codes.NotFound {
+		if errors.Is(err, spanner.ErrRowNotFound) {
 			return fmt.Errorf("%w: %v", ErrNoLease, ref)
 		}
 		if err != nil {
@@ -113,28 +112,47 @@ func (s *Store) Reap(ctx context.Context, ref LeaseRef, readVersion int64, tick 
 			refused = RefusedTerminal
 			return nil
 		}
-		row, err = txn.ReadRowWithOptions(ctx, "tr_lease_hold", spanner.Key{ref.Workspace, ref.LeaseID, r.AuthorizationID},
-			[]string{"estimate", "ceiling", "deadline", "running_charge", "snapshot_owner_seq"},
-			&spanner.ReadOptions{RequestTag: tag("reap")})
-		if spanner.ErrCode(err) == codes.NotFound {
-			refused = RefusedNoHold
-			return nil
-		}
+		var estimate int64
+		var deadline time.Time
+		var listed, hasHash, hasUsage, hasBasis bool
+		var ceiling, running, seq, snapSeq spanner.NullInt64
+		holdFound := false
+		err = txn.QueryWithOptions(ctx, spanner.Statement{
+			SQL: `SELECT estimate, ceiling, deadline, listed, running_charge, snapshot_owner_seq, snapshot_seq,
+			             snapshot_hash IS NOT NULL, snapshot_usage IS NOT NULL, reap_basis IS NOT NULL
+			        FROM tr_lease_hold WHERE workspace_id = @w AND lease_id = @l AND authorization_id = @a`,
+			Params: params,
+		}, spanner.QueryOptions{RequestTag: tag("reap")}).Do(func(row *spanner.Row) error {
+			holdFound = true
+			return row.Columns(&estimate, &ceiling, &deadline, &listed, &running, &seq, &snapSeq,
+				&hasHash, &hasUsage, &hasBasis)
+		})
 		if err != nil {
 			return err
 		}
-		var estimate int64
-		var deadline time.Time
-		var ceiling, running, seq spanner.NullInt64
-		if err := row.Columns(&estimate, &ceiling, &deadline, &running, &seq); err != nil {
-			return err
+		if !holdFound {
+			refused = RefusedNoHold
+			return nil
 		}
 		if tick.Before(deadline.Add(s.cfg.Grace)) {
 			refused = RefusedNotDue
 			return nil
 		}
-		if want := min(running.Int64, reapBound(estimate, ceiling)); r.Estimate != estimate || r.Ceiling != ceiling.Int64 ||
-			r.Charge != want || r.SnapshotOwnerSeq != seq.Int64 {
+		hasEvidence := snapSeq.Valid || running.Valid || hasHash || hasUsage || hasBasis
+		if seq.Valid {
+			if seq.Int64 < 1 || !snapSeq.Valid || !running.Valid || r.SnapshotOwnerSeq != seq.Int64 {
+				return fmt.Errorf("store: a reap of %s has invalid snapshot state for record %d (hold %d)",
+					r.AuthorizationID, r.SnapshotOwnerSeq, seq.Int64)
+			}
+		} else if !listed || hasEvidence || r.SnapshotOwnerSeq != 0 {
+			return fmt.Errorf("store: a zero reap of %s requires a listed hold with no snapshot evidence",
+				r.AuthorizationID)
+		}
+		want := int64(0)
+		if running.Valid {
+			want = min(running.Int64, reapBound(estimate, ceiling))
+		}
+		if r.Estimate != estimate || r.Ceiling != ceiling.Int64 || r.Charge != want {
 			return fmt.Errorf("store: a reap of %s at %d of %d (ceiling %d) from record %d, and the hold is %d of %d "+
 				"(ceiling %d) from record %d", r.AuthorizationID, r.Charge, r.Estimate, r.Ceiling, r.SnapshotOwnerSeq, want,
 				estimate, ceiling.Int64, seq.Int64)

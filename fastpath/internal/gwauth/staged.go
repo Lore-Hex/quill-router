@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 )
 
@@ -19,9 +20,10 @@ type Staged struct {
 	inserted     []byte
 	readBack     []byte
 	async        Async
-	// pricing is a stream's pricing snapshot (StageDOK), "" for any other
-	// request.
-	pricing string
+	// pricing is the frozen pricing snapshot (StageDOK stream or step 17
+	// non-streaming), "" for any other request.
+	pricing            string
+	notStreamingFrozen bool
 }
 
 // Stage builds the rows' fields and encodes the 200 body but its timing.
@@ -60,14 +62,28 @@ func Stage(in ComposeInput) (Staged, error) {
 		return Staged{}, err
 	}
 
-	// A stream Stage D lets in: the frozen prices at the estimate's epoch.
+	// A stream Stage D lets in, or a non-streaming request covered at step 17:
+	// freeze prices at the estimate's epoch. Step 17 leaves stream nil so
+	// responseData stays byte-for-byte identical to today's answer.
 	var stream *streamPricing
+	var frozenSnapshot string
+	rowStageDReason := in.StageDReason
+	notStreamingFrozen := false
 	if in.StageDReason == StageDOK {
 		canonical, candidates, err := pricingSnapshot(in.Candidates, in.At.Unix())
 		if err != nil {
 			return Staged{}, err
 		}
 		stream = &streamPricing{snapshot: canonical, candidates: candidates}
+		frozenSnapshot = canonical
+	} else if in.FreezesNotStreaming {
+		canonical, _, err := pricingSnapshot(in.Candidates, in.At.Unix())
+		if err != nil {
+			return Staged{}, err
+		}
+		frozenSnapshot = canonical
+		rowStageDReason = StageDLeasedNotStreaming
+		notStreamingFrozen = true
 	}
 
 	generationID := GenerationID(in.AuthorizationID)
@@ -96,15 +112,14 @@ func Stage(in ComposeInput) (Staged, error) {
 		return Staged{}, err
 	}
 	staged := Staged{
-		in:           in,
-		generationID: generationID,
-		payload:      payloadMembers(in, tags, stream),
-		inserted:     inserted,
-		readBack:     readBack,
-		async:        async,
-	}
-	if stream != nil {
-		staged.pricing = stream.snapshot
+		in:                 in,
+		generationID:       generationID,
+		payload:            payloadMembers(in, tags, rowStageDReason, frozenSnapshot),
+		inserted:           inserted,
+		readBack:           readBack,
+		async:              async,
+		pricing:            frozenSnapshot,
+		notStreamingFrozen: notStreamingFrozen,
 	}
 	return staged, nil
 }
@@ -118,6 +133,15 @@ type streamPricing struct {
 
 // Input is what Stage was given, its instant as Python holds it.
 func (s Staged) Input() ComposeInput { return s.in }
+
+// Admission is what the lease is told that the authorization is admitted with
+// (marks.Admission): "" when the workspace's settles are not marked.
+func (in ComposeInput) Admission() string {
+	if !in.MarksSettles && !in.FreezesNotStreaming {
+		return ""
+	}
+	return marks.Admission(in.AuthorizationID, in.ReservationID, in.IdempotencyScope, in.IdempotencyFingerprint, in.Estimate)
+}
 
 // Async is the async-v1 additions Stage spliced into the 200: AsyncNone
 // for an input without them.
@@ -143,14 +167,6 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 	if _, offset := endOfLife.Zone(); offset%60 != 0 {
 		return Composed{}, composeErr("the end of life's UTC offset has seconds")
 	}
-	payload := append(slices.Clone(s.payload),
-		pyjson.Member{Key: "fastpath_envelope", Value: envelope},
-		pyjson.Member{Key: "fastpath_end_of_life", Value: EndOfLifeText(endOfLife)},
-	)
-	encoded, err := pyjson.Canonical(payload)
-	if err != nil {
-		return Composed{}, composeErr("the payload: %v", err)
-	}
 	in := s.in
 	// A stream's row carries its pricing snapshot and heartbeat_seq 0
 	// (storage_gcp.py: heartbeat_seq is 0 when pricing_snapshot is set).
@@ -159,6 +175,34 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 	if s.pricing != "" {
 		text, zero := s.pricing, int64(0)
 		pricing, heartbeatSeq = &text, &zero
+	}
+	// Python's fastpath_marks.lease_mark. A stream Stage D let in is marked by
+	// step 8's hundredth and may also carry the second mark at step 12. A
+	// non-streaming request that froze its prices at step 17 gets settles alone,
+	// never the second mark, by step 17's hundredth (never step 8's).
+	mark := ""
+	if in.MarksSettles && in.StageDReason == StageDOK && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepSettles) {
+		mark = marks.Settles
+		if in.MarksHeartbeats && !marks.HeldBack(in.AuthorizationID, marks.StepHeartbeats) {
+			mark = marks.SettlesAndHeartbeats
+		}
+	} else if s.notStreamingFrozen && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepNotStreaming) {
+		mark = marks.Settles
+	}
+	expiresAt := in.At.Add(reservationTTL)
+	if marks.HasHeartbeats(mark) {
+		expiresAt = endOfLife.UTC().Truncate(time.Microsecond).Add(heartbeatMarkExpiryMargin)
+	}
+	payload := append(slices.Clone(s.payload),
+		pyjson.Member{Key: "fastpath_envelope", Value: envelope},
+		pyjson.Member{Key: "fastpath_end_of_life", Value: EndOfLifeText(endOfLife)},
+	)
+	if mark != "" {
+		payload = append(payload, pyjson.Member{Key: "lease_mark", Value: mark})
+	}
+	encoded, err := pyjson.Canonical(payload)
+	if err != nil {
+		return Composed{}, composeErr("the payload: %v", err)
 	}
 	return Composed{
 		GenerationID: s.generationID,
@@ -179,6 +223,7 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 			GatewayRequestID:       cloneString(in.GatewayRequestID),
 			PricingSnapshot:        pricing,
 			HeartbeatSeq:           heartbeatSeq,
+			LeaseMark:              mark,
 		},
 		Reservation: ReservationRow{
 			ReservationID:          in.ReservationID,
@@ -188,7 +233,7 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 			AuthorizationID:        in.AuthorizationID,
 			IdempotencyScope:       in.IdempotencyScope,
 			IdempotencyFingerprint: in.IdempotencyFingerprint,
-			ExpiresAt:              in.At.Add(reservationTTL),
+			ExpiresAt:              expiresAt,
 		},
 		async:    s.async,
 		inserted: s.inserted,

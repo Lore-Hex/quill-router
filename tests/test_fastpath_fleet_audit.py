@@ -121,7 +121,7 @@ def test_the_audit_and_its_absence_policy_turn_on_together() -> None:
     assert re.search(r"^\s+enabled\s+= local\.fastpath_fleet_audit$", policy, re.M)
     assert _fleet_local() in {"true", "false"}
     fastpath = _read("infra", "fastpath.tf")
-    assert 'fastpath-fleet-audit       = local.fastpath_fleet_audit ? "true" : "false"' in fastpath
+    assert re.search(r'^\s*fastpath-fleet-audit\s+= local\.fastpath_fleet_audit \? "true" : "false"$', fastpath, re.M)
     # The command's own default is off: a node given no flag audits nothing.
     main = _read("fastpath", "cmd", "fastpath", "main.go")
     assert 'flag.BoolVar(&cfg.FleetAudit, "fleet-audit", false,' in main
@@ -159,7 +159,7 @@ def test_the_script_passes_the_flag_only_for_true() -> None:
     refused = _run_fleet_block(**{"fastpath-fleet-audit": "yes"})
     assert refused.returncode == 1 and "fastpath-fleet-audit is true, false or absent" in refused.stderr
     script = SCRIPT.read_text(encoding="utf-8")
-    unit_line = re.search(r"^  -subscriptions auditor,stager \$edge_flags \$snapshot_flags( \$\w+)*$",
+    unit_line = re.search(r"^  -subscriptions \$\{subscriptions\} \$edge_flags \$snapshot_flags( \$\w+)*$",
                           script, re.M)
     assert unit_line and "$fleet_flags" in unit_line.group(0).split(), unit_line
     # Not among the unit's unconditional flags, which the pinned release

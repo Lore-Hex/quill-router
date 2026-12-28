@@ -38,9 +38,10 @@ import secrets as secrets_module
 import pytest
 from cryptography.exceptions import InvalidTag
 from fastapi.testclient import TestClient
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
+from trusted_router.byok_cloud_credentials import is_cloud_credential_provider
 from trusted_router.byok_crypto import (
     ALGORITHM_V2,
     NAMESPACE_CONTROL,
@@ -88,6 +89,7 @@ def _post_provider(console: TestClient, provider: str) -> str:
     """POST the console form and return the redirect target."""
     response = console.post(
         "/console/byok",
+        headers={"Origin": "http://testserver"},
         data={"provider": provider, "api_key": "sk-test-namespace-key-0001"},
         follow_redirects=False,
     )
@@ -104,6 +106,9 @@ CONTROL_PURPOSES = [
 ]
 
 BYOK_PROVIDERS = sorted(slug for slug, p in PROVIDERS.items() if p.supports_byok)
+# Providers whose BYOK upload is a native credential document, not one key
+# string; their uploads are covered by tests/test_byok_cloud_credentials.py.
+KEY_STRING_BYOK_PROVIDERS = [slug for slug in BYOK_PROVIDERS if not is_cloud_credential_provider(slug)]
 
 
 # ---------------------------------------------------- namespace separation ---
@@ -114,6 +119,8 @@ BYOK_PROVIDERS = sorted(slug for slug, p in PROVIDERS.items() if p.supports_byok
         alphabet=st.characters(blacklist_categories=("Cs", "Cc")), min_size=1, max_size=64
     )
 )
+@example(provider="AZURE")
+@example(provider="azure")
 @settings(
     max_examples=300,
     deadline=None,
@@ -136,6 +143,16 @@ def test_whatever_the_console_stores_never_collides_with_a_control_purpose(
     stored = STORE.get_byok_provider(workspace_id, slug)
 
     if location.endswith("error=provider"):
+        assert stored is None, f"rejected {provider!r} but still stored a row"
+        return
+    if location.endswith("error=credential"):
+        # A native-credential provider (Bedrock, Vertex, Azure, in any spelling
+        # that canonicalises to one) refuses the plain key string this property
+        # posts. That refusal is only legitimate for those providers, and it
+        # must leave nothing behind.
+        assert is_cloud_credential_provider(slug), (
+            f"{provider!r} was refused as a bad credential but takes a key string"
+        )
         assert stored is None, f"rejected {provider!r} but still stored a row"
         return
 
@@ -163,7 +180,7 @@ def test_a_control_purpose_cannot_be_registered_as_a_provider(
     assert STORE.get_byok_provider(workspace_id, purpose) is None
 
 
-@pytest.mark.parametrize("provider", BYOK_PROVIDERS[:8])
+@pytest.mark.parametrize("provider", KEY_STRING_BYOK_PROVIDERS[:8])
 def test_every_catalog_byok_provider_is_still_accepted(
     console: TestClient, provider: str
 ) -> None:

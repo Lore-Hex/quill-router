@@ -14,6 +14,13 @@ For NY Token Exchange design work, the brand kits (V1 and V2) are in
 [`docs/brand/nyte/`](docs/brand/nyte/README.md). The live site is the best
 example; use your judgement where they differ.
 
+Before adding a link or button to a NY Token Exchange page, or pulling NYTE
+numbers from Axiom, read [`docs/analytics/nyte-site.md`](docs/analytics/nyte-site.md).
+Every link and button needs a `data-cta` name, and counts go by event ID, never by rows.
+
+For copy, privacy labels, chips and phone tables on public pages, follow
+[`docs/brand/copy-and-table-conventions.md`](docs/brand/copy-and-table-conventions.md).
+
 ## Read first
 
 **[`docs/storage-portability/HANDOFF.md`](docs/storage-portability/HANDOFF.md)** — current
@@ -31,25 +38,45 @@ Decision records it depends on:
 
 ## Hard rules
 
+**Every new provider must include automatic catalog refresh.** Register its
+adapter in the scheduled pricing workflow, traverse every inventory page,
+and test discovery of an ID not in the launch snapshot. Verify native ID,
+modality, tariff (including cache), actual usage and serving eligibility before
+publication. Never infer privacy approval from discovery. If upstream cannot
+support automatic qualification, report the blocker rather than shipping a
+static-only list. See the new-provider checklist in `docs/runbook.md`.
+
 **CI has three gates. Run all three locally before claiming done.**
 
 ```bash
-uv run ruff check . && uv run mypy && uv run pytest -q
+uv run ruff check . && uv run mypy && uv run python -m pytest -q
 ```
+
+* On a Mac, always `uv run python -m pytest`, never `uv run pytest`: the `pytest` script
+  leaks kernel memory until the machine panics, and `tests/macos_launch_guard.py` refuses it.
 
 * **Never run `ruff format .`** — CI only runs `ruff check`, and formatting the tree
   produces an enormous unrelated diff.
 * Coverage must stay **≥ 70%**.
 * `uv run mypy` is a real gate. Green ruff + pytest locally still fails CI without it.
-* `uv run pytest` selects what CI's release jobs run: it skips `proof_oracle` (over an hour
+* Plain pytest selects what CI's release jobs run: it skips `proof_oracle` (over an hour
   of frozen-main differentials; CI shards it) and `provider_health` (live provider state).
   When you touch async settle or billing, run the oracle explicitly:
-  `uv run pytest -q -n 4 -m proof_oracle tests/test_async_settle_proof_oracle.py`.
+  `uv run python -m pytest -q -n 4 -m proof_oracle tests/test_async_settle_proof_oracle.py`.
 
 **Run the FULL suite, not just your new file.** Test pollution here is real: this repo has a
 module-global `STORE` proxy that forwards via `__getattr__`, and `monkeypatch.setattr(STORE, ...)`
 silently poisons later tests (it once broke 136 of them). Patch the backend **class**, not the
 proxy. See issue #333.
+
+**A test never judges by real seconds.** A busy runner stops the whole test process for 2 to 7
+seconds, so a sleep, a 5 second limit or a stopwatch fails now and then on somebody else's pull
+request. Wait for the event itself with `tests/patience.py` (`HANG` only guards against a hang);
+to show that something takes time or runs out of it, give the code a clock and move it. Nor does
+one judge by today's date, the hour, or a port that was free a moment ago.
+`tests/test_no_real_time.py` refuses new ones, and `.github/workflows/stalls.yml` runs a pull
+request's changed tests while freezing them. The same, locally:
+`uv run python scripts/ci/stalls.py -- uv run python -m pytest -q tests/test_x.py`.
 
 **Rebase before you trust a failure.** `main` moves fast (an hourly price-refresh bot commits
 to it). A test failing on your branch and passing on `main` usually means your branch is

@@ -22,7 +22,8 @@ import hmac
 import logging
 import secrets
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, quote, urlsplit
+from typing import TypedDict
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, FastAPI, Request, Response
@@ -38,7 +39,9 @@ from trusted_router.acquisition import (
 from trusted_router.auth import SettingsDep, set_session_cookie
 from trusted_router.config import Settings
 from trusted_router.domains import configured_control_domains, request_hostname
-from trusted_router.errors import api_error
+from trusted_router.domains import safe_next_path as _safe_next_path
+from trusted_router.errors import api_error, expected_api_error
+from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
 from trusted_router.oauth_provider import (
     OAUTH_PROVIDERS,
     OAuthCodeRejected,
@@ -47,14 +50,17 @@ from trusted_router.oauth_provider import (
     exchange_code,
     fetch_user,
 )
+from trusted_router.services.abuse_tripwires import log_new_github_signup
 from trusted_router.signup_gate import (
     github_account_old_enough,
     google_starter_credit_domain_limit,
     require_new_account_creation,
+    require_non_disposable_email,
     starter_credit_for_email,
 )
-from trusted_router.social_rewards import SIGNUP_MICRODOLLARS, campaign_enabled
+from trusted_router.social_rewards import campaign_enabled
 from trusted_router.storage import STORE
+from trusted_router.typed_balance import live_credit_summary
 from trusted_router.types import ErrorType
 
 log = logging.getLogger(__name__)
@@ -157,6 +163,14 @@ async def _handle_login(
     return response
 
 
+class _SignupArgs(TypedDict):
+    email: str
+    trial_credit_microdollars: int
+    email_verified: bool
+    social_rewards_issuer: str | None
+    credit_domain_limit: int | None
+
+
 @dataclass(frozen=True)
 class _PersistedLogin:
     user_id: str
@@ -174,7 +188,9 @@ def _starter_credit(provider: OAuthProvider, info: OAuthUserInfo, settings: Sett
         info.provider_account_created_at
     ):
         return 0
-    return starter_credit_for_email(info.email, settings.signup_trial_credit_microdollars)
+    return starter_credit_for_email(
+        info.email, min(settings.signup_trial_credit_microdollars, DEFAULT_SIGNUP_CREDIT_MICRODOLLARS)
+    )
 
 
 def _persist_login(
@@ -190,6 +206,7 @@ def _persist_login(
         raise api_error(403, "This account is closed. Contact security@trustedrouter.com for assistance.", ErrorType.FORBIDDEN)
     first_time = existing_user is None
     delegated_signup = first_time and _is_credit_delegation_target(next_target)
+    agent_signup = first_time and _is_agent_login_target(next_target)
     # `pending_reveal_raw_key` is the raw API key minted during signup; it
     # must survive the 302 to /console/welcome so the user can copy it.
     # Without this hand-off, the welcome page shows "key already been
@@ -200,6 +217,9 @@ def _persist_login(
         # Creation-only global brake: provider login/state/profile validation
         # still runs, and returning users never enter this branch.
         require_new_account_creation(settings)
+        # Matched on the provider's verified primary address, the one the
+        # account is created with, for Google and GitHub alike.
+        require_non_disposable_email(info.email)
         # The provider has already asserted the address is verified (the
         # caller rejects anything else), so the account is CREATED verified.
         # That replaces the separate mark_user_email_verified commit that
@@ -220,43 +240,68 @@ def _persist_login(
             user_id = user.id
             attribution = (workspace.id, 0)
         else:
-            # signup() returns None only on a TOCTOU race; fall back to a
-            # fresh lookup, surface a real 500 if even that fails so we
-            # don't deref None silently.
             starter_credit = _starter_credit(provider, info, settings)
             enroll_rewards = (
                 campaign_enabled(settings)
                 and provider.slug in {"google", "github"}
                 and starter_credit > 0
             )
-            result = STORE.signup(
-                email=info.email,
-                trial_credit_microdollars=(SIGNUP_MICRODOLLARS if enroll_rewards else starter_credit),
-                email_verified=True,
-                social_rewards_issuer=settings.social_rewards_issuer_id if enroll_rewards else None,
-                credit_domain_limit=(
+            signup_args: _SignupArgs = {
+                "email": info.email,
+                "trial_credit_microdollars": starter_credit,
+                "email_verified": True,
+                "social_rewards_issuer": settings.social_rewards_issuer_id if enroll_rewards else None,
+                "credit_domain_limit": (
                     google_starter_credit_domain_limit(info.email)
                     if provider.slug == "google"
                     else None
                 ),
-            )
-            if result is not None:
-                user_id = result.user.id
-                pending_reveal_raw_key = result.raw_key
-                attribution = (result.workspace.id, result.trial_credit_microdollars)
-            else:
-                concurrent = STORE.find_user_by_email(info.email)
-                if concurrent is None:
+            }
+            if agent_signup:
+                # Agent sign-up creates the account with starter credit and no
+                # management key; the user approves a limited key next.
+                user = STORE.ensure_user(info.email, **signup_args)
+                if user.disabled:
                     raise api_error(
-                        500,
-                        "Could not create or find user account; please retry sign-in",
-                        ErrorType.INTERNAL_ERROR,
+                        403,
+                        "This account is closed. Contact security@trustedrouter.com for assistance.",
+                        ErrorType.FORBIDDEN,
                     )
-                if concurrent.disabled:
-                    raise api_error(403, "This account is closed. Contact security@trustedrouter.com for assistance.", ErrorType.FORBIDDEN)
-                user_id = concurrent.id
-                if not concurrent.email_verified:
-                    STORE.mark_user_email_verified(user_id)
+                if not user.email_verified:
+                    STORE.mark_user_email_verified(user.id)
+                user_id = user.id
+                workspaces = STORE.list_workspaces_for_user(user_id)
+                if workspaces:
+                    try:
+                        summary = live_credit_summary(workspaces[0].id)
+                    except Exception:  # noqa: BLE001 - analytics must never block signup.
+                        summary = None
+                    attribution = (
+                        workspaces[0].id,
+                        summary["total_credits"] if summary else 0,
+                    )
+            else:
+                # signup() returns None only on a TOCTOU race; fall back to a
+                # fresh lookup, surface a real 500 if even that fails so we
+                # don't deref None silently.
+                result = STORE.signup(**signup_args)
+                if result is not None:
+                    user_id = result.user.id
+                    pending_reveal_raw_key = result.raw_key
+                    attribution = (result.workspace.id, result.trial_credit_microdollars)
+                else:
+                    concurrent = STORE.find_user_by_email(info.email)
+                    if concurrent is None:
+                        raise api_error(
+                            500,
+                            "Could not create or find user account; please retry sign-in",
+                            ErrorType.INTERNAL_ERROR,
+                        )
+                    if concurrent.disabled:
+                        raise api_error(403, "This account is closed. Contact security@trustedrouter.com for assistance.", ErrorType.FORBIDDEN)
+                    user_id = concurrent.id
+                    if not concurrent.email_verified:
+                        STORE.mark_user_email_verified(user_id)
     else:
         user_id = existing_user.id
         # Returning users are verified already in the common case; skipping
@@ -271,6 +316,11 @@ def _persist_login(
         STORE.set_user_github_identity(
             user_id, info.provider_login, info.provider_account_created_at
         )
+        if attribution is not None:
+            log_new_github_signup(
+                workspace_id=attribution[0],
+                github_created_at=info.provider_account_created_at,
+            )
 
     raw_token, _ = STORE.create_auth_session(
         user_id=user_id,
@@ -337,9 +387,10 @@ async def _handle_callback(
     except httpx.TransportError as exc:
         # A timeout or dropped connection to the provider. The code is single
         # use and may already be spent, so the user starts over rather than
-        # retrying this callback. The warning keeps a provider outage visible.
+        # retrying this callback. The warning keeps a provider outage visible;
+        # the user-facing 503 itself is not a Sentry error event.
         log.warning("oauth provider unreachable provider=%s error_class=%s", provider.slug, type(exc).__name__)
-        raise api_error(
+        raise expected_api_error(
             503,
             f"{provider.slug.title()} did not respond; please sign in again",
             ErrorType.SERVICE_UNAVAILABLE,
@@ -542,19 +593,6 @@ def _b64decode(value: str) -> bytes:
     return base64.b64decode(value + padding, altchars=b"-_", validate=True)
 
 
-def _safe_next_path(value: str | None) -> str | None:
-    if not value or len(value) > 2048:
-        return None
-    if not value.startswith("/") or value.startswith("//"):
-        return None
-    if "\\" in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
-        return None
-    # Cookies are ASCII headers. Preserve existing escapes and local URL syntax,
-    # but encode Unicode before it reaches Starlette's Latin-1 header encoder.
-    encoded = quote(value, safe=":/%#?=@[]!$&'()*+,;")
-    return encoded if len(encoded) <= 2048 else None
-
-
 def _set_state_cookie(response: Response, state: str, settings: Settings) -> None:
     response.set_cookie(
         key=OAUTH_STATE_COOKIE,
@@ -570,6 +608,13 @@ def _set_state_cookie(response: Response, state: str, settings: Settings) -> Non
 def _set_next_cookie(response: Response, next_path: str | None, settings: Settings) -> None:
     safe = _safe_next_path(next_path)
     if safe is None:
+        # A fresh sign-in without next must not inherit an abandoned attempt's target.
+        response.delete_cookie(
+            key=OAUTH_NEXT_COOKIE,
+            path="/",
+            secure=settings.environment.lower() not in {"local", "test"},
+            samesite="lax",
+        )
         return
     response.set_cookie(
         key=OAUTH_NEXT_COOKIE,
@@ -627,6 +672,14 @@ def _is_credit_delegation_target(value: str | None) -> bool:
         return False
     params = dict(parse_qsl(parsed.query, keep_blank_values=True))
     return bool(params.get("callback_url"))
+
+
+def _is_agent_login_target(value: str | None) -> bool:
+    """Identify a sign-in returning to the coding-agent approval page."""
+    safe = _safe_next_path(value)
+    if safe is None:
+        return False
+    return urlsplit(safe).path in {"/auth/agent", "/v1/auth/agent"}
 
 
 def _clear_state_and_next_cookies(response: Response, settings: Settings) -> None:

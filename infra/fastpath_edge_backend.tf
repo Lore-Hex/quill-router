@@ -18,10 +18,15 @@
 # local.fastpath_edge_port is infra/fastpath.tf's; the nodes' unit reads it too.
 locals {
   # Nodes on their way out: drained, out of the backend, removed next.
-  # Each node of infra/fastpath.tf has a group here and is a backend; none
-  # is retiring (13 and 14 left once 15 and 16 served and reported HEALTHY,
-  # one apply before their removal).
+  # Each node of infra/fastpath.tf has a group here, and those of the regions
+  # below are backends, but for a retiring one's. None is retiring: 23 and 24 serve in
+  # the place of 21 and 22, which are removed ("A flag the unit passes" in
+  # docs/runbooks/fastpath-deploy.md).
   fastpath_edge_retiring = []
+  # The regions whose nodes are backends. The second one's are in none until
+  # that cell is known to work (docs/design/fast-admission-regions.md, section 9,
+  # step 10).
+  fastpath_edge_regions = [local.fastpath_region]
   # The share, in percent, of the enclave's authorize calls the control load
   # balancer sends through the edge (infra/control_lb_url_map.tf). 1 once
   # Python counted every comparison of the edge's verdict (#1904) on the
@@ -42,6 +47,16 @@ locals {
   # The control backend stays in the route at 0, so the way back is this
   # line.
   fastpath_edge_route_weight = 100
+  # The share, in percent, of the enclave's unversioned /internal/gateway/settle
+  # calls the control load balancer sends through the edge
+  # (infra/control_lb_url_map.tf). The remainder goes to control_terminal_c1,
+  # never to the multi-region control backend. 0 is the way back.
+  fastpath_edge_settle_weight = 100
+  # The share, in percent, of the enclave's unversioned /internal/gateway/heartbeat
+  # calls the control load balancer sends through the edge
+  # (infra/control_lb_url_map.tf). The remainder goes to control_terminal_c1,
+  # never to the multi-region control backend. 0 is the way back.
+  fastpath_edge_heartbeat_weight = 100
   # Google's health checkers and the global external proxies, the only
   # sources outside the network the edge's port admits (the enclave's calls
   # arrive through them); the network's own default-allow-internal stays.
@@ -112,11 +127,11 @@ resource "google_compute_backend_service" "fastpath_edge" {
   load_balancing_scheme = "EXTERNAL_MANAGED"
   protocol              = "HTTP"
   port_name             = "edge"
-  # Applies only where no route timeout is set. The one route to this
-  # backend, /internal/gateway/authorize, sets 24 s (control_lb_url_map.tf),
-  # which governs: billing's 20 s budget plus cleanup must finish before the
-  # balancer cuts the call off (docs/incidents/2026-10-22-authorize-edge-
-  # deadline.md).
+  # Applies only where no route timeout is set. The routes to this backend,
+  # /internal/gateway/authorize, /internal/gateway/settle and
+  # /internal/gateway/heartbeat, each set 24 s (control_lb_url_map.tf), which
+  # governs: billing's 20 s budget plus cleanup must finish before the balancer
+  # cuts the call off (docs/incidents/2026-10-22-authorize-edge-deadline.md).
   timeout_sec     = 8
   health_checks   = [google_compute_health_check.fastpath_edge.id]
   security_policy = google_compute_security_policy.legacy_edge.id
@@ -124,7 +139,7 @@ resource "google_compute_backend_service" "fastpath_edge" {
   # from its group, not when its health check fails or a whole group is
   # detached: a node marked leaving answers 503 and finishes its own
   # requests within the unit's stop timeout, which this does not extend.
-  connection_draining_timeout_sec = 30
+  connection_draining_timeout_sec = 60
 
   # Groups leave the backend one apply before their nodes are removed:
   # GCP refuses to delete a group a backend service still names, and
@@ -133,6 +148,7 @@ resource "google_compute_backend_service" "fastpath_edge" {
     for_each = {
       for name, group in google_compute_instance_group.fastpath_edge : name => group
       if !contains(local.fastpath_edge_retiring, name)
+      && contains(local.fastpath_edge_regions, local.fastpath_zones[google_compute_instance.fastpath_node[name].zone].region)
     }
     content {
       group          = backend.value.self_link

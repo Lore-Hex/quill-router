@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.patience import HANG
+
 ROOT = Path(__file__).resolve().parents[1]
 ROLE_DIR = ROOT / "scripts/deploy/clickhouse-worker-role"
 WRAPPER = ROOT / "scripts/deploy/clickhouse_worker_role.sh"
@@ -161,7 +163,7 @@ def test_role_check_follows_execcondition_semantics(tmp_path: Path, metadata: st
         },
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=HANG,
         check=False,
     )
     assert result.returncode == code, result.stderr

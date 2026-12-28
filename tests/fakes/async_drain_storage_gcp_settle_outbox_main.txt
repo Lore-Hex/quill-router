@@ -1,3 +1,4 @@
+# Source: src/trusted_router/storage_gcp_settle_outbox.py on main at ecb794597f32b0775594f8944f40f935b7f07278 (per tests/test_async_settle_drain_oracle.py).
 """Durable settle outbox — native-Spanner storage (docs/design/durable-settle-outbox.md).
 
 A native `tr_settle_outbox` table, NOT the broadcast entity/upsert store: the

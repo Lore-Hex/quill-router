@@ -281,16 +281,6 @@ _aws_waf_rules_json tr-eu.example.awsapprunner.com
     assert enforced_rules["AwsManagedCommon"]["OverrideAction"] == {"None": {}}
 
 
-def test_aws_waf_helper_associates_and_verifies_the_resource() -> None:
-    waf = (ROOT / "scripts/deploy/_aws_waf.sh").read_text(encoding="utf-8")
-
-    assert "wafv2 create-web-acl" in waf
-    assert "wafv2 update-web-acl" in waf
-    assert "wafv2 associate-web-acl" in waf
-    assert "wafv2 get-web-acl-for-resource" in waf
-    assert "verify_app_runner_waf" in waf
-
-
 def test_aws_waf_reconciliation_updates_associates_and_verifies(tmp_path: Path) -> None:
     calls = tmp_path / "calls.log"
     driver = tmp_path / "driver.sh"
@@ -688,6 +678,8 @@ def test_azure_canary_is_public_with_only_a_dedicated_attribution_signer() -> No
     assert "TR_FEDERATION_" not in deploy
     assert '"TR_GOOGLE_OAUTH_LOGIN_AVAILABLE=false"' in deploy
     assert '"TR_GITHUB_OAUTH_LOGIN_AVAILABLE=false"' in deploy
+    assert '"TR_WALLET_LOGIN_AVAILABLE=false"' in deploy
+    assert "public canary wallet capability verification failed" in deploy
     retired_oauth_env = deploy.split(
         "RETIRED_PUBLIC_OAUTH_ENV_VARS=(", 1
     )[1].split("\n)", 1)[0]

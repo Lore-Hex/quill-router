@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from tests.fakes.spanner import make_fake_store
+from tests.patience import HANG
 from tests.test_gateway_authorize_spanner_operations import fixed_operation_catalog  # noqa: F401
 from trusted_router import gateway_timing
 from trusted_router.config import Settings
@@ -266,16 +267,16 @@ def test_spanner_counts_isolated_for_concurrent_requests() -> None:
     def request(count: int) -> dict[str, Any]:
         counter = _SPANNER_RPC_COUNTER.get()
         assert counter is not None
-        overlap.wait(timeout=10)
+        overlap.wait(timeout=HANG)
         for _ in range(count):
             assert database.spanner_api.commit() == "committed"
-        overlap.wait(timeout=10)
+        overlap.wait(timeout=HANG)
         assert counter.value() == count
         return {"data": {}}
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = [pool.submit(copy_context().run, request, count) for count in (2, 5)]
-        results = [future.result(timeout=15) for future in pending]
+        results = [future.result(timeout=HANG) for future in pending]
     assert [result["data"]["timing"]["spanner_rpcs"] for result in results] == [2, 5]
 
 

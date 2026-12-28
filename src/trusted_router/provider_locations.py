@@ -11,9 +11,11 @@ import json
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import lru_cache
-from pathlib import Path
 
+from trusted_router import refreshed_data
 from trusted_router.catalog_data import PROVIDERS
+from trusted_router.provider_contracts import LOCAL_GATEWAY_MODELS
+from trusted_router.public_catalog_aliases import provider_page_slug
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,18 @@ class InferenceLocations:
 
 
 _NO_TR_PIN = "Not supported by the current TrustedRouter integration."
+
+PEANUT_LOCATIONS = InferenceLocations(
+    locations=("United States", "Netherlands"),
+    scope="Hixtube Peanut and Walnut only. The retired remote Hixtube service is not used.",
+    routing="Inference stays in the receiving GCP gateway: us-central1, us-east4, us-west1 or europe-west4.",
+    provider_pinning="Local inference has no remote provider or fallback.",
+    trustedrouter_pinning="Selecting Hixtube does not select a gateway region.",
+    declaration="Gateway deployment locations, not a country-specific residency commitment.",
+    evidence="Measured gateway release and regional fleet checks.",
+    reviewed_on="2026-12-23",
+    sources=(("Gateway release", "https://github.com/Lore-Hex/quill-cloud-proxy/pull/1323"),),
+)
 
 PROVIDER_INFERENCE_LOCATIONS = {
     "fortanix": InferenceLocations(
@@ -56,18 +70,7 @@ PROVIDER_INFERENCE_LOCATIONS = {
         sources=(("API and serving-region header", "https://inference.negbeta.com/docs"),
                  ("Data handling and locations", "https://negbeta.com/inference/data-policy/")),
     ),
-    "hixtube": InferenceLocations(
-        locations=("Finland (EU)",),
-        scope="Current DeepSeek inference runs on a single Verda Finland GPU node rented through Spheron.",
-        routing="No provider-side geographic failover is configured. Future capacity changes require a new location review.",
-        provider_pinning="The current endpoint has one serving location; no per-request region selector.",
-        trustedrouter_pinning="Select provider.only=[hixtube] with allow_fallbacks=false; this does not pin TrustedRouter gateway geography.",
-        declaration="Finland inference, operator-declared and checked against the hosting allocation; not hardware-attested location.",
-        evidence="Operator hosting allocation and live catalog reviewed October 27, 2026; inference location only.",
-        reviewed_on="2026-10-27",
-        sources=(("Serving location and security scope", "https://hixtube.com/#security"),
-                 ("Live provider catalog", "https://api.hixtube.com/v1/models")),
-    ),
+    "hixtube": PEANUT_LOCATIONS,
     "abliteration": InferenceLocations(
         locations=("United States",),
         scope="Provider-declared default inference location; EU residency is separately arranged.",
@@ -193,14 +196,15 @@ PROVIDER_INFERENCE_LOCATIONS = {
     ),
     **{
         slug: InferenceLocations(
-            locations=(("Finland (EU)",) if tier == "eu" else ("Finland (EU)", "Worldwide (opted-in Global keys)")),
-            scope=("EU-only tier, currently Finland." if tier == "eu" else "Global uses spare EU capacity, with worldwide Lium capacity available to opted-in keys; the complete country set is not published."),
+            locations=(("Finland (EU)", "Poland (EU)", "Germany (EU)", "Sweden (EU)", "Denmark (EU)", "Netherlands (EU)", "Spain (EU)")
+                       if tier == "eu" else ("Finland (EU)", "Poland (EU)", "Worldwide (opted-in Global keys)")),
+            scope=("EU-only tier: Finland, Poland and Germany, with on-demand servers in further EU countries when those are busy." if tier == "eu" else "Global uses spare EU capacity, with worldwide Lium capacity available to opted-in keys; the complete country set is not published."),
             routing=("EU requests stay within the EU." if tier == "eu" else "Global placement depends on capacity and the key's worldwide-processing opt-in. Probes executed in Finland; this is not a residency guarantee."),
             provider_pinning="S1-Region explicitly selects the tier; incompatible API keys fail closed.",
-            trustedrouter_pinning=f"Use {slug}/s1-fast, s1-pro or s1-vision. The gateway pins S1-Region={tier} and a separate regional key; no cross-tier fallback.",
-            declaration=("EU-only inference, currently Finland." if tier == "eu" else "Global, dynamically scheduled inference; no fixed-country residency commitment."),
+            trustedrouter_pinning=f"Use a {slug}/ model. The gateway pins S1-Region={tier} and a separate regional key; no cross-tier fallback.",
+            declaration=("EU-only inference in the EU countries of the provider's sub-processor list." if tier == "eu" else "Global, dynamically scheduled inference; no fixed-country residency commitment."),
             evidence="Public API and regional documentation; authenticated tier probes",
-            reviewed_on="2026-10-09",
+            reviewed_on="2026-12-26",
             sources=(("Regional processing and pricing", "https://decisionmodels.io/models"), ("Processing locations", "https://decisionmodels.io/legal/subprocessors"), ("API contract", "https://decisionmodels.io/openapi.json")),
         ) for slug, tier in (("decisionmodelsio", "global"), ("decisionmodelsio-eu", "eu"))
     },
@@ -319,9 +323,11 @@ PROVIDER_INFERENCE_LOCATIONS = {
         provider_pinning=("GPU-instance or dedicated-deployment region selection is not evidence "
                           "of a region pin for this shared model API."),
         trustedrouter_pinning=_NO_TR_PIN,
-        declaration="Shared inference API; processing countries unconfirmed, no fixed-region commitment.",
-        evidence="Public docs and native catalog reviewed; model-specific geography unconfirmed",
-        reviewed_on="2026-10-28",
+        declaration=("Shared inference API; processing countries unconfirmed, no fixed-region commitment. "
+                     "Novita's 2026-11-21 notice said MiniMax requests (2026-05-28 to 2026-11-11) "
+                     "were forwarded to MiniMax's own API, so no US processing is assumed."),
+        evidence="Public docs, native catalog and Novita's 2026-11-21 incident notice reviewed",
+        reviewed_on="2026-11-21",
         sources=(
             ("GPU rental regions (different product)", "https://blogs.novita.ai/gpu-regions-zones/"),
             ("Native model catalog", "https://api.novita.ai/openai/v1/models"),
@@ -341,6 +347,17 @@ PROVIDER_INFERENCE_LOCATIONS = {
             ("API documentation", "https://docs.siliconflow.com/"),
             ("Privacy policy (not a GPU-location declaration)", "https://docs.siliconflow.com/en/legals/privacy-policy"),
         ),
+    ),
+    "hetzner": InferenceLocations(
+        locations=("European Union (countries unspecified)",),
+        scope="Hetzner says Inference API requests run exclusively on its own EU servers.",
+        routing="The provider does not identify the serving country for a request.",
+        provider_pinning="No country selection is exposed by the shared inference endpoint.",
+        trustedrouter_pinning=_NO_TR_PIN,
+        declaration="EU processing, provider-declared; exact country unspecified.",
+        evidence="Provider documentation, not a per-request location receipt",
+        reviewed_on="2026-12-16",
+        sources=(("Hetzner Inference API data protection", "https://docs.hetzner.com/ai/inference-api/data-protection/"),),
     ),
     "scaleway": InferenceLocations(
         locations=("France (Paris)",),
@@ -400,6 +417,12 @@ class Headquarters:
 # Keep physical HQ separate from catalog_data's legacy headquarters_country,
 # which is used for security filtering and actually identifies the API operator.
 PROVIDER_HEADQUARTERS = {
+    "confidential-ai": Headquarters(
+        "San Francisco, California, United States",
+        "Confidential AI identifies San Francisco as its base",
+        "https://confidential.ai/",
+        "2026-12-13",
+    ),
     "lyceum": Headquarters("Berlin, Germany; Zurich, Switzerland (registered offices)", "Published legal imprint; registered offices, not GPU locations", "https://lyceum.technology/legal/imprint/", "2026-10-28"),
     "nebius": Headquarters("Amsterdam, Netherlands", "Company newsroom identifies its headquarters", "https://nebius.com/newsroom/nebius-brings-compute-pricing-into-the-open-as-europe-s-ai-builders-scale-on-its-cloud", "2026-10-28"),
     "io-net": Headquarters("West Hollywood, California, United States (operating address)", "Provider-submitted operating address; not independently verified as headquarters", "https://io.net", "2026-09-28"),
@@ -419,7 +442,7 @@ def provider_geography(provider_slug: str) -> dict[str, object]:
         "operator_country_scope": "Legal home of the API operator, not an inference-location guarantee.",
         "headquarters": asdict(PROVIDER_HEADQUARTERS.get(provider_slug, Headquarters())),
         "inference": asdict(provider_inference_locations(provider_slug)),
-        "documentation_url": f"https://trustedrouter.com/providers/{provider_slug}#inference-locations" if provider else None,
+        "documentation_url": f"https://trustedrouter.com/providers/{provider_page_slug(provider_slug)}#inference-locations" if provider else None,
     }
 
 
@@ -478,7 +501,7 @@ def telnyx_model_locations(payload: object) -> ModelLocationSnapshot:
 
 @lru_cache(maxsize=1)
 def _telnyx_location_snapshot() -> ModelLocationSnapshot:
-    path = Path(__file__).parent / "data" / "provider_models" / "telnyx.json"
+    path = refreshed_data.PROVIDER_MODELS / "telnyx.json"
     try:
         return telnyx_model_locations(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -501,6 +524,11 @@ def inference_location_metadata(provider_slug: str, model_id: str) -> dict[str, 
     snapshot = provider_model_locations(provider_slug)
     regions = snapshot.model_regions.get(model_id, ())
     declaration = provider_inference_locations(provider_slug)
+    if model_id in LOCAL_GATEWAY_MODELS and provider_slug == "trustedrouter":
+        declaration = PEANUT_LOCATIONS
+        provider_slug = "hixtube"
+    elif provider_slug == "hixtube" and model_id not in LOCAL_GATEWAY_MODELS:
+        declaration = InferenceLocations()
     return {
         "advertised_regions": list(regions),
         "advertised_region_scope": "model_default_tier" if regions else "unknown",
@@ -510,5 +538,5 @@ def inference_location_metadata(provider_slug: str, model_id: str) -> dict[str, 
         "serving_region": None,
         "serving_region_status": "not_reported",
         "region_pinning_enforced": False,
-        "documentation_url": f"https://trustedrouter.com/providers/{provider_slug}#inference-locations" if provider_slug in PROVIDERS else None,
+        "documentation_url": f"https://trustedrouter.com/providers/{provider_page_slug(provider_slug)}#inference-locations" if provider_slug in PROVIDERS else None,
     }

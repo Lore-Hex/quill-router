@@ -40,6 +40,7 @@ def test_stripe_webhook_route_is_idempotent(user_headers: dict[str, str], client
         "data": {
             "object": {
                 "amount_total": 1200,
+                "currency": "usd",
                 "payment_intent": "pi_checkout_1",
                 "payment_status": "paid",
                 "metadata": {"workspace_id": workspace_id},
@@ -590,6 +591,7 @@ def test_settlement_over_reservation_emits_bounded_billing_warning(
     (
         "responses.web_search.planner",
         "chat.completions.web_search.planner",
+        "messages",
     ),
 )
 def test_web_search_additional_cost_is_reserved_and_settled_exactly_once(
@@ -663,9 +665,11 @@ def test_web_search_additional_cost_is_reserved_and_settled_exactly_once(
     assert STORE.credit_money[workspace_id].total_usage_microdollars == settled_cost
 
 
+@pytest.mark.parametrize("route_type", ("responses.web_search.planner", "messages"))
 def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
     user_headers: dict[str, str],
     client,
+    route_type: str,
 ) -> None:
     created = client.post("/v1/keys", headers=user_headers, json={"name": "bounded search"}).json()
     key_hash = created["data"]["hash"]
@@ -690,7 +694,7 @@ def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
             "model": "anthropic/claude-opus-4.7",
             "estimated_input_tokens": 20,
             "max_output_tokens": 4,
-            "route_type": "responses.web_search.planner",
+            "route_type": route_type,
             "additional_cost_reservation_microdollars": 10_000,
         },
     )
@@ -702,7 +706,7 @@ def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
             "authorization_id": auth_id,
             "actual_input_tokens": 20,
             "actual_output_tokens": 2,
-            "route_type": "responses.web_search.planner",
+            "route_type": route_type,
             "additional_cost_microdollars": 10_001,
         },
     )
@@ -712,6 +716,7 @@ def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
     assert not STORE.generation_store.generations
 
 
+@pytest.mark.parametrize("route_type", ("responses.web_search.planner", "messages"))
 @pytest.mark.parametrize(
     "provider",
     (
@@ -723,6 +728,7 @@ def test_web_search_additional_cost_rejects_private_provider_filters(
     user_headers: dict[str, str],
     client,
     provider: dict[str, str],
+    route_type: str,
 ) -> None:
     created = client.post("/v1/keys", headers=user_headers, json={"name": "private search"}).json()
     response = client.post(
@@ -732,7 +738,7 @@ def test_web_search_additional_cost_rejects_private_provider_filters(
             "model": "anthropic/claude-opus-4.7",
             "estimated_input_tokens": 20,
             "max_output_tokens": 4,
-            "route_type": "responses.web_search.planner",
+            "route_type": route_type,
             "additional_cost_reservation_microdollars": 100_000,
             "provider": provider,
         },
@@ -743,10 +749,13 @@ def test_web_search_additional_cost_rejects_private_provider_filters(
     )
 
 
+@pytest.mark.parametrize("retried_at", ["/v1/internal/gateway/authorize", "/internal/gateway/authorize"])
 def test_internal_gateway_authorize_replays_same_idempotency_key_once(
     user_headers: dict[str, str],
     client,
+    retried_at: str,
 ) -> None:
+    """At either path: the enclave retries at the other one (around_nodes.go)."""
     created = client.post("/v1/keys", headers=user_headers, json={"name": "gateway"}).json()
     key_hash = created["data"]["hash"]
     workspace_id = created["data"]["workspace_id"]
@@ -767,7 +776,7 @@ def test_internal_gateway_authorize_replays_same_idempotency_key_once(
     first_reserved = STORE.credit_money[workspace_id].reserved_microdollars
 
     repeat = client.post(
-        "/v1/internal/gateway/authorize",
+        retried_at,
         headers={"idempotency-key": "idem-gateway-1"},
         json=body,
     )
@@ -812,11 +821,10 @@ def test_internal_gateway_byok_uses_configured_secret_ref_and_refunds_key_limit(
     client,
 ) -> None:
     # BYOK rides the Anthropic Haiku vehicle (tests/catalog_vehicles.py).
-    env_ref = "env://" + "ANTHROPIC_API_KEY"
     byok = client.put(
         "/v1/byok/providers/anthropic",
         headers=user_headers,
-        json={"secret_ref": env_ref, "key_hint": "****9999"},
+        json={"api_key": "synthetic-billing-byok-key", "key_hint": "****9999"},
     )
     assert byok.status_code == 201
     created = client.post(
@@ -839,7 +847,8 @@ def test_internal_gateway_byok_uses_configured_secret_ref_and_refunds_key_limit(
     assert authorize.status_code == 200, authorize.text
     auth_data = authorize.json()["data"]
     assert auth_data["usage_type"] == "BYOK"
-    assert auth_data["byok_secret_ref"] == env_ref
+    assert auth_data["byok_secret_ref"].startswith("byok://")
+    assert auth_data["byok_encrypted_secret"]
     assert auth_data["byok_key_hint"] == "****9999"
     assert STORE.api_keys.keys[key_hash].reserved_microdollars > 0
 
@@ -1061,6 +1070,7 @@ def test_stripe_webhook_handles_stripe_object_from_construct_event(
                 "id": "cs_test_1",
                 "object": "checkout.session",
                 "amount_total": 100,  # $1.00 == 100_000 microdollars
+                "currency": "usd",
                 "payment_intent": "pi_stripeobj_regression_1",
                 "customer": "cus_regression",
                 "mode": "payment",
@@ -1315,6 +1325,9 @@ def test_credits_page_renders_payment_rows_when_present(monkeypatch) -> None:
     assert "Test Bank" in details.text
     assert "6789" in details.text
     assert ">Processing<" in details.text
+    assert "$25.21" in details.text
+    assert "$25.00 credit" not in details.text
+    assert "$25.21 charged" not in details.text
     # Receipt links rendered
     assert "https://pay.stripe.com/receipts/test-receipt" in details.text
     # `paid` status pill
@@ -1324,3 +1337,192 @@ def test_credits_page_renders_payment_rows_when_present(monkeypatch) -> None:
     assert "2026-05-23" in details.text
     # Empty-state copy NOT shown when payments exist
     assert "No payments yet" not in details.text
+
+
+class _FakePaymentMethod:
+    def __init__(self, method_type: str) -> None:
+        self.type = method_type
+
+
+def _checkout_pm_event(workspace_id: str, payment_method: str) -> dict[str, Any]:
+    return {
+        "id": f"evt_checkout_pm_{payment_method}",
+        "type": "payment_intent.succeeded",
+        "data": {
+            "object": {
+                "customer": "cus_checkout_pm",
+                "payment_method": payment_method,
+                "metadata": {"workspace_id": workspace_id, "payment_method": "card"},
+            }
+        },
+    }
+
+
+def _stripe_keyed_client(test_settings: Settings) -> TestClient:
+    settings = test_settings.model_copy(
+        update={"stripe_secret_key": "sk_test_pm_type", "stripe_webhook_secret": None}  # noqa: S106
+    )
+    return TestClient(create_app(settings, init_observability=False))
+
+
+@pytest.mark.parametrize("method_type", ["us_bank_account", "cashapp", "amazon_pay", "klarna"])
+def test_checkout_paid_by_non_card_method_is_not_saved_for_auto_refill(
+    monkeypatch, user_headers: dict[str, str], test_settings: Settings, method_type: str
+) -> None:
+    # An "auto" Checkout paid by bank debit used to save the bank account as
+    # the auto-refill method, so a later auto-refill would start an ACH debit.
+    retrieved: list[str] = []
+
+    def fake_retrieve(payment_method_id: str, **kwargs: Any) -> _FakePaymentMethod:
+        assert kwargs.get("api_key") == "sk_test_pm_type"
+        retrieved.append(payment_method_id)
+        return _FakePaymentMethod(method_type)
+
+    monkeypatch.setattr("stripe.PaymentMethod.retrieve", fake_retrieve)
+    client = _stripe_keyed_client(test_settings)
+    workspace_id = client.get("/v1/workspaces", headers=user_headers).json()["data"][0]["id"]
+
+    resp = client.post(
+        "/v1/internal/stripe/webhook", json=_checkout_pm_event(workspace_id, "pm_bank_debit")
+    )
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["payment_method_saved"] is False
+    assert data["payment_method_type"] == method_type
+    assert retrieved == ["pm_bank_debit"]
+    account = STORE.get_credit_account(workspace_id)
+    assert account is not None
+    assert account.stripe_payment_method_id is None
+
+
+@pytest.mark.parametrize("method_type", ["card", "link"])
+def test_checkout_paid_by_card_or_link_is_saved_for_auto_refill(
+    monkeypatch, user_headers: dict[str, str], test_settings: Settings, method_type: str
+) -> None:
+    monkeypatch.setattr(
+        "stripe.PaymentMethod.retrieve",
+        lambda payment_method_id, **_kwargs: _FakePaymentMethod(method_type),
+    )
+    client = _stripe_keyed_client(test_settings)
+    workspace_id = client.get("/v1/workspaces", headers=user_headers).json()["data"][0]["id"]
+
+    resp = client.post(
+        "/v1/internal/stripe/webhook", json=_checkout_pm_event(workspace_id, "pm_card_ok")
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["payment_method_saved"] is True
+    account = STORE.get_credit_account(workspace_id)
+    assert account is not None
+    assert account.stripe_customer_id == "cus_checkout_pm"
+    assert account.stripe_payment_method_id == "pm_card_ok"
+
+
+def test_payment_method_lookup_failure_is_retried_not_saved(
+    monkeypatch, user_headers: dict[str, str], test_settings: Settings
+) -> None:
+    import stripe
+
+    def boom(payment_method_id: str, **_kwargs: Any) -> _FakePaymentMethod:
+        raise stripe.APIConnectionError("stripe unreachable")
+
+    monkeypatch.setattr("stripe.PaymentMethod.retrieve", boom)
+    client = TestClient(
+        create_app(
+            test_settings.model_copy(
+                update={"stripe_secret_key": "sk_test_pm_type", "stripe_webhook_secret": None}  # noqa: S106
+            ),
+            init_observability=False,
+        ),
+        raise_server_exceptions=False,
+    )
+    workspace_id = client.get("/v1/workspaces", headers=user_headers).json()["data"][0]["id"]
+
+    resp = client.post(
+        "/v1/internal/stripe/webhook", json=_checkout_pm_event(workspace_id, "pm_unknown")
+    )
+
+    # A 5xx makes Stripe redeliver; a method of unknown type is never saved.
+    assert resp.status_code >= 500
+    account = STORE.get_credit_account(workspace_id)
+    assert account is not None
+    assert account.stripe_payment_method_id is None
+
+
+def _auto_refill_succeeded_event(workspace_id: str, payment_method: str) -> dict[str, Any]:
+    return {
+        "id": f"evt_auto_refill_pm_{payment_method}",
+        "type": "payment_intent.succeeded",
+        "data": {
+            "object": {
+                "id": f"pi_auto_refill_{payment_method}",
+                "currency": "usd",
+                "amount": 2137,
+                "customer": "cus_checkout_pm",
+                "payment_method": payment_method,
+                "metadata": {
+                    "workspace_id": workspace_id,
+                    "auto_refill": "true",
+                    "amount_microdollars": "20000000",
+                },
+            }
+        },
+    }
+
+
+def test_auto_refill_success_with_bank_method_credits_but_keeps_the_saved_card(
+    monkeypatch, user_headers: dict[str, str], test_settings: Settings
+) -> None:
+    # The auto-refill success path re-saves its payment method. A bank method
+    # must not overwrite the card, but the payment that succeeded is credited.
+    monkeypatch.setattr(
+        "stripe.PaymentMethod.retrieve",
+        lambda payment_method_id, **_kwargs: _FakePaymentMethod(
+            "card" if payment_method_id == "pm_card_saved" else "us_bank_account"
+        ),
+    )
+    client = _stripe_keyed_client(test_settings)
+    workspace_id = client.get("/v1/workspaces", headers=user_headers).json()["data"][0]["id"]
+    STORE.set_stripe_customer(
+        workspace_id, customer_id="cus_checkout_pm", payment_method_id="pm_card_saved"
+    )
+    before_total = _credit_summary(workspace_id)["total_credits"]
+
+    resp = client.post(
+        "/v1/internal/stripe/webhook", json=_auto_refill_succeeded_event(workspace_id, "pm_bank")
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["credited"] is True
+    assert _credit_summary(workspace_id)["total_credits"] == before_total + 20_000_000
+    account = STORE.get_credit_account(workspace_id)
+    assert account is not None
+    assert account.stripe_payment_method_id == "pm_card_saved"
+
+
+def test_auto_refill_success_still_credits_when_method_lookup_fails(
+    monkeypatch, user_headers: dict[str, str], test_settings: Settings
+) -> None:
+    import stripe
+
+    def boom(payment_method_id: str, **_kwargs: Any) -> _FakePaymentMethod:
+        raise stripe.APIConnectionError("stripe unreachable")
+
+    monkeypatch.setattr("stripe.PaymentMethod.retrieve", boom)
+    client = _stripe_keyed_client(test_settings)
+    workspace_id = client.get("/v1/workspaces", headers=user_headers).json()["data"][0]["id"]
+    STORE.set_stripe_customer(
+        workspace_id, customer_id="cus_checkout_pm", payment_method_id="pm_card_saved"
+    )
+    before_total = _credit_summary(workspace_id)["total_credits"]
+
+    resp = client.post(
+        "/v1/internal/stripe/webhook", json=_auto_refill_succeeded_event(workspace_id, "pm_other")
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert _credit_summary(workspace_id)["total_credits"] == before_total + 20_000_000
+    account = STORE.get_credit_account(workspace_id)
+    assert account is not None
+    assert account.stripe_payment_method_id == "pm_card_saved"

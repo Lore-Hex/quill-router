@@ -542,6 +542,7 @@ def test_ach_checkout_completion_waits_for_async_success_and_credits_once(
         "id": "cs_ach_delayed",
         "mode": "payment",
         "payment_intent": "pi_ach_delayed",
+        "currency": "usd",
         "payment_status": "unpaid",
         "amount_total": 2_521,
         "customer": "cus_ach_new",
@@ -673,6 +674,29 @@ def test_ach_async_failure_never_credits_or_replaces_saved_card(
     assert account.stripe_payment_method_id == "pm_saved_card"
 
 
+@pytest.mark.parametrize("kind", [
+    "checkout.session.completed", "checkout.session.async_payment_succeeded", "payment_intent.succeeded",
+])
+@pytest.mark.parametrize("currency", [None, "eur", "jpy"])
+def test_stripe_requires_explicit_usd_before_credit(
+    client: TestClient, user_headers: dict[str, str], kind: str, currency: str | None,
+) -> None:
+    workspace_id = client.get("/v1/workspaces", headers=user_headers).json()["data"][0]["id"]
+    before = live_credit_summary(workspace_id)
+    obj = {
+        "id": "pi_currency", "mode": "payment", "payment_status": "paid", "amount": 1000,
+        "amount_total": 1000, "metadata": {"workspace_id": workspace_id, "auto_refill": "true",
+                                         "amount_microdollars": "10000000"},
+    }
+    if currency is not None:
+        obj["currency"] = currency
+    event = {"id": "evt_currency", "type": kind, "data": {"object": obj}}
+    response = client.post("/v1/internal/stripe/webhook", json=event)
+    assert response.status_code == 400
+    assert "requires USD" in response.text
+    assert live_credit_summary(workspace_id) == before
+
+
 @pytest.mark.parametrize("fee_cents", [106, 159])
 def test_checkout_webhook_credits_only_requested_principal_when_total_includes_fee(
     client: TestClient,
@@ -690,6 +714,7 @@ def test_checkout_webhook_credits_only_requested_principal_when_total_includes_f
             "object": {
                 "mode": "payment",
                 "amount_total": 2_500 + fee_cents,
+                "currency": "usd",
                 "payment_intent": "pi_checkout_with_processing_fee",
                 "payment_status": "paid",
                 "customer": "cus_fee",
@@ -732,6 +757,7 @@ def test_checkout_webhook_rejects_principal_larger_than_total_charge(
                 "object": {
                     "mode": "payment",
                     "amount_total": 1_000,
+                    "currency": "usd",
                     "payment_status": "paid",
                     "metadata": {
                         "workspace_id": workspace_id,
@@ -766,6 +792,7 @@ def test_auto_refill_webhook_validates_charge_but_credits_only_principal(
             "data": {
                 "object": {
                     "id": "pi_refill_with_processing_fee",
+                    "currency": "usd",
                     "amount": 2_000 + fee_cents,
                     "metadata": {
                         "workspace_id": workspace_id,
@@ -804,6 +831,7 @@ def test_auto_refill_webhook_rejects_fee_metadata_mismatch(
             "data": {
                 "object": {
                     "id": "pi_refill_bad_processing_fee",
+                    "currency": "usd",
                     "amount": 2_091,
                     "metadata": {
                         "workspace_id": workspace_id,

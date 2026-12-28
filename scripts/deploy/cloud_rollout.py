@@ -23,6 +23,7 @@ Two journal formats exist (docs/design/component-leases-v3.md):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import http.client
 import json
@@ -31,6 +32,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -99,6 +101,28 @@ WAITER_DEADLINE_MARGIN = 120
 # seconds, and at most this many checks run (each is a few GitHub API reads).
 PRUNE_BUDGET_SECONDS = 60
 PRUNE_MAX_CHECKS = 4
+# A lease owner's re-check of the holdback (Coordinator.check) waits this long
+# between whole-probe retries while the holdback gives NO answer: a timeout, a
+# dropped connection, or a 429/502/503/504 that fetch() already retried. Any
+# answer that shows the holdback unhealthy, wrong or changing still refuses at
+# once. 2026-11-21: azure's single Container Apps replica was rescheduled
+# (about 07:44-07:48Z, RestartCount 0, no deploy), both re-checks timed out
+# within one minute, and the gcp lease went blocked although gcp had shipped.
+# 195 s of waits plus five probes (each at most about 50 s of timed-out
+# fetches) stays inside every job that calls check().
+HOLDBACK_UNREACHABLE_WAITS = (15, 30, 60, 90)
+# One gcloud storage call gets this long to answer. It normally takes 1 to 2 s.
+JOURNAL_TIMEOUT_SECONDS = 45
+# A journal READ that has not answered after this long gets a second gcloud
+# process beside it. The first answer wins and both share the one limit above, so
+# a hung process no longer decides the read and no read takes longer than before.
+# 2026-12-18: two gcloud processes of one job hung while its other gcloud calls
+# answered; each ran into the 45 s limit with no second try, and that rolled
+# healthy regions back and left the gcp lease blocked.
+JOURNAL_SECOND_READ_AFTER_SECONDS = 15
+JOURNAL_POLL_SECONDS = 0.1
+# fetch() retries these itself; still seeing one means no answer, not "unhealthy".
+NO_ANSWER_HTTP = frozenset({429, 502, 503, 504})
 # A repository name can be re-created after a rename; its immutable id cannot.
 GITHUB_REPOSITORY_IDS = {
     "Lore-Hex/quill-router": 1227431177,
@@ -116,6 +140,14 @@ class Busy(Refused):
 
 class Redirected(Refused):
     """The cloud answered with a redirect, not a document of its own."""
+
+
+class Unreachable(Refused):
+    """The cloud gave no answer (timeout, dropped connection, gateway error).
+
+    Still a refusal everywhere it is raised. Only Coordinator.check, where a
+    refusal blocks a lease that already changed production, retries it.
+    """
 
 
 class Conflict(RuntimeError):
@@ -149,9 +181,14 @@ class GCSStore:
             raise Refused("gcloud is required for the shared release journal")
 
     def verify_retention(self) -> None:
-        result = self.command("buckets", "describe", URI.rsplit("/locks/", 1)[0], "--format=json")
+        # A killed read's leftover child may still write here; that must not fail
+        # the read that answered.
+        with tempfile.TemporaryDirectory(prefix="tr-rollout-", ignore_cleanup_errors=True) as scratch:
+            result, _ = self.read_command(
+                "check retention",
+                lambda _: ["buckets", "describe", URI.rsplit("/locks/", 1)[0], "--format=json"], Path(scratch))
         if result.returncode:
-            raise Refused("cannot verify release journal retention")
+            raise Refused(f"cannot verify release journal retention (gcloud exit {result.returncode})")
         bucket = json.loads(result.stdout)
         if not isinstance(bucket, dict) or not bucket:
             raise Refused("invalid release journal bucket evidence")
@@ -160,29 +197,103 @@ class GCSStore:
             if not isinstance(lifecycle, dict) or lifecycle.get("rule"):
                 raise Refused("remove journal bucket lifecycle rules before enabling two-cloud rollouts")
 
-    def command(self, *args: str) -> subprocess.CompletedProcess[str]:
+    @staticmethod
+    def unanswered(step: str, cause: str) -> str:
+        """Names the step and the cause, never gcloud's output: logs are public."""
+        return f"release journal operation failed; reservation may remain ({step}: {cause})"
+
+    def command(self, step: str, *args: str) -> subprocess.CompletedProcess[str]:
+        """One gcloud storage call that may change the journal.
+
+        Started once: with no answer the outcome is unknown, so it is refused,
+        never sent again.
+        """
         try:
             return subprocess.run(  # noqa: S603 - fixed CLI and GCS object; no shell
                 [str(self.gcloud), "storage", *args], capture_output=True,
-                text=True, timeout=45, check=False,
+                text=True, timeout=JOURNAL_TIMEOUT_SECONDS, check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise Refused("release journal operation failed; reservation may remain") from exc
+            cause = (f"gave no answer in {JOURNAL_TIMEOUT_SECONDS} s"
+                     if isinstance(exc, subprocess.TimeoutExpired) else f"did not run: {type(exc).__name__}")
+            raise Refused(self.unanswered(step, f"gcloud {cause}")) from exc
+
+    def read_command(self, step: str, arguments: Callable[[Path], list[str]], directory: Path,
+                     ) -> tuple[subprocess.CompletedProcess[str], Path]:
+        """A call that changes nothing, and the directory of the try that answered.
+
+        ARGUMENTS builds one try's gcloud arguments from a directory of its own.
+        Any answer, an error exit included, is taken as it is: gcloud has
+        already retried what it considers transient.
+        """
+        started = time.monotonic()
+        tries: list[tuple[subprocess.Popen[bytes], Path]] = []
+
+        def start() -> None:
+            # A fixed name: the same rollout makes the same gcloud calls every time.
+            own = directory / f"{step.replace(' ', '-')}-{len(tries) + 1}"
+            own.mkdir()
+            # Files, not pipes: a leftover child of gcloud cannot hold them open.
+            with (own / "stdout").open("wb") as out, (own / "stderr").open("wb") as err:
+                tries.append((subprocess.Popen(  # noqa: S603 - fixed CLI and GCS object; no shell
+                    [str(self.gcloud), "storage", *arguments(own)],
+                    stdin=subprocess.DEVNULL, stdout=out, stderr=err), own))
+
+        try:
+            start()
+            second_due = True
+            while True:
+                waited = time.monotonic() - started
+                for process, own in tries:
+                    code = process.poll()
+                    if code is not None:
+                        out, err = ((own / name).read_text(encoding="utf-8") for name in ("stdout", "stderr"))
+                        if not second_due:
+                            # Only now: a blocked log must not hold up the read.
+                            print(f"cloud_rollout.journal_second_read: {step}: answered after {waited:.0f} s",
+                                  file=sys.stderr, flush=True)
+                        return subprocess.CompletedProcess([], code, out, err), own
+                if waited >= JOURNAL_TIMEOUT_SECONDS:
+                    raise Refused(self.unanswered(
+                        step, f"gcloud gave no answer in {JOURNAL_TIMEOUT_SECONDS} s, {len(tries)} tries"))
+                if second_due and waited >= JOURNAL_SECOND_READ_AFTER_SECONDS:
+                    second_due = False
+                    # The first try may still answer if this one cannot start.
+                    with contextlib.suppress(OSError):
+                        start()
+                # The last poll is at the limit itself, not one interval before it.
+                time.sleep(min(JOURNAL_POLL_SECONDS, JOURNAL_TIMEOUT_SECONDS - waited))
+        except UnicodeDecodeError as exc:
+            raise Refused(self.unanswered(step, "gcloud's answer is not text")) from exc
+        except OSError as exc:
+            raise Refused(self.unanswered(step, f"gcloud did not run: {type(exc).__name__}")) from exc
+        finally:
+            for process, _ in tries:
+                if process.poll() is None:
+                    # Not waited for: a process that is slow to die must not hold
+                    # up the answer. Python reaps it later.
+                    process.kill()
 
     def read(self) -> tuple[dict[str, Any] | None, int]:
-        result = self.command("objects", "describe", URI, "--format=value(generation)")
-        if result.returncode:
-            if re.search(r"\b404\b|not found|No URLs matched", result.stderr, re.IGNORECASE):
-                return None, 0
-            raise Refused("release journal unreadable; not treated as unlocked")
-        if not result.stdout.strip().isdigit() or int(result.stdout.strip()) <= 0:
-            raise Refused("invalid journal generation")
-        generation = int(result.stdout.strip())
-        with tempfile.TemporaryDirectory(prefix="tr-rollout-") as directory:
-            path = Path(directory) / "state.json"
-            result = self.command("cp", f"{URI}#{generation}", str(path))
+        with tempfile.TemporaryDirectory(prefix="tr-rollout-", ignore_cleanup_errors=True) as scratch:
+            directory = Path(scratch)
+            result, _ = self.read_command(
+                "read generation",
+                lambda _: ["objects", "describe", URI, "--format=value(generation)"], directory)
+            if result.returncode:
+                if re.search(r"\b404\b|not found|No URLs matched", result.stderr, re.IGNORECASE):
+                    return None, 0
+                raise Refused("release journal unreadable; not treated as unlocked "
+                              f"(read generation: gcloud exit {result.returncode})")
+            if not result.stdout.strip().isdigit() or int(result.stdout.strip()) <= 0:
+                raise Refused("invalid journal generation")
+            generation = int(result.stdout.strip())
+            result, own = self.read_command(
+                "read journal", lambda own: ["cp", f"{URI}#{generation}", str(own / "state.json")],
+                directory)
             if result.returncode:
                 raise Conflict("journal changed or its pinned generation is unavailable")
+            path = own / "state.json"
             if path.stat().st_size > MAX_BYTES:
                 raise Refused("oversized release journal")
             try:
@@ -197,11 +308,12 @@ class GCSStore:
         with tempfile.TemporaryDirectory(prefix="tr-rollout-") as directory:
             path = Path(directory) / "state.json"
             path.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
-            result = self.command("cp", str(path), URI, f"--if-generation-match={generation}")
+            result = self.command("write journal", "cp", str(path), URI, f"--if-generation-match={generation}")
         if result.returncode:
             if re.search(r"\b412\b|precondition|conditionNotMet", result.stderr, re.IGNORECASE):
                 raise Conflict("journal compare-and-swap lost")
-            raise Refused("journal write failed or ambiguous; never delete on ambiguity")
+            raise Refused("journal write failed or ambiguous; never delete on ambiguity "
+                          f"(write journal: gcloud exit {result.returncode})")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -260,22 +372,85 @@ def probe_cloud(cloud: str) -> str:
     not a substitute for those gates or proof of an inference request.
     """
     plane, gateway = PLANES[cloud]
+    step = "control-plane evidence"
     try:
         before = fetch(f"{plane}/trust/control-plane.json")
-        if fetch(f"{plane}/health").get("status") != "ok":
-            raise Refused("control plane unhealthy")
-        if fetch(f"{gateway}/health").get("status") != "ok":
-            raise Refused("gateway unhealthy")
+        step = "control-plane health"
+        status = fetch(f"{plane}/health").get("status")
+        if status != "ok":
+            raise Refused(f"control plane unhealthy ({_status_text(status)})")
+        step = "gateway health"
+        status = fetch(f"{gateway}/health").get("status")
+        if status != "ok":
+            raise Refused(f"gateway unhealthy ({_status_text(status)})")
+        step = "control-plane evidence, second read"
         after = fetch(f"{plane}/trust/control-plane.json")
+        step = "release evidence"
         release = before.get("release")
         api_base = before.get("api_base_url")
         if (before != after or not isinstance(release, str)
                 or not SHA.fullmatch(release)
                 or not isinstance(api_base, str) or api_base.rstrip("/") != f"{gateway}/v1"):
-            raise Refused("cloud-local release evidence missing, changing, or wrong cloud")
+            raise Refused("cloud-local release evidence missing, changing, or wrong cloud"
+                          + (" (changed between reads)" if before != after else ""))
         return release
     except (OSError, ValueError, Refused) as exc:
-        raise Refused(f"{cloud} is not a verified healthy holdback") from exc
+        # The cause is printed with the refusal: a deploy that stops here
+        # leaves a blocked lease, and the operator recovering it needs to know
+        # whether the holdback was down, answered badly, or was changing.
+        refusal = Unreachable if no_answer(exc) else Refused
+        raise refusal(f"{cloud} is not a verified healthy holdback ({step}: {probe_failure(exc)})") from exc
+
+
+def no_answer(exc: BaseException) -> bool:
+    """True when EXC means the cloud did not answer, not that it answered badly.
+
+    A redirect, a non-JSON body, an unhealthy status or changing evidence is an
+    answer. A timeout, a refused or reset connection, a DNS failure, or a
+    429/502/503/504 that outlived fetch()'s own retries is not.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in NO_ANSWER_HTTP
+    if isinstance(exc, urllib.error.URLError):
+        # A certificate the cloud should not be presenting is an answer.
+        return not isinstance(exc.reason, ssl.SSLCertVerificationError)
+    return isinstance(exc, (TimeoutError, ConnectionError))
+
+
+# A /health status printed verbatim. Anything else the remote server sends is
+# named by type only: the refusal lands in public Actions logs, whose legacy
+# command parser acts on "##[" anywhere in a line.
+_PRINTABLE_STATUS = re.compile(r"[A-Za-z0-9_.-]{1,32}")
+
+
+def _status_text(status: object) -> str:
+    if status is None:
+        return "no status"
+    if isinstance(status, str) and _PRINTABLE_STATUS.fullmatch(status):
+        return f"status {status!r}"
+    return f"status of type {type(status).__name__}"
+
+
+def _bounded(text: str, limit: int = 160) -> str:
+    """TEXT on one line, at most LIMIT characters, with no Actions "##[" command marker."""
+
+    flat = " ".join(text.split()).replace("##[", "# #[")
+    return flat if len(flat) <= limit else flat[: limit - 3] + "..."
+
+
+def probe_failure(exc: BaseException) -> str:
+    """A short, single-line reason a probe step failed, for the refusal message.
+
+    It names the error type and, for an HTTP error, the status. The cache-busting
+    query fetch() adds is dropped so the text is stable across retries.
+    """
+
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, Refused):
+        return _bounded(str(exc))
+    detail = re.sub(r"\?rollout_check=[0-9a-f]+", "", str(exc))
+    return _bounded(f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__)
 
 
 # A route the URL map sends to the API service (trusted-router-control-backend
@@ -293,10 +468,8 @@ API_PROBE_PATH = "/v1/internal/synthetic/health"
 LIMITER_429 = b'{"error":{"code":429,"message":"Rate limit exceeded","type":"rate_limited","source":"router"}}'
 # The planes where that bucket exists: the observer app itself answers the
 # plane host, with the limiter on in `untrusted` mode (azure_control_plane.sh,
-# aws_eu_control_plane.sh). gcp's control backend runs with the limiter off
-# (TR_RATE_LIMIT_ENABLED=false in rollout.sh), and every other app surface
-# sends the same bytes once its own bucket is spent, so on gcp those bytes
-# can only come from a service that is not the API service: refused.
+# aws_eu_control_plane.sh). GCP uses per-source buckets; its other surfaces
+# send the same bytes, so a 429 there still cannot prove API service health.
 SHARED_LIMITER_PLANES = frozenset({PLANES["aws"][0], PLANES["azure"][0]})
 
 
@@ -383,7 +556,7 @@ def probe_component(cloud: str, component: str) -> None:
                 or not isinstance(api_base, str) or api_base.rstrip("/") != f"{gateway}/v1"):
             raise Refused("cloud-local release evidence missing, changing, or wrong cloud")
     except (OSError, ValueError, Refused) as exc:
-        raise Refused(f"{cloud}/{component} is not verified healthy") from exc
+        raise Refused(f"{cloud}/{component} is not verified healthy ({probe_failure(exc)})") from exc
 
 
 def observed_releases(cloud: str) -> list[str]:
@@ -933,17 +1106,44 @@ class Coordinator:
                 if lease["state"] != "active" or lease["expires_at"] <= self.now():
                     raise Refused("lease blocked or expired; recovery required, slot remains reserved")
                 protected = state["holdback"]
-                if self.probe(protected["cloud"]) != protected["release"]:
+                if self.probe_holdback(protected["cloud"]) != protected["release"]:
                     raise Refused("protected cloud release changed")
+                if lease["expires_at"] <= self.now():
+                    raise Refused("lease expired while the holdback was checked; recovery required")
                 current_raw, current = self.store.read()
                 # Waiter heartbeats move the generation without touching any
                 # lease or the holdback; only those must be unchanged.
                 if (current == generation
                         or self.guarded(state_record(current_raw), key) == self.guarded(state, key)):
+                    if lease["expires_at"] <= self.now():
+                        raise Refused("lease expired while the journal was read again; recovery required")
                     return lease
             except Conflict:
                 continue
         raise Refused("release journal changed during guard verification")
+
+    def probe_holdback(self, cloud: str) -> str:
+        """self.probe(cloud), retried while the holdback gives no answer.
+
+        Only Unreachable is retried, HOLDBACK_UNREACHABLE_WAITS apart; every
+        answer (unhealthy, wrong cloud, changing evidence) refuses at once, and
+        a holdback still silent after the last wait refuses as before, saying
+        it never answered.
+        """
+        waits = iter(HOLDBACK_UNREACHABLE_WAITS)
+        tries = 0
+        while True:
+            tries += 1
+            try:
+                return self.probe(cloud)
+            except Unreachable as exc:
+                delay = next(waits, None)
+                if delay is None:
+                    raise Unreachable(f"{exc}; no answer on {tries} tries over "
+                                      f"{sum(HOLDBACK_UNREACHABLE_WAITS)} s of waits") from exc
+                print(f"cloud_rollout.holdback_no_answer: {exc}; retry {tries} in {delay} s",
+                      file=sys.stderr, flush=True)
+                time.sleep(delay)
 
     @staticmethod
     def owned_key(state: dict[str, Any], cloud: str, operation: str) -> tuple[str, dict[str, Any]]:

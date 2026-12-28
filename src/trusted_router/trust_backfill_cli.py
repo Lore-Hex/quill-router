@@ -25,13 +25,18 @@ from pathlib import Path
 from typing import Any
 
 from trusted_router.config import Settings
+from trusted_router.job_exit import run_job
 from trusted_router.sentry_config import init_sentry
 from trusted_router.storage import create_store
 from trusted_router.storage_trust_reconciliation import (
     TrustReconciliationRepository,
     trust_reconciliation_repository,
 )
-from trusted_router.stripe_trust_history import StripeTrustScan, scan_created_range
+from trusted_router.stripe_trust_history import (
+    StripeTrustScan,
+    gift_recipients,
+    scan_created_range,
+)
 from trusted_router.synthetic.alerts import ops_alert
 from trusted_router.trust_reconcile_job import (
     plan_historical_backfill,
@@ -182,14 +187,15 @@ def main(argv: list[str] | None = None, *, stripe_client: Any | None = None) -> 
 
         stripe.api_key = settings.stripe_secret_key
         stripe_client = stripe
+    repository = trust_reconciliation_repository(create_store(settings))
     scan = scan_created_range(
         stripe_client,
         start=scan_start,
         end=closed_through,
         recorded_at=now,
         credited_events=credited_events,
+        recipients=gift_recipients(repository.list_provider_events("stripe")),
     )
-    repository = trust_reconciliation_repository(create_store(settings))
     if args.plan:
         print_plan(
             repository,
@@ -228,4 +234,6 @@ def main(argv: list[str] | None = None, *, stripe_client: Any | None = None) -> 
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # The client's grpc channel can hang Python's own exit after the work is
+    # done (trusted_router.job_exit); run_job bounds it.
+    run_job(main)

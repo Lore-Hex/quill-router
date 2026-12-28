@@ -4,6 +4,7 @@
 # is diagnostic context only.
 
 set -euo pipefail
+export CLOUDSDK_CORE_LOG_HTTP=false
 
 PROJECT_ID="${PROJECT_ID:-quill-cloud-proxy}"
 SERVICE="${SERVICE:-trusted-router}"
@@ -13,6 +14,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/_deploy_hold.sh"
 # shellcheck source=scripts/deploy/deploy_mutex.sh
 source "${SCRIPT_DIR}/deploy_mutex.sh"
+# shellcheck source=scripts/deploy/_revision_ordinal.sh
+source "${SCRIPT_DIR}/_revision_ordinal.sh"
+if ! declare -F redact_addresses >/dev/null 2>&1; then
+  TR_LIB_HELPERS_ONLY=1
+  # shellcheck source=scripts/deploy/_lib.sh
+  source "${SCRIPT_DIR}/_lib.sh"
+  unset TR_LIB_HELPERS_ONLY
+fi
 
 watchdog_extra=()
 if [ -n "${WD_EXTRA:-}" ]; then
@@ -41,15 +50,6 @@ new_revision() {
   esac
 }
 
-revision_ordinal() {
-  local revision="$1"
-  if [[ ! "$revision" =~ ^trusted-router-([0-9]{5})-[a-z0-9]+$ ]]; then
-    echo "::error::cannot parse Cloud Run revision ordinal from ${revision}" >&2
-    return 1
-  fi
-  printf '%s\n' "$((10#${BASH_REMATCH[1]}))"
-}
-
 traffic_split() {
   python3 -c '
 import json, sys
@@ -64,10 +64,11 @@ print(",".join(parts) or "<none>")
 
 resolve_current_revision() {
   local region="$1"
-  local service_json
-  if ! service_json="$(gcloud run services describe "${SERVICE}" \
-      --region="${region}" --project="${PROJECT_ID}" --format=json)"; then
-    echo "::error::${region} traffic lookup failed" >&2
+  local service_json status=0
+  service_json="$(gcloud run services describe "${SERVICE}" \
+      --region="${region}" --project="${PROJECT_ID}" --format=json 2>/dev/null)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "::error::${region} traffic lookup failed (exit ${status})" >&2
     return 1
   fi
   if ! CURRENT_REVISION="$(python3 "${SCRIPT_DIR}/resolve_active_revision.py" \
@@ -105,12 +106,16 @@ rollback_region() {
     echo "no prior ${region} revision recorded; cannot rollback"
     return 1
   fi
-  if ! target_ordinal="$(revision_ordinal "$target")" ||
-     ! baseline_ordinal="$(revision_ordinal "$RAMP_BASELINE")"; then
+  # Rolling back to the ramp-time baseline itself needs no ordering, and must
+  # not depend on a fresh lookup succeeding (an operator-named baseline is
+  # ordered by a gcloud call).
+  if [ "$target" != "$RAMP_BASELINE" ] && {
+     ! target_ordinal="$(revision_ordinal "$target" "$region")" ||
+     ! baseline_ordinal="$(revision_ordinal "$RAMP_BASELINE" "$region")"; }; then
     echo "::error::${region} rollback refused because revision order is unknown" >&2
     return 1
   fi
-  if [ "$target_ordinal" -lt "$baseline_ordinal" ]; then
+  if [ "$target" != "$RAMP_BASELINE" ] && [ "$target_ordinal" -lt "$baseline_ordinal" ]; then
     echo "::error::${region} rollback refused: ${target} is older than ramp-time serving revision ${RAMP_BASELINE}" >&2
     return 1
   fi
@@ -130,7 +135,7 @@ rollback_region() {
 
   echo "${region} canary failed; rolling traffic back to ${target}"
   deploy_mutex_assert || return 1
-  gcloud run services update-traffic "${SERVICE}" \
+  redact_addresses -- gcloud run services update-traffic "${SERVICE}" \
     --region="${region}" --project="${PROJECT_ID}" \
     --to-revisions="${target}=100" --quiet
 }
@@ -163,15 +168,16 @@ ramp_secondary() {
   RAMP_NEW_REVISION="$revision"
   echo "${region} ramp baseline: snapshot=${snapshot} current=${RAMP_BASELINE} new=${revision}"
 
-  if ! current_ordinal="$(revision_ordinal "$RAMP_BASELINE")" ||
-     ! new_ordinal="$(revision_ordinal "$revision")"; then
-    echo "::error::${region} ramp refused because revision order is unknown" >&2
-    REGION_OUTCOME="refused"
-    return 0
-  fi
   if [ "$RAMP_BASELINE" != "$snapshot" ] && [ "$RAMP_BASELINE" != "$revision" ]; then
     echo "::warning::${region} operator intervention: snapshot=${snapshot} current=${RAMP_BASELINE} new=${revision}; traffic untouched"
     REGION_OUTCOME="held"
+    return 0
+  fi
+  # Only a ramp needs the order, so a hold above never depends on it.
+  if ! current_ordinal="$(revision_ordinal "$RAMP_BASELINE" "$region")" ||
+     ! new_ordinal="$(revision_ordinal "$revision" "$region")"; then
+    echo "::error::${region} ramp refused because revision order is unknown" >&2
+    REGION_OUTCOME="refused"
     return 0
   fi
   if [ "$new_ordinal" -lt "$current_ordinal" ]; then

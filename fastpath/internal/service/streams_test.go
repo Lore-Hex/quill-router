@@ -1,18 +1,27 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"net"
 	"net/http"
+	"reflect"
+	"slices"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/loadgen"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
 
 // TestTheDefaultsCarryTheStreamReapFloor: a node's owner reaps a stream's
@@ -47,6 +56,16 @@ func TestTheDefaultsCarryTheStreamReapFloor(t *testing.T) {
 func TestTheDefaultsRecordAStreamsCeiling(t *testing.T) {
 	if !Defaults().Owner.RecordCeiling {
 		t.Fatal("PR 3's defaults do not record a stream's ceiling")
+	}
+}
+
+// TestTheDefaultsOnlyLogStarvedShards: a release closes no starved lease
+// unless its node is told -starved-leases close
+// (docs/design/billing-503-reduction-2026-11.md, option A): the default
+// logs them, the shadow mode read before it is turned on.
+func TestTheDefaultsOnlyLogStarvedShards(t *testing.T) {
+	if got := Defaults().Owner.StarvedLeases; got != owner.StarvedLog {
+		t.Fatalf("the defaults' starved leases: %q", got)
 	}
 }
 
@@ -168,5 +187,422 @@ func TestTheOwnerTakesTheStoresSkewAllowance(t *testing.T) {
 	if c.Owner.Skew != c.Store.Skew || c.Owner.Grace != c.Store.Grace {
 		t.Fatalf("the owner's skew %v and grace %v, the store's %v and %v", c.Owner.Skew, c.Owner.Grace,
 			c.Store.Skew, c.Store.Grace)
+	}
+}
+
+// TestAReapAnswersWithTheHeartbeatItChargedAt: two nodes with a release's
+// defaults, and the auditor, over HTTP. Four streams heartbeat and are
+// abandoned: two are reaped by their owner, which answers a late settle with
+// the last heartbeat's counts, endpoint and charge; two outlive their owner,
+// which hands them off, and the auditor reaps them, as it does a fifth that
+// never sent a heartbeat, at nothing. Every later answer, from the lease's winners and then
+// from the records that outlast it, says the same of each.
+func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	db, err := emulator.Database(ctx, storetest.UniqueID("snapshot"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	ps, log := fakePubSub(t)
+	a, b := listen(t), listen(t)
+	// Nothing here is a matter of how fast the machine is. Every time that a
+	// part waits for another, and every life of a lease, a hold or a heartbeat,
+	// is far longer than the test takes; and what is to end by its time ends
+	// once the test moves the clock that tells it: b's, for a stream that b
+	// reaps, and the auditor's, for what b leaves behind.
+	const far = time.Hour
+	var ahead atomic.Int64
+	bsClock := func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+	configured := func(ln net.Listener) Config {
+		cfg := config(ln)
+		cfg.Owner.StreamReap = owner.StreamReap{}
+		cfg.Store.LiveFor, cfg.Store.PublishDeadline, cfg.Store.Grace = far, far, 2*far
+		// What b hands over as it stops is all that says the silent one is there.
+		cfg.HandOff = far
+		cfg.Store.Window, cfg.Store.MaxLife = 24*far, 24*far
+		cfg.Owner.HeartbeatEvery, cfg.Owner.AnswerWait = far, far
+		cfg.FrontDoor.OwnerWait, cfg.FrontDoor.PeerWait, cfg.FrontDoor.PublishWait, cfg.FrontDoor.PublishMax = far, far, far, far
+		cfg.FrontDoor.AppendWithin, cfg.FrontDoor.AnswerWithin = far, 5*far
+		cfg.Owner.TopUps.IdleAfter, cfg.Owner.TopUps.MaxLife = 24*far, 24*far
+		cfg.Owner.RenewEvery, cfg.Runtime.CommitEvery, cfg.Ticker.Every, cfg.Pending.Every = 200*time.Millisecond,
+			200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
+		return cfg
+	}
+	stops := map[net.Listener]func(){}
+	for _, ln := range []net.Listener{a, b} {
+		cfg := configured(ln)
+		cfg.Auditor = false
+		if ln == b {
+			cfg.ownerClock = bsClock
+		}
+		stops[ln] = start(t, cfg, Clients{Spanner: db, PubSub: ps})
+	}
+	member := configured(a)
+	member.Admission, member.Address, member.Listener = false, storetest.UniqueID("auditor"), nil
+	// Past the end of every lease of b's, and of every hold of them.
+	member.auditorClock = func() time.Time { return bsClock().Add(72 * far) }
+	s, err := store.New(db, member.Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := ownedBy(t, db, b, a, b)
+	gw := frontdoor.Gateway{Client: &http.Client{Timeout: far}, Base: "http://" + a.Addr().String()}
+
+	type stream struct {
+		name, sealed string
+		at           frontdoor.Envelope
+		seq          int64
+		last         *record.ReapSnapshot
+		digest       []byte // of the full record its reap won with
+	}
+	counts := record.Counts{CacheCreationInputTokens: 1, CacheReadInputTokens: 2, InputTokens: 3, OutputTokens: 4,
+		PriceTierInputTokens: 5, ReasoningTokens: 6}
+	// streamed admits a stream at b and, if it has a last heartbeat, sends one
+	// before it, and then that one twice, as when its first answer is lost: to
+	// b's own front door, or to a's, which sends them on to b.
+	streamed := func(name string, to net.Listener, last *record.ReapSnapshot) *stream {
+		t.Helper()
+		x := &stream{name: name, last: last}
+		eventually(t, 2*time.Minute, "an admission by b", func() (bool, error) {
+			got, err := gw.Authorize(ctx, frontdoor.AuthorizeOf{Workspace: ws, Request: name, Estimate: 40, Stream: true,
+				Boot: []byte("boot")})
+			if err != nil || got.Status != frontdoor.Admitted {
+				return false, nil
+			}
+			x.sealed = got.Envelope
+			x.at, err = frontdoor.Open(key, got.Envelope)
+			return err == nil && x.at.Owner == b.Addr().String(), err
+		})
+		if last == nil {
+			return x
+		}
+		first := frontdoor.HeartbeatOf{Envelope: x.sealed, GatewaySeq: 1, Hash: make([]byte, sha256.Size),
+			Basis: []byte("basis"), Counts: &record.Counts{}, Endpoint: last.Endpoint}
+		second := frontdoor.HeartbeatOf{Envelope: x.sealed, GatewaySeq: 2, Hash: make([]byte, sha256.Size),
+			Usage: last.Counts.InputTokens + last.Counts.OutputTokens, Running: last.Charge, EchoGranted: true,
+			Counts: &last.Counts, Endpoint: last.Endpoint}
+		door := frontdoor.Gateway{Client: gw.Client, Base: "http://" + to.Addr().String()}
+		for i, hb := range []frontdoor.HeartbeatOf{first, second, second} {
+			if got, err := door.Heartbeat(ctx, hb); err != nil || got.Status != frontdoor.Accepted {
+				t.Fatalf("%s: heartbeat %d: %+v %v", name, i, got, err)
+			}
+		}
+		for _, m := range log.Messages() {
+			if r, err := record.Decode(m.Data); err == nil && r.Auth == x.at.Auth && r.Kind == record.Heartbeat {
+				x.seq = max(x.seq, r.Seq)
+			}
+		}
+		return x
+	}
+	settle := func(x *stream) frontdoor.TerminalAnswer {
+		t.Helper()
+		got, err := gw.Settle(ctx, frontdoor.SettleOf{Envelope: x.sealed, Charge: 35,
+			Full: []byte(`{"charge":35}`), Money: []byte(`{"cost":35}`)})
+		if err != nil {
+			t.Fatalf("%s: a late settle: %v", x.name, err)
+		}
+		return got
+	}
+	streams := []*stream{
+		streamed("the owner's", b, &record.ReapSnapshot{Counts: counts, Endpoint: strings.Repeat("<", record.MaxEndpoint), Charge: 25}),
+		streamed("the owner's at nothing", a, &record.ReapSnapshot{Endpoint: "endpoint"}),
+	}
+	// No auditor runs yet, so it is b that reaps them, once the heartbeats'
+	// time and the grace are up.
+	ahead.Add(int64(4 * far))
+	for _, x := range streams {
+		// Its reap's record in the log names the digest.
+		eventually(t, 2*time.Minute, x.name+" reaped by its owner", func() (bool, error) {
+			for _, m := range log.Messages() {
+				if r, err := record.Decode(m.Data); err == nil && r.Auth == x.at.Auth && r.Kind == record.Reap {
+					x.digest = r.Digest
+					return true, nil
+				}
+			}
+			return false, nil
+		})
+		if len(x.digest) != record.DigestSize {
+			t.Fatalf("%s: its reap's record names the digest %x", x.name, x.digest)
+		}
+		want := frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Reap, Charge: x.last.Charge,
+			SnapshotSeq: &x.seq, Snapshot: x.last, Digest: x.digest}
+		if got := settle(x); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: its owner answers a late settle\n%+v, want\n%+v", x.name, got, want)
+		}
+	}
+	handedOff := []*stream{
+		streamed("the auditor's", a, &record.ReapSnapshot{Counts: counts, Endpoint: strings.Repeat("<", record.MaxEndpoint), Charge: 25}),
+		streamed("the auditor's at nothing", b, &record.ReapSnapshot{Endpoint: "endpoint"}),
+		streamed("silent", a, nil),
+	}
+	// b's clock has not moved since, so it leaves them as they are, and the
+	// auditor's first look is past the end of each.
+	stops[b]()
+	for _, m := range log.Messages() {
+		if r, err := record.Decode(m.Data); err == nil && r.Kind == record.Reap &&
+			slices.ContainsFunc(handedOff, func(x *stream) bool { return x.at.Auth == r.Auth }) {
+			t.Fatalf("b reaped %s", r.Auth)
+		}
+	}
+	stopAuditor := start(t, member, Clients{Spanner: db, PubSub: ps})
+	for _, x := range handedOff {
+		eventually(t, 2*time.Minute, x.name+" reaped", func() (bool, error) {
+			d, err := s.Disposition(ctx, x.at.Auth)
+			return err == nil && d.Outcome == "reaped_snapshot", err
+		})
+	}
+	streams = append(streams, handedOff...)
+	checkAnswers := func(from string) {
+		t.Helper()
+		for _, x := range streams {
+			var charge int64
+			if x.last != nil {
+				charge = x.last.Charge
+			}
+			disposition, err := gw.Disposition(ctx, frontdoor.DispositionOf{Envelope: x.sealed})
+			if want := (frontdoor.DispositionAnswer{Status: frontdoor.Settled, Outcome: "reaped_snapshot", Cost: charge,
+				CostKnown: true, SnapshotSeq: &x.seq, Snapshot: x.last, Digest: x.digest}); err != nil || !reflect.DeepEqual(disposition, want) {
+				t.Errorf("%s: its disposition from the lease's %s\n%+v %v, want\n%+v", x.name, from, disposition, err, want)
+			}
+			if d, err := s.Disposition(ctx, x.at.Auth); err != nil || d.From != from {
+				t.Errorf("%s: its disposition is from %q %v, want %q", x.name, d.From, err, from)
+			}
+		}
+	}
+	leases := map[string]bool{}
+	for _, x := range streams {
+		leases[x.at.Lease] = true
+	}
+	for lease := range leases {
+		eventually(t, 2*time.Minute, "the lease closed and its records written", func() (bool, error) {
+			row, err := db.Single().ReadRow(ctx, "tr_lease", spanner.Key{ws, lease}, []string{"state", "retire_at"})
+			if err != nil {
+				return false, err
+			}
+			var state string
+			var retire spanner.NullTime
+			err = row.Columns(&state, &retire)
+			return err == nil && state == "closed" && retire.Valid, err
+		})
+	}
+	// Every answer names the record that was written, byte for byte.
+	for _, x := range streams {
+		row, err := db.Single().ReadRow(ctx, "tr_lease_record", spanner.Key{x.at.Auth, "generation"}, []string{"body"})
+		if err != nil {
+			t.Fatalf("%s: its full record: %v", x.name, err)
+		}
+		var body []byte
+		if err := row.Columns(&body); err != nil {
+			t.Fatal(err)
+		}
+		written := sha256.Sum256(body)
+		if x.digest != nil && !bytes.Equal(x.digest, written[:]) {
+			t.Fatalf("%s: its reap named %x and the record written is %x", x.name, x.digest, written)
+		}
+		x.digest = written[:]
+	}
+	checkAnswers("winner")
+	stopAuditor()
+	for lease := range leases {
+		if _, err := db.Apply(ctx, []*spanner.Mutation{spanner.Delete("tr_lease", spanner.Key{ws, lease})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkAnswers("record")
+	for _, x := range streams {
+		want := frontdoor.TerminalAnswer{Status: frontdoor.Settled, Outcome: "reaped_snapshot", CostKnown: true,
+			SnapshotSeq: &x.seq, Snapshot: x.last, Digest: x.digest}
+		if x.last != nil {
+			want.Cost = x.last.Charge
+		}
+		if got := settle(x); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: a settle once its lease is gone\n%+v, want\n%+v", x.name, got, want)
+		}
+	}
+}
+
+// TestNotStreamingHoldEndsUncharged: a non-streaming hold that is never settled
+// ends uncharged by its owner (released at end of life), after the owner is
+// gone (zero-reaped by the auditor), and after the lease closed (read from its
+// durable record), never charging against the hold.
+func TestNotStreamingHoldEndsUncharged(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	db, err := emulator.Database(ctx, storetest.UniqueID("notstream"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	ps, log := fakePubSub(t)
+	a, b := listen(t), listen(t)
+	const far = time.Hour
+	var ahead atomic.Int64
+	bsClock := func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+	configured := func(ln net.Listener) Config {
+		cfg := config(ln)
+		cfg.Owner.StreamReap = owner.StreamReap{}
+		cfg.Store.LiveFor, cfg.Store.PublishDeadline, cfg.Store.Grace = far, far, 2*far
+		cfg.HandOff = far
+		cfg.Store.Window, cfg.Store.MaxLife = 24*far, far
+		cfg.Owner.HeartbeatEvery, cfg.Owner.AnswerWait = far, far
+		cfg.FrontDoor.OwnerWait, cfg.FrontDoor.PeerWait, cfg.FrontDoor.PublishWait, cfg.FrontDoor.PublishMax = far, far, far, far
+		cfg.FrontDoor.AppendWithin, cfg.FrontDoor.AnswerWithin = far, 5*far
+		cfg.Owner.TopUps.IdleAfter, cfg.Owner.TopUps.MaxLife = 24*far, 24*far
+		cfg.Owner.RenewEvery, cfg.Runtime.CommitEvery, cfg.Ticker.Every, cfg.Pending.Every = 200*time.Millisecond,
+			200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
+		return cfg
+	}
+	stops := map[net.Listener]func(){}
+	for _, ln := range []net.Listener{a, b} {
+		cfg := configured(ln)
+		cfg.Auditor = false
+		if ln == b {
+			cfg.ownerClock = bsClock
+		}
+		stops[ln] = start(t, cfg, Clients{Spanner: db, PubSub: ps})
+	}
+	member := configured(a)
+	member.Admission, member.Address, member.Listener = false, storetest.UniqueID("auditor"), nil
+	member.auditorClock = func() time.Time { return bsClock().Add(72 * far) }
+	s, err := store.New(db, member.Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := ownedBy(t, db, b, a, b)
+	gw := frontdoor.Gateway{Client: &http.Client{Timeout: far}, Base: "http://" + a.Addr().String()}
+
+	type hold struct {
+		name, sealed string
+		at           frontdoor.Envelope
+		outcome      string
+		snapSeq      *int64
+		digest       []byte
+	}
+	admitPlain := func(name string) *hold {
+		t.Helper()
+		x := &hold{name: name}
+		eventually(t, 2*time.Minute, "non-streaming admission by b", func() (bool, error) {
+			got, err := gw.Authorize(ctx, frontdoor.AuthorizeOf{
+				Workspace: ws, Request: name, Estimate: 40, Stream: false, Boot: []byte("boot"),
+			})
+			if err != nil || got.Status != frontdoor.Admitted {
+				return false, nil
+			}
+			x.sealed = got.Envelope
+			x.at, err = frontdoor.Open(key, got.Envelope)
+			return err == nil && x.at.Owner == b.Addr().String(), err
+		})
+		return x
+	}
+	settle := func(x *hold) frontdoor.TerminalAnswer {
+		t.Helper()
+		got, err := gw.Settle(ctx, frontdoor.SettleOf{
+			Envelope: x.sealed, Charge: 35, Full: []byte(`{"charge":35}`), Money: []byte(`{"cost":35}`),
+		})
+		if err != nil {
+			t.Fatalf("%s: late settle: %v", x.name, err)
+		}
+		return got
+	}
+
+	// 1. By its owner: released uncharged once end of life and grace elapse.
+	byOwner := admitPlain("by_owner")
+	byOwner.outcome = "released"
+	ahead.Add(int64(4 * far))
+	eventually(t, 2*time.Minute, "by_owner released by its owner", func() (bool, error) {
+		for _, m := range log.Messages() {
+			if r, err := record.Decode(m.Data); err == nil && r.Auth == byOwner.at.Auth && r.Kind == record.Release {
+				return r.Charge == 0, nil
+			}
+		}
+		return false, nil
+	})
+	if got := settle(byOwner); !reflect.DeepEqual(got, frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Release, Charge: 0}) {
+		t.Fatalf("by_owner: late settle %+v, want release at 0", got)
+	}
+
+	// 2. After the owner is gone: handed off and zero-reaped by the auditor at 0.
+	afterOwnerGone := admitPlain("after_owner_gone")
+	zeroSeq := int64(0)
+	afterOwnerGone.outcome = "reaped_snapshot"
+	afterOwnerGone.snapSeq = &zeroSeq
+	stops[b]()
+	stopAuditor := start(t, member, Clients{Spanner: db, PubSub: ps})
+	eventually(t, 2*time.Minute, "after_owner_gone zero-reaped", func() (bool, error) {
+		d, err := s.Disposition(ctx, afterOwnerGone.at.Auth)
+		return err == nil && d.Outcome == "reaped_snapshot" && d.Cost.Valid && d.Cost.Int64 == 0, err
+	})
+
+	holds := []*hold{byOwner, afterOwnerGone}
+	leases := map[string]bool{}
+	for _, x := range holds {
+		leases[x.at.Lease] = true
+	}
+	for lease := range leases {
+		eventually(t, 2*time.Minute, "lease closed and records written", func() (bool, error) {
+			row, err := db.Single().ReadRow(ctx, "tr_lease", spanner.Key{ws, lease}, []string{"state", "retire_at"})
+			if err != nil {
+				return false, err
+			}
+			var state string
+			var retire spanner.NullTime
+			err = row.Columns(&state, &retire)
+			return err == nil && state == "closed" && retire.Valid, err
+		})
+	}
+	for _, x := range holds {
+		if x.outcome == "reaped_snapshot" {
+			row, err := db.Single().ReadRow(ctx, "tr_lease_record", spanner.Key{x.at.Auth, "generation"}, []string{"body"})
+			if err != nil {
+				t.Fatalf("%s: read full record: %v", x.name, err)
+			}
+			var body []byte
+			if err := row.Columns(&body); err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(body)
+			x.digest = sum[:]
+		}
+	}
+
+	// 3. After the lease closed (both from winner and after lease row deletion from record).
+	checkDispositions := func(from string) {
+		t.Helper()
+		for _, x := range holds {
+			got, err := gw.Disposition(ctx, frontdoor.DispositionOf{Envelope: x.sealed})
+			want := frontdoor.DispositionAnswer{
+				Status: frontdoor.Settled, Outcome: x.outcome, Cost: 0, CostKnown: true,
+				SnapshotSeq: x.snapSeq, Digest: x.digest,
+			}
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("%s (%s): disposition = %+v %v, want %+v", x.name, from, got, err, want)
+			}
+			if d, err := s.Disposition(ctx, x.at.Auth); err != nil || d.From != from {
+				t.Errorf("%s (%s): store disposition from %q %v, want %q", x.name, from, d.From, err, from)
+			}
+		}
+	}
+	checkDispositions("winner")
+	stopAuditor()
+	for lease := range leases {
+		if _, err := db.Apply(ctx, []*spanner.Mutation{spanner.Delete("tr_lease", spanner.Key{ws, lease})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkDispositions("record")
+	for _, x := range holds {
+		want := frontdoor.TerminalAnswer{
+			Status: frontdoor.Settled, Outcome: x.outcome, Cost: 0, CostKnown: true,
+			SnapshotSeq: x.snapSeq, Digest: x.digest,
+		}
+		if got := settle(x); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: late settle after lease closed = %+v, want %+v", x.name, got, want)
+		}
 	}
 }

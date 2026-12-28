@@ -20,6 +20,7 @@ import (
 	"hash"
 	"math"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -85,6 +86,15 @@ type Record struct {
 	Digest      []byte `json:"digest,omitempty"`
 	Drain       string `json:"drain,omitempty"`
 	SnapshotSeq int64  `json:"snap,omitempty"`
+	// Origin is where a settle came from (ValidOrigin), and PublishBegan
+	// and PublishAcked are when the front door began publishing its full
+	// record and when Pub/Sub acknowledged it (both UTC, paired, acked not
+	// before began). Only a settle carries them. A reader from before these
+	// fields refuses a record carrying them, so an owner writes them only
+	// once every auditor reads them (owner Config.RecordOrigin).
+	Origin       string    `json:"origin,omitempty"`
+	PublishBegan time.Time `json:"began,omitzero"`
+	PublishAcked time.Time `json:"acked,omitzero"`
 	// Boot is the boot binding a refund's or a release's disposition record
 	// carries (§4.9), from the authorization's envelope; and a hold's first
 	// heartbeat record's, the owner's statement of it, which the hold's row
@@ -119,6 +129,8 @@ type Record struct {
 // Deadline. A reader from before the field refuses a record carrying it, so
 // an owner writes it only once every auditor reads it (owner
 // Config.RecordReapFloor).
+// Counts and Endpoint are optional heartbeat snapshot fields that must be set
+// or omitted together. When set, Usage must carry canonical {"tokens":N}.
 type Snapshot struct {
 	GatewaySeq   int64     `json:"gseq"`
 	Hash         []byte    `json:"hash"`
@@ -126,6 +138,62 @@ type Snapshot struct {
 	Running      int64     `json:"run"`
 	Deadline     time.Time `json:"deadline"`
 	ReapDeadline time.Time `json:"reap_deadline,omitzero"`
+	Counts       *Counts   `json:"counts,omitempty"`
+	Endpoint     string    `json:"endpoint,omitempty"`
+}
+
+var snapshotKeys = [...]string{
+	"gseq", "hash", "usage", "run", "deadline", "reap_deadline", "counts", "endpoint",
+}
+
+// UnmarshalJSON decodes a Snapshot strictly: a single UTF-8 JSON object with no
+// duplicate, unknown, wrong-case (including Unicode EqualFold) or null known
+// keys, canonical non-negative integers for gseq and run, and paired, validated
+// counts and endpoint when present.
+func (s *Snapshot) UnmarshalJSON(data []byte) error {
+	fields, err := DecodeStrictObject(data)
+	if err != nil {
+		return err
+	}
+	for k, rawVal := range fields {
+		for _, want := range snapshotKeys {
+			if k == want {
+				if bytes.Equal(trimJSONSpace(rawVal), []byte("null")) {
+					return fmt.Errorf("record: snapshot field %q cannot be null", k)
+				}
+				break
+			}
+			if strings.EqualFold(k, want) {
+				return errors.New("record: snapshot field has wrong case")
+			}
+		}
+	}
+	for _, key := range [...]string{"gseq", "run"} {
+		if raw, ok := fields[key]; ok {
+			if _, err := ParseStrictUint63(raw); err != nil {
+				return err
+			}
+		}
+	}
+	_, hasCounts := fields["counts"]
+	rawEndpoint, hasEndpoint := fields["endpoint"]
+	if hasCounts != hasEndpoint {
+		return errors.New("record: snapshot counts and endpoint must be paired")
+	}
+	if hasEndpoint {
+		if _, err := DecodeStrictEndpoint(rawEndpoint); err != nil {
+			return err
+		}
+	}
+	type wireSnapshot Snapshot
+	var w wireSnapshot
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&w); err != nil {
+		return fmt.Errorf("record: %w", err)
+	}
+	*s = Snapshot(w)
+	return nil
 }
 
 // ReapAfter is the deadline a reap of the hold at this snapshot waits for,
@@ -268,6 +336,15 @@ func (r Record) Validate() error {
 	if got.digest && len(r.Digest) != DigestSize {
 		return bad("a digest of %d bytes", len(r.Digest))
 	}
+	origin := SettleOrigin{Origin: r.Origin, PublishBegan: r.PublishBegan, PublishAcked: r.PublishAcked}
+	if r.Kind != Settle && !origin.Zero() {
+		return bad("only a settle carries an origin or publish interval")
+	}
+	if r.Kind == Settle {
+		if err := origin.Validate(); err != nil {
+			return bad("%v", err)
+		}
+	}
 	switch r.Kind {
 	case Tick:
 		if r.TickNumber < 1 || !utc(r.TickAt) {
@@ -345,7 +422,14 @@ func (s *Snapshot) validate(bound int64) error {
 	if !s.ReapDeadline.IsZero() && (!utc(s.ReapDeadline) || !s.ReapDeadline.After(s.Deadline)) {
 		return fmt.Errorf("snapshot %+v: a reap deadline is UTC and after the deadline", *s)
 	}
-	return nil
+	hasPair := s.Counts != nil
+	if hasPair != (s.Endpoint != "") {
+		return errors.New("snapshot counts and endpoint must be paired")
+	}
+	if hasPair && (!s.Counts.Valid() || !ValidEndpoint(s.Endpoint)) {
+		return errors.New("snapshot counts or endpoint is invalid")
+	}
+	return ValidateLogicalUsage(s.Usage, hasPair)
 }
 
 func (h HeldHold) validate(seq int64) error {
@@ -364,12 +448,13 @@ func (h HeldHold) validate(seq int64) error {
 	return h.Snapshot.validate(bound(h.Estimate, h.Ceiling))
 }
 
-// The longest IDs the store's columns hold: a lease ID, an authorization ID
-// and a drain-log record ID.
+// The longest IDs the store's columns hold: a lease ID, an authorization ID,
+// a drain-log record ID and a settle origin.
 const (
 	maxLease    = 32
 	maxAuth     = 64
 	maxRecordID = 64
+	maxOrigin   = 32
 )
 
 // ValidLease and ValidAuth report whether a lease or an authorization ID is
@@ -377,6 +462,58 @@ const (
 // could not record.
 func ValidLease(id string) bool { return identifier(id, maxLease) }
 func ValidAuth(id string) bool  { return identifier(id, maxAuth) }
+
+// ValidOrigin reports whether s is a valid settle origin: 1 to 32 bytes of
+// a-z, 0-9 and "_". Values in use today are async_v1, sync, older, drain and
+// edge; other values matching this rule are accepted so adding one needs no
+// release of every reader.
+func ValidOrigin(s string) bool {
+	if len(s) == 0 || len(s) > maxOrigin {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// SettleOrigin is a settle's origin and its full record's publish interval:
+// from when the front door began publishing the full record to when that
+// publish was acknowledged (docs/design/fast-admission-terminals.md §4.3).
+type SettleOrigin struct {
+	Origin       string
+	PublishBegan time.Time
+	PublishAcked time.Time
+}
+
+// Zero reports whether none of the three fields is set.
+func (o SettleOrigin) Zero() bool {
+	return o.Origin == "" && o.PublishBegan.IsZero() && o.PublishAcked.IsZero()
+}
+
+// Validate checks a settle's origin and publish interval: Origin empty or
+// valid (ValidOrigin), both times set or neither, both UTC within Spanner's
+// TIMESTAMP range, and PublishAcked not before PublishBegan.
+func (o SettleOrigin) Validate() error {
+	if o.Origin != "" && !ValidOrigin(o.Origin) {
+		return fmt.Errorf("origin %q", o.Origin)
+	}
+	if o.PublishBegan.IsZero() != o.PublishAcked.IsZero() {
+		return errors.New("a publish interval needs both began and acked")
+	}
+	if !o.PublishBegan.IsZero() {
+		if !utc(o.PublishBegan) || !utc(o.PublishAcked) {
+			return errors.New("a publish interval's times are UTC")
+		}
+		if o.PublishAcked.Before(o.PublishBegan) {
+			return errors.New("publish acked before publish began")
+		}
+	}
+	return nil
+}
 
 // identifier: an ID the format carries is printable ASCII, so no two IDs
 // encode alike, and no longer than the store's column holds.

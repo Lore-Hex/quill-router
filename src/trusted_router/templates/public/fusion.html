@@ -187,6 +187,10 @@
 
 <section style="margin-top:48px">
   <h2 class="section-center">SDK examples</h2>
+  <p class="section-center" style="max-width:780px;margin:0 auto 26px;color:var(--muted)">
+    <code>trustedrouter/synth</code> needs a <code>preset</code> or <code>analysis_models</code>.
+    Without one the gateway returns 400. The named presets above need no tool.
+  </p>
   <div class="marketing-grid two">
     <div class="copy-terminal">
       <div class="code-head"><span>Python</span><span>OpenAI SDK</span></div>
@@ -202,6 +206,13 @@ client = OpenAI(
 result = client.chat.completions.create(
     model="trustedrouter/synth",
     messages=[{"role": "user", "content": "Give the best answer."}],
+    # Not an OpenAI tool type, so it goes in extra_body.
+    extra_body={
+        "tools": [{
+            "type": "trustedrouter:synth",
+            "parameters": {"preset": "quality"},
+        }],
+    },
 )
 
 print(result.choices[0].message.content)</code></pre>
@@ -218,6 +229,11 @@ const client = new OpenAI({
 const result = await client.chat.completions.create({
   model: "trustedrouter/synth",
   messages: [{ role: "user", content: "Give the best answer." }],
+  // Not an OpenAI tool type, so it needs a cast.
+  tools: [{
+    type: "trustedrouter:synth",
+    parameters: { preset: "quality" },
+  } as unknown as OpenAI.Chat.ChatCompletionTool],
 });
 
 console.log(result.choices[0].message.content);</code></pre>

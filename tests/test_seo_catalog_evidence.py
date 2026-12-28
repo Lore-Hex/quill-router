@@ -3,20 +3,16 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from datetime import timedelta
 
 import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import serve_on_fixture_route
-from trusted_router.catalog import META_MODEL_IDS, MODELS, PROVIDERS, endpoints_for_model
+from trusted_router.catalog import META_MODEL_IDS, MODELS, endpoints_for_model, is_publicly_listed
 from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
 from trusted_router.dashboard import PUBLIC_PAGES
-from trusted_router.provider_lifecycle import (
-    LIFECYCLE_CLOCK_OVERRIDE_ENV,
-    latest_scheduled_cutover,
-)
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.seo_catalog import _PAGE_FOCUS_TERMS, seo_catalog_evidence
 
 
@@ -41,43 +37,24 @@ def test_every_dedicated_seo_page_renders_current_catalog_evidence(
             assert evidence.select_one(".eyebrow") is None
         else:
             assert "Live catalog evidence" in evidence.get_text(), page_key
-        assert "configured routes" in evidence.get_text(), page_key
+        assert public_catalog_claim() in evidence.get_text(), page_key
+        assert "100+ providers" in evidence.get_text(), page_key
         assert evidence.select_one(".seo-evidence-table tbody tr") is not None, page_key
         assert "/static/provider-logos/" in str(evidence), page_key
 
 
-def test_seo_evidence_counts_the_live_public_catalog(
-    client: TestClient,
-    monkeypatch,
-) -> None:
-    # A price-refresh run can straddle an effective-dated provider retirement.
-    # Pin both the rendered page and the independent expectation to one instant
-    # so the gate tests catalog coherence rather than the wall-clock boundary.
-    after_latest_cutover = latest_scheduled_cutover() + timedelta(days=1)
-    monkeypatch.setenv(
-        LIFECYCLE_CLOCK_OVERRIDE_ENV,
-        after_latest_cutover.isoformat(),
-    )
+def test_seo_evidence_uses_consistent_catalog_claims(client: TestClient) -> None:
     response = client.get("/openai-compatible-llm-api")
-    public_model_ids = {
-        model.id for model in MODELS.values()
-        if model.id not in META_MODEL_IDS and not model.internal_only
-        and MODEL_LISTING_ALIASES.get(model.id) not in MODELS
-    }
-    public_model_count = len(public_model_ids)
-    public_provider_count = sum(not provider.internal_only for provider in PROVIDERS.values())
-    public_route_count = sum(len(endpoints_for_model(model_id)) for model_id in public_model_ids)
-
     assert response.status_code == 200
-    assert f"<strong>{public_model_count}</strong><span>public models</span>" in response.text
-    assert f"<strong>{public_provider_count}</strong><span>providers</span>" in response.text
-    assert f"<strong>{public_route_count}</strong><span>configured routes</span>" in response.text
+    assert f"<strong>{public_catalog_claim()}</strong><span>public catalog</span>" in response.text
+    assert "<strong>100+ providers</strong><span>catalog coverage</span>" in response.text
+    assert "<span>configured routes</span>" not in response.text
 
 
 def test_seo_counts_alias_routes_once_under_the_canonical_model() -> None:
     public_ids = {
         model.id for model in MODELS.values()
-        if model.id not in META_MODEL_IDS and not model.internal_only
+        if model.id not in META_MODEL_IDS and is_publicly_listed(model)
     }
     aliases = {
         alias for alias, canonical in MODEL_LISTING_ALIASES.items()
@@ -226,3 +203,40 @@ def test_agent_indexes_link_to_canonical_uncensored_deepseek_guide(client) -> No
         assert response.status_code == 200
         assert 'https://trustedrouter.com/abliterated-deepseek' in response.text
         assert 'uncensored DeepSeek' in response.text
+
+
+def test_guide_pages_stack_catalog_rows_with_one_privacy_chip(client: TestClient) -> None:
+    """Guide pages: each model row carries one privacy marker, a short price
+    and a toggle for its detail row; related providers use the same marker;
+    questions use the comparison pages' list."""
+    response = client.get("/uncensored-ai-models")
+    assert response.status_code == 200
+    page = BeautifulSoup(response.text, "html.parser")
+    evidence = page.select_one('section[aria-labelledby="seo-evidence-heading"]')
+    assert evidence is not None
+    assert "seo-evidence-stacked" in evidence["class"]
+
+    rows = evidence.select("tr.seo-row")
+    assert rows
+    for row in rows:
+        meta = row.select_one(".seo-row-meta")
+        assert meta is not None
+        assert len(meta.select(".seo-chip, .seo-open")) == 1
+        price = meta.select_one(".seo-row-price")
+        if price is not None:
+            assert [unit.get_text() for unit in price.select(".seo-price-unit")][:1] == ["in"]
+        toggle = row.select_one("button.seo-toggle")
+        assert toggle is not None
+        detail = evidence.select_one(f"#{toggle['aria-controls']}")
+        assert detail is not None and "seo-row-detail" in detail["class"]
+        assert detail.select_one(".compare-id code") is not None
+
+    providers = evidence.select(".seo-provider-row")
+    assert providers
+    for provider in providers:
+        assert len(provider.select(".seo-provider-meta .seo-chip, .seo-provider-meta .seo-open")) == 1
+        assert provider.select_one(".provider-identity-copy small") is None
+
+    assert page.select_one(".faq-panel") is None
+    assert page.select_one("section.compare-section") is not None
+    assert "/static/seo-evidence.js" in response.text

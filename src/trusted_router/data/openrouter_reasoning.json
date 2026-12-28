@@ -40,6 +40,24 @@
       ],
       "default_effort": "high"
     },
+    "amazon/ergo-1.0": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "amazon/ergo-1.0:batch": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "amazon/ergo-1.0:tee": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "amazon/nova-2-lite-v1": {
       "mandatory": false,
       "default_enabled": false,
@@ -156,13 +174,43 @@
       ],
       "default_effort": "medium"
     },
-    "anthropic/claude-opus-4.1": {
-      "mandatory": false,
+    "anthropic/claude-mythos-5": {
+      "mandatory": true,
       "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "high"
     },
-    "anthropic/claude-opus-4.1:batch": {
+    "anthropic/claude-mythos-5.1": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "high"
+    },
+    "anthropic/claude-mythos-5.2": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "high"
+    },
+    "anthropic/claude-opus-4.1": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -293,6 +341,30 @@
       ],
       "default_effort": "high"
     },
+    "anthropic/claude-opus-5.6": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "anthropic/claude-opus-5.6:batch": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
     "anthropic/claude-opus-5:batch": {
       "mandatory": false,
       "default_enabled": true,
@@ -307,12 +379,6 @@
       "default_effort": "high"
     },
     "anthropic/claude-sonnet-4.5": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "anthropic/claude-sonnet-4.5:batch": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -379,6 +445,30 @@
       ],
       "default_effort": "high"
     },
+    "anthropic/claude-sonnet-5.6": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "anthropic/claude-sonnet-5.6:batch": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
     "anthropic/claude-sonnet-5:batch": {
       "mandatory": false,
       "default_enabled": true,
@@ -392,11 +482,14 @@
       ],
       "default_effort": "high"
     },
-    "baidu/ernie-5.5-flash-preview:free": {
-      "mandatory": true,
+    "baidu/ernie-5.5-flash-preview": {
+      "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
-        "high"
+        "high",
+        "medium",
+        "low",
+        "none"
       ],
       "default_effort": "high"
     },
@@ -447,12 +540,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "cohere/north-mini-code:free": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "deepseek/deepseek-chat-v3.1": {
       "mandatory": false,
       "default_enabled": false,
@@ -478,6 +565,12 @@
       "default_effort": null
     },
     "deepseek/deepseek-v3.2-exp": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "deepseek/deepseek-v3.2:tee": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -580,7 +673,7 @@
       ],
       "default_effort": "high"
     },
-    "deepseek/deepseek-v4.1-flash:batch": {
+    "deepseek/deepseek-v4.1-flash-1017:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
@@ -591,11 +684,49 @@
       ],
       "default_effort": "high"
     },
-    "dots-studio/dots-3-note-preview:free": {
+    "deepseek/deepseek-v4.1-flash-1214": {
       "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "deepseek/deepseek-v4.1-flash-1214:batch": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "deepseek/deepseek-v4.1-flash-1214:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "deepseek/deepseek-v4.1-flash:batch": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
     },
     "elorian/glimpse": {
       "mandatory": false,
@@ -614,26 +745,8 @@
       ],
       "default_effort": "max"
     },
-    "google/gemini-2.5-flash": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "google/gemini-2.5-flash-lite": {
       "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "google/gemini-2.5-pro": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "google/gemini-2.5-pro-preview": {
-      "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [],
       "default_effort": null
@@ -668,23 +781,7 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "google/gemini-3-pro-image-preview": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "google/gemini-3.1-flash-image": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "high",
-        "minimal",
-        "none"
-      ],
-      "default_effort": "minimal"
-    },
-    "google/gemini-3.1-flash-image-preview": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
@@ -716,13 +813,11 @@
       ],
       "default_effort": "minimal"
     },
-    "google/gemini-3.1-flash-lite-preview": {
+    "google/gemini-3.1-flash-lite-image:batch": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
         "high",
-        "medium",
-        "low",
         "minimal",
         "none"
       ],
@@ -938,7 +1033,83 @@
       ],
       "default_effort": "medium"
     },
+    "google/gemini-4-neon": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "google/gemini-4-neon:batch": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "google/gemini-helium": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal"
+      ],
+      "default_effort": "medium"
+    },
+    "google/gemini-helium:batch": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal"
+      ],
+      "default_effort": "medium"
+    },
     "google/gemini-nano-banana-2.1": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "high",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "minimal"
+    },
+    "google/gemini-nano-banana-2.1:batch": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "high",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "minimal"
+    },
+    "google/gemini-nano-banana-3": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "high",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "minimal"
+    },
+    "google/gemini-nano-banana-3:batch": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
@@ -978,6 +1149,12 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "google/gemma-4-26b-a4b-it:tee": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "google/gemma-4-31b-it": {
       "mandatory": false,
       "default_enabled": false,
@@ -985,6 +1162,12 @@
       "default_effort": null
     },
     "google/gemma-4-31b-it:free": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "google/gemma-4-31b-it:tee": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -1000,31 +1183,25 @@
       ],
       "default_effort": "high"
     },
-    "inclusionai/ling-3.0-flash": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "inclusionai/ling-3.0-flash-vl": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "inclusionai/ling-3.0-tiny": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "inclusionai/ling-3.1-flash": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],
       "default_effort": null
     },
-    "inclusionai/ling-3.2-flash:free": {
+    "inclusionai/ling-3.2-air": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "inclusionai/ling-3.2-flash": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "inclusionai/lingsante-3.1-air-vl": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],
@@ -1054,12 +1231,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "meituan/longcat-2.0": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "meta/muse-ember": {
       "mandatory": true,
       "default_enabled": false,
@@ -1072,6 +1243,41 @@
         "minimal"
       ],
       "default_effort": "max"
+    },
+    "meta/muse-ember-1.1": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal"
+      ],
+      "default_effort": "max"
+    },
+    "meta/muse-glimmer-1.5": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "meta/muse-glimmer-1.5:tee": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
     },
     "meta/muse-glimmer-30b": {
       "mandatory": true,
@@ -1119,32 +1325,7 @@
       ],
       "default_effort": "medium"
     },
-    "meta/muse-spark-1.2-contributor": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "xhigh",
-        "high",
-        "medium",
-        "low",
-        "minimal"
-      ],
-      "default_effort": "medium"
-    },
     "meta/muse-spark-1.3": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "max",
-        "xhigh",
-        "high",
-        "medium",
-        "low",
-        "minimal"
-      ],
-      "default_effort": "medium"
-    },
-    "meta/muse-spark-1.3-contributor": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
@@ -1217,6 +1398,38 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "minimax/minimax-m4": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "mistralai/mistral-5-flash": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "high"
+    },
+    "mistralai/mistral-5-nano": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "high"
+    },
     "mistralai/mistral-large-4-0": {
       "mandatory": false,
       "default_enabled": true,
@@ -1253,23 +1466,14 @@
       ],
       "default_effort": "high"
     },
-    "moondream/moondream3-preview": {
+    "mistralai/mistral-small-2603:batch": {
       "mandatory": false,
       "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "moondream/moondream3.1-9b-a2b": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "moonshotai/kimi-k2-thinking": {
-      "mandatory": true,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
+      "supported_efforts": [
+        "high",
+        "none"
+      ],
+      "default_effort": "high"
     },
     "moonshotai/kimi-k2.5": {
       "mandatory": false,
@@ -1322,6 +1526,29 @@
       ],
       "default_effort": "max"
     },
+    "moonshotai/kimi-k3.1-pro:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "max"
+    },
+    "moonshotai/kimi-k3.2-flash": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "max"
+    },
     "moonshotai/kimi-k3:batch": {
       "mandatory": false,
       "default_enabled": true,
@@ -1339,42 +1566,7 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "nex-agi/nex-n2.5-mini": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "none"
-      ],
-      "default_effort": "high"
-    },
-    "nex-agi/nex-n2.5-pro": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "none"
-      ],
-      "default_effort": "high"
-    },
-    "nex-agi/nex-n2.6": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium"
-      ],
-      "default_effort": "high"
-    },
-    "nousresearch/hermes-4-405b": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "nvidia/nemotron-3-nano-30b-a3b": {
+    "nex-agi/nex-ic": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -1416,12 +1608,6 @@
       ],
       "default_effort": "high"
     },
-    "nvidia/nemotron-3.5-content-safety": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "nvidia/nemotron-3.5-lightning": {
       "mandatory": false,
       "default_enabled": false,
@@ -1457,30 +1643,7 @@
       ],
       "default_effort": "medium"
     },
-    "openai/gpt-5-image": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "openai/gpt-5-image-mini": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "openai/gpt-5-mini": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "low",
-        "minimal"
-      ],
-      "default_effort": "medium"
-    },
-    "openai/gpt-5-mini:batch": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
@@ -1501,33 +1664,6 @@
         "minimal"
       ],
       "default_effort": "medium"
-    },
-    "openai/gpt-5-nano:batch": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "low",
-        "minimal"
-      ],
-      "default_effort": "medium"
-    },
-    "openai/gpt-5-pro": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high"
-      ],
-      "default_effort": "high"
-    },
-    "openai/gpt-5-pro:batch": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high"
-      ],
-      "default_effort": "high"
     },
     "openai/gpt-5.1": {
       "mandatory": false,
@@ -1797,6 +1933,19 @@
       ],
       "default_effort": "medium"
     },
+    "openai/gpt-5.6-cyber": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "none"
+      ],
+      "default_effort": "medium"
+    },
     "openai/gpt-5.6-luna": {
       "mandatory": false,
       "default_enabled": true,
@@ -1950,17 +2099,6 @@
         "medium",
         "low",
         "none"
-      ],
-      "default_effort": "medium"
-    },
-    "openai/gpt-5:batch": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "low",
-        "minimal"
       ],
       "default_effort": "medium"
     },
@@ -2214,6 +2352,132 @@
       ],
       "default_effort": "medium"
     },
+    "openai/gpt-6.2-astra": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-6.2-astra-pro": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-6.2-astra-pro:batch": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-6.2-astra:batch": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-6.2-cyber": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "openai/gpt-6.2-sol": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-6.2-sol-pro": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-6.2-sol-pro:batch": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-6.2-sol:batch": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-6.3-astra": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-6.3-astra:batch": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
     "openai/gpt-oss-120b": {
       "mandatory": true,
       "default_enabled": false,
@@ -2225,6 +2489,16 @@
       "default_effort": "medium"
     },
     "openai/gpt-oss-120b:batch": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-oss-120b:tee": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
@@ -2255,36 +2529,6 @@
       "default_effort": "medium"
     },
     "openai/gpt-oss-safeguard-20b": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "openai/o3": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "openai/o3-mini:batch": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "openai/o3-pro": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "openai/o3:batch": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "openai/o4-mini:batch": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [],
@@ -2354,6 +2598,26 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "prime-intellect/intellect-4": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "prime-intellect/intellect-4:free": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
     "prism-ml/ternary-bonsai-2-27b": {
       "mandatory": false,
       "default_enabled": true,
@@ -2372,12 +2636,6 @@
     },
     "qwen/qwen3-14b": {
       "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "qwen/qwen3-235b-a22b-thinking-2507": {
-      "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [],
       "default_effort": null
@@ -2401,6 +2659,12 @@
       "default_effort": null
     },
     "qwen/qwen3.5-27b": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "qwen/qwen3.5-27b:tee": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -2443,6 +2707,12 @@
       "default_effort": null
     },
     "qwen/qwen3.6-27b": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "qwen/qwen3.6-27b:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],
@@ -2522,6 +2792,17 @@
       ],
       "default_effort": "xhigh"
     },
+    "qwen/qwen3.8-27b:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "xhigh",
+        "medium",
+        "low",
+        "none"
+      ],
+      "default_effort": "xhigh"
+    },
     "qwen/qwen3.8-flash": {
       "mandatory": false,
       "default_enabled": true,
@@ -2570,6 +2851,39 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "qwen/qwen4-35b-a3b": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "qwen/qwen4-35b-a3b:batch": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "qwen/qwen4-35b-a3b:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
     "qwen/qwen4-max": {
       "mandatory": false,
       "default_enabled": true,
@@ -2581,7 +2895,18 @@
       ],
       "default_effort": "high"
     },
-    "recursive/flint-v1.0:free": {
+    "radixark/daisyrose-27b": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "xhigh",
+        "medium",
+        "low",
+        "none"
+      ],
+      "default_effort": "xhigh"
+    },
+    "recursive/flint-v1.1:free": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [],
@@ -2666,33 +2991,28 @@
       ],
       "default_effort": "medium"
     },
-    "stepfun/step-5-preview": {
+    "stepfun/step-5": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
+        "max",
+        "xhigh",
         "high",
         "medium",
         "low"
       ],
-      "default_effort": "medium"
+      "default_effort": "max"
     },
-    "tencent/hy3": {
-      "mandatory": false,
-      "default_enabled": true,
+    "subquadratic/subq-savant-1.5": {
+      "mandatory": true,
+      "default_enabled": false,
       "supported_efforts": [
+        "max",
+        "xhigh",
         "high",
+        "medium",
         "low",
-        "none"
-      ],
-      "default_effort": "high"
-    },
-    "tencent/hy3-preview": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "high",
-        "low",
-        "none"
+        "minimal"
       ],
       "default_effort": "high"
     },
@@ -2706,17 +3026,57 @@
       ],
       "default_effort": "high"
     },
-    "tencent/hy4-preview": {
+    "tencent/hy4-flash": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "tencent/hy4.1-flash": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
         "high",
-        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "tencent/hy4.1-flash:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "high",
         "none"
       ],
       "default_effort": "high"
     },
     "thinkingmachines/inkling": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "medium",
+        "low",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "thinkingmachines/inkling-2-mini": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "medium",
+        "low",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "thinkingmachines/inkling-2-mini:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
@@ -2741,7 +3101,7 @@
       ],
       "default_effort": "high"
     },
-    "thinkingmachines/inkling-2-small:free": {
+    "thinkingmachines/inkling-2-small:tee": {
       "mandatory": true,
       "default_enabled": true,
       "supported_efforts": [
@@ -2750,19 +3110,6 @@
         "medium",
         "low",
         "minimal"
-      ],
-      "default_effort": "high"
-    },
-    "thinkingmachines/inkling-small": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "max",
-        "high",
-        "medium",
-        "low",
-        "minimal",
-        "none"
       ],
       "default_effort": "high"
     },
@@ -2779,7 +3126,27 @@
       ],
       "default_effort": "high"
     },
-    "upstage/solar-mini4": {
+    "tngtech/deepseek-r1t2-chimera": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "upstage/solar-mini-4-5": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "medium"
+    },
+    "upstage/solar-pro-4-contributor": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [
@@ -2900,25 +3267,13 @@
       ],
       "default_effort": "high"
     },
-    "x-ai/grok-build-0.1": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "xiaomi/mimo-v2.5": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "xiaomi/mimo-v2.5-pro": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "xiaomi/mimo-v2.6-flash": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "xiaomi/mimo-v2.6-flash-mopd": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -2936,19 +3291,7 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "z-ai/glm-4.5": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "z-ai/glm-4.5-air": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "z-ai/glm-4.5v": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -2984,13 +3327,13 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "z-ai/glm-5-turbo": {
+    "z-ai/glm-5.1": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],
       "default_effort": null
     },
-    "z-ai/glm-5.1": {
+    "z-ai/glm-5.1:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],
@@ -3036,6 +3379,16 @@
       ],
       "default_effort": "max"
     },
+    "z-ai/glm-5.3-flash:tee": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
     "z-ai/glm-5.3-flashx": {
       "mandatory": true,
       "default_enabled": true,
@@ -3067,6 +3420,36 @@
       "default_effort": "max"
     },
     "z-ai/glm-5.3:batch": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "z-ai/glm-5.3:free": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "z-ai/glm-5.3:tee": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "z-ai/glm-5.4": {
       "mandatory": true,
       "default_enabled": true,
       "supported_efforts": [
@@ -3117,7 +3500,7 @@
         "medium",
         "low"
       ],
-      "default_effort": "high"
+      "default_effort": "medium"
     },
     "~anthropic/claude-sonnet-latest": {
       "mandatory": true,
@@ -3129,9 +3512,20 @@
         "medium",
         "low"
       ],
-      "default_effort": "high"
+      "default_effort": "medium"
     },
     "~deepseek/deepseek-flash-latest": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "~deepseek/deepseek-flash-latest:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
@@ -3164,7 +3558,41 @@
       ],
       "default_effort": "high"
     },
+    "~google/gemini-carbon-latest": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
     "~google/gemini-flash-latest": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal"
+      ],
+      "default_effort": "medium"
+    },
+    "~google/gemini-helium-latest": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal"
+      ],
+      "default_effort": "medium"
+    },
+    "~google/gemini-neon-latest": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
@@ -3186,6 +3614,28 @@
       "default_effort": "medium"
     },
     "~moonshotai/kimi-latest": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "max"
+    },
+    "~moonshotai/kimi-pro-latest": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "max"
+    },
+    "~moonshotai/kimi-pro-latest:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
@@ -3258,6 +3708,12 @@
       ],
       "default_effort": "medium"
     },
+    "~recursive/flint-latest:free": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "~x-ai/grok-latest": {
       "mandatory": true,
       "default_enabled": true,
@@ -3279,7 +3735,37 @@
       ],
       "default_effort": "max"
     },
+    "~z-ai/glm-flash-latest:tee": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
     "~z-ai/glm-latest": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "~z-ai/glm-latest:free": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "~z-ai/glm-latest:tee": {
       "mandatory": true,
       "default_enabled": true,
       "supported_efforts": [

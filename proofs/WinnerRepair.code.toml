@@ -1,0 +1,369 @@
+# Where the code has each guard of WinnerRepair that a claim rests on, and the test
+# that fails without it (proofs/code_guards.py).
+
+[[place]]
+action = "Decide"
+text = '''/\ decided = "none"'''
+outside = '''
+How a lease decides once is TerminalOrder's, whose table holds the owner and the auditor to it.
+'''
+
+[[place]]
+action = "Decide"
+text = '''/\ d = "settle" => row # "none"'''
+file = "fastpath/internal/edge/decide_path.go"
+old = '''writeAnswer(w, gwauth.UnavailableStatus, gwauth.Unavailable(timing(rpcs+3)))'''
+new = '''writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+3), false))'''
+test = "fastpath/internal/edge TestOnlyARowOfOursIsAnswered/unknown"
+
+[[place]]
+action = "Decide"
+text = '''/\ d = "settle" => row # "none"'''
+file = "fastpath/internal/edge/decide_path.go"
+old = '''
+	case store.ScopeTaken:
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassInsertScopeTaken)
+'''
+new = '''
+	case store.ScopeTaken:
+		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+2), false))
+		return true, passed
+'''
+test = "fastpath/internal/edge TestOnlyARowOfOursIsAnswered/scope_taken"
+
+[[place]]
+action = "Decide"
+text = '''/\ d = "settle" => row # "none"'''
+file = "fastpath/internal/edge/decide_path.go"
+old = '''
+	case store.LeaseMissing:
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassInsertLeaseMissing)
+'''
+new = '''
+	case store.LeaseMissing:
+		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+2), false))
+		return true, passed
+'''
+test = "fastpath/internal/edge TestLeaseRefusalsRefundPassAndCountByReason/insert.lease_missing"
+
+[[place]]
+action = "Decide"
+text = '''/\ d = "settle" => row # "none"'''
+file = "fastpath/internal/edge/decide_path.go"
+old = '''
+	case store.LeaseRetired:
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassInsertLeaseRetired)
+'''
+new = '''
+	case store.LeaseRetired:
+		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+2), false))
+		return true, passed
+'''
+test = "fastpath/internal/edge TestLeaseRefusalsRefundPassAndCountByReason/insert.lease_retired"
+
+[[place]]
+action = "Decide"
+text = '''/\ d = "settle" => row # "none"'''
+file = "fastpath/internal/edge/decide_path.go"
+old = '''
+	case store.AdmitFloor:
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassInsertAdmitFloor)
+'''
+new = '''
+	case store.AdmitFloor:
+		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+2), false))
+		return true, passed
+'''
+test = "fastpath/internal/edge TestLeaseRefusalsRefundPassAndCountByReason/insert.admit_floor"
+
+[[place]]
+action = "Decide"
+text = '''/\ d = "settle" => row # "none"'''
+file = "fastpath/internal/edge/decide_path.go"
+old = '''
+	dp.refund(admitter, got.Envelope, d.Kid)
+	return pass(PassInsertFailed)
+'''
+new = '''
+	writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+2), false))
+	return true, passed
+'''
+test = "fastpath/internal/edge TestOnlyARowOfOursIsAnswered/failed"
+
+[[place]]
+action = "Take"
+text = '''/\ decided = "settle"'''
+file = "fastpath/internal/auditor/settlerows.go"
+old = '''if winner.Kind != "settle" || !winner.found ||'''
+new = '''if !winner.found ||'''
+test = "fastpath/internal/auditor TestAPacksOtherWinnersAreWorkedBesideItsSettles"
+
+[[place]]
+action = "Take"
+text = '''/\ ~done'''
+file = "fastpath/internal/store/records.go"
+old = '''
+		       WHERE work_done_at IS NULL
+		         AND (workspace_id > @w OR'''
+new = '''
+		       WHERE (workspace_id > @w OR'''
+test = "fastpath/internal/store TestPendingPacksPageInKeyOrder"
+emulator = true
+
+[[place]]
+action = "Take"
+text = '''/\ ~done'''
+file = "fastpath/internal/auditor/pending.go"
+old = '''	if pack.WorkDoneAt.Valid {
+		return true, nil
+	}'''
+new = '''	if pack.WorkDoneAt.Valid && false {
+		return true, nil
+	}'''
+test = "fastpath/internal/auditor TestPendingDoSkipsACompletedPack"
+
+[[place]]
+action = "Take"
+text = '''/\ node[n] = "idle"'''
+file = "fastpath/internal/auditor/pending.go"
+old = '''	defer w.wg.Wait()
+'''
+new = ''''''
+test = "fastpath/internal/auditor TestSweepDoesNotTakeBusyPackTwice/across_sweeps"
+
+[[place]]
+action = "Take"
+text = '''/\ node[n] = "idle"'''
+file = "fastpath/internal/auditor/pending.go"
+old = '''	if before, ok := w.running[lw.ref]; ok {'''
+new = '''	if before, ok := w.running[lw.ref]; ok && false {'''
+test = "fastpath/internal/auditor TestSweepDoesNotTakeBusyPackTwice/within_sweep"
+
+[[place]]
+action = "AuditorWrite"
+text = '''/\ node[n] = "busy"'''
+outside = '''
+A node writes from the pack in its hand (Pending.Do), and has no write without one.
+'''
+
+[[place]]
+action = "AuditorWrite"
+text = '''/\ staged'''
+file = "fastpath/internal/auditor/settlerows.go"
+old = '''if winner.Kind != "settle" || !winner.found ||'''
+new = '''if winner.Kind != "settle" ||'''
+test = "fastpath/internal/auditor TestAPackWaitsForEachSettlesRows"
+
+[[place]]
+action = "AuditorWrite"
+text = '''/\ ~bad'''
+file = "fastpath/internal/auditor/settlerows.go"
+old = '''		case s.read.short:'''
+new = '''		case s.read.short || true:'''
+test = "fastpath/internal/auditor TestSettleWriterQuarantinesWhatItCannotWrite/a_record_of_no_authorization"
+
+[[place]]
+action = "AuditorWrite"
+text = '''/\ ~bad'''
+file = "fastpath/internal/auditor/settlerows.go"
+old = '''		case !s.own:'''
+new = '''		case !s.own && false:'''
+test = "fastpath/internal/auditor TestSettleWriterQuarantinesOtherRequestsUnmarkedRow"
+
+[[place]]
+action = "AuditorWrite"
+text = '''/\ ~bad'''
+file = "fastpath/internal/auditor/settlerows.go"
+old = '''		case len(s.unlike()) > 0:'''
+new = '''		case len(s.unlike()) > 0 && false:'''
+test = "fastpath/internal/auditor TestSettleWriterLeavesNoRowToPythonThatWasNotAdmittedSo/its_estimate"
+
+[[place]]
+action = "AuditorWrite"
+text = '''/\ ~bad'''
+file = "fastpath/internal/auditor/settlerows.go"
+old = '''		case s.settled == "":'''
+new = '''		case s.settled == "" && false:'''
+test = "fastpath/internal/auditor TestSettleWriterQuarantinesAPayloadThatNoRowIsWrittenWith"
+
+[[place]]
+action = "AuditorWrite"
+text = '''/\ ~bad'''
+file = "fastpath/internal/auditor/settlerows.go"
+old = '''if reason, names := s.c.unwritable(); reason != "" {'''
+new = '''if reason, names := s.c.unwritable(); reason == "none" {'''
+test = "fastpath/internal/auditor TestSettleWriterQuarantinesWhatItCannotWrite/another_charge"
+
+[[place]]
+action = "AuditorWrite"
+text = '''/\ ~bad'''
+file = "fastpath/internal/auditor/settlerows.go"
+old = '''		if wrong != nil {'''
+new = '''		if wrong != nil && false {'''
+test = "fastpath/internal/auditor TestSettleWriterQuarantinesWhatItCannotWrite/a_key_of_more_shards_than_there_are"
+
+[[place]]
+action = "AuditorWrite"
+text = '''/\ gone \/ bad'''
+file = "fastpath/internal/auditor/settlerows.go"
+old = '''case s.id == "":
+			quarantine'''
+new = '''case s.id != "" || true:
+			quarantine'''
+test = "fastpath/internal/auditor TestSettleRowsAreWhatPythonWrites/older_wire_basic"
+
+[[place]]
+action = "AuditorWaits"
+text = '''/\ ~staged'''
+file = "fastpath/internal/auditor/settlerows.go"
+old = '''if winner.Kind != "settle" || !winner.found ||'''
+new = '''if winner.Kind != "settle" || true ||'''
+test = "fastpath/internal/auditor TestAPackWaitsForEachSettlesRows"
+
+[[place]]
+action = "AuditorDone"
+text = '''/\ node[n] = "wrote"'''
+file = "fastpath/internal/auditor/pending.go"
+old = '''if err = cmp.Or(err, unreadable); err != nil || !every {'''
+new = '''if err = cmp.Or(err, unreadable); err != nil || !every && false {'''
+test = "fastpath/internal/auditor TestAPackWaitsForEachSettlesRows"
+
+[[place]]
+action = "Reap"
+text = '''/\ decided = "other"'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''        elif answer.outcome in REFUNDED_OUTCOMES:
+            finalized'''
+new = '''        elif answer.outcome in (*REFUNDED_OUTCOMES, "settled"):
+            finalized'''
+test = "tests/test_fastpath_marked_settle.py::test_the_reaper_leaves_a_marked_rows_settle_to_the_auditor"
+
+[[place]]
+action = "Insert"
+text = '''/\ row = "none"'''
+file = "fastpath/internal/store/gatewayauth.go"
+old = ['''
+		spanner.Insert("tr_reservation", reservationColumns, []any{''', '''
+		spanner.Insert("tr_gateway_authorization", authorizationColumns, []any{''']
+new = ['''
+		spanner.InsertOrUpdate("tr_reservation", reservationColumns, []any{''', '''
+		spanner.InsertOrUpdate("tr_gateway_authorization", authorizationColumns, []any{''']
+test = "fastpath/internal/store TestOurOwnRowIsLanded"
+emulator = true
+
+[[place]]
+action = "Insert"
+text = '''/\ ~retired'''
+file = "fastpath/internal/store/gatewayauth.go"
+old = '''					if retireAt.Valid {
+						return errLeaseRetired'''
+new = '''					if retireAt.Valid && false {
+						return errLeaseRetired'''
+test = "fastpath/internal/store TestRetirementRacingLeasedInsert"
+emulator = true
+
+[[place]]
+action = "Retire"
+text = '''/\ closed'''
+file = "fastpath/internal/store/retire.go"
+old = ['''if state != "closed" || retireAt.Valid {''', '''SQL: retireLease''']
+new = ['''if retireAt.Valid {''', '''SQL: `UPDATE tr_lease SET retire_at = CURRENT_TIMESTAMP() WHERE workspace_id = @w AND lease_id = @l AND retire_at IS NULL`''']
+test = "fastpath/internal/store TestOpenLeaseCannotBeRetired/RetireLease"
+emulator = true
+
+[[place]]
+action = "Retire"
+text = '''/\ closed'''
+file = "fastpath/internal/store/close.go"
+old = ['''	if state != "closed" {''', '''AND state = 'closed' AND retire_at IS NULL''']
+new = ['''	if false {''', '''AND retire_at IS NULL''']
+test = "fastpath/internal/store TestOpenLeaseCannotBeRetired/MarkPackDone"
+emulator = true
+
+[[place]]
+action = "Retire"
+text = '''/\ decided = "settle" => done'''
+file = "fastpath/internal/store/retire.go"
+old = '''		if hasPending {'''
+new = '''		if hasPending && false {'''
+test = "fastpath/internal/store TestOpenRowKeepsClosedLeaseFromRetiringUntilSettledAndPacksDone"
+emulator = true
+
+[[place]]
+action = "Retire"
+text = '''/\ decided = "settle" => done'''
+file = "fastpath/internal/store/close.go"
+old = '''		if pending > 1 {'''
+new = '''		if pending > 1 && false {'''
+test = "fastpath/internal/store TestOpenRowKeepsClosedLeaseFromRetiringUntilSettledAndPacksDone"
+emulator = true
+
+[[place]]
+action = "Retire"
+text = '''/\ decided = "settle" => done'''
+file = "fastpath/internal/store/close.go"
+old = '''		retire := pending == 0
+'''
+new = '''		retire := true
+'''
+test = "fastpath/internal/store TestOpenRowKeepsClosedLeaseFromRetiringUntilSettledAndPacksDone"
+emulator = true
+
+[[place]]
+action = "Retire"
+text = '''/\ named => row # "open"'''
+file = "fastpath/internal/store/retire.go"
+old = '''		if open {'''
+new = '''		if open && false {'''
+test = "fastpath/internal/store TestRetireLeaseRechecksInsideTransaction"
+emulator = true
+
+[[place]]
+action = "Retire"
+text = '''/\ named => row # "open"'''
+file = "fastpath/internal/store/close.go"
+old = '''		if open {'''
+new = '''		if open && false {'''
+test = "fastpath/internal/store TestOpenRowKeepsClosedLeaseFromRetiringUntilSettledAndPacksDone"
+emulator = true
+
+[[place]]
+action = "Retire"
+text = '''/\ named => row # "open"'''
+file = "fastpath/internal/store/close.go"
+old = '''			retire = !open
+'''
+new = '''			retire = !open || true
+'''
+test = "fastpath/internal/store TestOpenRowKeepsClosedLeaseFromRetiringUntilSettledAndPacksDone"
+emulator = true
+
+[[place]]
+action = "PersonClears"
+text = '''/\ gone'''
+outside = '''
+A person does, by docs/runbooks/fastpath-alerts.md, which has them look for the rows first.
+'''
+
+[[place]]
+action = "Expire"
+text = '''/\ row \in {"settle", "other"}'''
+file = "fastpath/internal/store/gatewayauth.go"
+old = '''			a.Provider, a.UsageType, a.EstimatedMicrodollars, false, a.CreatedAt,
+			spanner.NullTime{}, a.Payload,'''
+new = '''			a.Provider, a.UsageType, a.EstimatedMicrodollars, false, a.CreatedAt,
+			spanner.NullTime{Time: a.CreatedAt, Valid: true}, a.Payload,'''
+test = "fastpath/internal/store TestLeasedInsertLeavesTerminalAtNull"
+emulator = true
+
+[[place]]
+action = "Expire"
+text = '''/\ row \in {"settle", "other"}'''
+file = "scripts/deploy/migrate_request_retention.sh"
+old = '''(OLDER_THAN(terminal_at, INTERVAL 30 DAY))'''
+new = '''(OLDER_THAN(created_at, INTERVAL 30 DAY))'''
+test = "tests/conformance/test_spanner_schema.py::test_request_retention_policy_keeps_open_rows"

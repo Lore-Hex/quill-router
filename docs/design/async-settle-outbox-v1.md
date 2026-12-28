@@ -90,7 +90,9 @@ or unknown pricing programs, requested TrustedRouter programs, meta-routers and
 aliases, untyped reservations, spend/regional leases and
 federated/deferred-home settlement. Also exclude estimated/missing usage,
 malformed counts, overflow, unsupported routes and unknown features.
-`/decide` is **not** in #1390's route enum; it remains synchronous pending §10.
+`/decide` is **not** in #1390's route enum; it remains synchronous pending §10
+(since 2026-11-19 an ordinary `decide` call may negotiate behind
+`TR_ASYNC_SETTLE_DECIDE_ROUTE`; see "Gated site" below).
 Claims that this is “the bulk of traffic” require a shadow denominator.
 
 ## 3. Wire contract
@@ -778,8 +780,21 @@ Side effects require explicit scope: `apply_frozen_settle` does not replay
 budget emails, metadata broadcast or inline auto-refill. The outbox has a
 separate auto-refill attachment/lease mechanism; preserve it where already
 supported or exclude dependent pilot traffic. Do not promise side-effect
-parity from the money primitive alone. No Bigtable work is added; typed activity
-uses its existing atomic operational-analytics delivery intent.
+parity from the money primitive alone. Auto-refill now has its own path for
+async settles: the handler notes an accepted credit settle, or one answered
+settled with a charge, in memory (`async_settle_handler.note_refill`, no read
+and no write on the answer's clock). Where payments are owned,
+`services/refill_followups.py` reads the authorization until the drain's
+commit has settled it, asks a front door for the disposition of a leased one
+until its auditor has booked the charge, drops one that ended with no charge,
+and then checks the workspace once with the newest booked settle's idempotency
+key, retrying a retryable charge for about an hour. The drain notes a settle
+right after its apply books the charge, before it resolves the row, so a
+resolve that fails loses nothing. A pass spends at most 50 of its 200 reads on
+one workspace, makes a workspace's due check before its polls, and sends a
+workspace that did any work to the back. The note is lost with the process, as
+an accepted settle in memory mode is. No Bigtable work is added; typed
+activity uses its existing atomic operational-analytics delivery intent.
 
 ## 6. Exposure bound
 
@@ -988,7 +1003,7 @@ Billing review, CI, attestation and rollout gates remain in force for later PRs.
 > The rules identified in [v2 §§9, 13](async-settle-shadow-v2.md) amend this section once P6 land; v2 §1.1 defines the exact scope.
 
 1. **Pilot workspace/key.** Workspace `45819281-0ce9-4811-a0cd-c660ab3a116d` (Joseph's operator workspace; already the spend-lease Stage B pilot in `scripts/deploy/rollout.sh`), key hash `key_1ZXjS8vNqWdQ7qRUkZj8Meuj` (prepaid, $5,000 lifetime cap, no auto-refill). The router's 4 authorize / 16 settle in-flight limits per instance (`config.py`) are RPC handler limits released when each RPC returns; they do **not** bound outstanding inference or §6's set I. The pilot's outstanding inference concurrency is operator-set in the AnyEval sweeps and is left **unbounded pending measurement**: the pilot report records the observed maximum, and nothing here strengthens §6's exposure statement. The first pilot **excludes** auto-refill-dependent traffic and metadata-broadcast / budget-notification expectations: the operator key has neither, and the drain's narrower side effects are acceptable for it.
-2. **`pending` for `/decide`.** No. v1 keeps `/decide` synchronous; the cohort stays chat.completions and responses. Revisit after the pilot with its own route/envelope/evaluator fixtures.
+2. **`pending` for `/decide`.** No. v1 keeps `/decide` synchronous; the cohort stays chat.completions and responses. Revisit after the pilot with its own route/envelope/evaluator fixtures. Revisited 2026-11-19: `decide` joins the route set behind `TR_ASYNC_SETTLE_DECIDE_ROUTE` (default off), always with `streamed=false`, with the wire fixture `tests/fixtures/async_settlement/decide_v1.json`.
 3. **SLO numbers.** 95% ≤ 5 s and 100% ≤ 60 s are adopted as **operating targets with alerting**, including crash reclaim and repair completion. 60 s is an alert threshold with explicit outage accounting, not an absolute promise. Meeting them requires PR D's fast-drain mode; its poll/batch/concurrency/lease values are selected from the PR D measurement plan on the pilot's own exports before the admission flip, and the pilot publishes real region p50/p95/p99 instead of the sketch's forecast.
 4. **Cap policy.** $25 (tier 2) and $100 (tier 3) are accepted as the **cached admission/lag guard** described in §6, with a **$5 pilot override** (`async_settle_pilot_cap_micro=5000000`) on either eligible tier. They are not a strict exposure cap; the reservation-based balance bound remains the money-safety invariant, and the guard's worst case is the bound stated in §6. The approved $5 threshold means: the pilot admits a new async settlement only while the workspace's fresh pending frozen sum is at most $5. Tier 1 stays ineligible.
 5. **Missing evidence.** The 2026-10-05 raw timing export and the 93,561-probe parity report are **not release evidence**; neither was located. The release relies on the versioned 759-case contract and wire fixtures, the F1 proof set, the seven-day shadow report, and the pilot's own region measurements.
@@ -1046,6 +1061,16 @@ unsuccessful synchronous finalize. Protection alone gates the claim's
 predicate, and winner reconciliation. Pending/dead rows are protected (leased
 work remains pending); release-approved and abandoned rows permit the
 operator-approved release. Additive INSERT construction is unchanged.
+
+With `TR_ASYNC_SETTLE_DECIDE_ROUTE=true` and the `async-v1` header, ordinary
+local typed Credits `decide` requests may negotiate async settlement. Hosted
+decision models use their selected endpoint's input-only price; native calls
+using ordinary chat models follow the same eligibility rules. Program and private alias
+model names, unknown parameters or extra members, modalities, and all existing
+nonordinary billing facts remain synchronous. Decide tickets and terminal
+envelopes require `streamed=false`, even when native inference streams internally.
+The setting gates admission, not apply: accepted rows keep draining after it
+is disabled, and snapshot-sync recovery still accepts the signed frozen body.
 
 | Gated site | Classification | Reason |
 |---|---|---|
@@ -1128,11 +1153,14 @@ admission rollback, through the same frozen-money apply and resolution helpers.
 
 | Setting (`TR_` environment prefix) | Default | Meaning and read point |
 |---|---:|---|
+| `async_settle_decide_route` | false | Permit ordinary `decide` ticket issuance and async acceptance; never gates frozen apply. |
+| `async_settle_image_input` | false | Give a chat or responses request a ticket when its `input_modalities` name nothing but text and images; off, any `input_modalities` keep one from it. Read at authorize, and by the edge in its policy. |
 | `settle_outbox_fast_drain_enabled` | false | Select fast pass at the drain entry; required by the callable warm loop. |
 | `settle_outbox_poll_interval_seconds` | 300 | Warm-loop interruptible start-to-start poll interval; unused in legacy mode. |
 | `settle_outbox_health_publish_interval_seconds` | 2 | Fleet publisher cadence; validated positive and at most `CACHE_SECONDS=5`. Fast mode only. |
 | `settle_outbox_claim_batch` | 500 | Upper bound on a claim wave; fast mode further clamps to available worker slots. Unused in legacy mode, which retains the caller's limit and 500 clamp. |
 | `settle_outbox_worker_concurrency` | 1 | Maximum independent running apply slots per pass, validated 1–32; fast mode only. |
+| `settle_outbox_workspace_slots` | 1 | Rows held per workspace by fast-drain slots, validated 1–4; their applies run one at a time. |
 | `settle_outbox_lease_seconds` | 300 | Fast-slot lease; watchdog async recovery clamps it to at most 30 s. |
 | `settle_outbox_stall_seconds` | 26 | Worker process exit/HTTP liveness threshold; validated 26–30 s. |
 | `settle_outbox_pass_budget_seconds` | 240 | Deadline for starting new work; must be below the lease in fast mode. Does not cancel in-flight money transactions. |
@@ -1219,7 +1247,16 @@ The exact covering observation statement is:
 SELECT unresolved_at, actual_cost_micro, status FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL ORDER BY unresolved_at LIMIT @limit
 ```
 
-`@limit=10001` bounds the 0.5-second low-priority, no-retry query. More than
+`@limit=10001` bounds the low-priority, no-retry query. Its deadline is 1.5
+seconds (`HEALTH_BACKLOG_READ_SECONDS`), not the 0.5 seconds of the money reads,
+and it carries the request tag `tr_async_drain_backlog`. The read starts at the
+head of the index, so it steps over every entry a pending-to-done settle
+deleted that the database still retains (its seven-day version retention in
+production), however small the live backlog. On 2026-11-29 that cost about 0.3
+CPU-seconds an execution for under one live row, and the 0.5-second cut tripped
+the Spanner API-failure alert. A slow read publishes evidence observed at its
+start; 1.5 seconds plus the two-second warm publish interval stays inside the
+five-second health freshness. More than
 10,000 rows or invalid returned evidence means incomplete/ineligible; counts
 and sums then describe only the bounded observation, never the full backlog.
 Empty is healthy only after a complete fleet observation with a fresh heartbeat.
@@ -1237,18 +1274,84 @@ Counted from creation, one intent left to the drain closed admission
 fleet-wide for about 55 s, as it did in production on 2026-11-05. The due time
 is `next_attempt_at`, but never later than 60 s after creation. Async, dead,
 retried and parked rows keep their creation age; so does a contended
-one-commit intent, which is written due at once. Only a row created between 5
-and 66 seconds before the observation can be over the limit by creation age
-and not by due age. So the publisher reads base rows only for that range, in
+one-commit intent, which is written due at once. For admission, only a row created between 5
+and 66 seconds before the observation can be over the 5-second limit by creation age
+and not by due age; younger rows are under it either way and older ones over it.
+So admission reads base rows only for that 5-to-66-second range, in
 the same snapshot as the covering read, and only when that read was not cut
-short at its 10,000-row bound and shows between 1 and 100 rows there;
-otherwise every age stays a creation age. If
+short at its 10,000-row bound and shows between 1 and 100 rows there
+(`GRACE_ROW_LIMIT`); otherwise every admission age stays a creation age. If
 that read fails, the publisher logs `async admission read failed
 operation=drain_grace` and publishes creation ages, the evidence it had before
-this read existed:
+this read existed. The 60-second overdue alert makes no database read of its
+own: after a winning publication commits, it classifies solely from the
+in-memory evidence admission already holds (using integer-microsecond
+timestamps matching the serialized SQL `@since` and `@until` bounds). Any
+pending row older than 66 seconds that admission's grace read did not cover and
+that is not a verified leased wait is reported as inconclusive through 121
+seconds (it may still be an untouched inline intent within its 60 s grace plus
+the 60 s alert threshold plus 1 s margin), and is confirmed overdue once its
+creation age exceeds 121 seconds (when even a row due 60 s after creation is
+over 61 s late) only when admission also ran a complete 5-to-11,101-second
+leased-wait lookup (requiring `p95 > 5`, no truncation, and at most
+`LEASED_WAIT_ROW_LIMIT` rows in range, described below) or the row has passed
+11,101 seconds. Because the alert makes no read of its own, it notices an
+untouched inline intent once it is over 121 s old only when that leased-wait
+lookup rules out a leased wait; if admission skipped (`p95 <= 5`, for example
+when a larger fresh backlog such as 19 one-second-old rows sits beside one old
+row), failed, or capped the leased-wait lookup, the row stays inconclusive until
+either a complete leased-wait lookup runs or its creation age passes 11,101 s:
 
 ```sql
 SELECT unresolved_at, next_attempt_at FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND unresolved_at < @until AND status='pending' AND async_version IS NULL AND attempts=0 AND last_error IS NULL ORDER BY unresolved_at LIMIT @limit
+```
+
+**Rows waiting on the fast path (November 2026).** One kind of parked row is
+the exception to "parked rows keep their creation age". A leased intent's
+terminal is decided by the fast path, not by the drain: until it is decided
+the drain asks, parks the row with the note `fast path undecided` (no attempt
+spent) and asks again when the park falls due, after at most five minutes
+(docs/design/fast-admission-pilot.md). That row's age is the fast path's time.
+After an owner crash it is up to the hold's longest life and the grace, hours;
+counted, one such row closed admission fleet-wide for the whole of its park,
+as it did for five minutes at a time on 2026-11-16. So `p50_age_seconds` and
+`p95_age_seconds` leave such a row out until its park falls due, and from then
+count it from that due time, which is the drain's own lag in asking again.
+It is left out, not counted as zero, so it cannot lower a percentile the other
+rows set. `backlog_count`, `sample_count`, `frozen_micro` and
+`oldest_unresolved_age_seconds` still count it, and its workspace's own
+admission still counts its amount as exposure.
+
+The exception is bounded. It covers only a pending row whose `last_error` is
+that note exactly (any later failure or other park writes a different one),
+created at most three hours and one park ago, and due at most five minutes
+ahead: the limits within which the drain parks such a row. A row parked for
+longer, due before it was written, or with no due time keeps its creation age,
+and past three hours the drain parks the row under another note, `fast path
+undecided for over three hours`, so it counts again. It spends no attempt then
+either. For admission, the publisher reads these rows only when
+the p95 is over the 5-second admission limit without them (so a healthy drain
+pays nothing), in
+the same snapshot as the covering read, and only when that read was not cut
+short and shows between 1 and 100 rows created in that range
+(`LEASED_WAIT_ROW_LIMIT`), whatever they are. With more, every age stands: a
+fast path deciding nothing for many requests still closes admission. If the
+read fails, the publisher logs `async admission read failed
+operation=drain_leased_wait` and publishes the ages as it had them. The
+60-second overdue alert makes no database read of its own and never alters
+admission's queries, timing, or published fields: after commit it reuses
+admission's leased-wait result when admission ran it. Because inline grace
+requires `last_error IS NULL` and leased waits require `last_error=@note`, the
+two lookups are mutually exclusive; the classifier reconciles their verified
+rows against pending rows by integer-microsecond creation timestamp and
+multiplicity, so a failed or capped grace read never discards independently
+verified leased-wait evidence. If admission skipped (`p95 <= 5`), failed, or
+capped the leased-wait lookup, only the pending rows it would have decided
+(through 11,101 seconds, not already decided by a successful grace lookup) are
+marked inconclusive:
+
+```sql
+SELECT next_attempt_at, unresolved_at FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND unresolved_at < @until AND status='pending' AND last_error=@note ORDER BY unresolved_at LIMIT @limit
 ```
 
 Before observing health, workers transactionally claim the complete control key
@@ -1974,8 +2077,9 @@ The binding October 9 decisions select workspace
 `key_1ZXjS8vNqWdQ7qRUkZj8Meuj`, prepaid, $5,000 lifetime limit, no auto-refill.
 Record observed peak concurrency (existing per-instance limits: 4 authorizes,
 16 settles). The pilot excludes auto-refill-dependent traffic and expectations
-of metadata broadcast/budget notifications. `/decide` stays synchronous;
-only the existing chat.completions/Responses cohort can negotiate. Tier 1 was
+of metadata broadcast/budget notifications. `/decide` stayed synchronous
+for the pilot; only the chat.completions/Responses cohort could negotiate
+(`decide` since 2026-11-19, behind `TR_ASYNC_SETTLE_DECIDE_ROUTE`). Tier 1 was
 ineligible for the pilot (admitted at $0.10 since 2026-11-10).
 `TR_ASYNC_SETTLE_PILOT_WORKSPACES` is a comma list with the shadow
 list's whitespace, duplicate, identifier and 32-workspace rules. Empty preserves
@@ -1999,6 +2103,12 @@ Reservation-based balance remains the money-safety invariant. No cap SQL or
 legacy settlement SQL changes in PR G.
 
 ### Evidence bundle and read boundaries
+
+> Only `post-flip` is left. The settlement shadow and the commands that read its
+> evidence (`shadow-serving`, `header-probe`, `fleet-budgets`,
+> `fleet-budgets-pre`, `pre-flip`) were removed on 2026-12-25, after the pilot
+> had become the way every workspace settles. The steps below are the record of
+> how it was turned on.
 
 > The rules identified in [v2 §§5, 7–8](async-settle-shadow-v2.md) amend this section once P5 land; v2 §1.1 defines the exact scope.
 

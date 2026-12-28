@@ -4,11 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Choose an LLM | TrustedRouter</title>
-  <meta name="description" content="Compare independently scored models against AI IQ task-completion time, live TrustedRouter pricing, provider privacy, context, and route latency.">
+  <meta name="description" content="Compare TrustedRouter model grades, live pricing, provider privacy, context, first-token latency, and full-answer time.">
   <meta name="robots" content="noindex,follow">
   <link rel="canonical" href="https://trustedrouter.com/choose">
-  <link rel="stylesheet" href="/static/choose-app.css?v=2">
-  <script src="/static/choose-app.js?v=5" defer></script>
+  <link rel="stylesheet" href="/static/fonts/pelikan.css?v=1">
+  <link rel="stylesheet" href="/static/choose-app.css?v=9">
+  <script src="/static/choose-app.js?v=22" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -19,16 +20,16 @@
       </a>
       <div class="catalog-state">
         <span class="live-dot" aria-hidden="true"></span>
-        <span><strong id="liveCount">...</strong> live models</span>
+        <span><strong id="liveCount">Model catalog</strong></span>
         <span><strong id="providerCount">...</strong> providers</span>
-        <span><strong id="evaluatedCount">...</strong> independently scored</span>
+        <span><strong id="evaluatedCount">...</strong> comparable</span>
       </div>
     </header>
 
     <section class="intro">
       <p class="eyebrow">Smart. Cheap. Fast. Private.</p>
       <h1>Choose with route-level facts.</h1>
-      <p>Quality and full-task completion time come from AI IQ. Price, privacy, context, and route latency come from the live provider routes TrustedRouter can call.</p>
+      <p>Compare model tiers, price, privacy, first-token latency, and task time across live TrustedRouter routes.</p>
     </section>
 
     <main>
@@ -36,30 +37,48 @@
         <section class="chart-panel" aria-labelledby="chartTitle">
           <div class="section-heading">
             <div>
-              <h2 id="chartTitle">Evaluated models</h2>
-              <p>Move your preference toward quality, cost, or AI IQ task-completion time.</p>
+              <h2 id="chartTitle">Intelligence, cost &amp; speed</h2>
+              <p id="catalogCoverage"></p>
+              <p><span id="chartSummary" aria-live="polite"></span> <a class="compare-link" id="compareLink" href="#routeComparison" hidden></a></p>
             </div>
             <div class="legend" aria-label="Provider route privacy legend">
               <span><i class="tier-dot tier-0"></i>Open</span>
-              <span><i class="tier-dot tier-2"></i>ZDR</span>
-              <span><i class="tier-dot tier-3"></i>TEE</span>
+              <span><i class="tier-dot tier-2"></i>ZDR policy</span>
+              <span><i class="tier-dot tier-3"></i>Confidential</span>
+              <span id="valueKey"><i class="value-key"></i>Fast &amp; low cost</span>
+              <span id="decisionKey" hidden><i class="decision-key"></i>Decision</span>
+              <span id="fusionKey" hidden><i class="fusion-key"></i>Fusion</span>
               <span><i class="preference-dot"></i>Your mix</span>
             </div>
           </div>
-          <svg class="triangle" id="triangle" viewBox="0 0 1000 940" role="application" tabindex="0" aria-describedby="triangleHelp" aria-label="Model chart using independent quality, qualified route cost, and AI IQ task-completion time"></svg>
-          <p class="sr-only" id="triangleHelp">Use Arrow Up for quality, Arrow Left for cost, Arrow Right for speed, or Arrow Down to rebalance.</p>
+          <svg class="triangle" id="triangle" viewBox="0 0 1000 940" role="application" tabindex="0" aria-describedby="triangleHelp" aria-label="Intelligence, low cost and speed"></svg>
+          <p class="sr-only" id="triangleHelp">Use Arrow Up for intelligence, Arrow Left for low cost, Arrow Right for speed, or Arrow Down to rebalance.</p>
           <div class="tooltip" id="tooltip" role="tooltip"></div>
+          <div class="plot-caption">
+            <label class="check" id="decisionToggle" hidden><input id="includeDecisions" type="checkbox" checked> <span id="decisionCount"></span></label>
+            <label class="check" id="fusionToggle" hidden><input id="includeFusion" type="checkbox" checked> Fusion</label>
+            <details class="speed-mix" aria-label="Speed mix">
+              <summary>Advanced</summary>
+              <label class="blend" for="weight">
+                <strong>Speed mix</strong>
+                <span id="startWeight" title="Time to first token">Start 40%</span>
+                <input id="weight" type="range" min="0" max="100" step="5" value="60" aria-label="Speed: full answer weight">
+                <span id="finishWeight" title="Time to last token for 1,000 tokens">Finish 60%</span>
+              </label>
+            </details>
+          </div>
+          <div class="timing-list" id="timingList" aria-label="Time comparison for top matches"></div>
         </section>
 
         <aside class="controls" aria-label="Model requirements">
           <section class="control-section">
             <label for="privacy"><span>1</span>Upstream privacy floor</label>
-            <p>The TrustedRouter gateway is attested on every request. This controls the provider after the gateway.</p>
+            <p>Confidential and Trusted require verified hardware and end-to-end encryption in addition to zero data retention (ZDR).</p>
             <select id="privacy">
-              <option value="0" selected>Open: any upstream posture</option>
-              <option value="2">ZDR: zero retention or stronger</option>
-              <option value="3">Confidential: verified TEE + E2EE + ZDR</option>
-              <option value="4">Trusted: Tinfoil and Privatemode only</option>
+              <option value="4">Trusted</option>
+              <option value="3">Confidential</option>
+              <option value="2">ZDR</option>
+              <option value="0" selected>Open</option>
             </select>
             <div class="privacy-note" id="privacyNote"></div>
           </section>
@@ -74,22 +93,58 @@
           </section>
 
           <fieldset class="control-section">
-            <legend><span>3</span>Quality needed</legend>
-            <p>Independent AI IQ score floor.</p>
+            <legend><span>3</span>Minimum intelligence grade</legend>
+            <p>NYTE grades, with <a href="https://epoch.ai/eci" target="_blank" rel="noopener">Epoch AI’s Capabilities Index</a> for placement within grades where available.</p>
             <div class="segments" id="qualitySegments"></div>
           </fieldset>
 
           <fieldset class="control-section">
-            <legend><span>4</span>Latency tolerance</legend>
-            <p>Uses AI IQ completion time for a standard 1,000-token answer.</p>
+            <legend><span>4</span>Speed</legend>
+            <div class="segments speed-metrics" id="metricSegments" role="group" aria-label="Speed metric"></div>
+            <p>Any includes routes without measurements. Hollow circles show client tests with no timing for this metric. Their horizontal position reflects price only.</p>
             <div class="segments" id="speedSegments"></div>
             <div class="weights" aria-live="polite">
-              <div class="weight quality"><strong id="qualityWeight">33</strong><span>Quality</span></div>
+              <div class="weight quality"><strong id="qualityWeight">33</strong><span>Intelligence</span></div>
               <div class="weight cost"><strong id="costWeight">33</strong><span>Cost</span></div>
-              <div class="weight speed"><strong id="speedWeight">33</strong><span>Speed</span></div>
+              <div class="weight speed"><strong id="speedWeight">33</strong><span id="speedLabel">Speed</span></div>
             </div>
           </fieldset>
         </aside>
+      </div>
+
+      <div class="comparisons">
+        <section id="routeComparison" class="route-comparison" aria-labelledby="routeTitle" tabindex="-1" hidden>
+          <h3 id="routeTitle">Chat models</h3>
+          <p id="valueSummary"></p>
+          <input type="search" id="routeSearch" placeholder="Search by model or provider" aria-label="Search timed models and providers">
+          <p id="routeEmpty" role="status" hidden>No matching models</p>
+          <div class="route-scroll">
+            <table aria-labelledby="routeTitle">
+              <thead><tr><th>Model and provider</th><th>USD / M</th><th id="routeMetric">TTLT</th></tr></thead>
+              <tbody id="routeRows"></tbody>
+            </table>
+          </div>
+        </section>
+        <section id="decisionComparison" class="route-comparison" aria-labelledby="decisionTitle" hidden>
+          <h3 id="decisionTitle">Decision models</h3>
+          <p>The outlined square leads the plotted models on the <a href="https://huggingface.co/datasets/multimodalart/decision-index-leaderboard/tree/f17a220f5c0831cea273417c3ddd5bde39e102b6" target="_top">HF Decision Index</a>. Seven single-choice requests per route, Dec 13, 2026. Prices use median token counts.</p>
+          <div class="route-scroll">
+            <table aria-labelledby="decisionTitle">
+              <thead><tr><th>Model</th><th>USD / 1K</th><th>Median</th></tr></thead>
+              <tbody id="decisionRows"></tbody>
+            </table>
+          </div>
+        </section>
+        <section id="fusionComparison" class="route-comparison" aria-labelledby="fusionTitle" hidden>
+          <h3 id="fusionTitle">Fusion models</h3>
+          <p id="fusionSummary"></p>
+          <div class="route-scroll">
+            <table aria-labelledby="fusionTitle">
+              <thead><tr><th>Model</th><th>USD / task</th><th>Elapsed</th></tr></thead>
+              <tbody id="fusionRows"></tbody>
+            </table>
+          </div>
+        </section>
       </div>
 
       <section class="results" aria-labelledby="resultsTitle">
@@ -106,9 +161,10 @@
     </main>
 
     <footer>
-      <p>AI IQ supplies independent quality and task-completion estimates. TrustedRouter supplies live integer pricing, exact provider privacy scope, context, and measured route TTFT.</p>
+      <p>TTLT estimates a 1,000-token answer from end-to-end benchmarks or seven-day route data. The fastest and cheapest providers may differ.
+        Within-grade positions use selected <a href="https://epoch.ai/eci" target="_blank" rel="noopener">Epoch AI, Epoch Capabilities Index</a> scores
+        (Dec 13, 2026, <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>), scaled by TrustedRouter.</p>
       <div>
-        <a href="https://aiiq.org/speed/" target="_blank" rel="noopener">AI IQ task speed</a>
         <a href="https://trust.trustedrouter.com" target="_blank" rel="noopener">Verify gateway</a>
         <a href="https://trustedrouter.com/models" target="_blank" rel="noopener">Full catalog</a>
       </div>

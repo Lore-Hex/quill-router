@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 
 from trusted_router.catalog import cache_token_prices_microdollars
 from trusted_router.money import token_cost_microdollars
+from trusted_router.pricing import CACHE_WRITE_1H_MULTIPLIER
+from trusted_router.provider_contracts import GEMINI_PREVIEW_SPEECH
 
 if TYPE_CHECKING:
     from trusted_router.storage_models import GatewayAuthorization
@@ -24,8 +26,13 @@ ESTIMATED_USAGE_SNAPSHOT_REASON = "abliterate_estimated_usage"
 SPEECH_SNAPSHOT_REASON = "speech_token_usage"
 TRANSCRIPTION_SNAPSHOT_REASON = "transcription_token_usage"
 FETCH_SNAPSHOT_REASON = "fetch_request_fee"
-TRANSCRIPTION_SNAPSHOT_MODELS = frozenset({"mistralai/voxtral-small-24b"})
+NOT_STREAMING_SNAPSHOT_REASON = "leased_not_streaming"
+TRANSCRIPTION_SNAPSHOT_ROUTES = frozenset({
+    ("tinfoil", "mistralai/voxtral-small-24b"),
+    ("google-ai-studio", "google/gemini-3.5-transcribe"),
+})
 SPEECH_SNAPSHOT_MODELS = frozenset({
+    *GEMINI_PREVIEW_SPEECH,
     "google/gemini-3.8-flash-tts", "google/gemini-3.8-flash-lite-tts",
 })
 ESTIMATED_USAGE_SNAPSHOT_MODELS = frozenset({
@@ -45,7 +52,14 @@ def billing_pricing_snapshot(authorization: GatewayAuthorization) -> dict[str, A
     joining the heartbeat cohort. Never consult the mutable catalog for eligibility.
     """
     if (
-        authorization.stage_d_reason not in {"ok", ESTIMATED_USAGE_SNAPSHOT_REASON, SPEECH_SNAPSHOT_REASON, TRANSCRIPTION_SNAPSHOT_REASON, FETCH_SNAPSHOT_REASON}
+        authorization.stage_d_reason not in {
+            "ok",
+            NOT_STREAMING_SNAPSHOT_REASON,
+            ESTIMATED_USAGE_SNAPSHOT_REASON,
+            SPEECH_SNAPSHOT_REASON,
+            TRANSCRIPTION_SNAPSHOT_REASON,
+            FETCH_SNAPSHOT_REASON,
+        }
         or authorization.pricing_snapshot is None
         or authorization.usage_type != "Credits"
         or authorization.custom_model_id is not None
@@ -65,9 +79,10 @@ def billing_pricing_snapshot(authorization: GatewayAuthorization) -> dict[str, A
     ):
         return None
     if authorization.stage_d_reason == TRANSCRIPTION_SNAPSHOT_REASON and (
-        authorization.provider != "tinfoil"
-        or authorization.model_id not in TRANSCRIPTION_SNAPSHOT_MODELS
-        or any(model not in TRANSCRIPTION_SNAPSHOT_MODELS for model in authorization.candidate_model_ids)
+        (authorization.provider, authorization.model_id) not in TRANSCRIPTION_SNAPSHOT_ROUTES
+        or any(model != authorization.model_id for model in authorization.candidate_model_ids)
+        or any(endpoint != f"{authorization.model_id}@{authorization.provider}/prepaid"
+               for endpoint in authorization.candidate_endpoint_ids)
     ):
         return None
     if authorization.stage_d_reason == SPEECH_SNAPSHOT_REASON and (
@@ -106,10 +121,7 @@ def billing_pricing_snapshot(authorization: GatewayAuthorization) -> dict[str, A
                     values.append(maximum)
                 rates.append(tier["rates"])
             for rate in rates:
-                values.extend(rate[key] for key in (
-                    "input_micro_per_million", "output_micro_per_million",
-                    "cached_input_micro_per_million", "cache_creation_micro_per_million",
-                ))
+                values.extend(rate[key] for key in _RATES)
             if any(type(value) is not int or not 0 <= value <= 2**63 - 1 for value in values):
                 return None
     except (ValueError, TypeError, KeyError, AttributeError):
@@ -126,7 +138,7 @@ def endpoint_pricing_candidate(endpoint: Any) -> dict[str, Any]:
         cached_micro: int | None,
     ) -> dict[str, int]:
         default_cached, cache_creation = cache_token_prices_microdollars(
-            str(endpoint.provider), int(prompt_micro)
+            str(endpoint.provider), int(prompt_micro), model_id=getattr(endpoint, "model_id", None),
         )
         return {
             "input_micro_per_million": int(prompt_micro),
@@ -173,6 +185,28 @@ def canonical_pricing_snapshot(document: Mapping[str, Any]) -> str:
     return json.dumps(document, sort_keys=True, separators=(",", ":"))
 
 
+_RATES = ("input_micro_per_million", "output_micro_per_million", "cached_input_micro_per_million",
+          "cache_creation_micro_per_million")
+
+
+def frozen_pricing_text(document: Mapping[str, Any]) -> str:
+    """The text of the prices in a document that billing_pricing_snapshot takes,
+    as an authorize writes it: what it has beside them is left out
+    (gwauth.FrozenEndpoints)."""
+
+    def rates(of: Mapping[str, Any]) -> dict[str, Any]:
+        return {name: of["rates"][name] for name in _RATES}
+
+    return canonical_pricing_snapshot({
+        "v": PRICING_DOCUMENT_VERSION, "kind": "endpoint", "candidates": [{
+            "endpoint_id": candidate["endpoint_id"], "price_history_version": PRICE_HISTORY_VERSION,
+            "request_fee_micro": candidate["request_fee_micro"], "rounding": PRICING_ROUNDING,
+            "rates": rates(candidate),
+            "tiers": [{"max_prompt_tokens": tier["max_prompt_tokens"], "rates": rates(tier)} for tier in candidate["tiers"]],
+        } for candidate in document["candidates"]],
+    })
+
+
 def parse_pricing_snapshot(snapshot: str) -> dict[str, Any]:
     document = json.loads(snapshot)
     if document.get("v") != PRICING_DOCUMENT_VERSION or document.get("kind") != "endpoint":
@@ -202,6 +236,7 @@ def endpoint_cost_microdollars_from_candidate(
     *,
     cache_read_tokens: int = 0,
     cache_creation_tokens: int = 0,
+    cache_creation_1h_tokens: int = 0,
     price_tier_input_tokens: int | None = None,
 ) -> int:
     """Price usage using a frozen candidate as the only pricing input."""
@@ -238,19 +273,24 @@ def endpoint_cost_microdollars_from_candidate(
     output_rate = int(selected_rates["output_micro_per_million"])
     cached_rate = int(selected_rates["cached_input_micro_per_million"])
     creation_rate = int(selected_rates["cache_creation_micro_per_million"])
+    creation_1h = min(max(cache_creation_1h_tokens, 0), max(cache_creation_tokens, 0))
+    creation_5m = cache_creation_tokens - creation_1h
+    creation_1h_rate = CACHE_WRITE_1H_MULTIPLIER * input_rate
     cost = (
         request_fee
         + token_cost_microdollars(input_tokens, input_rate)
         + token_cost_microdollars(output_tokens, output_rate)
         + token_cost_microdollars(cache_read_tokens, cached_rate)
-        + token_cost_microdollars(cache_creation_tokens, creation_rate)
+        + token_cost_microdollars(creation_5m, creation_rate)
+        + token_cost_microdollars(creation_1h, creation_1h_rate)
     )
     positive = (
         request_fee > 0
         or (input_tokens > 0 and input_rate > 0)
         or (output_tokens > 0 and output_rate > 0)
         or (cache_read_tokens > 0 and cached_rate > 0)
-        or (cache_creation_tokens > 0 and creation_rate > 0)
+        or (creation_5m > 0 and creation_rate > 0)
+        or (creation_1h > 0 and creation_1h_rate > 0)
     )
     return max(cost, 1) if positive else 0
 
@@ -263,6 +303,7 @@ def endpoint_cost_microdollars_from_document(
     *,
     cache_read_tokens: int = 0,
     cache_creation_tokens: int = 0,
+    cache_creation_1h_tokens: int = 0,
     price_tier_input_tokens: int | None = None,
 ) -> int:
     return endpoint_cost_microdollars_from_candidate(
@@ -271,5 +312,6 @@ def endpoint_cost_microdollars_from_document(
         output_tokens,
         cache_read_tokens=cache_read_tokens,
         cache_creation_tokens=cache_creation_tokens,
+        cache_creation_1h_tokens=cache_creation_1h_tokens,
         price_tier_input_tokens=price_tier_input_tokens,
     )

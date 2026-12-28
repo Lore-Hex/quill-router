@@ -13,6 +13,7 @@
 #     bash scripts/deploy/staged_traffic.sh <region> <new-rev> <old-rev>
 
 set -euo pipefail
+export CLOUDSDK_CORE_LOG_HTTP=false
 
 REGION="${1:?usage: $0 <region> <new-rev> <old-rev>}"
 NEW_REV="${2:?usage: $0 <region> <new-rev> <old-rev>}"
@@ -37,6 +38,7 @@ WATCHDOG_PID=""
 WATCHDOG_GATE_DIR=""
 WATCHDOG_GATE_FILE=""
 FINAL_BASELINE_PID=""
+FINAL_GRACE_START_NS=""
 DRAIN_TAG="staged-drain"
 DRAIN_TAG_OWNED=0
 DRAIN_PENDING=0
@@ -64,8 +66,13 @@ prepare_revision_drain() {
   fi
   # A tag alone does not guarantee warm capacity on a scale-to-zero revision.
   # Inspect the immutable revision floor, never change production capacity here.
+  local read_status=0
   document="$(gcloud run revisions describe "$OLD_REV" \
-    --region="$REGION" --project="$PROJECT_ID" --format=json)" || return 1
+    --region="$REGION" --project="$PROJECT_ID" --format=json 2>/dev/null)" || read_status=$?
+  if [ "$read_status" -ne 0 ]; then
+    log "cannot read old revision ${OLD_REV} in ${REGION} (exit ${read_status})"
+    return 1
+  fi
   if ! printf '%s' "$document" | python3 -c '
 import json, sys
 try:
@@ -229,7 +236,7 @@ shift_traffic() {
   if [ "$old_pct" -eq 0 ]; then
     # Mark pending before the API call: a timeout can mean traffic DID move.
     DRAIN_PENDING=1
-    if ! gcloud run services update-traffic "$SERVICE" \
+    if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
         --region="$REGION" --project="$PROJECT_ID" \
         --to-revisions="${NEW_REV}=100" \
         --quiet; then
@@ -237,7 +244,7 @@ shift_traffic() {
       return 1
     fi
   else
-    if ! gcloud run services update-traffic "$SERVICE" \
+    if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
         --region="$REGION" --project="$PROJECT_ID" \
         --to-revisions="${NEW_REV}=${new_pct},${OLD_REV}=${old_pct}" \
         --quiet; then
@@ -251,7 +258,7 @@ rollback_to_old() {
   local reason="$1"
   deploy_mutex_assert || return 1
   log "ROLLBACK — ${reason}; reverting to 100% ${OLD_REV}"
-  gcloud run services update-traffic "$SERVICE" \
+  redact_addresses -- gcloud run services update-traffic "$SERVICE" \
     --region="$REGION" --project="$PROJECT_ID" \
     --to-revisions="${OLD_REV}=100" \
     --quiet || return 1
@@ -371,6 +378,11 @@ shift_and_watch() {
   fi
   : >"$WATCHDOG_GATE_FILE"
   probe_legacy_surface_or_rollback "$stage_pct"
+  if [ "$stage_pct" = 50 ] && [ -n "${TR_STAGED_WATCHDOG_BASELINE_FILE:-}" ]; then
+    # Only the settling timer overlaps. No baseline sample until BOTH the 50%
+    # watchdog and the old-revision drain-tag readback have succeeded.
+    FINAL_GRACE_START_NS="$(python3 -c 'import time; print(time.monotonic_ns())')"
+  fi
   log "watching ${REGION} for 1 min after ${stage_pct}% shift"
   if wait "$WATCHDOG_PID"; then
     watchdog_status=0
@@ -402,10 +414,15 @@ start_final_baseline() {
       --skip-baseline \
       --baseline-grace-sec 0 &
   else
+    local grace_args=()
+    if [ -n "$FINAL_GRACE_START_NS" ]; then
+      grace_args=(--baseline-grace-start-ns "$FINAL_GRACE_START_NS")
+    fi
     python3 "${SCRIPT_DIR}/watchdog.py" \
       --regions "$REGION" \
       --duration-min 0 \
       --slo-class "$WATCHDOG_SLO_CLASS" \
+      "${grace_args[@]}" \
       --baseline-output "$output_file" &
   fi
   FINAL_BASELINE_PID=$!
@@ -437,7 +454,7 @@ if [ -z "$OLD_REV" ]; then
   # revision so the deploy completes. Subsequent deploys stage normally.
   log "no prior revision recorded; flipping straight to 100% ${NEW_REV}"
   start_final_baseline
-  if ! gcloud run services update-traffic "$SERVICE" \
+  if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
       --region="$REGION" --project="$PROJECT_ID" \
       --to-revisions="${NEW_REV}=100" \
       --quiet; then

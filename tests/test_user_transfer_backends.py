@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from tests.fakes.credit_hold import reserve_for_transfer
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
+from tests.patience import HANG
 from trusted_router.auth import Principal
 from trusted_router.config import Settings
 from trusted_router.routes import credit_transfers
@@ -233,7 +234,12 @@ def test_pause_committed_after_route_validation_refuses_transfer(
         assert store.list_credit_movements(wid, kinds=["user_transfer_out", "user_transfer_in"]) == []
 
 
-@pytest.mark.parametrize("backend_name", ["memory", "postgres", "spanner"])
+@pytest.mark.parametrize("backend_name", [
+    "memory",
+    # In the conformance tests' live database, so on their worker.
+    pytest.param("postgres", marks=pytest.mark.xdist_group("conformance-postgres")),
+    "spanner",
+])
 def test_daily_cap_races_across_owned_workspaces(
     backend_name: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -286,7 +292,7 @@ def test_daily_cap_races_across_owned_workspaces(
         monkeypatch.setattr(type(store), "_read_entity_tx", read)
 
     def send(i: int) -> str:
-        start.wait(timeout=5)
+        start.wait(timeout=HANG)
         return store.transfer_workspace_credits(senders[i], recipients[i], 2_000_000,
             f"race-{unique}-{i}", daily_cap_microdollars=3_000_000)[0]
 

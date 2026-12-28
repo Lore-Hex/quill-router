@@ -15,6 +15,7 @@ from trusted_router.config import Settings
 from trusted_router.domains import (
     configured_control_domains,
     request_control_origin,
+    safe_next_path,
 )
 from trusted_router.main import create_app
 from trusted_router.routes.billing import _checkout_body_with_first_party_returns
@@ -114,6 +115,47 @@ def test_alias_status_pages_use_primary_status_canonical(
     )
 
 
+@pytest.mark.parametrize(("domain", "brand"), [("allyrouter.com", "AllyRouter"), ("uptimerouter.com", "UptimeRouter")])
+def test_alias_pages_disclose_ownership_and_still_serve(client: TestClient, domain: str, brand: str) -> None:
+    from bs4 import BeautifulSoup
+
+    # The alias apexes are DNS failover for trustedrouter.com, so their pages keep
+    # answering 200 on the alias host. The alias homepage is the one page that
+    # shows the alias brand, and its footer says who runs it.
+    alias = client.get("/", headers={"host": domain}, follow_redirects=False)
+    inner = client.get("/docs/opencode", headers={"host": domain}, follow_redirects=False)
+    canonical = client.get("/", headers={"host": "trustedrouter.com"})
+
+    disclosure = f"{brand} is a TrustedRouter failover domain, run by the TrustedRouter team at Lore Hex Corp."
+    assert alias.status_code == 200
+    assert inner.status_code == 200
+    footer = BeautifulSoup(alias.text, "html.parser").select_one("footer.site-footer")
+    assert footer is not None
+    links = footer.select('a[href="/blog/achieving-99999-uptime-as-a-startup"]')
+    assert len(links) == 1
+    assert links[0].get_text(strip=True) == "a TrustedRouter failover domain"
+    assert disclosure in links[0]["aria-label"]
+    assert "TrustedRouter failover domain" not in canonical.text
+
+
+@pytest.mark.parametrize("host", ["aws.trustedrouter.com", "azure.trustedrouter.com"])
+def test_cloud_mirror_html_pages_are_noindex(client: TestClient, host: str) -> None:
+    page = client.get("/docs/opencode", headers={"host": host}, follow_redirects=False)
+    document = client.get("/status.json", headers={"host": host}, follow_redirects=False)
+
+    assert page.status_code == 200
+    assert page.headers["x-robots-tag"] == "noindex"
+    assert document.status_code == 200
+    assert "x-robots-tag" not in document.headers
+
+
+def test_canonical_host_pages_are_not_noindex(client: TestClient) -> None:
+    response = client.get("/docs/opencode", headers={"host": "trustedrouter.com"}, follow_redirects=False)
+
+    assert response.status_code == 200
+    assert "x-robots-tag" not in response.headers
+
+
 def test_eu_mirror_homepage_uses_primary_eu_canonical(client: TestClient) -> None:
     response = client.get("/", headers={"host": "eu.trustedrouter.com"})
 
@@ -172,6 +214,199 @@ def test_alias_www_and_status_redirects_stay_on_alias(client: TestClient) -> Non
     assert escaped_status.headers["location"] == "https://allyrouter.com/models?view=all"
 
 
+@pytest.mark.parametrize("domain", ["trustedrouter.com", "allyrouter.com", "uptimerouter.com"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/auth/google/login",
+        "/auth/github/login",
+        "/v1/auth/wallet/challenge",
+        "/console",
+        "/signup",
+        "/pricing?view=all",
+    ],
+)
+def test_trust_host_sends_sign_in_and_site_paths_to_its_apex(
+    client: TestClient,
+    domain: str,
+    path: str,
+) -> None:
+    # Control signs in only for an apex origin: on the trust host these
+    # answered 400 (OAuth) and 403 (wallet).
+    response = client.get(path, headers={"host": f"trust.{domain}"}, follow_redirects=False)
+
+    assert response.status_code == 308
+    assert response.headers["location"] == f"https://{domain}{path}"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/trust",
+        "/trust/gcp-release.json",
+        "/trust/image-digest-gcp.txt",
+        "/trust/control-plane.json",
+        "/status.json",
+        "/v1/models/picker",
+        "/robots.txt",
+    ],
+)
+def test_trust_host_keeps_serving_the_trust_page_and_its_records(
+    client: TestClient,
+    path: str,
+) -> None:
+    response = client.get(path, headers={"host": "trust.allyrouter.com"}, follow_redirects=False)
+
+    assert response.status_code == 200, path
+
+
+def test_trust_host_redirect_runs_on_control_where_the_balancer_sends_auth() -> None:
+    app = create_app(
+        Settings(environment="test", service_surface="control"),
+        configure_store_arg=False,
+        init_observability=False,
+    )
+
+    response = TestClient(app).get(
+        "/auth/google/login",
+        headers={"host": "trust.allyrouter.com"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 308
+    assert response.headers["location"] == "https://allyrouter.com/auth/google/login"
+
+
+@pytest.mark.parametrize("path", ["/", "/trust"])
+def test_trust_host_metamask_entry_opens_sign_in_on_the_apex(client: TestClient, path: str) -> None:
+    from bs4 import BeautifulSoup
+
+    on_trust_host = BeautifulSoup(
+        client.get(path, headers={"host": "trust.allyrouter.com"}).text, "html.parser"
+    ).select_one("#signinModal")
+    on_apex = BeautifulSoup(
+        client.get("/trust", headers={"host": "allyrouter.com"}).text, "html.parser"
+    ).select_one("#signinModal")
+
+    assert on_trust_host is not None and on_apex is not None
+    # Wallet sign-in refuses the trust-host origin, so SIWE must not run there.
+    assert on_trust_host.select_one("[data-action=\"metamask-signin\"]") is None
+    assert [a["href"] for a in on_trust_host.select("a.signin-metamask")] == [
+        "https://allyrouter.com/?reason=signin"
+    ]
+    assert on_apex.select_one("[data-action=\"metamask-signin\"]") is not None
+    assert on_apex.select("a.signin-metamask") == []
+
+
+def test_trust_host_not_found_page_also_signs_in_on_the_apex(client: TestClient) -> None:
+    # Allowlisted paths that do not exist (an unknown /trust/* record) 404 on
+    # the trust host itself; that page carries the same sign-in dialog.
+    from bs4 import BeautifulSoup
+
+    missing = client.get(
+        "/trust/no-such-record.txt",
+        headers={"host": "trust.allyrouter.com", "accept": "text/html"},
+    )
+    apex_missing = client.get(
+        "/no-such-page",
+        headers={"host": "allyrouter.com", "accept": "text/html"},
+    )
+
+    assert missing.status_code == 404
+    modal = BeautifulSoup(missing.text, "html.parser").select_one("#signinModal")
+    assert modal is not None
+    assert modal.select_one("[data-action=\"metamask-signin\"]") is None
+    assert [a["href"] for a in modal.select("a.signin-metamask")] == [
+        "https://allyrouter.com/?reason=signin"
+    ]
+    assert apex_missing.status_code == 404
+    assert "data-action=\"metamask-signin\"" in apex_missing.text
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("uptimerouter.com", "uptimerouter.com"),
+        ("trust.uptimerouter.com", None),
+        ("status.uptimerouter.com", None),
+        ("www.uptimerouter.com", None),
+    ],
+)
+def test_oauth_domain_is_apex_only_even_for_hosts_that_map_to_an_alias(
+    host: str, expected: str | None
+) -> None:
+    # The middleware redirects www/status/trust before OAuth runs; this pins
+    # the apex-only check itself so it never adopts the alias mapping.
+    from trusted_router.routes.oauth import _request_oauth_domain
+
+    assert _request_oauth_domain(_request(host), Settings(environment="test")) == expected
+
+
+@pytest.mark.parametrize("domain", ["trustedrouter.com", "allyrouter.com"])
+def test_status_host_metamask_entry_opens_sign_in_on_the_apex(client: TestClient, domain: str) -> None:
+    # The status host redirects /v1/auth/* to the apex, so a SIWE POST from
+    # its page would become a cross-origin redirect and fail.
+    from bs4 import BeautifulSoup
+
+    def modal(host: str, path: str):
+        response = client.get(path, headers={"host": host, "accept": "text/html"})
+        found = BeautifulSoup(response.text, "html.parser").select_one("#signinModal")
+        assert found is not None, (host, path, response.status_code)
+        return found
+
+    status_host = f"status.{domain}"
+    for host, path in (
+        (status_host, "/"),
+        (status_host, "/status"),
+        (status_host, "/status/history"),
+        (status_host, "/healthz"),
+    ):
+        dialog = modal(host, path)
+        assert dialog.select_one("[data-action=\"metamask-signin\"]") is None, (host, path)
+        assert [a["href"] for a in dialog.select("a.signin-metamask")] == [
+            f"https://{domain}/?reason=signin"
+        ], (host, path)
+    on_apex = modal(domain, "/status")
+    assert on_apex.select_one("[data-action=\"metamask-signin\"]") is not None
+    assert on_apex.select("a.signin-metamask") == []
+
+
+def test_everything_the_trust_page_loads_stays_on_the_trust_host(client: TestClient) -> None:
+    # A stylesheet, script, preload or string-literal fetch/sendBeacon target
+    # that the redirect sent to the apex would break the trust page, so each
+    # must be a trust-host path. (The SIWE POSTs are covered by the MetaMask
+    # tests: the trust host renders a link there instead.)
+    import re
+    from pathlib import Path
+
+    from bs4 import BeautifulSoup
+
+    from trusted_router.middleware import TRUST_HOST_EXACT_PATHS, TRUST_HOST_PATH_PREFIXES
+
+    page = client.get("/", headers={"host": "trust.allyrouter.com"})
+    assert page.status_code == 200
+    soup = BeautifulSoup(page.text, "html.parser")
+    loaded = [str(tag["src"]) for tag in soup.select("script[src]")]
+    loaded += [
+        str(tag["href"])
+        for tag in soup.select("link[href]")
+        if {"stylesheet", "preload", "icon", "modulepreload"} & set(tag.get("rel") or [])
+    ]
+    paths = {url.split("?", 1)[0] for url in loaded if url.startswith("/") and not url.startswith("//")}
+    static_root = Path(__file__).resolve().parents[1] / "src" / "trusted_router"
+    fetch_target = re.compile(r"(?:fetch|sendBeacon)\(\s*[\x27\x22](/[^\x27\x22?]+)")
+    for script in [p for p in paths if p.endswith(".js")]:
+        paths |= set(fetch_target.findall((static_root / script.lstrip("/")).read_text()))
+
+    assert any(p.endswith("dashboard.js") for p in paths)
+    assert "/status.json" in paths
+    escaped = sorted(
+        p for p in paths if p not in TRUST_HOST_EXACT_PATHS and not p.startswith(TRUST_HOST_PATH_PREFIXES)
+    )
+    assert escaped == []
+
+
 def test_unknown_host_is_never_reflected_into_absolute_urls() -> None:
     settings = Settings(environment="test")
     assert request_control_origin(_request("attacker.example"), settings) == (
@@ -182,9 +417,10 @@ def test_unknown_host_is_never_reflected_into_absolute_urls() -> None:
         CheckoutRequest(amount="10"),
         _request("attacker.example"),
         settings,
+        workspace_id="ws-1",
     )
-    assert body.success_url == "https://trustedrouter.com/billing/success"
-    assert body.cancel_url == "https://trustedrouter.com/billing"
+    assert body.success_url == "https://trustedrouter.com/console/credits?checkout=success"
+    assert body.cancel_url == "https://trustedrouter.com/console/credits?checkout=cancel"
 
 
 def test_checkout_defaults_follow_allowed_alias() -> None:
@@ -193,17 +429,19 @@ def test_checkout_defaults_follow_allowed_alias() -> None:
         CheckoutRequest(amount="10"),
         _request("allyrouter.com"),
         settings,
+        workspace_id="ws-1",
     )
     paypal_body = _checkout_body_with_first_party_returns(
         CheckoutRequest(amount="20", payment_method="paypal"),
         _request("allyrouter.com"),
         settings,
+        workspace_id="ws-1",
     )
 
-    assert stripe_body.success_url == "https://allyrouter.com/billing/success"
-    assert stripe_body.cancel_url == "https://allyrouter.com/billing"
-    assert paypal_body.success_url == "https://allyrouter.com/billing/paypal/success"
-    assert paypal_body.cancel_url == "https://allyrouter.com/billing/paypal/cancel"
+    assert stripe_body.success_url == "https://allyrouter.com/console/credits?checkout=success"
+    assert stripe_body.cancel_url == "https://allyrouter.com/console/credits?checkout=cancel"
+    assert paypal_body.success_url == "https://allyrouter.com/console/credits/paypal/capture?workspace=ws-1"
+    assert paypal_body.cancel_url == "https://allyrouter.com/console/credits?checkout=cancel"
 
 
 def test_wallet_challenge_uses_alias_siwe_domain(client: TestClient) -> None:
@@ -364,7 +602,7 @@ def test_oauth_state_cannot_cross_backup_domains() -> None:
     "host",
     [
         "attacker.example",
-        "trust.uptimerouter.com",
+        "api.uptimerouter.com",
     ],
 )
 def test_oauth_rejects_non_apex_host_instead_of_using_canonical_fallback(
@@ -387,7 +625,9 @@ def test_oauth_rejects_non_apex_host_instead_of_using_canonical_fallback(
     assert response.json()["error"]["message"] == "Invalid OAuth host"
 
 
-@pytest.mark.parametrize("host", ["www.uptimerouter.com", "status.uptimerouter.com"])
+@pytest.mark.parametrize(
+    "host", ["www.uptimerouter.com", "status.uptimerouter.com", "trust.uptimerouter.com"]
+)
 def test_oauth_on_redirecting_alias_host_moves_to_exact_apex(host: str) -> None:
     settings = Settings(environment="test")
     client = TestClient(create_app(settings, init_observability=False))
@@ -561,3 +801,100 @@ def test_console_uses_attested_api_alias(client: TestClient) -> None:
 
     assert response.status_code == 200
     assert "https://api.allyrouter.com/v1" in response.text
+
+
+@pytest.mark.parametrize("payment_method", ["auto", "paypal", "adyen", "stablecoin", "ach"])
+def test_checkout_defaults_are_pages_this_app_serves(client: TestClient, payment_method: str) -> None:
+    """A buyer who pays, or backs out, must land on a page that exists. The
+    defaults were /billing/... addresses that nothing served (404 after paying)."""
+    body = _checkout_body_with_first_party_returns(
+        CheckoutRequest(amount="20", payment_method=payment_method),
+        _request("trustedrouter.com"),
+        Settings(environment="test"),
+        workspace_id="ws-1",
+    )
+    for url in (body.success_url, body.cancel_url):
+        assert url is not None
+        target = urlsplit(url)
+        assert target.netloc == "trustedrouter.com"
+        response = client.get(f"{target.path}?{target.query}", follow_redirects=False)
+        # The console asks a signed-out buyer to sign in; it never answers 404.
+        assert (response.status_code, response.headers["location"]) == (302, "/?reason=signin"), url
+
+
+def test_paypal_default_return_captures_the_order_even_after_a_sign_in(client: TestClient) -> None:
+    """PayPal charges the buyer only when this page captures the order, so a
+    browser without a session must come back to it, with the order, after signing in."""
+    body = _checkout_body_with_first_party_returns(
+        CheckoutRequest(amount="20", payment_method="paypal"),
+        _request("trustedrouter.com"),
+        Settings(environment="test"),
+        workspace_id="ws-1",
+    )
+    assert body.success_url == "https://trustedrouter.com/console/credits/paypal/capture?workspace=ws-1"
+    # PayPal adds the order (token) and the payer to the address it was given.
+    response = client.get(
+        "/console/credits/paypal/capture?workspace=ws-1&token=5O190127TN364715T&PayerID=ABC",
+        follow_redirects=False,
+    )
+    assert response.status_code == 302
+    signin = urlsplit(response.headers["location"])
+    assert signin.path == "/"
+    assert parse_qs(signin.query) == {
+        "reason": ["signin"],
+        "next": ["/console/credits/paypal/capture?workspace=ws-1&token=5O190127TN364715T"],
+    }
+    next_path = parse_qs(signin.query)["next"][0]
+    assert safe_next_path(next_path) == next_path  # the sign-in routes keep it
+
+
+def test_paypal_return_with_an_unreadable_workspace_does_not_keep_the_order(client: TestClient) -> None:
+    """Keeping only the order would try it for whichever workspace is selected."""
+    response = client.get(
+        "/console/credits/paypal/capture",
+        params={"workspace": "ws 1/../2", "token": "5O190127TN364715T"},
+        follow_redirects=False,
+    )
+    assert (response.status_code, response.headers["location"]) == (302, "/?reason=signin")
+
+
+@pytest.mark.parametrize(
+    ("payment_method", "outcome"),
+    [("auto", "success"), ("card", "success"), ("ach", "processing"), ("bank", "processing"),
+     ("us_bank_account", "processing"), ("adyen", "processing")],
+)
+def test_a_payment_that_settles_later_does_not_return_as_a_success(
+    payment_method: str, outcome: str
+) -> None:
+    body = _checkout_body_with_first_party_returns(
+        CheckoutRequest(amount="20", payment_method=payment_method),
+        _request("trustedrouter.com"),
+        Settings(environment="test"),
+        workspace_id="ws-1",
+    )
+    assert body.success_url == f"https://trustedrouter.com/console/credits?checkout={outcome}"
+
+
+@pytest.mark.parametrize("token", ["", "a/b", "x&next=//evil.example", "..", "%0d%0aSet-Cookie", "A" * 65])
+def test_paypal_return_carries_nothing_but_an_order_id(client: TestClient, token: str) -> None:
+    response = client.get(
+        "/console/credits/paypal/capture", params={"token": token}, follow_redirects=False
+    )
+    assert (response.status_code, response.headers["location"]) == (302, "/?reason=signin")
+
+
+def test_payment_method_setup_returns_to_the_credits_page(
+    client: TestClient, user_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def create(**kwargs: Any) -> dict[str, str]:
+        seen.update(kwargs)
+        return {"id": "setup", "url": "https://checkout.stripe.com/setup", "mode": "setup"}
+
+    monkeypatch.setattr("trusted_router.routes.billing.create_payment_method_session", create)
+    response = client.post("/v1/billing/payment-methods/setup", headers=user_headers)
+    assert response.status_code == 201, response.text
+    for url, outcome in ((seen["success_url"], "success"), (seen["cancel_url"], "cancel")):
+        target = urlsplit(url)
+        assert (target.path, target.query) == ("/console/credits", f"payment_method={outcome}")

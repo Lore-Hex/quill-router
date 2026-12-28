@@ -48,7 +48,7 @@
       "confidential_compute": true,
       "context_length": 262144,
       "routable": false,
-      "routable_reason": "direct-endpoint-mismatch"
+      "routable_reason": "direct-endpoint-retired"
     },
     {
       "display_name": "openai/gpt-oss-120b",
@@ -69,7 +69,7 @@
       "confidential_compute": true,
       "context_length": 131072,
       "routable": false,
-      "routable_reason": "direct-endpoint-mismatch"
+      "routable_reason": "direct-endpoint-retired"
     },
     {
       "display_name": "Qwen/Qwen3-VL-30B-A3B-Instruct",
@@ -116,7 +116,7 @@
       "confidential_compute": true,
       "context_length": 262144,
       "routable": false,
-      "routable_reason": "direct-endpoint-mismatch"
+      "routable_reason": "direct-endpoint-retired"
     },
     {
       "display_name": "Qwen/Qwen3.6-27B-FP8",
@@ -138,7 +138,7 @@
       "confidential_compute": true,
       "context_length": 262144,
       "routable": false,
-      "routable_reason": "direct-endpoint-mismatch"
+      "routable_reason": "direct-endpoint-retired"
     },
     {
       "display_name": "Qwen/Qwen3.6-35B-A3B-FP8",
@@ -261,11 +261,35 @@
       "input_token_price_per_m": 80000,
       "output_token_price_per_m": 500000,
       "cached_input_token_price_per_m": 12000
+    },
+    {
+      "display_name": "Levanto Sage 2",
+      "title": "levanto/sage2",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "levanto/sage2",
+      "upstream_id": "levanto/sage2",
+      "context_length": 32768,
+      "confidential_compute": false,
+      "provider_output_price_per_m": 1000000,
+      "pricing_source": "https://cloud-api.near.ai/v1/model/levanto%2Fsage2",
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 0
     }
   ],
-  "source": "https://completions.near.ai/endpoints",
+  "source": "https://cloud-api.near.ai/v1/models",
   "pricing_source": "https://cloud-api.near.ai/v1/models",
-  "generated_at": "2026-11-16T09:21:39Z",
+  "generated_at": "2026-12-28T21:46:49Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 11
+  "model_count": 12
 }

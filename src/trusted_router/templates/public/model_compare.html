@@ -2,22 +2,30 @@
 {% from "public/_provider_identity.html" import publisher_identity %}
 {% from "public/_decide_example.html" import decide_curl %}
 {% import "public/_compare_kit.html" as kit %}
-{% set signup_note = "No card required. Start with 1 million free tokens." if free_to_start else hero_pitch %}
-{# Without a verdict the hero's lead already is hero_pitch, so the note under
-   the hero button only carries the free-tokens line. #}
-{% set hero_note = "No card required. Start with 1 million free tokens." if free_to_start else ("" if not board.verdict else hero_pitch) %}
-{% block head_extra %}<link rel="stylesheet" href="/static/compare.css?v={{ static_version|default('local') }}">{% endblock %}
+{% from "_free_tokens.html" import free_tokens_line %}
+{% set signup_note = free_tokens_line() if free_to_start else hero_pitch %}
+{% block head_extra %}<link rel="stylesheet" href="/static/compare.css?v={{ static_version|default('local') }}"><link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
 
 {% block hero %}
-<section class="compare-hero">
+<section class="compare-hero" data-title-size="{{ page_header_title_size(heading) }}" data-phone-title-size="{{ page_header_title_size(heading, true) }}">
   <div class="compare-title">
     <div class="compare-logos" aria-hidden="true">
-      {% for model in (left, right) %}{% if model.publisher_slug %}<img src="{{ provider_logo_url(model.publisher_slug) }}" alt="{{ model.provider }} logo" width="48" height="48">{% endif %}{% endfor %}
+      {% for model in (left, right) %}{% if model.publisher_slug %}<img src="{{ provider_logo_url(model.publisher_slug) }}" alt="{{ model.provider }} logo" width="34" height="34">{% endif %}{% endfor %}
     </div>
     <h1>{{ heading }}</h1>
   </div>
-  <p class="compare-lead">{% if board.verdict %}<strong>Practical read:</strong> {{ board.verdict }}{% else %}{{ hero_pitch }}{% endif %}</p>
-  {{ kit.signup(hero_note, hero=true) }}
+  <p class="compare-lead">{% if board.verdict %}<strong>Practical read:</strong> {# Phones show the short form (compare.css); both come from the same live data. #}<span class="compare-verdict-full">{{ board.verdict }}</span><span class="compare-verdict-short">{{ board.verdict_short }}</span>{% else %}{{ hero_pitch }}{% endif %}</p>
+  {% with left_id = left.id, right_id = right.id %}{% include "public/_kimi_flash_pointer.html" %}{% endwith %}
+  {% if left.id == 'qwen/qwen3.6-35b-a3b' and right.id == 'qwen/qwen4-max' %}
+  <p>Looking for Qwen4 35B A3B? See <a href="/models/qwen/qwen4-35b-a3b">Qwen4 35B A3B pricing, providers and API details</a>.</p>
+  {% endif %}
+  {% if left.id == 'abliteration/abliterated-model' and right.id == 'moonshotai/kimi-k3.1-pro' %}
+  <p><strong>Is Kimi K3.1 Pro abliterated?</strong> The <a href="/models/{{ right.id }}">MoonshotAI listing</a> here is the standard release. <a href="/models/{{ left.id }}">Abliterated Model</a> is a separate listing by Abliteration. Its name does not establish Kimi as its base. Check the publisher and the two API IDs below before comparing results.</p>
+  <p>For a documented example of a modified checkpoint, see <a href="/abliterated-deepseek">abliterated DeepSeek</a>. For Kimi costs, see <a href="/models/{{ right.id }}/pricing">Kimi K3.1 Pro pricing</a>.</p>
+  {% elif left.id == 'deepseek/deepseek-v4.1-flash' and right.id == 'qwen/qwen4-35b-a3b' %}
+  <p><strong>DeepSeek Flash or Qwen4 for a document assistant?</strong> Start with the longest document you need to fit. Then compare the input column for long documents and the output column for long answers. The equal-token total below gives both rates the same weight. A 10,000-token document with a 500-token summary weights input twenty times as heavily.</p>
+  <p>Use the same document and check the quoted evidence against the source. Compare <a href="/models/{{ left.id }}#providers">DeepSeek hosts</a> and <a href="/models/{{ right.id }}#providers">Qwen hosts</a> for the routes that meet your privacy requirements.</p>
+  {% endif %}
 </section>
 {% endblock %}
 
@@ -44,13 +52,22 @@
         <th scope="row">{{ row.label }}</th>
         {% for cell in (row.left, row.right) %}
         <td{% if cell.win %} class="is-win"{% endif %}>
-          {% if cell.badge %}<span class="compare-badge">{{ cell.badge }}</span>{% endif %}
+          {% if cell.badge %}<span class="compare-badge compare-badge-{{ cell.badge | lower }}">{{ cell.badge }}</span>{% endif %}
           {% if cell.value %}{% if cell.href %}<a class="compare-val" href="{{ cell.href }}" rel="nofollow noopener">{{ cell.value }}</a>{% else %}<span class="compare-val{% if cell.muted %} is-muted{% endif %}">{{ cell.value }}</span>{% endif %}{% endif %}
           {% if cell.sub %}<span class="compare-sub">{{ cell.sub }}</span>{% endif %}
         </td>
         {% endfor %}
       </tr>
       {% endfor %}
+      {% set ecis = (epoch_eci(left.id), epoch_eci(right.id)) %}
+      {% if ecis[0] or ecis[1] %}
+      <tr data-epoch-eci>
+        <th scope="row">Intelligence (Epoch AI ECI)</th>
+        {% for eci in ecis %}
+        <td>{% if eci %}<a class="compare-val" href="/models/{{ (left.id, right.id)[loop.index0] }}/benchmarks#epoch-eci">{{ eci.score }}</a>{% else %}<span class="compare-val is-muted">Not available</span>{% endif %}</td>
+        {% endfor %}
+      </tr>
+      {% endif %}
       <tr><th scope="row">Publisher</th><td>{{ publisher_identity(left) }}</td><td>{{ publisher_identity(right) }}</td></tr>
       <tr><th scope="row">Modes</th>
         {% for model in (left, right) %}
@@ -58,6 +75,7 @@
           {% if model.supports_chat %}<span class="pill">chat</span>{% endif %}
           {% if model.supports_decide %}<span class="pill">decide</span>{% endif %}
           {% if model.supports_messages %}<span class="pill">messages</span>{% endif %}
+          {% if model.supports_rerank %}<a href="/docs#rerank" class="pill">rerank</a>{% endif %}
           {% if model.supports_embeddings %}<span class="pill">embeddings</span>{% endif %}
         </td>
         {% endfor %}
@@ -76,6 +94,16 @@
     </table>
   </div>
   <p class="compare-note">Price adds one million input and one million output tokens on the cheapest route. Prices and speed change: see the <a href="/benchmarks/reports">monthly reports</a> and run a small <a href="/docs/evals">eval</a> before you choose a default.</p>
+  {% if left.id == "deepseek/deepseek-v4.1-flash-1214" and right.id == "z-ai/glm-5.4" %}
+  <h2>GLM 5.4 vs DeepSeek V4.1 Flash 1214 for support and coding</h2>
+  {% if board.rows | selectattr("key", "equalto", "summaries") | list %}
+  <p class="compare-note">The 1,000 summaries estimate uses 2,000 uncached input tokens and 500 output tokens per ticket at the routes shown above, before fees. Double the input rate and add half the output rate to reproduce it.</p>
+  {% endif %}
+  <p class="compare-note">For live support, check the wait for the first token and whether the summary preserves names, dates and next steps. For coding, give both models the same failing test. Include retries in the cost per working patch and time the complete response.</p>
+  {% endif %}
+  {% if left.supports_chat and right.supports_chat %}
+  <p class="compare-note">Compare <a href="/ultra-low-latency-llm-api">time to first token</a> for chat, <a href="/leaderboard/ultrafast">Ultrafast long-output rankings</a> for sustained generation and <a href="/leaderboard">provider uptime</a> for reliability. Check sample counts for the routes you plan to use.</p>
+  {% endif %}
 </section>
 
 {% if left.supports_chat and right.supports_chat %}
@@ -164,4 +192,4 @@ print(response.choices[0].message.content){% endset %}
 {% endblock %}
 
 {% block faq %}{% endblock %}
-{% block body_scripts %}<script src="/static/copy-prompt.js" defer></script><script src="/static/compare.js?v={{ static_version|default('local') }}" defer></script>{% endblock %}
+{% block body_scripts %}<script src="/static/copy-prompt.js" defer></script><script src="/static/quickstart.js?v={{ static_version|default('local') }}" defer></script>{% endblock %}

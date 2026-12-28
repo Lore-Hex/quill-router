@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -25,8 +24,10 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import apply_canary_results, write_discovered_chat_manifest
 from scripts.pricing.openai_catalog import discover_openai_chat_catalog
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_HOLD_REASON,
     BASETEN_SYSTEMONE_PREFIX,
@@ -36,19 +37,12 @@ from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "baseten"
 URL = "https://inference.baseten.co/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "baseten.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "baseten.json"
 
 EXPECTED_MODELS = [
     "deepseek/deepseek-v4-pro-0813",
     "z-ai/glm-5.2",
-    "z-ai/glm-5.2-fast",
+    "z-ai/glm-5.3-fast",
     "moonshotai/kimi-k3",
     "z-ai/glm-5.3",
 ]
@@ -104,6 +98,14 @@ def _held_systemone_ids(rows: dict[str, dict[str, Any]]) -> dict[str, str]:
 
 def probe_systemone(api_key: str, upstream_id: str) -> bool:
     """One tiny System One decision; checks identity, the answer and usage."""
+    if not baseten_systemone_model_reviewed(upstream_id, upstream_id):
+        return False
+    # Same exact serving identities as the measured gateway (QCP #1035).
+    returned_alias = {
+        "decision-models/baseten-bison-latest": "decision-models/baseten-bison-31b-latest",
+        "decision-models/baseten-groundhog-latest": "decision-models/baseten-groundhog-26b-latest",
+        "decision-models/baseten-joey-2b-latest": "decision-models/baseten-joey-latest",
+    }.get(upstream_id, upstream_id)
     try:
         response = httpx.post(
             SYSTEMONE_URL,
@@ -115,7 +117,7 @@ def probe_systemone(api_key: str, upstream_id: str) -> bool:
         body = response.json()
         usage = body["usage"]
         return bool(
-            body["model"] == upstream_id
+            body["model"] in (upstream_id, returned_alias)
             and body["answers"]["color"]["choice"] == "red"
             and type(usage["input_tokens"]) is int
             and usage["input_tokens"] > 0
@@ -191,7 +193,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(URL, headers=headers)
+        response = catalog_get(client, URL, headers=headers)
         response.raise_for_status()
         payload = response.json()
 

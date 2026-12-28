@@ -1,0 +1,304 @@
+{
+  "provider": "morph",
+  "source": "https://api.morphllm.com/v1/models",
+  "price_scale": "microdollars_per_million",
+  "models": [
+    {
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "morph-qwen4-35b-a3b",
+      "display_name": "Qwen4 35B A3B",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000,
+      "routable": true,
+      "pricing_source": "https://www.morphllm.com/api/models/json"
+    },
+    {
+      "display_name": "Amazon Ergo",
+      "title": "Amazon Ergo",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon/ergo",
+      "upstream_id": "morph-ergo",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_parameters": [
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "stop",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed",
+        "logprobs",
+        "top_logprobs",
+        "prompt_logprobs",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "strict_tool_schemas",
+        "response_format",
+        "structured_outputs",
+        "reasoning",
+        "include_reasoning",
+        "reasoning_effort"
+      ],
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 2732000,
+      "cached_input_token_price_per_m": 30000,
+      "pricing_source": "https://www.morphllm.com/api/models/json",
+      "routable": true
+    },
+    {
+      "display_name": "morph-dsv4flash",
+      "title": "morph-dsv4flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4-flash",
+      "upstream_id": "morph-dsv4flash",
+      "context_length": 1048576,
+      "input_token_price_per_m": 80000,
+      "output_token_price_per_m": 241000,
+      "pricing_source": "https://www.morphllm.com/api/models/json",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "cached_input_token_price_per_m": 36000
+    },
+    {
+      "display_name": "morph-minimax27-230b",
+      "title": "morph-minimax27-230b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "minimax/minimax-m2.7",
+      "upstream_id": "morph-minimax27-230b",
+      "context_length": 196608,
+      "input_token_price_per_m": 280000,
+      "output_token_price_per_m": 1200000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "morph-minimax3-428b",
+      "title": "morph-minimax3-428b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "minimax/minimax-m3",
+      "upstream_id": "morph-minimax3-428b",
+      "context_length": 262144,
+      "input_token_price_per_m": 600000,
+      "output_token_price_per_m": 2400000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "morph-v3-fast",
+      "title": "morph-v3-fast",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "morph/morph-v3-fast",
+      "upstream_id": "morph-v3-fast",
+      "context_length": 262144,
+      "input_token_price_per_m": 800000,
+      "output_token_price_per_m": 1200000,
+      "pricing_source": "https://www.morphllm.com/api/models/json"
+    },
+    {
+      "display_name": "morph-v3-large",
+      "title": "morph-v3-large",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "morph/morph-v3-large",
+      "upstream_id": "morph-v3-large",
+      "context_length": 262144,
+      "input_token_price_per_m": 900000,
+      "output_token_price_per_m": 1900000,
+      "pricing_source": "https://www.morphllm.com/api/models/json"
+    },
+    {
+      "display_name": "morph-qwen35-397b",
+      "title": "morph-qwen35-397b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.5-397b-a17b",
+      "upstream_id": "morph-qwen35-397b",
+      "context_length": 262144,
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 3500000,
+      "cached_input_token_price_per_m": 300000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "morph-qwen36-27b",
+      "title": "morph-qwen36-27b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.6-27b",
+      "upstream_id": "morph-qwen36-27b",
+      "context_length": 131072,
+      "input_token_price_per_m": 290000,
+      "output_token_price_per_m": 2400000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "morph-glm52-744b",
+      "title": "morph-glm52-744b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.2",
+      "upstream_id": "morph-glm52-744b",
+      "context_length": 1048576,
+      "input_token_price_per_m": 643000,
+      "output_token_price_per_m": 1978000,
+      "pricing_source": "https://www.morphllm.com/api/models/json",
+      "routable": false,
+      "cached_input_token_price_per_m": 217000,
+      "routable_reason": "awaiting-canary"
+    },
+    {
+      "display_name": "morph-dsv41flash-1017",
+      "title": "morph-dsv41flash-1017",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1017",
+      "upstream_id": "morph-dsv41flash-1017",
+      "context_length": 1048576,
+      "input_token_price_per_m": 59000,
+      "output_token_price_per_m": 520000,
+      "cached_input_token_price_per_m": 5000,
+      "pricing_source": "https://www.morphllm.com/api/models/json",
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-12-18"
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "title": "morph-dsv41flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "morph-dsv41flash-1214",
+      "context_length": 1048576,
+      "pricing_source": "https://www.morphllm.com/api/models/json",
+      "routable": true,
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 300000,
+      "cached_input_token_price_per_m": 2000
+    }
+  ],
+  "generated_at": "2026-12-25T04:37:08Z",
+  "model_count": 12
+}

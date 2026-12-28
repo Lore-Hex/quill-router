@@ -179,10 +179,10 @@
       "supported_features": [
         "streaming"
       ],
-      "routable": true,
       "input_token_price_per_m": 2200000,
       "output_token_price_per_m": 11000000,
-      "cached_input_token_price_per_m": 220000
+      "cached_input_token_price_per_m": 220000,
+      "routable": true
     },
     {
       "display_name": "v3.1",
@@ -1570,7 +1570,8 @@
       "title": "us.anthropic.claude-haiku-5-5",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1584,7 +1585,9 @@
       "context_length": 1000000,
       "max_output_tokens": 128000,
       "supported_features": [
-        "streaming"
+        "streaming",
+        "function-calling",
+        "tool-choice"
       ],
       "routable": true,
       "input_token_price_per_m": 110000,
@@ -1636,7 +1639,8 @@
       "title": "us.anthropic.claude-opus-5-5",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1650,7 +1654,9 @@
       "context_length": 1000000,
       "max_output_tokens": 128000,
       "supported_features": [
-        "streaming"
+        "streaming",
+        "function-calling",
+        "tool-choice"
       ],
       "routable": true,
       "input_token_price_per_m": 4400000,
@@ -1662,7 +1668,8 @@
       "title": "us.anthropic.claude-sonnet-5-5",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1676,12 +1683,40 @@
       "context_length": 1000000,
       "max_output_tokens": 128000,
       "supported_features": [
-        "streaming"
+        "streaming",
+        "function-calling",
+        "tool-choice"
       ],
       "routable": true,
       "input_token_price_per_m": 2200000,
       "output_token_price_per_m": 11000000,
       "cached_input_token_price_per_m": 110000
+    },
+    {
+      "display_name": "Claude Sonnet 5.6",
+      "title": "us.anthropic.claude-sonnet-5-6",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-sonnet-5.6",
+      "upstream_id": "us.anthropic.claude-sonnet-5-6",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "streaming"
+      ],
+      "input_token_price_per_m": 2200000,
+      "output_token_price_per_m": 11000000,
+      "cached_input_token_price_per_m": 110000,
+      "routable": true
     },
     {
       "display_name": "gpt-6.1-terra",
@@ -1708,11 +1743,89 @@
       "routable_reason": "price-unavailable",
       "unresolved_since": "2026-10-29",
       "limits_source": "placeholder"
+    },
+    {
+      "display_name": "gpt-6.2-astra",
+      "title": "openai.gpt-6.2-astra",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.2-astra",
+      "upstream_id": "openai.gpt-6.2-astra",
+      "context_length": 4096,
+      "max_output_tokens": 1024,
+      "limits_source": "placeholder",
+      "supported_features": [
+        "streaming"
+      ],
+      "routable": false,
+      "routable_reason": "price-unavailable",
+      "unresolved_since": "2026-11-30"
+    },
+    {
+      "display_name": "gpt-6.2-sol",
+      "title": "openai.gpt-6.2-sol",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.2-sol",
+      "upstream_id": "openai.gpt-6.2-sol",
+      "context_length": 4096,
+      "max_output_tokens": 1024,
+      "limits_source": "placeholder",
+      "supported_features": [
+        "streaming"
+      ],
+      "routable": false,
+      "routable_reason": "price-unavailable",
+      "unresolved_since": "2026-11-30"
+    },
+    {
+      "display_name": "gpt-6.3-astra",
+      "title": "openai.gpt-6.3-astra",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.3-astra",
+      "upstream_id": "openai.gpt-6.3-astra",
+      "context_length": 4096,
+      "max_output_tokens": 1024,
+      "limits_source": "placeholder",
+      "supported_features": [
+        "streaming"
+      ],
+      "routable": false,
+      "routable_reason": "price-unavailable",
+      "unresolved_since": "2026-12-11"
     }
   ],
   "source": "https://bedrock-mantle.us-east-1.api.aws/v1/models",
   "pricing_source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json",
-  "generated_at": "2026-11-16T09:21:39Z",
+  "generated_at": "2026-12-28T21:46:49Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 65
+  "model_count": 69
 }

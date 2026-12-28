@@ -23,6 +23,8 @@ def generation_record_body(generation: Generation) -> str:
     """Serialize lookup metadata without model-produced tool arguments."""
     payload = dataclasses.asdict(generation)
     payload.pop("tool_calls", None)
+    if generation.rampart_byok_reference_microdollars is None:
+        payload.pop("rampart_byok_reference_microdollars")
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 

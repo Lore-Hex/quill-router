@@ -21,6 +21,7 @@ from trusted_router.catalog import (
 )
 from trusted_router.config import Settings
 from trusted_router.routing import (
+    _MODEL_PROVIDER_PREFERENCE,
     _sort_endpoint_candidates,
     catalog_endpoint_candidates,
     chat_route_candidates,
@@ -1142,9 +1143,10 @@ def test_glm_52_provider_preference_does_not_override_primary_model_order(
     ]
 
 
-def test_confidential_alias_uses_exact_e2e_endpoint_pool() -> None:
+@pytest.mark.parametrize("alias", ["trustedrouter/confidential", "trustedrouter/verified"])
+def test_confidential_alias_uses_exact_e2e_endpoint_pool(alias: str) -> None:
     confidential = chat_route_endpoint_candidates(
-        {"model": "trustedrouter/confidential"},
+        {"model": alias},
         _settings(),
     )
     e2e = chat_route_endpoint_candidates(
@@ -1167,6 +1169,17 @@ def test_confidential_alias_uses_exact_e2e_endpoint_pool() -> None:
 def test_provider_incident_preference_preserves_model_and_explicit_pins(
     monkeypatch: pytest.MonkeyPatch, model_id: str, failing_provider: str,
 ) -> None:
+    # The incident preference puts the failing host last, not the hosts' live
+    # health: provider_routing_evidence.json is rewritten by the hourly price
+    # refresh, and with no preference for a model the default order follows it.
+    monkeypatch.setitem(_MODEL_PROVIDER_PREFERENCE, model_id, {failing_provider: 3_000})
+    # Rank the failing host best on measured health, so only the preference can
+    # put it last: with live evidence that already ranks it low, a routing that
+    # ignored the preference would still pass.
+    monkeypatch.setattr(
+        "trusted_router.routing.measured_provider_rank",
+        lambda provider, sort: 0 if provider == failing_provider else 2_000,
+    )
     drop_routes(monkeypatch, model_id)
     for provider in (failing_provider, "novita"):
         serve_on_fixture_route(monkeypatch, model_id, provider, author=model_id.split("/")[0])
@@ -1208,9 +1221,9 @@ def test_same_preference_tier_keeps_catalog_order(monkeypatch) -> None:
     ("requested", "expected"),
     [
         ("gpt-4.1", "openai/gpt-4.1"),
-        ("gpt-4.1-2025-04-14", "openai/gpt-4.1"),  # dated snapshot
+        ("gpt-4.1-2025-04-15", "openai/gpt-4.1"),  # unlisted date falls back to family
         ("gpt-4.1-mini", "openai/gpt-4.1-mini"),
-        ("gpt-4.1-mini-2025-04-14", "openai/gpt-4.1-mini"),  # bare + dated
+        ("gpt-4.1-mini-2025-04-15", "openai/gpt-4.1-mini"),
         ("openai/gpt-4.1", "openai/gpt-4.1"),  # canonical id unchanged
     ],
 )
@@ -1222,6 +1235,22 @@ def test_chat_route_candidates_resolves_openai_aliases(
     serve_on_fixture_route(monkeypatch, expected, "openai", author="openai")
     candidates = chat_route_candidates({"model": requested}, _settings())
     assert [c.id for c in candidates] == [expected]
+
+
+@pytest.mark.parametrize("family", ["gpt-4.1", "gpt-4.1-mini"])
+def test_listed_snapshot_takes_precedence_over_family(family, monkeypatch) -> None:
+    from dataclasses import replace
+
+    from trusted_router.catalog import MODELS
+    from trusted_router.routing import resolve_model_alias
+
+    native = f"{family}-2025-04-14"
+    public = f"openai/{native}"
+    serve_on_fixture_route(monkeypatch, f"openai/{family}", "openai", author="openai")
+    # Exercise alias resolution independently of today's snapshot availability.
+    monkeypatch.setitem(MODELS, public, replace(MODELS[f"openai/{family}"], id=public))
+    assert resolve_model_alias(native) == public
+    assert resolve_model_alias(public) == public
 
 
 def test_chat_route_candidates_unknown_model_still_rejected() -> None:

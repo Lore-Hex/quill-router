@@ -432,6 +432,7 @@ def test_verification_display_reuses_stale_total_but_post_gate_stays_strong(
     stale_flags.clear()
     start = client.post(
         "/console/account/verification/identity/start",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
     assert start.status_code == 303
@@ -491,7 +492,7 @@ def test_welcome_preserves_key_reveal_when_balance_is_unavailable(
     assert 'class="console-balance' not in response.text
     assert "sensitive backend detail" not in response.text + caplog.text
     assert "acquisition.experiment_exposed" not in caplog.text
-    assert "already been displayed" in client.get("/console/welcome?first=1").text
+    assert "data-key-already-revealed" in client.get("/console/welcome?first=1").text
 
 
 @pytest.mark.parametrize("usage,reserved,can_run", [(300_000, 0, False), (0, 300_000, False), (100_000, 100_000, True)])

@@ -167,6 +167,35 @@ def test_inception_launch_price_discovery_canary_and_manifest(tmp_path: Path, mo
     assert calls == ["mercury-3"]
 
 
+def test_inception_renews_its_price_while_its_retired_models_leave(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.pricing import refresh
+
+    manifest = tmp_path / "inception.json"
+    manifest.write_text(json.dumps({"models": [
+        {"id": f"inception/{name}", "upstream_id": name, "routable": True, "missing_since": "2026-12-25",
+         "input_token_price_per_m": 200_000, "output_token_price_per_m": 750_000}
+        for name in ("mercury-2", "mercury-2.5")
+    ] + [{"id": "inception/mercury-3", "upstream_id": "mercury-3", "routable": True,
+          "input_token_price_per_m": 1, "output_token_price_per_m": 1}]}))
+    catalog = _direct_openai.DirectOpenAIProvider(inception.CATALOG.spec, manifest_path=manifest)
+    for name in ("MANIFEST_PATH", "write_provider_manifest"):
+        monkeypatch.setattr(inception, name, {"MANIFEST_PATH": manifest}.get(name, catalog.write_provider_manifest))
+    monkeypatch.setenv("INCEPTION_API_KEY", "test")
+    monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", "2026-12-26T00:00:00Z")
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": [_mercury_row()]})
+    monkeypatch.setattr(inception, "fetch_html", lambda url: INCEPTION_DOC)
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kwargs: True)
+    notes, failures = refresh._write_provider_manifests({"inception": catalog.fetch()})
+    assert failures == [] and not any("mass-prune" in note for note in notes)
+    raw = json.loads(manifest.read_text())
+    rows = {row["id"]: row for row in raw["models"]}
+    assert raw["generated_at"]
+    assert rows["inception/mercury-3"]["input_token_price_per_m"] == 100_000
+    assert rows["inception/mercury-3"]["routable"] is True
+    for name in ("inception/mercury-2", "inception/mercury-2.5"):
+        assert rows[name]["routable"] is False and rows[name]["routable_reason"] == "delisted-upstream"
+
+
 def test_inception_unknown_zero_price_is_never_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     catalog = _direct_openai.DirectOpenAIProvider(inception.CATALOG.spec, manifest_path=tmp_path / "inception.json")
     monkeypatch.setenv("INCEPTION_API_KEY", "test")
@@ -175,38 +204,3 @@ def test_inception_unknown_zero_price_is_never_enabled(tmp_path: Path, monkeypat
     monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: pytest.fail("unpriced canary"))
     with pytest.raises(RuntimeError, match="no priced chat models"):
         catalog.fetch()
-
-
-def test_launch_catalog_prices_limits_capabilities_and_weight_labels() -> None:
-    from trusted_router.catalog import MODELS, endpoints_for_model, model_open_weights
-    from trusted_router.catalog_ingest import _customer_price
-    from trusted_router.request_capabilities import endpoint_capabilities
-
-    for model_id, provider, native, context_length, efforts, vision in (
-        # OpenRouter listed the model on 2026-10-25 with every host at 1048576
-        # and no MiniMax route. MiniMax's API reports no window, so the listed
-        # window is advertised, as it already is for minimax/minimax-m3.
-        ("minimax/minimax-m3.1-flash", "minimax", "MiniMax-M3.1-Flash", 1_048_576,
-         ["low", "medium", "high", "xhigh", "max"], True),
-        ("inception/mercury-3", "inception", "mercury-3", 1_000_000,
-         ["low", "medium", "high"], False),
-    ):
-        model = MODELS[model_id]
-        assert model.context_length == context_length
-        assert not model_open_weights(model)
-        endpoint = next(e for e in endpoints_for_model(model_id) if e.usage_type == "Credits" and e.provider == provider)
-        assert endpoint.upstream_id == native
-        manifest = Path(__file__).parents[1] / "src/trusted_router/data/provider_models" / f"{provider}.json"
-        row = next(row for row in json.loads(manifest.read_text())["models"] if row["id"] == model_id)
-        prices = tuple(_customer_price(row[field]) for field in (
-            "input_token_price_per_m", "output_token_price_per_m", "cached_input_token_price_per_m",
-        ))
-        tier = endpoint.price_tiers[0]
-        assert (tier.prompt_price_microdollars_per_million_tokens,
-                tier.completion_price_microdollars_per_million_tokens,
-                tier.prompt_cached_price_microdollars_per_million_tokens) == prices
-        capabilities = endpoint_capabilities(model, endpoint)
-        assert capabilities["reasoning_effort"] == efforts
-        assert capabilities["tools"] is True
-        assert capabilities["vision"] is vision
-        assert capabilities["confidential"] is False

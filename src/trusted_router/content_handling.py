@@ -7,10 +7,10 @@ CONTENT_HANDLING_CLAIM = (
 )
 
 # catalog_privacy.endpoint_meets_privacy_requirement enforces this: the
-# Confidential tier never admits the model maker's own service.
+# Verified tier never admits the model maker's own service.
 VENDOR_EXCLUSION_CLAIM = (
-    'With Confidential privacy (provider.min_privacy "confidential"), prompts '
-    "never reach the model vendor: a Confidential request routes only to "
+    'With Verified privacy (provider.min_privacy "confidential"), prompts '
+    "never reach the model vendor: a Verified request routes only to "
     "third-party confidential-compute hosts, and fails rather than fall back "
     "to the vendor's own API."
 )

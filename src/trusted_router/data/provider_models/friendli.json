@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for FriendliAI serverless Model API routes. Verified against https://api.friendli.ai/serverless/v1/models on 2026-06-22.",
   "provider": "friendli",
   "source": "https://api.friendli.ai/serverless/v1/models",
-  "generated_at": "2026-11-16T09:21:39Z",
-  "model_count": 12,
+  "generated_at": "2026-12-28T21:46:49Z",
+  "model_count": 14,
   "models": [
     {
       "id": "meta-llama/llama-3.3-70b-instruct",
@@ -220,7 +220,10 @@
         "parallel-tool-calls",
         "structured-outputs",
         "reasoning"
-      ]
+      ],
+      "missing_since": "2026-11-20",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "z-ai/glm-5.2",
@@ -255,7 +258,11 @@
         "parallel-tool-calls",
         "structured-outputs",
         "reasoning"
-      ]
+      ],
+      "retirement_at": "2026-12-28T00:00:00Z",
+      "missing_since": "2026-12-28",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "google/gemma-4-31B-it",
@@ -353,9 +360,9 @@
       "id": "z-ai/glm-5.3",
       "upstream_id": "zai-org/GLM-5.3",
       "context_length": 1048576,
-      "input_token_price_per_m": 1260000,
-      "output_token_price_per_m": 3960000,
-      "cached_input_token_price_per_m": 234000,
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000,
       "supported_features": [
         "tools",
         "tool-choice",
@@ -363,6 +370,66 @@
         "structured-outputs",
         "reasoning"
       ]
+    },
+    {
+      "display_name": "zai-org/GLM-5.4",
+      "title": "zai-org/GLM-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "zai-org/GLM-5.4",
+      "supported_features": [
+        "tools",
+        "tool-choice",
+        "parallel-tool-calls",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "context_length": 1048576,
+      "input_token_price_per_m": 1190000,
+      "output_token_price_per_m": 3740000,
+      "cached_input_token_price_per_m": 221000
+    },
+    {
+      "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "title": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "supported_features": [
+        "tools",
+        "tool-choice",
+        "parallel-tool-calls",
+        "structured-outputs"
+      ],
+      "context_length": 1048576,
+      "input_token_price_per_m": 250000,
+      "output_token_price_per_m": 1000000,
+      "cached_input_token_price_per_m": 5000,
+      "routable": false,
+      "unserved_hold_count": 2,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-12-24",
+      "unserved_lifted_at": "2026-12-26T08:46:18Z"
     }
   ]
 }

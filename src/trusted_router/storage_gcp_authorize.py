@@ -38,10 +38,13 @@ from trusted_router.app_markup_billing import (
     app_markup_payout_event_id,
 )
 from trusted_router.catalog import PROVIDERS
+from trusted_router.credit_refusal_read import REMEMBERED, CreditRefusalRead, LeaseUnderFloor
 from trusted_router.custom_model_billing import user_model_payout_event_id
 from trusted_router.custom_model_markup_billing import (
     custom_model_markup_payout_event_id,
 )
+from trusted_router.design_billing import MODEL as DESIGN_MODEL
+from trusted_router.provider_contracts import LOCAL_GATEWAY_MODELS
 from trusted_router.spend_windows import (
     KeyWindowLimitDecision,
     KeyWindowLimitExceeded,
@@ -49,7 +52,7 @@ from trusted_router.spend_windows import (
     utcnow,
     window_floors,
 )
-from trusted_router.stage_d import parse_pricing_snapshot
+from trusted_router.stage_d import NOT_STREAMING_SNAPSHOT_REASON, parse_pricing_snapshot
 from trusted_router.storage_gcp_batch_dml import DmlStatement, execute_batch_dml
 from trusted_router.storage_gcp_counter_dml import (
     KEY_ACCEPTED,
@@ -80,6 +83,9 @@ from trusted_router.storage_gcp_io import (
     spanner_rpc_budget,
 )
 from trusted_router.storage_gcp_request_records import (
+    LEASE_ADMIT_FLOOR,
+    LEASE_ADMIT_MISSING,
+    LEASE_ADMIT_RETIRED,
     complete_gateway_authorization_retention,
     gateway_authorization_insert_statement,
     gateway_authorization_settled_statement,
@@ -108,6 +114,7 @@ from trusted_router.storage_models import (
     Generation,
     SettleOutboxRow,
     UserModelPayout,
+    authorization_is_synthetic,
 )
 from trusted_router.types import UsageType
 
@@ -146,30 +153,92 @@ class AuthorizeOutcome:
     # The balance covers the hold but the headroom outside the fast path's
     # leases does not (docs/design/fast-admission-and-batched-settlement.md
     # section 4.4): answered 503 with Retry-After, never the 402 the enclave
-    # caches. Returned only with lease_headroom_503 on.
+    # caches. Returned only with lease_headroom_503 on, and only for a
+    # workspace whose headroom, its leases' included, is at least the fast
+    # path nodes' floor (lease_headroom_floor): under it the answer is
+    # insufficient_credits, as with lease_headroom_503 off.
     LEASE_HEADROOM = "lease_headroom"
+    # Refusals from the keyed tr_lease check in the admitting transaction
+    # (docs/design/fast-admission-terminals.md, section 4.1): returned only
+    # before any callback run has finished its statements (before the commit
+    # mark is set), so nothing was written and the caller gives the hold back
+    # and answers as a failed leased insert.
+    LEASE_MISSING = LEASE_ADMIT_MISSING
+    LEASE_RETIRED = LEASE_ADMIT_RETIRED
+    LEASE_ADMIT_FLOOR = LEASE_ADMIT_FLOOR
+    LEASE_REFUSAL_OUTCOMES = frozenset({LEASE_MISSING, LEASE_RETIRED, LEASE_ADMIT_FLOOR})
 
 
 class AuthorizeVerdict(str):
-    """String-compatible typed-authorize outcome with its window decision."""
+    """String-compatible typed-authorize outcome with its window decision,
+    and, on an insufficient_credits refusal, the read of the credit rows it
+    stands on (credit_refusal_read.py), None when there was none, and the
+    lease-aware amounts of one that live leases would have made
+    lease_headroom were the workspace not under the nodes' floor
+    (LeaseUnderFloor), None for any other."""
 
     rate_limit: KeyWindowLimitDecision | None
+    credit_read: CreditRefusalRead | None
+    lease_under_floor: LeaseUnderFloor | None
 
     def __new__(
         cls,
         outcome: str,
         *,
         rate_limit: KeyWindowLimitDecision | None = None,
+        credit_read: CreditRefusalRead | None = None,
+        lease_under_floor: LeaseUnderFloor | None = None,
     ) -> AuthorizeVerdict:
         verdict = super().__new__(cls, outcome)
         verdict.rate_limit = rate_limit
+        verdict.credit_read = credit_read
+        verdict.lease_under_floor = lease_under_floor
         return verdict
+
+
+class CreditPrecheckVerdict(str):
+    """credit_exhaustion_precheck's verdict, string-compatible, with the
+    snapshot an EXHAUSTED verdict stands on (None for any other), and, for an
+    EXHAUSTED verdict that would have been LEASE_HELD were the workspace not
+    under the nodes' floor, that snapshot's lease-aware amounts (None for any
+    other)."""
+
+    credit_read: CreditRefusalRead | None
+    lease_under_floor: LeaseUnderFloor | None
+
+    def __new__(
+        cls,
+        verdict: str,
+        *,
+        credit_read: CreditRefusalRead | None = None,
+        lease_under_floor: LeaseUnderFloor | None = None,
+    ) -> CreditPrecheckVerdict:
+        made = super().__new__(cls, verdict)
+        made.credit_read = credit_read
+        made.lease_under_floor = lease_under_floor
+        return made
 
 
 class _Reject(Exception):
     """Roll the authorize transaction back with a terminal outcome (not retried)."""
 
     def __init__(self, outcome: str) -> None:
+        self.outcome = outcome
+
+
+class _LeaseRefused(GoogleAPICallError):
+    """Roll the authorize transaction back when the keyed tr_lease check refuses.
+
+    Use the API-error lifecycle deliberately: storage_gcp_io rolls back with an
+    independent deadline floor and suppresses rollback errors, and the SDK then
+    discards the transaction without sending another rollback. A generic
+    exception would let a failed SDK rollback replace the refusal, turning a
+    refusal before the commit mark into an unexpected rollback error instead
+    of a refusal outcome, or masking the refusal after the commit mark.
+    """
+
+    def __init__(self, outcome: str) -> None:
+        super().__init__(outcome)
         self.outcome = outcome
 
 
@@ -306,6 +375,7 @@ def credit_exhaustion_precheck(
     estimate: int,
     idempotency_scope: str | None = None,
     lease_aware: bool = False,
+    lease_floor: int = 0,
 ) -> str:
     """Recheck a cached insufficient-credit verdict without locking any credit row.
 
@@ -342,6 +412,22 @@ def credit_exhaustion_precheck(
     path stays lock-free and answers today's 402; a failed credit-row read
     is DEFER, as before. Without it, no lease is read and every verdict is as
     before.
+
+    ``lease_floor`` (fastpath_lease_headroom_503_floor_micro, the fast path
+    nodes' floor) narrows LEASE_HELD to a workspace the fast path can still
+    fund: the rows' signed headroom plus what the leases hold must also be at
+    least the floor. Under it no lease can be topped up (a node refuses one
+    unless the headroom outside leases is at least the floor plus the amount
+    asked), so what the leases hold comes back only when they close, and a
+    retry cannot help before the balance runs out. The verdict is then
+    EXHAUSTED, as for these rows with no lease read, carrying the snapshot's
+    amounts (CreditPrecheckVerdict.lease_under_floor). Zero compares nothing.
+    Only a verdict that would be LEASE_HELD changes, to EXHAUSTED: no request
+    is let through, deferred or refused that was not before.
+
+    An EXHAUSTED verdict carries the snapshot it stands on (its rows and read
+    timestamp, CreditPrecheckVerdict.credit_read), for the internal route's
+    X-TR-Credit-Refusal-Read.
     """
     pt = param_types
     try:
@@ -362,6 +448,12 @@ def credit_exhaustion_precheck(
                 int(total_credits) - int(total_usage) - int(reserved)
                 for _, total_credits, total_usage, reserved, _marked in rows
             ]
+            exhausted = CreditPrecheckVerdict(
+                EXHAUSTED,
+                credit_read=CreditRefusalRead.of(
+                    REMEMBERED, estimate, available, snapshot_read_timestamp_ns(snapshot),
+                ),
+            )
             if any(bool(row[4]) for row in rows):
                 if sum(available) >= 0:
                     return HEADROOM
@@ -401,11 +493,21 @@ def credit_exhaustion_precheck(
                         workspace_id,
                         exc_info=True,
                     )
-                    return EXHAUSTED
+                    return exhausted
                 lease_held = int(held[0][0]) if held and held[0][0] is not None else 0
-                if lease_held > 0 and sum(available) + lease_held >= estimate:
-                    return LEASE_HELD
-            return EXHAUSTED
+                outside = sum(available)
+                if lease_held > 0 and outside + lease_held >= estimate:
+                    if outside + lease_held >= lease_floor:
+                        return LEASE_HELD
+                    # Under the nodes' floor the leases are a remnant no
+                    # top-up can add to: the rows' own verdict, with the
+                    # amounts the route's line carries.
+                    return CreditPrecheckVerdict(
+                        EXHAUSTED,
+                        credit_read=exhausted.credit_read,
+                        lease_under_floor=LeaseUnderFloor(outside, lease_held, int(lease_floor)),
+                    )
+            return exhausted
     except Exception:
         log.warning(
             "credit exhaustion snapshot failed; deferring to authorize transaction workspace=%s",
@@ -659,6 +761,16 @@ def authorize_atomic(
     legacy_auth_body = (
         build_auth_body(authorization_id, reservation_id) if build_auth_body is not None else None
     )
+    design_inserts: tuple[DmlStatement, ...] = ()
+    if authorization is not None and authorization.model_id == DESIGN_MODEL:
+        from trusted_router.design_jobs import DUE_KIND, JOB_KIND, DesignJobs
+        from trusted_router.storage_gcp_codec import json_body
+
+        job = DesignJobs.reservation(authorization, int(created_at.timestamp()))
+        design_inserts = (
+            entity_insert_statement(pt, JOB_KIND, job.id, json_body(job)),
+            entity_insert_statement(pt, DUE_KIND, job.due_id, json_body(job.pointer)),
+        )
 
     def _replay(transaction: Any, existing: dict) -> dict:
         if existing["idempotency_fingerprint"] != idempotency_fingerprint:
@@ -676,6 +788,15 @@ def authorize_atomic(
     speculative = not strict_budget and not skip_key_limit and speculate_key_limit
 
     batch_credit = has_credit_candidate and not strict_budget and (speculative or skip_key_limit)
+    local_opening = (
+        request_record_write_mode == "typed"
+        and authorization is not None
+        and authorization.model_id in LOCAL_GATEWAY_MODELS
+        and authorization.endpoint_id == LOCAL_GATEWAY_MODELS[authorization.model_id][1]
+        and authorization.heartbeat_seq == 1
+        and authorization.fastpath_envelope is None
+        and bool(idempotency_fingerprint)
+    )
 
     def check_prefix(counts: Sequence[int]) -> None:
         # Credit zero means underfunded or paused; key zero means missing,
@@ -698,11 +819,30 @@ def authorize_atomic(
     # admitted. The authorization row the builders write keeps the estimate.
     hold = estimate if reservation is None else reservation
 
+    def reserve_strict(transaction: Any) -> tuple[str, KeyWindowLimitDecision | None]:
+        from trusted_router.storage_gcp_strict_budget import reserve_strict_key
+
+        key_result, decision = reserve_strict_key(
+            transaction, pt, key_hash, estimate, is_byok=is_byok,
+            enforce_windows=enforce_strict_windows,
+        )
+        if key_result in {KEY_MISSING, KEY_INSUFFICIENT}:
+            raise _Reject(AuthorizeVerdict(
+                AuthorizeOutcome.KEY_MISSING if key_result == KEY_MISSING else AuthorizeOutcome.KEY_LIMIT_EXCEEDED,
+                rate_limit=decision,
+            ))
+        return key_result, decision
+
     def txn(transaction: Any) -> dict:
         if idempotency_scope is not None:
-            existing = read_reservation_by_idempotency(transaction, pt, idempotency_scope)
-            if existing is not None:
-                return _replay(transaction, existing)
+            # tr_reservation_by_idemp enforces uniqueness in the atomic batch.
+            # Duplicates roll back before replay_txn checks the fingerprint.
+            # A counter miss clears batch_credit, restoring the lookup before
+            # any sequential refusal, even if the first hold emptied the account.
+            if not (batch_credit and local_opening):
+                existing = read_reservation_by_idempotency(transaction, pt, idempotency_scope)
+                if existing is not None:
+                    return _replay(transaction, existing)
 
         # Reserve credit before key so both paths use the same counter lock order.
         # Reservation/authorization INSERTs below consume the selected shards and holds.
@@ -756,18 +896,13 @@ def authorize_atomic(
         # effect on the next request. Do not add a hot api_key/counter read here.
         strict_decision = None
         if strict_budget:
-            from trusted_router.storage_gcp_strict_budget import reserve_strict_key
-
-            key_result, strict_decision = reserve_strict_key(
-                transaction, pt, key_hash, estimate, is_byok=is_byok,
-                enforce_windows=enforce_strict_windows,
-            )
+            # reserve_strict accepts or raises; only a BYOK request on a key
+            # that excludes BYOK is admitted without a hold, and the inserts
+            # below record the hold, so a BYOK request reserves before them.
+            key_result = KEY_ACCEPTED
+            if is_byok:
+                key_result, strict_decision = reserve_strict(transaction)
             selected_key_shard = UNSHARDED
-            if key_result in {KEY_MISSING, KEY_INSUFFICIENT}:
-                raise _Reject(AuthorizeVerdict(
-                    AuthorizeOutcome.KEY_MISSING if key_result == KEY_MISSING else AuthorizeOutcome.KEY_LIMIT_EXCEEDED,
-                    rate_limit=strict_decision,
-                ))
         elif speculative:
             key_result = KEY_ACCEPTED
             selected_key_shard = key_candidates[0]
@@ -847,10 +982,16 @@ def authorize_atomic(
             ))
         # Credit before key; no client RPC between these locks and commit.
         # A zero does not stop Batch DML: check the prefix before INSERT errors.
-        statements.extend([reservation_statement, authorization_statement])
+        statements.extend((reservation_statement, authorization_statement, *design_inserts))
         execute_batch_dml(
             transaction, statements, [(1,)] * len(statements), check_prefix=check_prefix,
         )
+        if strict_budget and not is_byok:
+            # Last, so that the key's one row is locked for the commit alone:
+            # every request and settle of the key waits for that lock. Still
+            # after the credit hold (one lock order for both counters), and a
+            # refusal here rolls the inserts back with it.
+            _key_result, strict_decision = reserve_strict(transaction)
         return {
             "outcome": AuthorizeVerdict(AuthorizeOutcome.ACCEPTED, rate_limit=strict_decision),
             "reservation_id": reservation_id,
@@ -913,7 +1054,7 @@ class SettleOutcome:
     NOT_ELIGIBLE = "not_eligible"  # reaper strong read found renewed/already-terminal state
     GUARD_LOST = "guard_lost"  # reaper candidate changed after its decisive read
     AUTHORIZATION_NOT_TYPED = "authorization_not_typed"
-    LEASED_STREAM = "leased_stream"  # reaper: a heartbeated leased row, the lease's to reap; nothing written
+    LEASED = "leased"  # reaper: a leased row, the lease's to end; nothing written
     ORPHAN_CLOSED = "orphan_closed"  # reaper: a zero-hold row its settled authorization never claimed
 
 
@@ -953,10 +1094,12 @@ class ReapPassResult:
     guard_lost: int = 0
     errors: int = 0
     refunded: int = 0
+    # Of refunded, those tagged as our own synthetic monitor's.
+    synthetic_refunded: int = 0
     orphans_closed: int = 0
-    # The heartbeated leased rows the pass left to their leases: the
-    # reconcile reads each one's disposition.
-    leased: tuple[str, ...] = ()
+    # Leased rows reached despite the scan filter (written without lease_id);
+    # nothing is written for them.
+    leased: int = 0
 
     @property
     def outcome_counts(self) -> dict[str, int]:
@@ -965,7 +1108,7 @@ class ReapPassResult:
             SettleOutcome.OUTBOX_GUARDED: self.guarded,
             SettleOutcome.GUARD_LOST: self.guard_lost,
             SettleOutcome.ERROR: self.errors,
-            SettleOutcome.LEASED_STREAM: len(self.leased),
+            SettleOutcome.LEASED: self.leased,
             SettleOutcome.ORPHAN_CLOSED: self.orphans_closed,
             "refunded": self.refunded,
             "snapshot_booked": self.snapshot_bookings,
@@ -987,6 +1130,7 @@ class _ReapOneResult:
     started_marker: bool = False
     snapshot_booked: bool = False
     out_of_cohort: bool = False
+    synthetic: bool = False
     missing_key_releases: tuple[dict[str, Any], ...] = ()
     authorization_id: str = ""
 
@@ -1170,8 +1314,8 @@ def settle_atomic(
                 "missing_key_releases": [],
             }
 
-        if res["credit_reserved_micro"] > 0:
-            credit_actual = book_actual if settled_usage_type == "Credits" else 0
+        credit_actual = book_actual if settled_usage_type == "Credits" else 0
+        if res["credit_reserved_micro"] > 0 or credit_actual > 0:
             credit_count = release_credit(
                 transaction,
                 pt,
@@ -1336,26 +1480,82 @@ def _outbox_table_available(database: Any, param_types: Any) -> bool:
         return available
 
 
-# Reaper scan, two forms. The guarded form excludes holds with an outbox row
-# whose status is in GUARD_STATUSES IN THE SCAN so frozen holds never consume @limit and cannot
-# starve unguarded expired holds behind them (PR #116 review P2). The NOT
-# EXISTS runs on a snapshot, so it is ADVISORY ONLY — the strong re-read
-# inside settle_atomic(guard_outbox=True) remains the MF2 interlock.
+# Reaper scan, two forms. Both exclude rows whose authorization has lease_id
+# set (a lookup by tr_gateway_authorization's primary key), since leased rows
+# are reconciled in their own pass, and both take the earliest expiry first from
+# tr_reservation_by_expiry (settled, expires_at, then the key). That index does
+# not store the columns read, so the scan names it: left to itself the planner
+# reads all of tr_reservation on each pass. The guarded form excludes holds with
+# an outbox row whose status is in GUARD_STATUSES IN THE SCAN so frozen holds
+# never consume @limit and cannot starve unguarded expired holds behind them
+# (PR #116 review P2). The NOT EXISTS runs on a snapshot, so it is ADVISORY
+# ONLY; the strong re-read inside settle_atomic(guard_outbox=True) remains the
+# MF2 interlock.
 _REAP_SCAN_SQL = (
     "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro "
-    "FROM tr_reservation "
-    "WHERE settled=false AND expires_at < @now LIMIT @limit"
+    "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
+    "WHERE settled=false AND expires_at < @now "
+    "AND NOT EXISTS (SELECT 1 FROM tr_gateway_authorization a "
+    "WHERE a.authorization_id = tr_reservation.authorization_id "
+    "AND a.lease_id IS NOT NULL) "
+    "ORDER BY expires_at, reservation_id LIMIT @limit"
 )
 _REAP_SCAN_GUARDED_SQL = (
     "SELECT reservation_id, authorization_id, credit_reserved_micro, "  # noqa: S608
     "key_reserved_micro "
-    "FROM tr_reservation "
+    "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
     "WHERE settled=false AND expires_at < @now "
     "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "
     "WHERE o.authorization_id = tr_reservation.authorization_id "
     f"AND o.status IN ({_GUARD_STATUS_SQL})) "
-    "LIMIT @limit"
+    "AND NOT EXISTS (SELECT 1 FROM tr_gateway_authorization a "
+    "WHERE a.authorization_id = tr_reservation.authorization_id "
+    "AND a.lease_id IS NOT NULL) "
+    "ORDER BY expires_at, reservation_id LIMIT @limit"
 )
+
+# The leased rows' scan, in the same order and by the same index. Rows with an
+# outbox row whose status is in GUARD_STATUSES are excluded in the scan, as in
+# the reaper's guarded form.
+_EXPIRED_LEASED_SCAN_SQL = (
+    "SELECT authorization_id, credit_reserved_micro, key_reserved_micro "  # noqa: S608
+    "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
+    "WHERE settled=false AND expires_at < @now "
+    "AND EXISTS (SELECT 1 FROM tr_gateway_authorization a "
+    "WHERE a.authorization_id = tr_reservation.authorization_id "
+    "AND a.lease_id IS NOT NULL) "
+    "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "
+    "WHERE o.authorization_id = tr_reservation.authorization_id "
+    f"AND o.status IN ({_GUARD_STATUS_SQL})) "
+    "ORDER BY expires_at, reservation_id LIMIT @limit"
+)
+
+
+def expired_leased_authorizations(
+    database: Any,
+    param_types: Any,
+    *,
+    now: Any,
+    limit: int,
+) -> list[tuple[str, int]]:
+    """Return expired open leased authorizations and their hold in micro-dollars,
+    earliest expiry first, skipping rows with an outbox intent in GUARD_STATUSES."""
+    with database.snapshot() as snapshot:
+        rows = list(
+            snapshot.execute_sql(
+                _EXPIRED_LEASED_SCAN_SQL,
+                params={"now": now, "limit": int(limit)},
+                param_types={"now": param_types.TIMESTAMP, "limit": param_types.INT64},
+            )
+        )
+    return [
+        (
+            str(authorization_id),
+            max(int(credit_reserved_micro or 0), int(key_reserved_micro or 0)),
+        )
+        for authorization_id, credit_reserved_micro, key_reserved_micro in rows
+        if authorization_id is not None
+    ]
 
 
 def reap_expired_reservations_result(
@@ -1425,8 +1625,9 @@ def reap_expired_reservations_result(
     guard_lost = 0
     errors = 0
     refunded = 0
+    synthetic_refunded = 0
     orphans_closed = 0
-    leased: list[str] = []
+    leased = 0
     for (
         reservation_id,
         _authorization_id,
@@ -1486,8 +1687,12 @@ def reap_expired_reservations_result(
         if result.outcome == SettleOutcome.NOT_ELIGIBLE:
             not_eligible += 1
             continue
-        if result.outcome == SettleOutcome.LEASED_STREAM:
-            leased.append(result.authorization_id)
+        if result.outcome == SettleOutcome.LEASED:
+            log.warning(
+                "gateway reap skipped leased reservation without lease_id reservation_id=%s",
+                reservation_id,
+            )
+            leased += 1
             continue
         if result.outcome == SettleOutcome.OUTBOX_GUARDED:
             guarded += 1
@@ -1509,6 +1714,7 @@ def reap_expired_reservations_result(
         started_markers += int(result.started_marker)
         snapshot_bookings += int(result.snapshot_booked)
         refunded += int(not result.snapshot_booked)
+        synthetic_refunded += int(result.synthetic and not result.snapshot_booked)
         out_of_cohort += int(result.out_of_cohort)
     return ReapPassResult(
         count=count,
@@ -1521,27 +1727,24 @@ def reap_expired_reservations_result(
         guard_lost=guard_lost,
         errors=errors,
         refunded=refunded,
+        synthetic_refunded=synthetic_refunded,
         orphans_closed=orphans_closed,
-        leased=tuple(leased),
+        leased=leased,
     )
 
 
-def snapshot_generation(authorization: Any, *, actual_micro: int) -> Generation | None:
-    """The generation a reap of a stream's last snapshot records, as the
-    reaper builds it below (streamed, usage estimated, finish reason
-    reaped_snapshot, settled from the heartbeat), at a charge given: a leased
-    stream's lease booked the reap, so its cost is the lease's
-    (docs/design/fast-admission-streams.md section 6.4). None when the row
-    has no snapshot to record."""
-    if authorization.selected_endpoint_id is None or authorization.delivered_usage is None:
-        return None
-    usage = delivered_usage_counts(authorization.delivered_usage)
+def snapshot_generation(authorization: Any, *, snapshot: Any) -> Generation:
+    """Build a leased stream reap's generation from the answer's snapshot.
+
+    Uses the snapshot's counts, endpoint and charge so the row's heartbeat
+    fields are never read, since they may hold a later unforwarded heartbeat.
+    """
+    usage = {name: int(snapshot.counts[name]) for name in delivered_usage_counts(None)}
+    actual_micro = int(snapshot.charge)
     selected_provider, selected_model_id = selected_endpoint_identity(
-        authorization, authorization.selected_endpoint_id
+        authorization, snapshot.endpoint
     )
-    _uncached_input, total_input = normalized_delivered_prompt(
-        selected_provider, usage, model_id=selected_model_id
-    )
+    _uncached_input, total_input = normalized_delivered_prompt(usage)
     provider = PROVIDERS.get(selected_provider)
     app_markup_micro = (
         app_markup_microdollars_from_charge(actual_micro, authorization.app_markup_basis_points)
@@ -1674,22 +1877,18 @@ def _finalize_reaped_reservation_atomic(
             return _ReapOneResult(SettleOutcome.ORPHAN_CLOSED)
 
         started_marker = authorization.started_at is not None
-        out_of_cohort = authorization.pricing_snapshot is None
-        # A leased authorization's hold is a lease's, which books its own
-        # reap at the snapshot the owner holds: the reaper never books one,
-        # or a leased stream would be charged twice
-        # (docs/design/fast-admission-streams.md section 6.4).
-        leased = authorization.fastpath_envelope is not None
-        if leased and started_marker:
-            # A leased stream with a heartbeat: the lease reaps it at the
-            # owner's snapshot, so nothing is decided or written here; the
-            # pass hands it to the reconcile, which reads the lease's
-            # disposition (docs/design/fast-admission-streams.md section
-            # 6.4). Never a refund.
-            return _ReapOneResult(SettleOutcome.LEASED_STREAM, authorization_id=authorization_id)
-        snapshot_booked = bool(
-            snapshot_booking_enabled and started_marker and not out_of_cohort and not leased
+        out_of_cohort = (
+            authorization.pricing_snapshot is None
+            or authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
         )
+        if authorization.fastpath_envelope is not None:
+            # A leased authorization's hold belongs to its lease, never to the
+            # reaper (docs/design/fast-admission-streams.md section 6.4). The
+            # scan skips rows with lease_id set, so only a row written without
+            # its lease_id reaches here (the backfill leaves none). Write
+            # nothing and let the pass log and count it.
+            return _ReapOneResult(SettleOutcome.LEASED, authorization_id=authorization_id)
+        snapshot_booked = bool(snapshot_booking_enabled and started_marker and not out_of_cohort)
         generation: Generation | None = None
         app_markup_payout: AppMarkupPayout | None = None
         actual_micro = 0
@@ -1711,11 +1910,7 @@ def _finalize_reaped_reservation_atomic(
                 authorization.selected_endpoint_id,
                 usage,
             )
-            _uncached_input, total_input = normalized_delivered_prompt(
-                selected_provider,
-                usage,
-                model_id=selected_model_id,
-            )
+            _uncached_input, total_input = normalized_delivered_prompt(usage)
             provider = PROVIDERS.get(selected_provider)
             app_markup_micro = 0
             if authorization.app_markup_basis_points > 0:
@@ -1829,7 +2024,7 @@ def _finalize_reaped_reservation_atomic(
         # nothing on the counters is released for it.
         missing_key_releases = []
         if res.get("hold_usage_type") != "RegionalCredits":
-            if res["credit_reserved_micro"] > 0:
+            if res["credit_reserved_micro"] > 0 or actual_micro > 0:
                 credit_count = release_credit(
                     transaction,
                     pt,
@@ -1862,6 +2057,7 @@ def _finalize_reaped_reservation_atomic(
             started_marker=started_marker,
             snapshot_booked=snapshot_booked,
             out_of_cohort=out_of_cohort,
+            synthetic=authorization_is_synthetic(authorization),
             missing_key_releases=tuple(missing_key_releases),
         )
 
@@ -1980,6 +2176,7 @@ def typed_finalize_atomic(
     from trusted_router.storage_gcp_counter_dml import (
         claim_reservation,
         insert_entity_dml_at,
+        lock_credit_release_statement,
         read_reservation,
         release_credit,
         release_credit_no_debt_statement,
@@ -1988,7 +2185,11 @@ def typed_finalize_atomic(
     )
     pt = param_types
     book_actual = actual_micro if success else 0
-    book_to_byok = settled_usage_type == "BYOK"
+    external = authorization.rampart_external_usage(success, settled_usage_type, generation) if authorization else None
+    book_to_byok = settled_usage_type == "BYOK" and external is None
+    # The reservation is the wallet auditor's receipt. The generation and
+    # authorization retain the actual provider funding type (BYOK).
+    wallet_usage_type = "Credits" if external is not None else settled_usage_type
     writes = generation_writes or []
     resolved_outbox_available = (
         _outbox_table_available(database, pt) if outbox_available is None else outbox_available
@@ -2022,13 +2223,25 @@ def typed_finalize_atomic(
             or settle_outbox_intent.intent_kind != ("settle" if success else "refund")
         ):
             raise ValueError("settle_outbox_intent does not describe this finalize")
+    # F1-001: a commit on the async fence that marks no durable intent (the
+    # frozen apply, from the drain or a snapshot settle) stamps retention
+    # itself with the done-mark's guarded statements. They write only this
+    # authorization's and this reservation's terminal_at, reading those rows
+    # and this authorization's tr_settle_outbox range (the range the fenced
+    # claim already reads), never a counter row.
+    fence_retention = (
+        async_fence and activity_durable and resolved_outbox_available
+        and not mark_done and not one_commit
+    )
     attempts = 0
     eligible_attempts = 0
     fallback_reason = "none"
     rollback_ms = 0.0
     fallback_outcome = "not_attempted"
 
-    def speculative_batch(transaction: Any, *, include_claim: bool, res: dict, fold_tail: bool) -> None:
+    def speculative_batch(
+        transaction: Any, *, include_claim: bool, res: dict, fold_tail: bool, fold_retention: bool,
+    ) -> None:
         nonlocal eligible_attempts
         eligible_attempts += 1
         assert authorization is not None
@@ -2037,7 +2250,7 @@ def typed_finalize_atomic(
         if include_claim:
             statements.append(claim_reservation_statement(
                 pt, reservation_id, actual_micro=book_actual,
-                settled_usage_type=settled_usage_type, terminal_at=now,
+                settled_usage_type=wallet_usage_type, terminal_at=now,
                 defer_retention=True, outbox_available=resolved_outbox_available,
                 async_fence=async_fence,
             ))
@@ -2076,6 +2289,21 @@ def typed_finalize_atomic(
             # One-commit only; the benchmark outbox is touched nowhere else here.
             statements.append(benchmark_statement)
             counts.append((1,))
+        if fold_retention:
+            # The fence's retention stamps ride here, ahead of the counter
+            # tail, as the one-commit intent and the done-mark do, instead of
+            # in a batch of their own after it: the counter rows are then held
+            # exclusively for the tail and the commit only, not for one more
+            # round trip. They follow the claim and the authorization mark,
+            # whose writes their predicates read, exactly as before; the tail
+            # neither reads nor writes their rows, nor they its.
+            retention = done_retention_statements(
+                pt, authorization_id=authorization_id,
+                intent_kind="settle" if success else "refund",
+                reservation_id=reservation_id, now=now,
+            )
+            statements.extend(retention)
+            counts.extend([(0, 1)] * len(retention))
 
         # These hot rows are last, credit before key. A miss rolls back ALL
         # speculative writes before recovery/rollover/deletion classification;
@@ -2084,21 +2312,34 @@ def typed_finalize_atomic(
         sampled_floors = window_floors(utcnow()) if fold_tail else None
         if fold_tail:
             assert sampled_floors is not None
+            # The credit row's exclusive lock, taken where its release is
+            # about to scan it: the release keeps its tr_trust_event subquery
+            # and so cannot carry the hint itself (EXCLUSIVE_SCAN_HINT).
+            statements.append(lock_credit_release_statement(
+                pt, res["workspace_id"], res["credit_reserved_micro"],
+                shard=res["credit_shard"],
+            ))
             statements.append(release_credit_no_debt_statement(
                 pt, res["workspace_id"], res["credit_reserved_micro"], book_actual,
                 shard=res["credit_shard"],
             ))
             # The key's release in both window forms: the current one, which
-            # leaves the boundary columns unlocked (#1083), and the rolling one
-            # for a key with a window to roll forward. Exactly one matches.
+            # leaves the boundary columns out of its SET list (#1083), and the
+            # rolling one for a key with a window to roll forward. Exactly one
+            # matches. Both are hinted, so each takes the cells it scans
+            # exclusively, the boundary columns its predicate reads included,
+            # and the form that matches nothing keeps its lock (on the row, or
+            # on its key if the row is missing) until the transaction ends.
             for windows in ("current", "stale"):
                 statements.append(release_key_statement(
                     pt, str(res["key_hash"]), res["key_reserved_micro"], book_actual,
                     book_to_byok=book_to_byok, window_floors=sampled_floors,
                     shard=res["key_shard"], windows=windows,
                 ))
-            counts.extend([(1,), (0, 1), (0, 1)])
-            reasons.extend(["credit_release_zero", None, None])
+            counts.extend([(1,), (1,), (0, 1), (0, 1)])
+            # The lock statement misses exactly where the release would (a
+            # hold the row no longer covers, a row marked in debt).
+            reasons.extend(["credit_release_zero", "credit_release_zero", None, None])
 
         def check_prefix(row_counts: Sequence[int]) -> None:
             for count, reason, allowed in zip(row_counts, reasons, counts, strict=False):
@@ -2141,15 +2382,22 @@ def typed_finalize_atomic(
             and user_model_payout is None and app_markup_payout is None
             and custom_model_markup_payout is None
         )
+        # Only a batch that carries the counter tail takes the retention
+        # stamps along; every other shape runs them as before, ahead of its
+        # sequential releases, so they are never under the counter locks.
+        fold_retention = fold_tail and fence_retention
         if speculate:
-            speculative_batch(transaction, include_claim=True, res=res, fold_tail=fold_tail)
+            speculative_batch(
+                transaction, include_claim=True, res=res, fold_tail=fold_tail,
+                fold_retention=fold_retention,
+            )
         else:
             won = claim_reservation(
                 transaction,
                 pt,
                 reservation_id,
                 actual_micro=book_actual,
-                settled_usage_type=settled_usage_type,
+                settled_usage_type=wallet_usage_type,
                 terminal_at=now,
                 defer_retention=True,
                 outbox_available=resolved_outbox_available,
@@ -2270,11 +2518,11 @@ def typed_finalize_atomic(
             if marked != 1:
                 raise _SettleError("gateway_authorization update row-count != 1")
 
-        if (async_fence and request_record_typed and activity_durable and resolved_outbox_available
-                and not mark_done and not one_commit):
+        if fence_retention and request_record_typed and not fold_retention:
             # F1-001: fresh snapshot-sync has no durable intent to mark later.
             # Reuse the legacy done-mark's guarded stamps in the money commit.
             # Outstanding intents still defer TTL; retries never extend it.
+            # The folded batch above already carried them.
             retention = done_retention_statements(
                 pt, authorization_id=authorization_id,
                 intent_kind="settle" if success else "refund",
@@ -2292,8 +2540,8 @@ def typed_finalize_atomic(
         # commit. Credit goes first so its contention cannot extend the key lock.
         # The `!= 1` raises still abort the whole transaction.
         missing_key_releases = []
-        if not fold_tail and res["credit_reserved_micro"] > 0:
-            credit_actual = book_actual if settled_usage_type == "Credits" else 0
+        credit_actual = book_actual if wallet_usage_type == "Credits" else 0
+        if not fold_tail and (res["credit_reserved_micro"] > 0 or credit_actual > 0):
             credit_count = release_credit(
                 transaction,
                 pt,
@@ -2313,6 +2561,14 @@ def typed_finalize_atomic(
                 missing_key_releases.append(warning)
             if res["key_reserved_micro"] > 0 and key_count != 1:
                 raise _SettleError("key release row-count != 1")
+            if external:
+                count, warning = _release_key_or_skip_deleted(
+                    transaction, pt, {**res, "key_reserved_micro": 0}, external, book_to_byok=True,
+                )
+                if count != 1:
+                    raise _SettleError("BYOK reference booking row-count != 1")
+                if warning is not None:
+                    missing_key_releases.append(warning)
 
         return {
             "outcome": SettleOutcome.SETTLED,

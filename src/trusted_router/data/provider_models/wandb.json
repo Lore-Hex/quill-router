@@ -19,9 +19,10 @@
       "upstream_id": "deepseek-ai/DeepSeek-V3.1",
       "context_length": 163840,
       "routable": false,
-      "input_token_price_per_m": 550000,
-      "output_token_price_per_m": 1650000,
-      "missing_since": "2026-10-12",
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 1500000,
+      "cached_input_token_price_per_m": 200000,
+      "missing_since": "2026-12-22",
       "routable_reason": "delisted-upstream"
     },
     {
@@ -67,9 +68,9 @@
       "upstream_id": "deepseek-ai/DeepSeek-V4-Flash-0731",
       "context_length": 262144,
       "routable": true,
-      "input_token_price_per_m": 130000,
-      "output_token_price_per_m": 270000,
-      "cached_input_token_price_per_m": 50000
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 180000,
+      "cached_input_token_price_per_m": 15000
     },
     {
       "display_name": "DeepSeek V4-Pro",
@@ -116,7 +117,8 @@
       "context_length": 262144,
       "routable": true,
       "input_token_price_per_m": 100000,
-      "output_token_price_per_m": 340000
+      "output_token_price_per_m": 340000,
+      "cached_input_token_price_per_m": 100000
     },
     {
       "display_name": "IBM Granite 4.1 8B",
@@ -209,7 +211,8 @@
       "context_length": 131072,
       "routable": true,
       "input_token_price_per_m": 220000,
-      "output_token_price_per_m": 220000
+      "output_token_price_per_m": 220000,
+      "cached_input_token_price_per_m": 220000
     },
     {
       "display_name": "Meta Llama 3.3 70B",
@@ -230,7 +233,8 @@
       "context_length": 131072,
       "routable": true,
       "input_token_price_per_m": 710000,
-      "output_token_price_per_m": 710000
+      "output_token_price_per_m": 710000,
+      "cached_input_token_price_per_m": 710000
     },
     {
       "display_name": "MiniMax M2.5",
@@ -364,10 +368,12 @@
       "id": "nvidia/nemotron-3-ultra-550b-a55b",
       "upstream_id": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
       "context_length": 262144,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 500000,
       "output_token_price_per_m": 2150000,
-      "cached_input_token_price_per_m": 100000
+      "cached_input_token_price_per_m": 100000,
+      "missing_since": "2026-12-22",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "NVIDIA Nemotron 3.5 Lightning",
@@ -387,9 +393,9 @@
       "upstream_id": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B",
       "context_length": 262144,
       "routable": true,
-      "input_token_price_per_m": 70000,
-      "output_token_price_per_m": 200000,
-      "cached_input_token_price_per_m": 40000
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 160000,
+      "cached_input_token_price_per_m": 10000
     },
     {
       "display_name": "OpenAI GPT OSS 120B",
@@ -410,7 +416,8 @@
       "context_length": 131072,
       "routable": true,
       "input_token_price_per_m": 30000,
-      "output_token_price_per_m": 170000
+      "output_token_price_per_m": 170000,
+      "cached_input_token_price_per_m": 30000
     },
     {
       "display_name": "OpenAI GPT OSS 20B",
@@ -431,7 +438,8 @@
       "context_length": 131072,
       "routable": true,
       "input_token_price_per_m": 30000,
-      "output_token_price_per_m": 130000
+      "output_token_price_per_m": 130000,
+      "cached_input_token_price_per_m": 30000
     },
     {
       "display_name": "OpenPipe Qwen3 14B Instruct",
@@ -597,8 +605,8 @@
       "upstream_id": "Qwen/Qwen3.8-27B",
       "context_length": 262144,
       "routable": true,
-      "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 3000000,
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 1250000,
       "cached_input_token_price_per_m": 150000
     },
     {
@@ -687,7 +695,7 @@
       "upstream_id": "deepseek-ai/DeepSeek-V4-Pro-0813",
       "context_length": 1048576,
       "routable": true,
-      "input_token_price_per_m": 1310000,
+      "input_token_price_per_m": 1270000,
       "output_token_price_per_m": 3960000,
       "cached_input_token_price_per_m": 44000
     },
@@ -734,7 +742,7 @@
       "context_length": 1048576,
       "routable": true,
       "input_token_price_per_m": 130000,
-      "output_token_price_per_m": 650000,
+      "output_token_price_per_m": 590000,
       "cached_input_token_price_per_m": 2000
     },
     {
@@ -777,14 +785,129 @@
       "id": "z-ai/glm-5.3",
       "upstream_id": "zai-org/GLM-5.3",
       "context_length": 1048576,
-      "routable": false,
-      "routable_reason": "price-unavailable",
-      "unresolved_since": "2026-10-16"
+      "routable": true,
+      "input_token_price_per_m": 750000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 190000
+    },
+    {
+      "display_name": "DeepSeek V4.1-Flash-1017",
+      "title": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1017",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 6000
+    },
+    {
+      "display_name": "NVIDIA Nemotron 3.5 Super VL",
+      "title": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "upstream_id": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 470000,
+      "cached_input_token_price_per_m": 20000
+    },
+    {
+      "display_name": "Reflection Beam 1.0",
+      "title": "reflection/Beam-1.0-501B-A23B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "reflection/beam-1.0-501b-a23b",
+      "upstream_id": "reflection/Beam-1.0-501B-A23B",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 260000,
+      "output_token_price_per_m": 1000000,
+      "cached_input_token_price_per_m": 40000
+    },
+    {
+      "display_name": "DeepSeek V4.1-Flash-1214",
+      "title": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "routable": true,
+      "context_length": 1048576,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "Qwen4 35B A3B",
+      "title": "Qwen/Qwen4-35B-A3B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "Qwen/Qwen4-35B-A3B",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000
     }
   ],
   "source": "https://api.inference.wandb.ai/v1/models",
   "pricing_source": "https://wandb.ai/site/pricing/inference/",
-  "generated_at": "2026-11-16T09:21:39Z",
+  "generated_at": "2026-12-28T21:46:49Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 34
+  "model_count": 39
 }

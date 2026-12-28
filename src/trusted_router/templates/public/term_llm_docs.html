@@ -1,0 +1,51 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://github.com/term-llm/term-llm">term-llm</a> is an open-source command-line tool for chat, shell commands, file edits and agents in the terminal. It reaches TrustedRouter through its generic OpenAI-compatible provider: add one provider block to the config file and term-llm lists TrustedRouter's models, streams answers and calls tools. Setting names follow term-llm's provider docs as of <time datetime="2026-12-16">December 16, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why run term-llm on TrustedRouter</h2>
+<p>term-llm already lets you switch providers per command. TrustedRouter makes that one key: {{ public_catalog_claim() }} from 100+ providers, on one bill. You choose which providers may see a prompt: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a>, an EU-focused pool, or the end-to-end encrypted route. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when <code>term-llm exec</code> or an agent runs unattended.</p>
+</section>
+<section class="content-section" id="config"><h2>Add TrustedRouter to the config</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a> and export it as <code>TRUSTEDROUTER_API_KEY</code>.</li>
+<li>Add a provider to <code>~/.config/term-llm/config.yaml</code>:</li>
+</ol>
+<pre data-example="config-yaml"><code>default_provider: trustedrouter
+
+providers:
+  trustedrouter:
+    type: openai_compatible
+    base_url: {{ api_base_url }}
+    api_key: ${TRUSTEDROUTER_API_KEY}
+    model: anthropic/claude-sonnet-5.5
+    fast_model: google/gemini-3.1-flash-lite</code></pre>
+<p>term-llm appends <code>/chat/completions</code> to <code>base_url</code>. The key stays in the environment, not the file. If you leave out <code>api_key</code>, term-llm reads <code>TRUSTEDROUTER_API_KEY</code> by itself, because the provider is named <code>trustedrouter</code>. Leave out <code>default_provider</code> to keep your current default and pick TrustedRouter per command.</p>
+<p>Set <code>fast_model</code>: term-llm uses it for small tasks such as titles. A provider with a custom <code>base_url</code> has no built-in fast model, so without this line term-llm borrows the default provider's, and when TrustedRouter is the default there is none to borrow.</p>
+</section>
+<section class="content-section" id="call"><h2>Run a command</h2>
+<pre data-example="shell"><code>term-llm models --provider trustedrouter
+term-llm ask --provider trustedrouter "Reply with PONG only."
+term-llm ask --provider trustedrouter:trustedrouter/zdr "summarize this diff"
+term-llm exec --provider trustedrouter:openai/gpt-6.1-terra "find files over 1 GB"</code></pre>
+<p><code>term-llm models</code> reads TrustedRouter's live catalog, and tab completion after <code>--provider trustedrouter:</code> uses the same list. Everything after the first colon is the TrustedRouter model ID, slashes included.</p>
+</section>
+<section class="content-section" id="models"><h2>Which model to choose</h2>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/auto</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>TrustedRouter picks a model and provider for each request.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to providers with zero data retention.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/e2e</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to end-to-end encrypted providers.</td></tr>
+</tbody></table></div>
+<p>The <code>trustedrouter/</code> pools choose the model as well as the provider, so two runs may answer from different model families. For repeatable output in scripts, name a specific model from the <a href="/models">catalog</a>, such as <code>anthropic/claude-sonnet-5.5</code>. It stays on that model but can be served by any provider on its model page.</p>
+</section>
+<section class="content-section" id="limits"><h2>Context limits</h2>
+<p>term-llm knows context sizes for its built-in providers. For a custom provider it may not, so set <code>context_window</code> and <code>max_output_tokens</code> on the provider, or per model in a <code>models</code> list, using the numbers on the model's page in the <a href="/models">catalog</a>.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401:</strong> the key is wrong or disabled, or <code>TRUSTEDROUTER_API_KEY</code> is empty in the shell that runs term-llm. Check the key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>Model not found:</strong> use the full catalog ID with its vendor prefix, such as <code>anthropic/claude-sonnet-5.5</code>, not a bare name.</li>
+</ul>
+</section>
+</div>
+{% endblock %}
