@@ -716,13 +716,13 @@ in [`fastpath-deploy.md`](../runbooks/fastpath-deploy.md).
    new one meanwhile. A first cap on a key that had none is seen within the
    key cache's 15 s maximum age, the bound decision 17 accepts for every key
    fact.
-7. **Not in this change, and due with the change that sets `enforce`:**
+7. **What `enforce` needed besides, and has:**
    - **an alert for `key_cap.unread`.** A burst of it only passes more to
-     Python. Built since: `edge_decide_cap_unread`, by the rule of the
-     windows' alert (over 1% of a minute's reads on a node, at least three).
-     A node raises it once its release has it;
-   - **the public docs.** They do not say the lifetime limit is exact, and
-     should say what §4.5 says.
+     Python. It is `edge_decide_cap_unread`, by the rule of the windows'
+     alert (over 1% of a minute's reads on a node, at least three). A node
+     raises it once its release has it, so a release that does is pinned
+     before the setting moves;
+   - **the public docs.** They say of the total limit what §4.5 says.
 
 ## 12. Spanner cost per answered request
 
