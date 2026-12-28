@@ -844,7 +844,26 @@ locals {
   #   attribute is new. The nodes, one at a time with the other serving, then the
   #   load generator ("Taking a pinned release"). The way back is 42d333d6d, in the
   #   same order.
-  fastpath_release        = "f04ded16c3af9befee6cd6bf6823b1fb250b6c77"
+  # 9d3c7fabc (#4164): an edge counts a heartbeat's cached input once,
+  #   whatever the provider, as Python does since the same change (#4153): a
+  #   heartbeat's input is the whole prompt. Until then both counted a Claude
+  #   stream's cached tokens twice, which could stop the stream too early and charge
+  #   it too much if it was reaped. The routers have the change first, and an edge of
+  #   an older release goes on as before until its node is rolled or replaced: for the
+  #   heartbeats that it answers (step 14's tenth) nothing gets worse, and one that it
+  #   passes on can differ from Python's answer. The page "heartbeat_differs" can come
+  #   of that, and of that alone only where a line of an older edge names a Claude
+  #   stream with cached input and what=running_micro, or
+  #   edge_reason=usage_exceeds_cap where Python accepted. Any other difference, and
+  #   one that is not explained, stops step 14 as always. No size of step 14 is
+  #   counted before the routers and every serving node have the change. The release's
+  #   commit has the file of the second region's check, whose command its tests ran
+  #   (#4164). No flag of the unit, policy member, permission or startup attribute is
+  #   new. The nodes, one at a time with the other serving, then the load generator
+  #   ("Taking a pinned release"). The way back is f04ded16c, in the same order; its
+  #   edges count twice again, so if the nodes are to stay on it, they answer no
+  #   heartbeats (TR_FASTPATH_EDGE_HEARTBEAT_PERCENT at 0).
+  fastpath_release        = "9d3c7fabc0a0f6fe41931c81c5c45c1d2e40b121"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -869,6 +888,10 @@ locals {
     "f04ded16c3af9befee6cd6bf6823b1fb250b6c77" = {
       fastpath   = "698c2f71686a42eca282b7da625ecc1d1ebfe227e176cc96c6c2afa82a4ba249"
       sha256sums = "0b7b72822bbdc6a623c34736321dbd9323ae81b52c963efed5b6747bc345d1b1"
+    }
+    "9d3c7fabc0a0f6fe41931c81c5c45c1d2e40b121" = {
+      fastpath   = "6d7be5d83c5a55e7eea8ea3ba6cb1d9992d0a9fdc0ad11cae46e609cc0ae0001"
+      sha256sums = "fd893afe00f50716e57adf515716f80af6950198f286c3298d29c1ec74c02386"
     }
     "1c3331c58eef0111d8deb654e00b7c40e96c1ff8" = {
       fastpath   = "98dfa6c06e85c1c4869af6cce6d7ec59574e555f5381bf9ba5fb1bad513cb853"
