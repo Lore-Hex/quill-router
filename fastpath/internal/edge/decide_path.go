@@ -1420,10 +1420,12 @@ func (dp *decider) flush() {
 		alert, of string
 		counts    map[string]int64
 	}{{AlertWindowUnread, "window", p.windows}, {AlertCapUnread, "cap", p.caps}} {
-		if unread, reads := checks.counts["unread"], checks.counts["reads"]; unread >= WindowUnreadMin &&
-			float64(unread) > WindowUnreadShare*float64(max(reads, unread)) {
+		// With no reader a check is unread without a read.
+		unread := checks.counts["unread"]
+		made := max(checks.counts["reads"], unread)
+		if unread >= WindowUnreadMin && float64(unread) > WindowUnreadShare*float64(made) {
 			dp.alert(checks.alert, fmt.Sprintf("%d of %d %s checks passed unread (key_%[3]s.unread): their "+
-				"read failed or ran past its deadline; the %[3]s counts: %[4]s", unread, reads, checks.of, jsonOf(checks.counts)))
+				"read failed or ran past its deadline; the %[3]s counts: %[4]s", unread, made, checks.of, jsonOf(checks.counts)))
 		}
 	}
 }

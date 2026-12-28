@@ -2852,7 +2852,8 @@ func lateIn(t *testing.T, f authorizeFile, c authorizeCase, h *decideEdge,
 // TestUnreadChecksAreAlerted: a period in which more than 1% of the window
 // reads failed, at least three of them, raises their alert once, and one in
 // which the cap reads did raises theirs; fewer, or none, raise nothing, and
-// neither raises the other's.
+// neither raises the other's. A period with both raises both, each with its own
+// counts, and the next one, with none, raises nothing.
 func TestUnreadChecksAreAlerted(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		for _, v := range []struct {
@@ -2880,12 +2881,32 @@ func TestUnreadChecksAreAlerted(t *testing.T) {
 					counts(t)["reads"], counts(t)["unread"] = v.reads, v.unread
 				})
 				h.edge.decider.flush()
-				h.edge.decider.flush() // The next period has none of them.
 				raised := a.taken()
 				if got := len(raised[alert]); (got == 1) != v.alert || got > 1 || len(raised) != got {
 					t.Errorf("%s, %d unread of %d: raised %v", alert, v.unread, v.reads, raised)
 				}
+				h.edge.decider.flush()
+				if raised := a.taken(); len(raised) != 0 {
+					t.Errorf("%s, the period after %d unread of %d: raised %v", alert, v.unread, v.reads, raised)
+				}
 			}
+		}
+		h, _ := baseDecide(t)
+		a := &alerts{}
+		h.edge.decider.cfg.Alert = a.raise
+		h.edge.decider.count(func(t *decideTally) {
+			t.windows["reads"], t.windows["unread"] = 70, 5
+			t.caps["reads"], t.caps["unread"] = 40, 4
+		})
+		h.edge.decider.flush()
+		want := map[string][]string{
+			"edge_decide_window_unread": {"edge decide: 5 of 70 window checks passed unread (key_window.unread): " +
+				`their read failed or ran past its deadline; the window counts: {"reads":70,"unread":5}`},
+			"edge_decide_cap_unread": {"edge decide: 4 of 40 cap checks passed unread (key_cap.unread): " +
+				`their read failed or ran past its deadline; the cap counts: {"reads":40,"unread":4}`},
+		}
+		if raised := a.taken(); !maps.EqualFunc(raised, want, slices.Equal) {
+			t.Errorf("a period with both raised %q, want %q", raised, want)
 		}
 	})
 }
