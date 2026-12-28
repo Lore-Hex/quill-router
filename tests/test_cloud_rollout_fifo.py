@@ -169,8 +169,10 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(
 
     class Read(MemoryStore):
         """The one journal, as a deploy reads it: others' turns come before it goes on."""
+        beaten = False  # whether others wrote between its last read and its write
+
         def read(self):
-            seen = system.store.read()
+            self.beaten, seen = False, system.store.read()
             if len(inside) <= between and turns:
                 take_a_turn()
             return seen
@@ -179,6 +181,7 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(
             try:
                 system.store.write(record, generation)
             except rollout.Conflict:
+                self.beaten = True
                 lost.append(inside[-1])
                 raise
 
@@ -196,15 +199,15 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(
             try:
                 leases[ticket] = lease = admit(own[ticket], ticket)
                 assert (lease["operation_id"], lease["owner"]) == (ticket, QR.format(tickets.index(ticket)))
-            except rollout.Busy as wait:
-                assert "contention" not in str(wait), "a lost journal is no wait for a turn"
+            except rollout.Busy:
+                assert not own[ticket].coordinator.store.beaten, "a lost journal is no wait for a turn"
                 busy.append(ticket)
         except Exception as error:
             # The journal was lost each time that it was tried, and nothing was
             # written. Anything else ends the test: as a failure of its own kind,
             # since the coordinator of the turn around this one takes a Busy or a
             # Conflict for its own.
-            if type(error) is not rollout.Refused or not str(error).startswith("release journal contention"):
+            if type(error) is not rollout.Refused or not own[ticket].coordinator.store.beaten:
                 raise AssertionError(f"the turn of {ticket} failed") from error
         finally:
             inside.pop()
