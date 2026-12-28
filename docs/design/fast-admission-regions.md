@@ -312,19 +312,22 @@ while.
   (`fastpath-synthetic`, named in `scripts/deploy/fastpath_lists.sh`). One after
   the other, it sends: a stream (an authorize with the open heartbeat declared,
   two heartbeats a second apart that echo what was granted, and a settle), a
-  request that does not stream (an authorize and a refund), and
-  `GET {edge}/health`, which the edge passes to us-east4's router. Estimates are
-  a few micro-credits so a day of checks costs next to nothing. A shard's owner
-  can be the other node, so each node's check also uses the network between
-  them. It does not sign requests as a gateway and holds no token: only an
-  attested gateway has a key that the edge accepts, and a key made for a test
-  would take that away. What the edge itself decides is therefore not checked
-  here; the edge's own answers are first seen on a planned day (step 11), with
-  the same release and the same code that the first region runs. An alert
-  (`TR Fast path: second region cell check silent`) pages when no node of
-  us-east4 has written a passing line for fifteen minutes, while the existing
-  alerts on the whole database and both regions' subscriptions watch booking,
-  auditing and closing.
+  request that does not stream (an authorize and a refund), and `GET
+  {edge}/health`, which the edge passes to us-east4's router. Estimates are a
+  few micro-credits so a day of checks costs next to nothing. Each answer has to
+  be one that the edge could use: a lease and a time that it ends, a deadline
+  that a heartbeat won, a settle's own digest. The workspace has one shard, so
+  of two nodes the one that does not own it asks the other. The check does not
+  sign requests as a gateway and holds no token: only an attested gateway has a key
+  that the edge accepts, and a key made for a test would take that away. What
+  the edge itself decides is therefore not checked here; the edge's own answers
+  are first seen on a planned day (step 11), with the same release and the same
+  code that the first region runs. An alert (`TR Fast path: second region cell
+  check silent`) pages when no node of us-east4 has written a passing line for
+  fifteen minutes, while the existing alerts on the whole database and both
+  regions' subscriptions watch booking, auditing and closing. The check runs
+  beside `fastpath.service`: it is set up once that has started, and whatever
+  fails in it leaves the node serving.
 - **On planned days** the preference is turned around, and us-east4 takes every
   new request for some hours. The leases in us-central1 drain meanwhile. The
   way back is to turn it round again. This is the operator's to start.
@@ -354,12 +357,15 @@ prefers them again. An owner whose process lived on may still have its leases,
 and goes on with them. One that started again asks for new ones. If it was
 away for weeks, section 4 stops what is too old to judge.
 
-**A cell that is given up** stops in this order: out of the balancer, and then out
-of Python's list, since a router whose own cell is listed admits there; then a wait until no router can still have it in its memory, and
-its front doors have had no request, terminals for the other cell's leases
-among them; no new grant; every one of its leases **closed**; its records
-staged to the last. Only then do its auditors and stager stop. A record that a
-front door published there may be the one that the other cell's work waits for.
+**A cell that is given up** stops in this order: out of the balancer, and then
+out of Python's list, since a router whose own cell is listed admits there; the
+timer of each node's own check, which else asks for a lease every minute (the
+deploy runbook, "The second region's check"); then a wait until no router can
+still have it in its memory, and its front doors have had no request, terminals
+for the other cell's leases among them; no new grant; every one of its leases
+**closed**; its records staged to the last. Only then do its auditors and stager
+stop. A record that a front door published there may be the one that the other
+cell's work waits for.
 
 ## 8. What must be shown
 
@@ -389,7 +395,7 @@ front door published there may be the one that the other cell's work waits for.
 | 5 | Section 5's code, with one cell configured | a full review of each change | the release before |
 | 6 | The hourly gates, `close_off.py` and the alerts take cells. The firewall and the second release bucket | 5 on every node, read from each process | nothing uses them yet |
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |
-| 8 | The first node there, and then the second: in no backend, and not in Python's list. Each node runs the minute check of section 6 against its own front door and edge, and the silence alert turns on from the node map; us-east4's policy lets its edge admit | 7, a pinned release whose `loadgen` takes `-check`, the two policies below, and the rule below | the cell is given up as section 7 says |
+| 8 | The first node there, and then the second: in no backend, and not in Python's list. Each node runs the minute check of section 6 against its own front door and edge, and the silence alert turns on from the node map; us-east4's policy lets its edge admit. Step 9 waits until Monitoring has a point of that alert's metric from after it was switched on | 7, a pinned release whose `loadgen` takes `-check`, the two policies below, and the rule below | the cell is given up as section 7 says |
 | 9 | The load run | a week of 8 with nothing paged | stop it |
 | 10 | us-east4 in Python's list; and, once every region's routers and the settle drain have it, in the edge's backend, not preferred | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both, the backend first |
 | 11 | The first planned day | a week of 10 | turn it round |
@@ -407,11 +413,11 @@ only check.
 
 **Two policies page when nothing is compared**, `TR Fast path: no settle
 compared` and `TR Fast path: no heartbeat compared`, and each sums the points of
-all nodes. Each pages only while the edge has all of its route, so the
-heartbeats' is off until step 13 is there. The program of section 6 has the
-second cell compare something now and then: a hundredth of what it sends, once
-the edge answers settles and heartbeats. That alone could keep both from saying
-that the first cell has stopped. So before the second cell's first node each
+all nodes. Each pages only while the edge has all of its route. The check of
+section 6 gives neither a point, since its requests are no gateway's and the edge
+compares none of them. A day on which customers' requests reach the second cell
+does: a hundredth of what the edge there answers. That alone could keep both from
+saying that the first cell has stopped. So before the second cell's first node each
 counts the nodes of the region that the balancer sends to, by their zone. From
 step 10 on it can send to either. One policy for each region would then page
 where no customer is, since that hundredth can be silent for hours with nothing

@@ -79,9 +79,7 @@ func main() {
 // run runs the load generator as args say, and prints its report to out;
 // with -database it starts only once ready, asked of the database, allows.
 func run(args []string, out io.Writer, ready readiness) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return runWith(ctx, args, out, ready, defaultCheckOptions())
+	return runWith(context.Background(), args, out, ready, defaultCheckOptions())
 }
 
 func runWith(ctx context.Context, args []string, out io.Writer, ready readiness, opts checkOptions) error {
@@ -205,6 +203,8 @@ func runWith(ctx context.Context, args []string, out io.Writer, ready readiness,
 		defer log.Close()
 		cfg.Log = log
 	}
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	if *database != "" {
 		if ready == nil {
 			return errors.New("-database: no store to ask")

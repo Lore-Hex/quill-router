@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,7 +49,7 @@ type checkOptions struct {
 
 func defaultCheckOptions() checkOptions {
 	return checkOptions{
-		client:         &http.Client{Transport: &http.Transport{}},
+		client:         &http.Client{Transport: &http.Transport{DisableKeepAlives: true}},
 		heartbeatEvery: time.Second,
 		retryDelays:    defaultCheckRetryDelays,
 		seed:           rand.Uint64,
@@ -78,6 +79,38 @@ type edgeReport struct {
 	OK      bool   `json:"ok"`
 	Outcome string `json:"outcome"`
 	Status  int    `json:"status,omitempty"`
+}
+
+// checkedGateway is the node's front door, held to what its callers need of an
+// answer (internal/edge asks the same): one that they could not use is an error.
+type checkedGateway struct{ loadgen.Gateway }
+
+var errUnusable = errors.New("an answer that no caller could use")
+
+func (c checkedGateway) Authorize(ctx context.Context, a frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+	got, err := c.Gateway.Authorize(ctx, a)
+	if err == nil && got.Status == frontdoor.Admitted &&
+		(got.Envelope == "" || got.Lease == "" || !got.EndOfLife.After(time.Now())) {
+		err = errUnusable
+	}
+	return got, err
+}
+
+func (c checkedGateway) Heartbeat(ctx context.Context, hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+	got, err := c.Gateway.Heartbeat(ctx, hb)
+	if err == nil && got.Status == frontdoor.Accepted && !got.Deadline.After(time.Now()) {
+		err = errUnusable
+	}
+	return got, err
+}
+
+func (c checkedGateway) Settle(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
+	got, err := c.Gateway.Settle(ctx, s)
+	want := sha256.Sum256(s.Full)
+	if err == nil && got.Status == frontdoor.Won && got.Kind == record.Settle && !bytes.Equal(got.Digest, want[:]) {
+		err = errUnusable
+	}
+	return got, err
 }
 
 // checkCell is the second region's check (docs/design/fast-admission-regions.md,
@@ -121,7 +154,7 @@ func checkRequest(ctx context.Context, front, workspace string, stream bool, opt
 	}
 	var logged bytes.Buffer
 	if _, err := loadgen.Run(ctx, loadgen.Config{
-		Gateways: []loadgen.Gateway{frontdoor.Gateway{Client: opts.client, Base: front}},
+		Gateways: []loadgen.Gateway{checkedGateway{frontdoor.Gateway{Client: opts.client, Base: front}}},
 		// One generation: the rate's first within the duration.
 		Rate: 1000, Duration: time.Millisecond, MaxInFlight: 1,
 		Workspaces: []string{workspace}, Mix: mix, Seed: opts.seed(), Log: &logged,
@@ -142,9 +175,8 @@ func checkRequest(ctx context.Context, front, workspace string, stream bool, opt
 	}
 	done := g.Terminal
 	if done != nil {
-		said.Terminal = known(done.Status, string(frontdoor.Won), string(frontdoor.Recorded), string(frontdoor.Settled),
-			string(frontdoor.Failed), string(frontdoor.Invalid), string(frontdoor.EndpointMismatch),
-			"lost", "dropped", "cancelled", "error")
+		// The client refuses a status that it doesn't know.
+		said.Terminal = done.Status
 		said.TerminalTries = len(done.Tries)
 		said.Won = known(string(done.Won), string(record.Settle), string(record.Refund), string(record.Reap), string(record.Release))
 	}
@@ -178,18 +210,21 @@ func checkEdge(ctx context.Context, edge string, client *http.Client) edgeReport
 		return edgeReport{Outcome: ended(ctx, "unreachable")}
 	}
 	defer resp.Body.Close()
-	said := edgeReport{Status: resp.StatusCode}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	said := edgeReport{Outcome: "bad_status", Status: resp.StatusCode}
+	if resp.StatusCode/100 == 3 {
+		said.Outcome = "redirect"
+	}
+	if resp.StatusCode != http.StatusOK {
+		return said
+	}
+	const most = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, most+1))
 	members, unread := record.DecodeStrictObject(body)
 	status, unsaid := record.DecodeStrictString(members["status"])
 	switch {
-	case resp.StatusCode/100 == 3:
-		said.Outcome = "redirect"
-	case resp.StatusCode != http.StatusOK:
-		said.Outcome = "bad_status"
-	case err != nil:
+	case err != nil || ctx.Err() != nil:
 		said.Outcome = ended(ctx, "unreachable")
-	case unread != nil:
+	case len(body) > most || unread != nil:
 		said.Outcome = "bad_json"
 	case unsaid != nil || status != "ok":
 		said.Outcome = "bad_body"

@@ -420,23 +420,6 @@ if [ -n "$decide_cache_wait" ]; then
   fi
   cache_wait_flags="-edge-decide-cache-wait $decide_cache_wait"
 fi
-# The second region's minute cell check (docs/design/fast-admission-regions.md,
-# section 6): fastpath-cell-check names the internal synthetic workspace (a
-# lower-case UUID) and needs the edge. Validated before anything is installed
-# so a bad value leaves an earlier install and unit untouched.
-cell_check="$(attribute fastpath-cell-check)" || exit 1
-if [ -n "$cell_check" ]; then
-  # The whole value, newlines included, as for the hedge; explicit hex digits
-  # keep locale collation from accepting upper-case letters.
-  if ! [[ "$cell_check" =~ ^[0123456789abcdef]{8}-[0123456789abcdef]{4}-[0123456789abcdef]{4}-[0123456789abcdef]{4}-[0123456789abcdef]{12}$ ]]; then
-    echo "fastpath: fastpath-cell-check is a lower-case UUID or absent; the startup script stops here" | systemd-cat -t fastpath -p err
-    exit 1
-  fi
-  if [ -z "$edge_flags" ]; then
-    echo "fastpath: fastpath-cell-check needs the edge; the startup script stops here" | systemd-cat -t fastpath -p err
-    exit 1
-  fi
-fi
 install -d /opt/fastpath
 # The release is verified before any of it is installed. The release
 # workflow publishes SHA256SUMS beside the binaries, and infra/fastpath.tf
@@ -544,24 +527,29 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 systemctl enable --now fastpath
-# The minute cell check (docs/design/fast-admission-regions.md, section 6):
-# runs on a oneshot service driven by a timer when fastpath-cell-check is set
-# and the release carries loadgen, with no dependency that can stop, restart or
-# slow fastpath.service. Absent, or on a release without loadgen, any timer
-# from an earlier start is stopped, disabled and removed.
-have_loadgen=false
-case " $staged " in
-  *" loadgen "*) have_loadgen=true ;;
-esac
-if [ -n "$cell_check" ] && [ "$have_loadgen" = true ]; then
-  cat > /etc/systemd/system/fastpath-check.service <<CHECK_UNIT
+# The second region's check (docs/design/fast-admission-regions.md, section 6), on a
+# node whose fastpath-cell-check names the workspace that it uses. The service has
+# started by now, and whatever fails here fails the check alone: its silence pages.
+set +e
+(
+  set -e
+  workspace="$(attribute fastpath-cell-check)"
+  systemctl disable --now fastpath-check.timer 2>/dev/null || true
+  rm -f /etc/systemd/system/fastpath-check.timer /etc/systemd/system/fastpath-check.service
+  systemctl daemon-reload
+  if [ -z "$workspace" ]; then exit 0; fi
+  # Explicit hex digits: a range could take upper-case letters by the locale.
+  if ! [[ "$workspace" =~ ^[0123456789abcdef]{8}(-[0123456789abcdef]{4}){3}-[0123456789abcdef]{12}$ ]] ||
+    [ -z "$edge_flags" ] || [[ " $staged " != *" loadgen "* ]]; then
+    exit 1
+  fi
+  cat > /etc/systemd/system/fastpath-check.service <<CHECK
 [Unit]
 Description=TrustedRouter fast path cell check ($release)
-After=network-online.target fastpath.service
 
 [Service]
 Type=oneshot
-ExecStart=/opt/fastpath/loadgen -check -front http://$address -edge http://$${address%:*}:${edge_port} -workspace $cell_check
+ExecStart=/opt/fastpath/loadgen -check -front http://$address -edge http://$${address%:*}:${edge_port} -workspace $workspace
 TimeoutStartSec=60
 DynamicUser=yes
 CapabilityBoundingSet=
@@ -569,27 +557,24 @@ PrivateDevices=yes
 ProtectControlGroups=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
-CHECK_UNIT
-  cat > /etc/systemd/system/fastpath-check.timer <<'CHECK_TIMER'
+CHECK
+  cat > /etc/systemd/system/fastpath-check.timer <<'CHECK'
 [Unit]
-Description=Run TrustedRouter fast path cell check every minute
+Description=Every minute, the TrustedRouter fast path cell check
 
 [Timer]
-OnCalendar=*-*-* *:*:00
+OnCalendar=minutely
 AccuracySec=1s
 RandomizedDelaySec=50s
 FixedRandomDelay=yes
-Unit=fastpath-check.service
 
 [Install]
 WantedBy=timers.target
-CHECK_TIMER
+CHECK
   systemctl daemon-reload
   systemctl enable --now fastpath-check.timer
-else
-  systemctl stop fastpath-check.timer 2>/dev/null || true
-  systemctl disable fastpath-check.timer 2>/dev/null || true
-  systemctl stop fastpath-check.service 2>/dev/null || true
-  rm -f /etc/systemd/system/fastpath-check.timer /etc/systemd/system/fastpath-check.service
-  systemctl daemon-reload
+)
+if [ $? != 0 ]; then
+  echo "fastpath: the cell check is not set up: it needs a workspace's lower-case UUID, the edge and a release with loadgen" |
+    systemd-cat -t fastpath -p warning
 fi

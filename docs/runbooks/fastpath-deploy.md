@@ -3819,17 +3819,43 @@ the first node of `us-east4` is made** (a release that omits `loadgen` logs a
 warning and writes no timer; a release whose `loadgen` does not know `-check`
 fails every run).
 
-After the first `us-east4` node starts, read its first passing line and confirm
-that `TR Fast path: second region cell check silent` (enabled automatically once
-`google_compute_instance.fastpath_node` has a `us-east4` node) has a point
-after its `mutateTime`, since an absence policy needs a first point before it
-can page on silence:
+After the first `us-east4` node starts, read its first passing lines:
 
 ```bash
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-east4-" AND labels.unit="fastpath-check.service" AND jsonPayload.MESSAGE=~"^fastpath cell check: ok=true "' \
   --project=quill-cloud-proxy --freshness=15m --limit=10 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
+
+**Nothing goes on to the next step until Monitoring has a point of them**, from
+after the apply that switched on `TR Fast path: second region cell check silent`.
+That is the policy on their absence, on while `google_compute_instance.fastpath_node`
+has a `us-east4` node, and it can page only once it has seen a first point: a timer
+that never ran would stay silent for good, and lines in the log do not say that
+Monitoring counts them. With `APPLY_TIME` as in `infra/README.md`, "After an apply",
+where the answer is explained, too:
+
+```bash
+curl -sG -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+  https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+  --data-urlencode 'filter=metric.type="logging.googleapis.com/user/fastpath_cell_check_ok"' \
+  --data-urlencode "interval.startTime=${APPLY_TIME}" \
+  --data-urlencode "interval.endTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --data-urlencode view=HEADERS
+```
+
+**To stop the check**, as when the cell is given up (`docs/design/fast-admission-regions.md`
+section 7): its requests ask for a lease every minute, so no owner's lease goes idle
+and closes while it runs. On each node of `us-east4`:
+
+```bash
+sudo systemctl disable --now fastpath-check.timer
+```
+
+A check that is under way ends by itself within 45 seconds: wait a minute, and read
+no newer line of either kind. A start of the node sets the timer up again, so take
+the node out, or start none, before you look for closed leases. The silence policy
+pages a quarter of an hour later. Snooze it first.
 
 The check does not wait until its leases are booked and closed. That is watched
 by the policies that are there already (`infra/fastpath_alerts.tf`): the ones on

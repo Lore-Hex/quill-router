@@ -773,17 +773,15 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
   notification_channels = local.fastpath_alert_channels
 }
 
-# The second region's minute cell check (docs/design/fast-admission-regions.md,
-# section 6): each second-region node runs fastpath-check.service every minute
-# and prints one line to stdout. A passing line begins
-# "fastpath cell check: ok=true "; no such line from any second-region node for
-# fifteen minutes pages. A single bad minute alerts nobody. Enabled only while
-# google_compute_instance.fastpath_node has a node in the second region.
+# The second region's check (docs/design/fast-admission-regions.md, section 6):
+# each of its nodes checks itself every minute and writes one line. No passing one
+# from any of them for fifteen minutes pages; one bad minute pages no one. On while
+# the region has a node.
 locals {
   fastpath_cell_check_ok_filter = join(" AND ", [
     "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
     "labels.unit=\"fastpath-check.service\"",
-    "jsonPayload.MESSAGE=~\"^fastpath cell check: ok=true \"",
+    "jsonPayload.MESSAGE=~\"^fastpath cell check: ok=true took_ms=[0-9]+$\"",
   ])
   fastpath_second_region_has_nodes = length([
     for node in google_compute_instance.fastpath_node : node.zone
@@ -819,7 +817,8 @@ resource "google_monitoring_alert_policy" "fastpath_cell_check_absent" {
         "metric.type = \"logging.googleapis.com/user/${google_logging_metric.fastpath_cell_check_ok.name}\"",
         "resource.labels.zone = starts_with(\"${local.fastpath_second_region}-\")",
       ])
-      duration = "900s"
+      # With the minute that a point stays in the window below: fifteen minutes.
+      duration = "840s"
 
       aggregations {
         alignment_period     = "60s"
@@ -833,12 +832,13 @@ resource "google_monitoring_alert_policy" "fastpath_cell_check_absent" {
     }
   }
 
+  # The longest there is, as for "nothing compared" above: here no data is the fault.
   alert_strategy {
-    auto_close = "1800s"
+    auto_close = "604800s"
   }
 
   documentation {
-    content   = "No fast path node in ${local.fastpath_second_region} has written a passing cell check line (`fastpath cell check: ok=true ...`) for 15 minutes. No customer traffic is affected while no load balancer leads to ${local.fastpath_second_region}. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "No fast path node in ${local.fastpath_second_region} has passed its check of itself for 15 minutes. Customers depend on that region as soon as TR_FASTPATH_CELLS names it or a load balancer leads to it. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 
