@@ -26,4 +26,5 @@ def test_the_alert_matches_every_failed_run_of_both_deployed_jobs() -> None:
         'protoPayload.methodName="/Jobs.RunJob"',
         "severity>=ERROR",
     ]
-    assert alert.count("filter = local.media_check_failed_filter") == 1
+    used = [line.strip() for line in alert.splitlines() if line.strip().startswith("filter")]
+    assert used == ["filter = local.media_check_failed_filter"]
