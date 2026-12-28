@@ -1,8 +1,7 @@
 """SpannerGenerationSource.fetch on the native GoogleSQL emulator.
 
-Holds the sharded tr_generation_by_end reader to the old
-tr_generation_by_terminal_at statement on the same rows and order across equal
-ends, a shard holding more rows than the limit, an empty shard, rows outside
+Holds the sharded tr_generation_by_end reader to the plain statement by the time of
+the end, which it took the place of, on the same rows and order across equal ends, a shard holding more rows than the limit, an empty shard, rows outside
 the window, and a limit larger than all rows.
 """
 
@@ -22,17 +21,10 @@ from trusted_router.types import UsageType
 
 pytestmark = pytest.mark.xdist_group("conformance-spanner-emulator")
 
-_OLD_INDEX_SQL = (
-    "SELECT payload FROM "
-    "tr_generation@{FORCE_INDEX=tr_generation_by_terminal_at} "
+_BY_TIME_SQL = (
+    "SELECT payload FROM tr_generation "
     "WHERE terminal_at >= @start AND terminal_at < @end "
     "ORDER BY terminal_at DESC, generation_id LIMIT @limit"
-)
-_LEGACY_LITERAL_SQL = (
-    "SELECT payload FROM "
-    "tr_generation@{FORCE_INDEX=tr_generation_by_terminal_at} "
-    "WHERE terminal_at >= @start AND terminal_at < @end "
-    "ORDER BY terminal_at DESC LIMIT @limit"
 )
 
 
@@ -59,9 +51,8 @@ def _make_generation(generation_id: str, created_at: dt.datetime, cost: int) -> 
     )
 
 
-def _query_old(
+def _by_time(
     database: Any,
-    sql: str,
     *,
     start: dt.datetime,
     end: dt.datetime,
@@ -69,7 +60,7 @@ def _query_old(
 ) -> list[Generation]:
     with database.snapshot() as snapshot:
         rows = snapshot.execute_sql(
-            sql,
+            _BY_TIME_SQL,
             params={"start": start, "end": end, "limit": limit},
             param_types={
                 "start": param_types.TIMESTAMP,
@@ -81,7 +72,7 @@ def _query_old(
 
 
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
-def test_delivery_reader_matches_old_index_across_shards_ties_and_limits(
+def test_delivery_reader_matches_the_plain_statement_across_shards_ties_and_limits(
     native_emulator_resources: tuple[Any, str],
     backend: str,
     unique: str,
@@ -246,25 +237,14 @@ def test_delivery_reader_matches_old_index_across_shards_ties_and_limits(
         # exact count, and larger than all rows.
         for limit in (1, 3, 7, 15, len(expected_all), len(expected_all) + 50):
             got = source.fetch(start=start, end=end, limit=limit)
-            old = _query_old(database, _OLD_INDEX_SQL, start=start, end=end, limit=limit)
+            plain = _by_time(database, start=start, end=end, limit=limit)
             assert got == expected_all[:limit], f"limit={limit}"
-            assert got == old, f"limit={limit}"
-
-        # Distinct-timestamp sub-window: today's literal statement (without the
-        # generation_id tie-breaker) also returns the exact same rows and order.
-        distinct_start = start + 14 * minute
-        distinct_end = start + 26 * minute
-        got_distinct = source.fetch(start=distinct_start, end=distinct_end, limit=10)
-        legacy_distinct = _query_old(
-            database, _LEGACY_LITERAL_SQL, start=distinct_start, end=distinct_end, limit=10,
-        )
-        assert len(got_distinct) == 2
-        assert got_distinct == legacy_distinct
+            assert got == plain, f"limit={limit}"
 
         # Empty window returns no rows from either statement.
         empty_start = start - dt.timedelta(hours=5)
         empty_end = start - dt.timedelta(hours=4)
         assert source.fetch(start=empty_start, end=empty_end, limit=10) == []
-        assert _query_old(database, _OLD_INDEX_SQL, start=empty_start, end=empty_end, limit=10) == []
+        assert _by_time(database, start=empty_start, end=empty_end, limit=10) == []
     finally:
         database.run_in_transaction(delete_rows)

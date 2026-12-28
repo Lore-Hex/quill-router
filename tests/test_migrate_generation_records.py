@@ -49,9 +49,6 @@ EXPECTED_COLUMN_DDL = _words(
     "ALTER TABLE tr_generation ADD COLUMN end_shard INT64 "
     "AS (MOD(MOD(FARM_FINGERPRINT(generation_id), 16) + 16, 16))"
 )
-EXPECTED_OLD_INDEX_DDL = _words(
-    "CREATE INDEX tr_generation_by_terminal_at ON tr_generation(terminal_at DESC) STORING (payload)"
-)
 EXPECTED_END_INDEX_DDL = _words(
     "CREATE INDEX tr_generation_by_end ON tr_generation(end_shard, terminal_at DESC)"
 )
@@ -128,7 +125,6 @@ if command[2:-1] == ["execute-sql"]:
     of = {
         ("TABLES", "TABLE_NAME = 'tr_generation'"): "table",
         ("COLUMNS", "COLUMN_NAME = 'end_shard'", "TABLE_NAME = 'tr_generation'"): "column",
-        ("INDEXES", "INDEX_NAME = 'tr_generation_by_terminal_at'"): "old_index",
         ("INDEXES", "INDEX_NAME = 'tr_generation_by_end'"): "end_index",
     }.get((asked[2], *where))
     if of is None or (asked[1] == "INDEX_STATE" and of != "end_index"):
@@ -167,7 +163,6 @@ words = " ".join(re.findall(r"\w+|[^\w\s]", flags["--ddl"]))
 for makes, begins, needs in (
     ("table", r"(?i:CREATE TABLE) tr_generation \(", ()),
     ("column", r"(?i:ALTER TABLE) tr_generation (?i:ADD COLUMN) end_shard ", ("table",)),
-    ("old_index", r"(?i:CREATE INDEX) tr_generation_by_terminal_at (?i:ON) tr_generation \(", ("table",)),
     ("end_index", r"(?i:CREATE INDEX) tr_generation_by_end (?i:ON) tr_generation \(", ("table", "column")),
 ):
     if re.match(begins, words):
@@ -323,12 +318,12 @@ def _statements(sql: str) -> list[str]:
 
 def test_the_go_tests_schema_is_production_s() -> None:
     """fastpath.sql has all that production's schema says of the table, whichever
-    script says it, but for the policy that deletes rows and the index by
-    terminal_at alone; and a table that was there gets the same column. The tests
-    below hold that the script sends these statements."""
+    script says it, but for the policy that deletes rows; and a table that was
+    there gets the same column. The tests below hold that the script sends these
+    statements."""
     of_generations = re.compile(r"(?:(?:CREATE|ALTER|DROP) (?:\w+ )*?|.*? ON )tr_generation\b", flags=re.I)
     made = [one for one in map(_words, spanner_ddl.DDL) if of_generations.match(one)]
-    assert made == [EXPECTED_TABLE_DDL, EXPECTED_OLD_INDEX_DDL, EXPECTED_END_INDEX_DDL]
+    assert made == [EXPECTED_TABLE_DDL, EXPECTED_END_INDEX_DDL]
     policy = " , ROW DELETION POLICY ( OLDER_THAN ( terminal_at , INTERVAL 30 DAY ) )"
     assert EXPECTED_TABLE_DDL.endswith(policy)
     table = EXPECTED_TABLE_DDL.removesuffix(policy)
@@ -377,14 +372,10 @@ def test_the_fake_takes_a_whole_command_and_no_other(tmp_path: Path, change: str
     assert (done.returncode, (state / "table").exists()) == ((0, True) if change == "as it is" else (4, False)), done
 
 
-def test_nothing_there_creates_table_with_column_both_indexes_and_waits(tmp_path: Path) -> None:
+def test_nothing_there_creates_table_with_column_and_index_and_waits(tmp_path: Path) -> None:
     run = _run_migration(tmp_path, apply=True)
     assert run.returncode == 0, run.stderr
-    assert run.ddl_statements == [
-        EXPECTED_TABLE_DDL,
-        EXPECTED_OLD_INDEX_DDL,
-        EXPECTED_END_INDEX_DDL,
-    ]
+    assert run.ddl_statements == [EXPECTED_TABLE_DDL, EXPECTED_END_INDEX_DDL]
     assert run.state_polls == 1
     assert run.sleeps == []
     # Every recorded call carried the configured project and database.
@@ -394,24 +385,16 @@ def test_nothing_there_creates_table_with_column_both_indexes_and_waits(tmp_path
         assert command[-1] == DATABASE and (flags["--project"], flags["--instance"]) == (PROJECT, INSTANCE)
 
 
-@pytest.mark.parametrize("old_index_present", [False, True], ids=["without-old-index", "with-old-index"])
-def test_table_alone_adds_column_before_new_index_and_keeps_old_index(
-    tmp_path: Path, old_index_present: bool,
-) -> None:
-    present = ("table", "old_index") if old_index_present else ("table",)
-    run = _run_migration(tmp_path, apply=True, present=present)
+def test_table_alone_adds_column_before_index(tmp_path: Path) -> None:
+    run = _run_migration(tmp_path, apply=True, present=("table",))
     assert run.returncode == 0, run.stderr
-    expected = [EXPECTED_COLUMN_DDL, EXPECTED_END_INDEX_DDL]
-    if not old_index_present:
-        expected.insert(1, EXPECTED_OLD_INDEX_DDL)
-    assert run.ddl_statements == expected
-    assert run.ddl_statements.index(EXPECTED_COLUMN_DDL) < run.ddl_statements.index(EXPECTED_END_INDEX_DDL)
+    assert run.ddl_statements == [EXPECTED_COLUMN_DDL, EXPECTED_END_INDEX_DDL]
     assert run.state_polls == 1
     assert run.sleeps == []
 
 
 def test_table_and_column_adds_only_new_index_and_waits(tmp_path: Path) -> None:
-    run = _run_migration(tmp_path, apply=True, present=("table", "column", "old_index"))
+    run = _run_migration(tmp_path, apply=True, present=("table", "column"))
     assert run.returncode == 0, run.stderr
     assert run.ddl_statements == [EXPECTED_END_INDEX_DDL]
     assert run.state_polls == 1
@@ -436,7 +419,7 @@ NOT_READY = ["", "PREPARE", "WRITE_ONLY", "WRITE_ONLY_CLEANUP", "WRITE_ONLY_VALI
 @pytest.mark.parametrize("not_ready", NOT_READY)
 @pytest.mark.parametrize("resumed", [False, True], ids=["first-run", "rerun-after-interrupt"])
 def test_waits_until_the_index_can_be_read(tmp_path: Path, resumed: bool, not_ready: str) -> None:
-    there = ("table", "column", "old_index")
+    there = ("table", "column")
     if resumed:
         run = _run_migration(tmp_path, present=(*there, "end_index"), not_ready=not_ready, not_ready_polls=3)
     else:
@@ -450,7 +433,7 @@ def test_waits_until_the_index_can_be_read(tmp_path: Path, resumed: bool, not_re
 @pytest.mark.parametrize("not_ready", NOT_READY)
 def test_an_index_that_is_never_ready_ends_the_deploy(tmp_path: Path, not_ready: str) -> None:
     run = _run_migration(
-        tmp_path, present=("table", "column", "old_index", "end_index"), not_ready=not_ready, not_ready_polls="always")
+        tmp_path, present=("table", "column", "end_index"), not_ready=not_ready, not_ready_polls="always")
     assert run.returncode == 1, run.stderr
     assert run.ddl_statements == []
     assert run.state_polls == 360
@@ -458,15 +441,14 @@ def test_an_index_that_is_never_ready_ends_the_deploy(tmp_path: Path, not_ready:
     assert run.sleeps in (["5"] * 359, ["5"] * 360)
 
 
-@pytest.mark.parametrize("which", ["table", "column", "old_index", "end_index"])
+@pytest.mark.parametrize("which", ["table", "column", "end_index"])
 def test_unreadable_existence_state_stops_without_applying_after_it(tmp_path: Path, which: str) -> None:
     present = ("table",) if which != "table" else ()
     run = _run_migration(tmp_path, apply=True, present=present, fail_query=which)
     assert run.returncode not in (0, 4), run.stderr
     # What is sent before it is a matter of the order in which the script asks.
     assert not run.ddl_after_a_failed_query
-    before = {"table": [], "column": [], "old_index": [EXPECTED_COLUMN_DDL],
-              "end_index": [EXPECTED_COLUMN_DDL, EXPECTED_OLD_INDEX_DDL]}[which]
+    before = {"table": [], "column": [], "end_index": [EXPECTED_COLUMN_DDL]}[which]
     assert run.ddl_statements == [one for one in before if one in run.ddl_statements]
     assert run.state_polls == 0
     assert run.sleeps == []
@@ -478,7 +460,7 @@ def test_failed_index_state_read_is_never_read_write_and_hits_bound(tmp_path: Pa
     run = _run_migration(
         tmp_path,
         apply=True,
-        present=("table", "column", "old_index", "end_index"),
+        present=("table", "column", "end_index"),
         fail_query="state",
         fail_state_stdout="READ_WRITE",
     )
@@ -493,7 +475,7 @@ def test_transient_state_read_failure_retries_then_succeeds(tmp_path: Path) -> N
     run = _run_migration(
         tmp_path,
         apply=True,
-        present=("table", "column", "old_index", "end_index"),
+        present=("table", "column", "end_index"),
         fail_state_once=True,
     )
     assert run.returncode == 0, run.stderr
@@ -506,10 +488,9 @@ def test_transient_state_read_failure_retries_then_succeeds(tmp_path: Path) -> N
     [
         ((), "table", [EXPECTED_TABLE_DDL]),
         (("table",), "column", [EXPECTED_COLUMN_DDL]),
-        (("table", "column"), "old_index", [EXPECTED_OLD_INDEX_DDL]),
-        (("table", "column", "old_index"), "end_index", [EXPECTED_END_INDEX_DDL]),
+        (("table", "column"), "end_index", [EXPECTED_END_INDEX_DDL]),
     ],
-    ids=["table", "column", "old_index", "end_index"],
+    ids=["table", "column", "end_index"],
 )
 def test_failed_ddl_update_stops_immediately(
     tmp_path: Path, present: tuple[str, ...], fail_ddl: str, expected_sent: list[str],
@@ -524,11 +505,11 @@ def test_failed_ddl_update_stops_immediately(
 @pytest.mark.parametrize(
     ("present", "planned"),
     [
-        ((), [EXPECTED_TABLE_DDL, EXPECTED_OLD_INDEX_DDL, EXPECTED_END_INDEX_DDL]),
-        (("table", "old_index"), [EXPECTED_COLUMN_DDL, EXPECTED_END_INDEX_DDL]),
-        (("table", "column", "old_index", "end_index"), []),
+        ((), [EXPECTED_TABLE_DDL, EXPECTED_END_INDEX_DDL]),
+        (("table",), [EXPECTED_COLUMN_DDL, EXPECTED_END_INDEX_DDL]),
+        (("table", "column", "end_index"), []),
     ],
-    ids=["nothing-there", "table-and-old-index", "all-there"],
+    ids=["nothing-there", "table-alone", "all-there"],
 )
 def test_dry_run_prints_the_statements_and_changes_nothing(
     tmp_path: Path, present: tuple[str, ...], planned: list[str],
@@ -539,5 +520,5 @@ def test_dry_run_prints_the_statements_and_changes_nothing(
     assert run.state_polls == 0
     assert run.sleeps == []
     told = _words(run.stdout + run.stderr)
-    every = [EXPECTED_TABLE_DDL, EXPECTED_COLUMN_DDL, EXPECTED_OLD_INDEX_DDL, EXPECTED_END_INDEX_DDL]
+    every = [EXPECTED_TABLE_DDL, EXPECTED_COLUMN_DDL, EXPECTED_END_INDEX_DDL]
     assert [statement for statement in every if statement in told] == planned

@@ -13,7 +13,7 @@ SOURCE_DIGESTS = {'ops/welcome/infra/welcome.sql': '6b359f6d2c142b4984dc8d18ced4
  'scripts/deploy/migrate_entity_ttl.sh': 'ad4f59b3608ff39a158244b71405ed427b5e47542665afb85370afd2cbebaa9f',
  'scripts/deploy/migrate_fastpath.sh': 'f30ec758503202160703374d0e4f528508e439540a778407f01ecffc0825177a',
  'scripts/deploy/migrate_gateway_request_index.sh': '5b9a4b18007649f3108214ab2274d216b989909a5098cf38944cad7c7ad480f2',
- 'scripts/deploy/migrate_generation_records.sh': '1d4ff3c4d42aaefea29c678bfc217346a3c41318eea8f8b5b1366a5335e88240',
+ 'scripts/deploy/migrate_generation_records.sh': '0d192b0284eb7d1e9078572d4a2caf69429acc2c58a12d27bac8db84326b065c',
  'scripts/deploy/migrate_money_primitives.sh': 'a35e4012706fa88f48be8f8d6b5abc7a3f828d36bceea59191784b58007d7e41',
  'scripts/deploy/migrate_operational_analytics_outbox.sh': 'ff4a7d8cdcfcf616065bec75a2da5927534ebde9d57e63c47c636227d78e4970',
  'scripts/deploy/migrate_operational_outbox_heartbeat.sh': '86e3386063e494e0fd1ddfeeceec5d9ada4de38af675b8715906203959f30406',
@@ -343,8 +343,6 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  'due_at) STORING (claimed_until)',
  'CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_trace_id ON tr_gateway_authorization '
  '(gateway_request_id)',
- 'CREATE INDEX tr_generation_by_terminal_at ON tr_generation(terminal_at DESC) STORING '
- '(payload)',
  'CREATE INDEX tr_generation_by_end ON tr_generation(end_shard, terminal_at DESC)',
  'CREATE INDEX tr_credit_movement_by_time ON tr_credit_movement (account_id, created_at DESC)',
  'CREATE NULL_FILTERED INDEX tr_receipt_key_versions ON tr_entities (kid, att_sha256)',
