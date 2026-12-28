@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from markdown_it import MarkdownIt
 
 from tests.test_edge_policy_new_members import _wrong
 from tests.test_fastpath_answering_settles_runbook import (
@@ -99,20 +100,27 @@ def _block(has: str) -> str:
 
 
 def _first_floor() -> tuple[str, str]:
-    """The block of the last part's first item, and what an operator copies of it. Each
-    of its lines is indented as its fence is at the least: one that is not stands
-    outside of the item, and so of the block that the page shows."""
-    item = SECTION.split(PARTS[-1], 1)[1].split("\n1. ", 1)[1].split("\n2. ", 1)[0]
-    [(whole, fence, block)] = re.findall(r"^(( *)``` *bash\n(.*?)^ *```$)", item, flags=re.M | re.S)
-    lines = block.splitlines()
-    assert all(line.startswith(fence) for line in lines if line.strip()), block
-    return whole, "\n".join(line[len(fence):] for line in lines)
+    """The section without the block of the last part's first item, and that block as
+    the page shows it, which is what an operator copies."""
+    lines = SECTION.splitlines(keepends=True)
+    after = SECTION.split(PARTS[-1], 1)[0].count("\n")
+    item, blocks = "", []
+    for token in MarkdownIt("commonmark").parse(SECTION):
+        if token.type == "list_item_open":
+            item = token.info
+        elif token.type in ("ordered_list_close", "heading_open"):
+            item = ""
+        elif token.type == "fence" and token.map and token.map[0] > after and item == "1":
+            assert token.info.strip() == "bash"
+            blocks.append(("".join(lines[:token.map[0]] + lines[token.map[1]:]), token.content))
+    [block] = blocks
+    return block
 
 
 def _read_of(*names: str) -> list[str]:
     """The section's one command with these words, as a shell gives them to it. The
     first floor has a test of its own, which runs it."""
-    [found] = _reads_of(SECTION.replace(_first_floor()[0], ""), *names)
+    [found] = _reads_of(_first_floor()[0], *names)
     return found
 
 
