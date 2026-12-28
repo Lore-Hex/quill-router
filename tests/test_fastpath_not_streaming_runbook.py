@@ -10,7 +10,6 @@ import itertools
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +27,7 @@ from tests.test_fastpath_answering_settles_runbook import (
     RUNBOOK,
     SERVES,
     _apart,
+    _commands_of,
     _env_of,
     _iso,
     _look_at_the_routers,
@@ -651,9 +651,8 @@ def test_a_release_goes_back_only_to_one_that_reads_the_rows(tmp_path: Path) -> 
     assert _items("**Before the first size**")[2].count("git grep") == 1
     # The command of the first floor itself, as a shell gives it to git.
     part = SECTION.split("**The releases do not go back.**", 1)[1].split("\n1. ", 1)[1].split("\n2. ", 1)[0]
-    (block,) = re.findall(r"^ *```bash\n(.*?)^ *```$", part, flags=re.M | re.S)
     floor = "c0505f352e8698b284cef81f134d6a1139d0e1bc"
-    command = shlex.split(block.replace("\\\n", " "))
+    [command] = _commands_of(part)
     assert command.count(floor) == command.count("HEAD") == 1
 
     # That change (#4050), and an earlier one, which reads all but a held route's.
