@@ -272,6 +272,23 @@ def test_the_routers_ask_the_nodes_of_every_region_that_the_balancer_sends_to() 
     assert asked == {region: subnets[region] for region in asked}
 
 
+def test_the_policy_lets_the_edge_of_every_region_that_can_have_nodes_admit() -> None:
+    """Before it has one, and before the balancer sends to it. A router still admits
+    only where the list of cells says so too, whichever region it serves."""
+    said = env_vars_of((ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8"))
+    [regions], [cells] = ([value for name, value in said if name == f"TR_FASTPATH_{one}"] for one in ("PILOT_REGIONS", "CELLS"))
+    infra = Infra()
+    can_have_nodes = set(infra.local("fastpath_cells"))
+    assert {"us-central1", "us-east4"} <= can_have_nodes and set(infra.local("fastpath_edge_regions")) <= can_have_nodes
+    for serving in ("us-central1", "us-east4", "europe-west4", "southamerica-east1"):
+        # As a router starts with the two, the pilot on.
+        settings = Settings(_env_file=None, environment="test", service_surface="internal", serving_region=serving,
+                            fastpath_pilot_enabled=True, fastpath_pilot_workspaces="ws-1",
+                            fastpath_pilot_regions=regions, fastpath_cells=cells)
+        assert settings.fastpath_pilot_region_ids == can_have_nodes
+        assert settings.fastpath_admission_region_ids == {part.strip().split("=")[0] for part in cells.split(",") if part.strip()}
+
+
 def test_the_first_regions_nodes_have_their_range_before_the_second_has_a_node() -> None:
     """Without it they would count the second's among their own, and publish for
     leases that another log has. A release from before the flag refuses it, and

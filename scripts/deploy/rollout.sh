@@ -849,6 +849,13 @@ ENV_VARS=(
   # list lives in fastpath_lists.sh, shared with the enabler job.
   "TR_FASTPATH_PILOT_ALL=true"
   "TR_FASTPATH_PILOT_EXCLUDE=${TR_FASTPATH_PILOT_EXCLUDE}"
+  # The regions whose own edge may admit, which each region's edge policy names
+  # (docs/design/fast-admission-regions.md section 5 rule 7). us-east4 is here
+  # before it has a node, and that lets nobody in by itself: no balancer leads to
+  # an edge there, and its routers admit only once it is in the list of cells
+  # below too. A literal, so no revision inherits it. The way back is
+  # us-central1 alone, with its test.
+  "TR_FASTPATH_PILOT_REGIONS=us-central1,us-east4"
   # Whose nodes every region's routers ask, and the settle drain with them
   # (docs/design/fast-admission-regions.md section 5 rule 7): each cell a region
   # and the range of its nodes' addresses. A node of a region that is not here is
@@ -1041,17 +1048,24 @@ ENV_VARS=(
   "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=false"
   # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
   # the signed edge policy, so the edge checks and prices a second-marked
-  # heartbeat beside Python and compares the two. It answers none:
-  # TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES and TR_FASTPATH_EDGE_HEARTBEAT_PERCENT
-  # stay unset until step 14, and it is sent none until the heartbeat route has
-  # a weight. Every node and the load generator run 867e92209 (#3884), whose
-  # policy reader knows the member and whose lines the gate reads; one from
-  # before 91fa09273 refuses the whole policy. Way back, before any node goes
-  # back past that one (docs/runbooks/fastpath-deploy.md, "Raising the heartbeat
-  # route weight", step 5): the route at weight 0 first, then false here and in
+  # heartbeat beside Python and compares the two. It is sent none until the
+  # heartbeat route has a weight. Every node and the load generator run
+  # 867e92209 (#3884), whose policy reader knows the member and whose lines the
+  # gate reads; one from before 91fa09273 refuses the whole policy. Way back,
+  # before any node goes back past that one (docs/runbooks/fastpath-deploy.md,
+  # "Raising the heartbeat route weight", step 5): step 14's percent below at 0
+  # first, then the route at weight 0, then false here and in
   # tests/test_fastpath_lists.py together, deployed in every region until no
   # older revision is left.
   "TR_FASTPATH_EDGE_HEARTBEATS=true"
+  # Step 14: of this share of the workspaces the edge answers a second-marked
+  # heartbeat by itself, once the lease's owner has given its verdict. The
+  # heartbeats of one stream in a hundred of those stay Python's, and are
+  # compared. A size is changed here and in tests/test_fastpath_lists.py
+  # together. The way back is "0", deployed to every region; should the edge's
+  # own 5xx roll that deploy back, the heartbeat route goes to weight 0 first
+  # (docs/runbooks/fastpath-deploy.md, "Answering heartbeats", "To stop").
+  "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT=10"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
   # the spend-lease pilot's removal (2026-09); Settings keeps it False so only
