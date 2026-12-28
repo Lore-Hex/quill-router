@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -385,16 +386,17 @@ func says(line string, want map[string]string) bool {
 // one whose mark stands, though that was decided on the same, whichever of the
 // two is read for first. So a mark that any one's own facts had pages. Facts a
 // nanosecond apart are not the same, and they are the rows at the database's
-// timestamp of their read, however far off the node's clock is. The first to
-// wait is the first read for.
+// timestamp of their read, however far off the node's clock is. No two are
+// decided at one instant or hold the same. The first to wait is the first read
+// for.
 func TestAMarkGoneBeforeTheReadSharesNoOthersFacts(t *testing.T) {
 	const (
 		ws, ms, rate = "ws-made-up-moment", time.Millisecond, 10
 		// From the first refusal, by the database's clock: the mark, Python's
 		// read for it (a millisecond later for each after it), the mark gone,
 		// and, where it comes again, that. Then the instants of two facts, one
-		// the last before the mark and one as it comes, and that all were
-		// decided at.
+		// the last before the mark and one as it comes, and when the first was
+		// decided (each after it a nanosecond later, and its hold is one more).
 		mark, read, gone, again   = -3700 * ms, -100 * ms, -50 * ms, 3 * ms
 		unmarked, marked, decided = mark - 1, mark, -200 * ms
 	)
@@ -464,8 +466,10 @@ func TestAMarkGoneBeforeTheReadSharesNoOthersFacts(t *testing.T) {
 						time.Sleep(time.Until(began.Add(time.Duration(i) * apart)))
 						python = append(python, began.Add(read+time.Duration(i)*ms))
 						b.slow = slow + time.Duration(i)*x.step
-						b.refuseOn(ws, 1000, "read=remembered read_at="+python[i].UTC().Format(readAtLayout)+
-							" hold=1000 rows=1 sum=-44 most=-44", began.Add(decided-b.slow), began.Add(r.facts-b.slow))
+						hold := int64(1000 + i)
+						b.refuseOn(ws, hold, "read=remembered read_at="+python[i].UTC().Format(readAtLayout)+" hold="+
+							strconv.FormatInt(hold, 10)+" rows=1 sum=-44 most=-44", began.Add(decided+time.Duration(i)-b.slow),
+							began.Add(r.facts-b.slow))
 					}
 					if x.stops {
 						time.Sleep(time.Until(began.Add(150 * ms)))
@@ -500,6 +504,41 @@ func TestAMarkGoneBeforeTheReadSharesNoOthersFacts(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestMarksThatHadGoneAreSettledInABurst: a dozen refusals at once whose mark
+// had gone each need a read at Python's own timestamp, more than the bucket
+// has tokens for while they wait. Those read for in time get their facts' read
+// too, between the others' reads: of the ten tokens in two seconds one is for
+// the strong read, and at least one in three of the rest settles a lag.
+func TestMarksThatHadGoneAreSettledInABurst(t *testing.T) {
+	const ws, ms, n = "ws-made-up-moment", time.Millisecond, 12
+	bubble.Test(t, func(t *testing.T) {
+		began := time.Now()
+		covers := store.CreditStanding{Headroom: []int64{1510}}
+		credit := &creditHistory{takes: 10 * ms, changes: []creditChange{{began.Add(-time.Hour), covers},
+			{began.Add(-3 * time.Second), lagMarked}, {began.Add(-50 * ms), covers}}}
+		sh, alerts, _ := fundingShadow(t, credit, 5)
+		b := newBurst(t, sh)
+		b.tokens(0)
+		for i := range n {
+			b.refuseOn(ws, 1000, "read=remembered read_at="+
+				began.Add(-100*ms+time.Duration(i)*ms).UTC().Format(readAtLayout)+" hold=1000 rows=1 sum=-44 most=-44",
+				began.Add(-200*ms), began.Add(-4*time.Second))
+		}
+		lags := 0
+		for i, r := range b.wait(ws) {
+			switch {
+			case r.class == burstLag:
+				lags++
+			case r.race != raceLimiter && r.lag != lagLimiter:
+				t.Errorf("refusal %d is %+v, neither a lag nor without a read", i, r)
+			}
+		}
+		if paged := alerts.taken()[AlertWouldAdmit]; lags < 3 || lags+len(paged) != n {
+			t.Errorf("%d lag(s) and %d page(s) of %d, want 3 lags or more", lags, len(paged), n)
+		}
+	})
 }
 
 // TestAMarkIsHeldToTheDatabasesClock: marked rows are re-read at the
