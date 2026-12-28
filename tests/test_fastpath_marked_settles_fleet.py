@@ -186,14 +186,44 @@ def _nodes(tf: str) -> list[str]:
 
 
 def _assert_unit_writes_marked_settles(script: str) -> None:
-    """The script writes one unit, whose command is the reviewed one from its
-    first line to -write-settles, and names the flag nowhere else: no line
-    before it takes it for a value, and no variable after it turns it off."""
-    assert script.count("ExecStart=") == 1, "the script has not one ExecStart"
+    """The script writes one fastpath.service unit, whose command is the
+    reviewed one from its first line to -write-settles, and names the flag
+    nowhere else: no line before it takes it for a value, and no variable
+    after it turns it off. The only other ExecStart allowed is the cell
+    check unit's loadgen command, outside fastpath.service."""
     assert script.count(WRITING_UNIT) == 1, (
         "the unit's command is not the reviewed one from its first line to -write-settles"
     )
     assert script.count("write-settles") == 1, "the script names write-settles elsewhere than on the unit's one line"
+    logical: list[str] = []
+    lines = script.splitlines()
+    i = 0
+    while i < len(lines):
+        if "ExecStart=" in lines[i]:
+            stmt = lines[i]
+            while stmt.endswith("\\") and i + 1 < len(lines):
+                i += 1
+                stmt = stmt[:-1] + " " + lines[i].lstrip()
+            logical.append(stmt)
+        i += 1
+    fastpath_execs = [stmt for stmt in logical if stmt.startswith("ExecStart=/opt/fastpath/fastpath ")]
+    check_execs = [
+        stmt
+        for stmt in logical
+        if stmt.startswith("ExecStart=/opt/fastpath/loadgen ") and re.search(r"(?:^|\s)--?check(?:\s|=|$)", stmt)
+    ]
+    assert (
+        len(fastpath_execs) == 1
+        and len(check_execs) <= 1
+        and len(logical) == len(fastpath_execs) + len(check_execs)
+    ), f"the script has unexpected ExecStart lines: {logical}"
+    assert script.count("ExecStart=") == len(logical), "multiple ExecStart= on one line"
+    if check_execs:
+        unit_start = script.index("cat > /etc/systemd/system/fastpath.service <<UNIT\n")
+        unit_end = script.index("\nUNIT\n", unit_start)
+        assert "ExecStart=/opt/fastpath/loadgen" not in script[unit_start:unit_end], (
+            "loadgen ExecStart must not be inside fastpath.service"
+        )
 
 
 def _assert_command_takes_the_units_flags(source: str) -> None:
@@ -320,11 +350,16 @@ def test_the_unit_is_held_by_its_reviewed_lines() -> None:
         # A second unit, or a second command.
         _script() + "ExecStart=/opt/fastpath/fastpath -roles admission\n",
         _script() + _script(),
+        _script(WRITING_UNIT + "$edge_flags\nExecStart=/opt/fastpath/loadgen -check -front a\n"),
+        _script() + "ExecStart=/opt/fastpath/loadgen -front a\n",
+        _script() + "ExecStart=/opt/fastpath/loadgen -check -front a\nExecStart=/opt/fastpath/loadgen -check -front b\n",
         "",
     ):
         assert wrong != _script()
         with pytest.raises(AssertionError):
             _assert_unit_writes_marked_settles(wrong)
+    # The cell check unit's loadgen command outside fastpath.service is allowed.
+    _assert_unit_writes_marked_settles(_script() + "ExecStart=/opt/fastpath/loadgen -check -front http://$address\n")
 
 
 def test_the_commands_flags_are_read_as_main_declares_them() -> None:

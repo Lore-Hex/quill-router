@@ -3807,6 +3807,37 @@ which us-central1's nodes run. It is behind no balancer until
 `fastpath_edge_regions` (`infra/fastpath_edge_backend.tf`) names its region.
 What else has to be true before the first is made is in the design's section 9.
 
+## The second region's check
+
+Each node of `us-east4` runs `fastpath-check.timer` and `fastpath-check.service`
+every minute (`loadgen -check`, `docs/design/fast-admission-regions.md` section
+6), enabled by its `fastpath-cell-check` metadata attribute
+(`infra/fastpath_second_region.tf`). Because the startup script passes `-check`,
+`-front`, `-edge` and `-workspace` to `/opt/fastpath/loadgen`, **the pinned
+release in `infra/fastpath.tf` must carry a `loadgen` that takes `-check` before
+the first node of `us-east4` is made** (a release that omits `loadgen` logs a
+warning and writes no timer; a release whose `loadgen` does not know `-check`
+fails every run).
+
+After the first `us-east4` node starts, read its first passing line and confirm
+that `TR Fast path: second region cell check silent` (enabled automatically once
+`google_compute_instance.fastpath_node` has a `us-east4` node) has a point
+after its `mutateTime`, since an absence policy needs a first point before it
+can page on silence:
+
+```bash
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-east4-" AND labels.unit="fastpath-check.service" AND jsonPayload.MESSAGE=~"^fastpath cell check: ok=true "' \
+  --project=quill-cloud-proxy --freshness=15m --limit=10 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+```
+
+The check does not wait until its leases are booked and closed. That is watched
+by the policies that are there already (`infra/fastpath_alerts.tf`): the ones on
+lag and on acknowledging take both regions' subscriptions, the nodes' own alert
+lines page from every node, and the audits of the whole database, which
+us-central1's nodes run, read the test workspace's rows whichever cell granted
+its leases.
+
 ## The decide cache's wait
 
 The decide path reads a key's facts and its workspace's credit rows from

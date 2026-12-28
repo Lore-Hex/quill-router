@@ -5,6 +5,8 @@
 //	    -rate 1000 -duration 10m -workspaces 50 -log generations.jsonl
 //	loadgen -front http://10.128.0.51:8080 -mix load-mix.json -rate 1 -duration 10m \
 //	    -workspace ws-synthetic -database projects/P/instances/I/databases/D
+//	loadgen -check -front http://10.150.0.2:8080 -edge http://10.150.0.2:8081 \
+//	    -workspace 8b682b96-d8ef-4631-b0ee-bbf41816f1f8
 //
 // With -workspace the load spreads over the workspaces named, instead of
 // ws-0 on; with -database the run starts only once each is enabled, funded
@@ -23,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -66,7 +69,9 @@ func storeReadiness(ctx context.Context, database string, cfg store.Config, work
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, storeReadiness); err != nil {
-		fmt.Fprintln(os.Stderr, "loadgen:", err)
+		if !errors.Is(err, errCheckFailed) {
+			fmt.Fprintln(os.Stderr, "loadgen:", err)
+		}
 		os.Exit(1)
 	}
 }
@@ -74,8 +79,16 @@ func main() {
 // run runs the load generator as args say, and prints its report to out;
 // with -database it starts only once ready, asked of the database, allows.
 func run(args []string, out io.Writer, ready readiness) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runWith(ctx, args, out, ready, defaultCheckOptions())
+}
+
+func runWith(ctx context.Context, args []string, out io.Writer, ready readiness, opts checkOptions) error {
 	fs := flag.NewFlagSet("loadgen", flag.ContinueOnError)
+	check := fs.Bool("check", false, "send a few requests of -workspace to -front and look through -edge, and say in one line whether all was well")
 	front := fs.String("front", "", "the front doors' base URLs, separated by commas")
+	edge := fs.String("edge", "", "the edge's base URL, for -check")
 	mixPath := fs.String("mix", "", "the load's mix, as fastpath/testdata/load-mix.json")
 	rate := fs.Float64("rate", 100, "generations started a second")
 	duration := fs.Duration("duration", time.Minute, "how long generations start")
@@ -120,6 +133,18 @@ func run(args []string, out io.Writer, ready readiness) error {
 		return err
 	}
 
+	var given []string
+	fs.Visit(func(f *flag.Flag) { given = append(given, f.Name) })
+	if *check {
+		if err := checkFlags(given, fs.NArg(), *front, *edge, *workspace); err != nil {
+			return err
+		}
+		return checkCell(ctx, out, *front, *edge, *workspace, opts)
+	}
+	if slices.Contains(given, "edge") {
+		return errors.New("-edge is for -check alone")
+	}
+
 	f, err := os.Open(*mixPath)
 	if err != nil {
 		return err
@@ -149,11 +174,7 @@ func run(args []string, out io.Writer, ready readiness) error {
 			cfg.Gateways = append(cfg.Gateways, frontdoor.Gateway{Client: client, Base: base})
 		}
 	}
-	named, counted := false, false
-	fs.Visit(func(f *flag.Flag) {
-		named = named || f.Name == "workspace"
-		counted = counted || f.Name == "workspaces"
-	})
+	named, counted := slices.Contains(given, "workspace"), slices.Contains(given, "workspaces")
 	switch {
 	case named && counted:
 		return errors.New("-workspace names the workspaces, or -workspaces counts them, not both")
@@ -184,8 +205,6 @@ func run(args []string, out io.Writer, ready readiness) error {
 		defer log.Close()
 		cfg.Log = log
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if *database != "" {
 		if ready == nil {
 			return errors.New("-database: no store to ask")

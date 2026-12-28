@@ -251,10 +251,9 @@ has it.
    work from Python. With an empty list there is one cell, and every serving
    member is of it: a node on trial too. So the list names us-central1 in every
    region, and on the settle drain, before us-east4 has a node. A cell joins the
-   list before the balancer sends to it, so that what its edge admits is asked of
-   its own front doors and not across the two regions; a test holds that every
-   region that the balancer sends to is in the list. Section 7 has how a cell
-   leaves both.
+   list before the balancer sends to it: its own region's routers then ask its
+   front doors first. A test holds that every region that the balancer sends to
+   is in the list. Section 7 has how a cell leaves both.
 
 ### In Terraform
 
@@ -304,10 +303,28 @@ while.
 
 ## 6. How the second cell is known to work
 
-- **Every minute**, a small program in us-east4 sends its nodes a few requests
-  of our own test workspace through their edge: an authorize, heartbeats, a
-  settle, a refund. The cell admits, books, audits and closes, and an alert
-  says when it has not.
+- **Every minute**, each node of us-east4 runs `loadgen -check` (from its own
+  systemd timer, `fastpath-check.timer`, starting `fastpath-check.service`)
+  against that node's own front door and its own edge. The node already carries
+  `loadgen`, the audits already know its requests
+  (`fastpath/internal/auditor/compare_record.go`, `load`), and it uses the
+  internal test workspace of `docs/runbooks/fastpath-p1.md`
+  (`fastpath-synthetic`, named in `scripts/deploy/fastpath_lists.sh`). One after
+  the other, it sends: a stream (an authorize with the open heartbeat declared,
+  two heartbeats a second apart that echo what was granted, and a settle), a
+  request that does not stream (an authorize and a refund), and
+  `GET {edge}/health`, which the edge passes to us-east4's router. Estimates are
+  a few micro-credits so a day of checks costs next to nothing. A shard's owner
+  can be the other node, so each node's check also uses the network between
+  them. It does not sign requests as a gateway and holds no token: only an
+  attested gateway has a key that the edge accepts, and a key made for a test
+  would take that away. What the edge itself decides is therefore not checked
+  here; the edge's own answers are first seen on a planned day (step 11), with
+  the same release and the same code that the first region runs. An alert
+  (`TR Fast path: second region cell check silent`) pages when no node of
+  us-east4 has written a passing line for fifteen minutes, while the existing
+  alerts on the whole database and both regions' subscriptions watch booking,
+  auditing and closing.
 - **On planned days** the preference is turned around, and us-east4 takes every
   new request for some hours. The leases in us-central1 drain meanwhile. The
   way back is to turn it round again. This is the operator's to start.
@@ -372,7 +389,7 @@ front door published there may be the one that the other cell's work waits for.
 | 5 | Section 5's code, with one cell configured | a full review of each change | the release before |
 | 6 | The hourly gates, `close_off.py` and the alerts take cells. The firewall and the second release bucket | 5 on every node, read from each process | nothing uses them yet |
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |
-| 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, the two policies below, and the rule below | the cell is given up as section 7 says |
+| 8 | The first node there, and then the second: in no backend, and not in Python's list. Each node runs the minute check of section 6 against its own front door and edge, and the silence alert turns on from the node map; us-east4's policy lets its edge admit | 7, a pinned release whose `loadgen` takes `-check`, the two policies below, and the rule below | the cell is given up as section 7 says |
 | 9 | The load run | a week of 8 with nothing paged | stop it |
 | 10 | us-east4 in Python's list; and, once every region's routers and the settle drain have it, in the edge's backend, not preferred | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both, the backend first |
 | 11 | The first planned day | a week of 10 | turn it round |

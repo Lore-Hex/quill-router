@@ -81,6 +81,16 @@ policy opens an incident at `WARNING` and notifies no one:
   difference to page on. Each is on while its route is there
   (`terminal_c1_route_enabled`) and its weight is `100`. See
   [Nothing compared](#nothing-compared).
+- **TR Fast path: second region cell check silent**, when for fifteen minutes no
+  node of us-east4 has written a passing cell check line
+  (`fastpath cell check: ok=true ...` from unit `fastpath-check.service`,
+  metric `logging.googleapis.com/user/fastpath_cell_check_ok`, summed over the
+  region's nodes, absent): the second region's front door, owners, peer link,
+  publish path, edge-to-router `/health` path, or timer has stopped passing. It
+  is enabled only while `google_compute_instance.fastpath_node` has a node in
+  us-east4 (`local.fastpath_second_region_has_nodes` in
+  `infra/fastpath_alerts.tf`). A single bad minute alerts nobody. See
+  [The second region's cell check](#the-second-regions-cell-check).
 
 The auditor's two are tighter than the others' because a member that
 stops acknowledging holds its leases' keys shut (the settle log is
@@ -642,6 +652,76 @@ its `--freshness`.
   rest end `answered`.
 
 No gate and no size is read as met over a time in which nothing was compared.
+
+## The second region's cell check
+
+**TR Fast path: second region cell check silent**. Each node of `us-east4` runs
+`loadgen -check` every minute (`fastpath-check.timer` and
+`fastpath-check.service`, `docs/design/fast-admission-regions.md` section 6)
+against its own front door and its own edge, using the internal test workspace
+(`8b682b96-d8ef-4631-b0ee-bbf41816f1f8`, `fastpath-synthetic`). Each run prints
+one line to stdout: `fastpath cell check: ok=true took_ms=N` or
+`fastpath cell check: ok=false took_ms=N what=JSON`. This policy pages when
+Monitoring has had no `ok=true` line from any node of `us-east4` for fifteen
+minutes (a single bad minute does not page).
+
+**No customer traffic is affected while no balancer leads to `us-east4`**
+(before step 10 puts `us-east4` in `fastpath_edge_regions` and
+`TR_FASTPATH_CELLS`). Once a balancer does lead there, check `fastpath.service`
+and the backend's health right away as well.
+
+First, read the last `ok=false` lines from `us-east4`:
+
+```bash
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-east4-" AND labels.unit="fastpath-check.service" AND jsonPayload.MESSAGE=~"^fastpath cell check: ok=false "' \
+  --project=quill-cloud-proxy --freshness=1h --limit=20 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+```
+
+Read `what` on the failing lines (words and counts only, never an envelope, an
+id or a reply body). Each of the three parts points to a different layer:
+
+- `stream` (`"ok":false`): the streaming authorize (with open heartbeat
+  declared), two heartbeats a second apart echoing the granted deadline, and
+  settle on the node's own front door (`-front`).
+  - `authorize_failed` with `authorized="off"`: the synthetic workspace is not
+    enabled for the fast path (`fastpathctl status 8b682b96-d8ef-4631-b0ee-bbf41816f1f8`).
+  - `authorize_failed` with `authorized="busy"`: the shard's owner has no lease
+    room, cannot grant from Spanner, or the workspace lacks credit.
+  - `authorize_failed` with `authorized="failed"` or `"error"`: the node's front
+    door is down or refusing calls, or the peer link to the shard's owner on the
+    other `us-east4` node failed.
+  - `heartbeat_failed` (`streamed="refused"` or `"stopped"`): the owner rejected
+    a heartbeat or could not be reached across the peer link, or a clock or
+    protocol mismatch broke the echoed deadline.
+  - `terminal_failed`, `wrong_winner`, or `wrong_charge`: the settle failed to
+    publish to `us-east4`'s settle log or record topic (check whether the node
+    withdrew from Pub/Sub), the owner or peer failed, or the hold was already
+    decided otherwise.
+- `refund` (`"ok":false`): the non-streaming authorize and refund on `-front`.
+  `authorize_failed` points to front door, owner or Spanner admission as above;
+  `terminal_failed`, `wrong_winner`, or `wrong_charge` points to the owner, peer
+  link or `us-east4`'s settle log publish path on a refund.
+- `edge` (`"ok":false`): `GET {edge}/health`, which the node's edge proxies to
+  `us-east4`'s Cloud Run router without signing a gateway request.
+  - `unreachable` or `timeout`: the node's edge listener (`fastpath.service` on
+    port `8081`) is down or hung, or `us-east4`'s Cloud Run upstream is not
+    reachable over `us-east4`'s NAT or VPC path.
+  - `bad_status` (such as `"status":502` or `503`), `redirect`, `bad_json` or
+    `bad_body`: the edge reached an unhealthy `us-east4` router, a wrong
+    `fastpath-edge-upstream`, or an unexpected reply instead of `200` with
+    `{"status":"ok"}`.
+- `timeout` or `cancelled` across one or more parts: a call hung past the check's
+  45 s deadline, so later parts did not run.
+
+If the query returns no `ok=false` lines, check when the last `ok=true` line
+landed (replace `ok=false ` with `ok=true ` in the filter above). No line of
+either kind points to the timer, the unit, or log shipping rather than the cell:
+SSH to a `us-east4` node and check `systemctl status fastpath-check.timer
+fastpath-check.service`, `journalctl -u fastpath-check.service -n 50` (including
+a 60 s `TimeoutStartSec` kill before stdout was written), that
+`/opt/fastpath/loadgen` exists in the installed release, and that the Ops Agent
+is shipping `fastpath_journal`.
 
 ## The control plane's lines
 

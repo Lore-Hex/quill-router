@@ -772,3 +772,75 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
 
   notification_channels = local.fastpath_alert_channels
 }
+
+# The second region's minute cell check (docs/design/fast-admission-regions.md,
+# section 6): each second-region node runs fastpath-check.service every minute
+# and prints one line to stdout. A passing line begins
+# "fastpath cell check: ok=true "; no such line from any second-region node for
+# fifteen minutes pages. A single bad minute alerts nobody. Enabled only while
+# google_compute_instance.fastpath_node has a node in the second region.
+locals {
+  fastpath_cell_check_ok_filter = join(" AND ", [
+    "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
+    "labels.unit=\"fastpath-check.service\"",
+    "jsonPayload.MESSAGE=~\"^fastpath cell check: ok=true \"",
+  ])
+  fastpath_second_region_has_nodes = length([
+    for node in google_compute_instance.fastpath_node : node.zone
+    if local.fastpath_zones[node.zone].region == local.fastpath_second_region
+  ]) > 0
+}
+
+resource "google_logging_metric" "fastpath_cell_check_ok" {
+  project     = local.gcp_project_id
+  name        = "fastpath_cell_check_ok"
+  description = "A second-region fast path node passed its minute cell check (docs/design/fast-admission-regions.md section 6)."
+  filter      = local.fastpath_cell_check_ok_filter
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "fastpath_cell_check_absent" {
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: second region cell check silent"
+  combiner     = "OR"
+  severity     = "ERROR"
+  enabled      = local.fastpath_second_region_has_nodes
+
+  conditions {
+    display_name = "No second-region fast path node passed the cell check for 15 minutes"
+    condition_absent {
+      filter = join(" AND ", [
+        "resource.type = \"gce_instance\"",
+        "metric.type = \"logging.googleapis.com/user/${google_logging_metric.fastpath_cell_check_ok.name}\"",
+        "resource.labels.zone = starts_with(\"${local.fastpath_second_region}-\")",
+      ])
+      duration = "900s"
+
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  alert_strategy {
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "No fast path node in ${local.fastpath_second_region} has written a passing cell check line (`fastpath cell check: ok=true ...`) for 15 minutes. No customer traffic is affected while no load balancer leads to ${local.fastpath_second_region}. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}
