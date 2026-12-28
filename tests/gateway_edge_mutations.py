@@ -64,7 +64,7 @@ MUTATIONS = [
      "rollback_refuses_stale_map"),
     ("malformed gateway rule discarded", "scripts/deploy/service_surface_url_map.py",
      '    if not rules:\n', '    if rules or not rules:\n',
-     "generator_refuses_partial_gateway_rule"),
+     "generator_refuses_malformed_gateway_rule"),
     ("failover minimum reduced to one", "scripts/deploy/_lib.sh",
      'southamerica-east1=2}', 'southamerica-east1=1}',
      "failover_minimum_is_in_rollout_config"),
