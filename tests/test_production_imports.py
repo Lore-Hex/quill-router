@@ -1,92 +1,57 @@
 """Production code may import only what the production image installs.
 
-The image is built with `uv sync --no-dev` (Dockerfile). Tests run with the dev
-group, so a module-level import of a dev-only package passes here and crashes
-the process that imports it in production.
+The image is built with `uv sync --no-dev` (Dockerfile), and the tests run with
+the dev group. An import of a dev-only package passes every other test and
+stops the process that needs it in production.
 """
 
 from __future__ import annotations
 
-import ast
+import json
+import subprocess
 import sys
-from collections.abc import Iterator
-from importlib import metadata
 from pathlib import Path
+from typing import Any
 
-from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
-
-SOURCE = Path(__file__).parents[1] / "src" / "trusted_router"
+PROGRAM = Path(__file__).with_name("import_as_in_production.py")
 
 
-def production_distributions() -> set[str]:
-    """trusted-router's own dependencies and everything they pull in."""
-    seen: set[tuple[str, frozenset[str]]] = set()
-    todo = [(str(canonicalize_name("trusted-router")), frozenset[str]())]
-    while todo:
-        name, extras = todo.pop()
-        if (name, extras) in seen:
-            continue
-        seen.add((name, extras))
-        try:
-            requirements = metadata.requires(name) or []
-        except metadata.PackageNotFoundError:
-            continue  # behind a marker for another platform
-        for requirement in map(Requirement, requirements):
-            marker = requirement.marker
-            if marker is None or any(marker.evaluate({"extra": extra}) for extra in {"", *extras}):
-                todo.append((str(canonicalize_name(requirement.name)), frozenset(requirement.extras)))
-    return {name for name, _ in seen}
-
-
-def import_time_modules(body: list[ast.stmt]) -> Iterator[str]:
-    """Modules imported when the file is imported, without the TYPE_CHECKING ones."""
-    for node in body:
-        if isinstance(node, ast.Import):
-            yield from (alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
-            yield node.module
-        elif isinstance(node, ast.If):
-            if "TYPE_CHECKING" not in ast.unparse(node.test):
-                yield from import_time_modules(node.body)
-            yield from import_time_modules(node.orelse)
-        elif isinstance(node, ast.Try):
-            yield from import_time_modules([*node.body, *node.orelse, *node.finalbody])
-        elif isinstance(node, ast.With | ast.ClassDef):
-            yield from import_time_modules(node.body)
-
-
-def missing_in_production(source: str, installed: set[str]) -> list[str]:
-    distributions = metadata.packages_distributions()
-    missing = []
-    for module in import_time_modules(ast.parse(source).body):
-        root = module.split(".")[0]
-        if root == "trusted_router" or root in sys.stdlib_module_names:
-            continue
-        if not {str(canonicalize_name(name)) for name in distributions.get(root, [])} & installed:
-            missing.append(module)
-    return missing
-
-
-def test_production_code_imports_only_what_the_image_installs() -> None:
-    installed = production_distributions()
-    offenders = {
-        str(path.relative_to(SOURCE)): missing
-        for path in sorted(SOURCE.rglob("*.py"))
-        if (missing := missing_in_production(path.read_text(encoding="utf-8"), installed))
-    }
-    assert offenders == {}, "add these to [project] dependencies, or do without them"
-
-
-def test_a_dev_only_import_is_reported() -> None:
-    installed = production_distributions()
-    assert {"httpx", "fastapi", "trustedrouter"} <= installed
-    source = (
-        "from typing import TYPE_CHECKING\n"
-        "import httpx\n"
-        "from PIL import Image\n"
-        "if TYPE_CHECKING:\n    import docling\n"
-        "def later():\n    import docling\n"
-        "try:\n    import pytest\nexcept RuntimeError:\n    pass\n"
+def import_as_in_production(tmp_path: Path, *arguments: str) -> dict[str, Any]:
+    """In a process of its own, with no settings and nothing of the checkout beside it."""
+    done = subprocess.run(  # noqa: S603 -- this interpreter on a file beside this one
+        [sys.executable, str(PROGRAM), *arguments],
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    assert missing_in_production(source, installed) == ["PIL", "pytest"]
+    assert done.returncode == 0, done.stderr[-2000:]
+    result: dict[str, Any] = json.loads(done.stdout.splitlines()[-1])
+    return result
+
+
+def test_every_production_module_imports_without_the_dev_packages(tmp_path: Path) -> None:
+    result = import_as_in_production(tmp_path, "trusted_router")
+    assert result["failed"] == {}, "add the package to [project] dependencies, or do without it"
+    assert result["imported"] > 400
+
+
+def test_a_dev_only_import_is_found_wherever_it_stands(tmp_path: Path) -> None:
+    package = tmp_path / "sample"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    modules = {
+        "plain": "from PIL import Image\n",
+        "branch": "from typing import TYPE_CHECKING\nif not TYPE_CHECKING:\n    import PIL\n",
+        "handler": "try:\n    import no_such_module\nexcept ImportError:\n    import PIL\n",
+        "matched": "match 1:\n    case 1:\n        import PIL\n",
+        "optional": "from bs4.builder import LXMLTreeBuilder\n",
+        "fine": "import bs4\nimport httpx\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import PIL\n",
+        "later": "def draw():\n    import PIL\n",
+    }
+    for name, source in modules.items():
+        (package / f"{name}.py").write_text(source)
+    result = import_as_in_production(tmp_path, "sample", str(tmp_path))
+    assert set(result["failed"]) == {f"sample.{name}" for name in ("plain", "branch", "handler", "matched", "optional")}
+    assert result["imported"] == 2
