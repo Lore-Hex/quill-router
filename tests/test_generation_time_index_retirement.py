@@ -41,7 +41,7 @@ if len(state["calls"]) == state["fails"]:
     sys.exit(1)
 if words == ["spanner", "databases", "ddl", "update"]:
     assert flags.keys() == {"ddl"}
-    drops = re.fullmatch(r"DROP INDEX (\w+)", flags["ddl"])
+    drops = re.fullmatch(r"(?i)\s*DROP\s+INDEX\s+(\w+)\s*", flags["ddl"])
     index = next(one for one in state["indexes"] if one[1] == drops[1])
     state["indexes"].remove(index)
     at.write_text(json.dumps(state))
@@ -49,9 +49,9 @@ if words == ["spanner", "databases", "ddl", "update"]:
 assert words == ["spanner", "databases", "execute-sql"] and flags.keys() == {"sql", "format"}, sys.argv
 assert flags["format"] == "value(rows[0])"
 now = dt.datetime.fromisoformat(state["now"])
-sql = re.sub(r"TIMESTAMP_SUB\(CURRENT_TIMESTAMP\(\), INTERVAL (\d+) HOUR\)",
+sql = re.sub(r"(?i)\bTIMESTAMP_SUB\s*\(\s*CURRENT_TIMESTAMP\s*\(\s*\)\s*,\s*INTERVAL\s+(\d+)\s+HOUR\s*\)",
              lambda found: repr((now - dt.timedelta(hours=int(found[1]))).strftime("%Y-%m-%dT%H:%M:%SZ")), flags["sql"])
-sql = re.sub(r"\bIF\(", "IIF(", sql)
+sql = re.sub(r"(?i)\bIF\s*\(", "IIF(", sql)
 database = sqlite3.connect(":memory:")
 database.execute("ATTACH ':memory:' AS INFORMATION_SCHEMA")
 database.execute("ATTACH ':memory:' AS SPANNER_SYS")
@@ -122,9 +122,13 @@ def test_reads_of_long_ago_do_not_keep_it(tmp_path: Path) -> None:
     assert _dropped(tmp_path, hours=_hours({6: 2, 7: 2}))
 
 
-@pytest.mark.parametrize("there", [0, 1, 3])
-def test_too_few_hours_on_record_keep_it(tmp_path: Path, there: int) -> None:
-    assert not _dropped(tmp_path, hours=_hours({}, there=there))
+@pytest.mark.parametrize("there", [0, 1, 3, 4])
+def test_it_takes_four_hours_on_record(tmp_path: Path, there: int) -> None:
+    assert _dropped(tmp_path, hours=_hours({}, there=there)) is (there == 4)
+
+
+def test_an_hour_that_is_not_counted_yet_is_not_waited_for(tmp_path: Path) -> None:
+    assert _dropped(tmp_path, hours=_hours({})[1:])
 
 
 @pytest.mark.parametrize("state", [None, "PREPARE", "WRITE_ONLY", "WRITE_ONLY_CLEANUP", "WRITE_ONLY_VALIDATE_UNIQUE"])
@@ -150,7 +154,8 @@ def test_it_asks_nothing_without_being_told_where(tmp_path: Path, name: str) -> 
     assert ended != 0 and state["calls"] == []
 
 
-def test_a_deploy_runs_it_once_every_region_serves_and_does_not_fail_by_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reads", [{}, {1: 2}])
+def test_a_deploy_runs_it_once_every_region_serves_and_does_not_fail_by_it(tmp_path: Path, reads: dict[int, int]) -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8"))["jobs"]
     [(job, at, step)] = [(name, at, step) for name, job in jobs.items() for at, step in enumerate(job.get("steps", []))
                          if Path(SCRIPT).name in str(step.get("run"))]
@@ -158,7 +163,9 @@ def test_a_deploy_runs_it_once_every_region_serves_and_does_not_fail_by_it(tmp_p
     assert job == "rollout-secondaries" and "Smoke test prod" in before
     # No condition: it is passed over if a step before it failed.
     assert step["continue-on-error"] is True and "if" not in step
+    # What follows in the deploy does not wait long for a database that does not answer.
+    assert 0 < step["timeout-minutes"] <= 10
     assert step["env"] == {"GCP_PROJECT_ID": "quill-cloud-proxy", "SPANNER_INSTANCE_ID": "trusted-router-nam6",
                            "SPANNER_DATABASE_ID": "trusted-router"}
-    ended, state = _run(tmp_path, command=step["run"], env=dict(zip(step["env"], WHERE.values(), strict=True)))
-    assert ended == 0 and _there(state) == {NEW}
+    # The step is red when the index was left, though the deploy is not.
+    assert _dropped(tmp_path, command=step["run"], env={name: WHERE[name] for name in step["env"]}, hours=_hours(reads)) is (not reads)
