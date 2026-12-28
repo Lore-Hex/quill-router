@@ -3565,14 +3565,11 @@ def _status_history_page_html(
 
 
 def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[str, Any]:
-    if window == "30d":
-        if settings.environment != "test":
-            return leaderboard_month_snapshot()
-        samples = public_benchmark_samples(limit=LEADERBOARD_SAMPLE_LIMIT, recent_minutes=30 * 24 * 60)
-        return {**_leaderboard_payload(samples), "window": "30d", "window_label": "30-day window"}
+    if window == "30d" and settings.environment != "test":
+        return leaderboard_month_snapshot()
     if window == "7d":
         return _leaderboard_evidence_snapshot(settings)
-    if window != "24h":
+    if window not in {"24h", "30d"}:
         raise ValueError("unsupported leaderboard window")
     global _LEADERBOARD_CACHE
     now = time.monotonic()
@@ -3594,7 +3591,7 @@ def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[st
     try:
         samples = public_benchmark_samples(
             limit=LEADERBOARD_SAMPLE_LIMIT,
-            recent_minutes=LEADERBOARD_RECENT_WINDOW_MINUTES,
+            recent_minutes=30 * 24 * 60 if window == "30d" else LEADERBOARD_RECENT_WINDOW_MINUTES,
         )
         payload = _leaderboard_payload(samples)
     except Exception as exc:
@@ -3618,9 +3615,11 @@ def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[st
         # empty table alone would read as "no provider has been measured".
         payload = _leaderboard_payload([])
         payload["data_unavailable"] = True
-        return payload
-    if settings.environment != "test":
-        _LEADERBOARD_CACHE = (now, payload)
+    else:
+        if settings.environment != "test":
+            _LEADERBOARD_CACHE = (now, payload)
+    if window == "30d":
+        payload.update(window=window, window_label="30-day window")
     return payload
 
 

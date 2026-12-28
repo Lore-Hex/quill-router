@@ -477,7 +477,7 @@ def _board(samples: list[Observation], generated_at: str, window: str) -> dict[s
     )
     board.update(
         generated_at=generated_at,
-        sample_window_count=sum(s.count if isinstance(s, SuccessfulStarts) else 1 for s in samples),
+        sample_window_count=sum(s.ordinary_successes if isinstance(s, SuccessfulStarts) else 1 for s in samples),
         window=window,
         window_label={"24h": "24-hour window", "7d": "7-day window", "30d": "30-day window"}[window],
         rank_minimums={"model_availability_samples": 10, "provider_availability_samples": 30, "ttft_samples": 3},

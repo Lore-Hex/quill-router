@@ -115,7 +115,7 @@ def test_routing_refresh_reads_the_rendered_seven_day_leaderboard() -> None:
 
 def test_every_published_snapshot_can_be_read_by_the_production_adapter() -> None:
     snapshots = worker.build_snapshots(
-        [sample()], evidence_samples=[sample()], generated_at="2026-09-05T00:00:00Z"
+        [sample()], leaderboard_bands={1: [sample()], 7: [], 30: []}, generated_at="2026-09-05T00:00:00Z"
     )
     observed: list[str] = []
 
@@ -135,6 +135,9 @@ def test_every_published_snapshot_can_be_read_by_the_production_adapter() -> Non
     for name, payload in snapshots.items():
         assert reader.public_snapshot(name) == payload
     assert set(observed) == set(snapshots)
+    assert "leaderboard_month" in observed
+    with pytest.raises(ValueError, match="unsupported public analytics snapshot"):
+        reader.public_snapshot("leaderboard_other")
 
 
 def test_all_windows_aggregate_before_limits_and_do_not_filter_failures(monkeypatch):

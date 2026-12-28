@@ -372,7 +372,7 @@ class SuccessfulStarts:
     provider: str
     model: str
     created_at: str
-    count: int
+    ordinary_successes: int
     ttft: list[int]
     ttfb: list[int]
 
@@ -415,13 +415,13 @@ def aggregate_leaderboard(
         if stats.last_seen is None or sample.created_at > stats.last_seen:
             stats.last_seen = sample.created_at
         if isinstance(sample, SuccessfulStarts):
-            stats.sample_count += sample.count
-            stats.success_count += sample.count
-            stats.effective_attempt_count += sample.count
-            stats.effective_success_count += sample.count
-            stats.provider_sample_count += sample.count
-            stats.provider_success_count += sample.count
-            stats.capacity_attempt_count += sample.count
+            stats.sample_count += sample.ordinary_successes
+            stats.success_count += sample.ordinary_successes
+            stats.effective_attempt_count += sample.ordinary_successes
+            stats.effective_success_count += sample.ordinary_successes
+            stats.provider_sample_count += sample.ordinary_successes
+            stats.provider_success_count += sample.ordinary_successes
+            stats.capacity_attempt_count += sample.ordinary_successes
             stats.deadline_sample_count += len(sample.ttft)
             deadline = model_deadlines(sample.model, provider=sample.provider).first_token_seconds * 1000
             stats.within_deadline_count += sum(t <= deadline for t in sample.ttft)
