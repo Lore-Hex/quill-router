@@ -97,6 +97,9 @@ SES throttles its two lookups of a subscriber (the suppression list and the
 contact) at about one a second. A throttled lookup is asked again after 1, 2
 and 4 seconds, then the run stops before the send. A send is never repeated.
 
+A run enrolls and sends for two minutes at most, and the next one goes on from
+there: the task is stopped after 270 seconds, and a send must not be cut off.
+
 An alert policy, "Welcome worker is failing or stopped", emails the
 "TrustedRouter security alerts" channel after three failed runs in 30 minutes,
 or 30 minutes without a successful run. One failed run that recovers on the

@@ -1,6 +1,6 @@
 import sqlite3
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -198,7 +198,7 @@ def test_verify_does_not_send_or_enroll(monkeypatch, mode):
     monkeypatch.setattr(cloud, "LedgerStore", lambda key: store)
     for name in ["session", "connect", "reputation_gate", "preflight", "eligible", "validate"]:
         monkeypatch.setattr(cloud, name, Mock())
-    monkeypatch.setattr(cloud, "time", SimpleNamespace(time=lambda: T))
+    monkeypatch.setattr(cloud, "time", SimpleNamespace(time=lambda: T, monotonic=lambda: 0))
     ses = cloud.connect.return_value
     ses.get_message_insights.return_value = {"Insights": [{"Events": [{"Type": "DELIVERY"}]}]}
     monkeypatch.setattr(cloud, "tick", Mock(side_effect=AssertionError))
@@ -207,6 +207,28 @@ def test_verify_does_not_send_or_enroll(monkeypatch, mode):
     ses.get_message_insights.assert_called_once_with(MessageId="confirmed")
     store.checkpoint.assert_called_once()
     assert store.checkpoint.call_args.args[0].serialize() == db.serialize()
+
+
+def test_a_live_run_starts_no_send_two_minutes_after_it_began(monkeypatch):
+    db = worker.ledger(":memory:")
+    db.commit()
+    store = Mock(generation=17)
+    store.load.side_effect = lambda target: target.deserialize(db.serialize())
+    now = [1000]
+    monkeypatch.setenv("CLOUD_RUN_JOB", "trusted-router-welcome")
+    monkeypatch.setenv("WELCOME_LIVE", "welcome-v1")
+    monkeypatch.setattr(cloud, "time", SimpleNamespace(time=lambda: T, monotonic=lambda: now[0]))
+    monkeypatch.setattr(cloud, "CloudReader", MagicMock())
+    monkeypatch.setattr(cloud, "LedgerStore", lambda key: store)
+    for name in ["session", "connect", "reputation_gate", "refresh", "validate"]:
+        monkeypatch.setattr(cloud, name, Mock())
+    # What comes before the first send takes some of the two minutes.
+    monkeypatch.setattr(cloud, "preflight", lambda ses: now.__setitem__(0, 1050))
+    monkeypatch.setattr(cloud, "counts", lambda db: {})
+    tick = Mock(return_value=3)
+    monkeypatch.setattr(cloud, "tick", tick)
+    cloud.run_job("live")
+    assert tick.call_count == 1 and tick.call_args.kwargs["until"] == 1120
 
 
 def test_verification_requires_real_delivery_history():

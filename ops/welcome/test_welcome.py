@@ -1,9 +1,11 @@
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import boto3
 import pytest
+from botocore.awsrequest import AWSResponse
 
 import mailing
 import reporting
@@ -22,11 +24,21 @@ def preview_address(monkeypatch):
         monkeypatch.setattr(module, "TEST_TO", "preview@nytex.com")
 
 
+class Clock:
+    def __init__(self):
+        self.now, self.events = 0, []
+
+    def sleep(self, seconds):
+        self.events.append(seconds)
+        self.now += seconds
+
+
 @pytest.fixture(autouse=True)
-def naps(monkeypatch):
-    slept = []
-    monkeypatch.setattr(mailing.time, "sleep", slept.append)
-    return slept
+def clock(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(mailing, "time", SimpleNamespace(sleep=clock.sleep))
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: T))
+    return clock
 
 
 class Missing(Exception):
@@ -318,67 +330,191 @@ def test_suppression_and_absent_optin():
     assert not mailing.eligible(s, A.address, allow_new=True)
 
 
-def refuse(ses, name, times, error=Throttled):
-    """The next `times` calls of one SES operation fail, and all calls are counted."""
-    ask, calls = getattr(ses, name), []
+def follow(ses, clock, throttled=(), seconds=0):
+    """Each lookup is noted beside the clock's waits, takes time, and is throttled as often as said."""
+    left = dict(throttled)
 
-    def call(**kw):
-        calls.append(kw)
-        if len(calls) <= times:
-            raise error
-        return ask(**kw)
+    def followed(name, ask):
+        def call(**kw):
+            assert kw["EmailAddress"]
+            clock.events.append(name)
+            clock.now += seconds
+            if left.get(name):
+                left[name] -= 1
+                raise Throttled
+            return ask(**kw)
 
-    setattr(ses, name, call)
-    return calls
+        return call
+
+    for name in ("get_suppressed_destination", "get_contact"):
+        setattr(ses, name, followed(name, getattr(ses, name)))
 
 
-@pytest.mark.parametrize("name", ["get_suppressed_destination", "get_contact"])
-@pytest.mark.parametrize("times", [0, 1, 3])
-@pytest.mark.parametrize("blocked", [False, True])
-def test_a_throttled_lookup_is_asked_again(naps, name, times, blocked):
+def asked(name, times):
+    """The lookup, throttled so often: each wait comes before the next question."""
+    return [name, *(event for wait in [1, 2, 4][:times] for event in (wait, name))]
+
+
+@pytest.mark.parametrize("allow_new", [False, True])
+@pytest.mark.parametrize("contact", [{}, {"UnsubscribeAll": True}, None])
+@pytest.mark.parametrize("suppressed", [False, True])
+@pytest.mark.parametrize("first", range(4))
+@pytest.mark.parametrize("second", range(4))
+def test_a_throttled_lookup_is_asked_again(clock, first, second, suppressed, contact, allow_new):
     s = FakeSES()
-    if blocked:
-        s.contact = {"UnsubscribeAll": True}
-    calls = refuse(s, name, times)
-    assert mailing.eligible(s, A.address) is not blocked
-    assert naps == [1, 2, 4][:times]
-    assert len(calls) == times + 1
-    assert all(call == calls[0] and call["EmailAddress"] == A.address for call in calls)
+    s.blocked, s.contact = suppressed, contact
+    follow(s, clock, {"get_suppressed_destination": first, "get_contact": second})
+    may = not suppressed and (contact == {} or contact is None and allow_new)
+    assert mailing.eligible(s, A.address, allow_new=allow_new) is may
+    then = [] if suppressed else asked("get_contact", second)
+    assert clock.events == asked("get_suppressed_destination", first) + then
 
 
+@pytest.mark.parametrize("allow_new", [False, True])
 @pytest.mark.parametrize("name", ["get_suppressed_destination", "get_contact"])
-def test_a_lookup_that_stays_throttled_stops_the_run_before_a_send(ctx, naps, name):
+def test_a_lookup_that_stays_throttled_stops_the_run_before_a_send(ctx, clock, name, allow_new):
     db, reader, ses, batch = ctx
-    calls = refuse(ses, name, 4)
+    follow(ses, clock, {name: 4})
     with pytest.raises(Throttled):
-        tick(db, reader, ses, RUN, batch, T + 2 * HOUR)
-    assert (len(calls), naps, ses.sent) == (4, [1, 2, 4], [])
-    assert not db.execute("SELECT 1 FROM delivery").fetchone()
+        tick(db, reader, ses, {**RUN, "allow_new": allow_new}, batch, T + 2 * HOUR)
+    before = [] if name == "get_suppressed_destination" else ["get_suppressed_destination"]
+    assert clock.events == before + asked(name, 3)
+    assert not ses.sent and not db.execute("SELECT 1 FROM delivery").fetchone()
 
 
 @pytest.mark.parametrize("name", ["get_suppressed_destination", "get_contact"])
-def test_another_lookup_failure_is_not_asked_again(naps, name):
+def test_another_lookup_failure_is_not_asked_again(clock, name):
     s = FakeSES()
-    calls = refuse(s, name, 1, TimeoutError)
+    setattr(s, name, Mock(side_effect=TimeoutError))
     with pytest.raises(TimeoutError):
-        mailing.eligible(s, A.address)
-    assert (len(calls), naps) == (1, [])
+        mailing.eligible(s, A.address, allow_new=True)
+    assert getattr(s, name).call_count == 1 and not clock.events
 
 
-def test_a_throttled_send_is_not_sent_again(ctx, naps):
+class Wire:
+    """Amazon's own client, as mailing.connect sets it up, with answers instead of a network."""
+
+    def __init__(self, throttled):
+        self.throttled, self.asked = throttled, []
+
+    def client(self, service, config=None):
+        if service == "sts":
+            return SimpleNamespace(get_caller_identity=lambda: {"Account": "330422590279"})
+        client = boto3.client(
+            service,
+            region_name="us-east-1",
+            aws_access_key_id="x",
+            aws_secret_access_key="x",
+            config=config,
+        )
+        client.meta.events.register("before-send." + service, self.answer)
+        client.meta.events.register("before-call." + service, self.note)
+        return client
+
+    def note(self, model, **_kw):
+        self.name = model.name
+
+    def answer(self, request, **_kw):
+        self.asked.append(self.name)
+        status, body = 200, {"SendingOptions": {"SendingEnabled": False}, "MessageId": "mid"}
+        if self.name == self.throttled:
+            status, body = 429, {"__type": "TooManyRequestsException"}
+        elif self.name == "GetSuppressedDestination":
+            status, body = 404, {"__type": "NotFoundException"}
+        raw = SimpleNamespace(stream=lambda *_args, **_kwargs: iter([json.dumps(body).encode()]))
+        headers = {"x-amzn-ErrorType": body.get("__type", "")}
+        return AWSResponse(request.url, status, headers, raw)
+
+
+@pytest.mark.parametrize(
+    ("throttled", "asked_for"),
+    [
+        (None, ["PutConfigurationSetSendingOptions", "SendEmail"]),
+        ("PutConfigurationSetSendingOptions", ["PutConfigurationSetSendingOptions"]),
+        ("SendEmail", ["PutConfigurationSetSendingOptions", "SendEmail"]),
+    ],
+)
+def test_the_real_client_sends_and_opens_the_window_once(clock, throttled, asked_for):
+    wire = Wire(throttled)
+    ses = mailing.connect(wire)
+    if throttled:
+        with pytest.raises(ses.exceptions.TooManyRequestsException):
+            mailing.deliver(ses, A.address, sample(1))
+    else:
+        assert mailing.deliver(ses, A.address, sample(1)) == "mid"
+    # Whatever happened, the window is closed again: once, and once looked at.
+    after = ["PutConfigurationSetSendingOptions"]
+    if throttled != "PutConfigurationSetSendingOptions":
+        after.append("GetConfigurationSet")
+    assert wire.asked == asked_for + after
+    assert not clock.events
+
+
+@pytest.mark.parametrize("name", ["GetSuppressedDestination", "GetContact"])
+def test_the_real_client_asks_a_throttled_lookup_four_times(clock, name):
+    wire = Wire(name)
+    ses = mailing.connect(wire)
+    with pytest.raises(ses.exceptions.TooManyRequestsException):
+        mailing.eligible(ses, A.address)
+    assert wire.asked == ["GetSuppressedDestination"][: name == "GetContact"] + [name] * 4
+    assert clock.events == [1, 2, 4]
+
+
+def crowd(ctx, monkeypatch, count):
+    """That many accounts that signed up a second apart, and no others."""
     db, reader, ses, batch = ctx
-    calls = refuse(ses, "send_email", 1)
-    with pytest.raises(Throttled):
-        tick(db, reader, ses, RUN, batch, T + 2 * HOUR)
-    assert (len(calls), naps, ses.enabled) == (1, [], False)
+    db.execute("DELETE FROM members")
+    db.execute("INSERT INTO run VALUES(1,?,?,'',1)", (T, T))
+    db.execute("INSERT INTO rollout VALUES(1,?)", (T,))
+    people = [
+        replace(A, uid=f"u{i}", workspace=f"w{i}", address=f"p{i}@sample.invalidmail", signup=T + i)
+        for i in range(count)
+    ]
+    reader.recent = lambda lo, hi: [a.workspace for a in people if lo <= a.signup < hi]
+    reader.accounts = lambda keys: [a for a in people if a.workspace in keys]
+    return db, reader, ses, batch, people
 
 
-def test_the_real_client_names_the_throttling_error():
-    ses = boto3.client(
-        "sesv2", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x"
-    )
-    code = "TooManyRequestsException"
-    assert ses.exceptions.from_code(code) is ses.exceptions.TooManyRequestsException
+def test_enrolling_stops_at_the_deadline_and_goes_on_in_the_next_run(ctx, clock, monkeypatch):
+    db, reader, ses, batch, people = crowd(ctx, monkeypatch, 255)
+    follow(ses, clock, seconds=1)
+    enrolled = []
+    for start in range(0, 1500, 300):
+        clock.now, clock.events = start, []
+        run = db.execute("SELECT * FROM run").fetchone()
+        # One second before the first email is due, so that this run only enrolls.
+        assert tick(db, reader, ses, run, batch, T + 899, until=start + 120) == 0
+        # Two lookups of a second each: the last account begins before the deadline.
+        assert clock.now <= start + 120
+        enrolled.append(db.execute("SELECT count(*) FROM members").fetchone()[0])
+        done = enrolled[-1] == len(people)
+        assert db.execute("SELECT cursor FROM run").fetchone()[0] == (T + 299 if done else T)
+    assert enrolled == [60, 120, 180, 240, 255]
+
+
+@pytest.mark.parametrize(
+    ("late", "sent", "looked_up"),
+    [(119, 1, 1), (120, 0, 0), (121, 0, 0)],
+)
+def test_no_email_is_started_after_the_deadline(ctx, clock, late, sent, looked_up):
+    db, reader, ses, batch = ctx
+    follow(ses, clock)
+    clock.now = late
+    assert tick(db, reader, ses, RUN, batch, T + 2 * HOUR, until=120) == sent
+    assert clock.events.count("get_contact") == looked_up
+    # What was not started keeps its turn.
+    assert tick(db, reader, ses, RUN, batch, T + 2 * HOUR, until=1000) == 1 - sent
+
+
+@pytest.mark.parametrize(("seconds", "sent"), [(59.5, 1), (60, 0), (61, 0)])
+def test_an_email_whose_lookups_end_after_the_deadline_is_not_sent(ctx, clock, seconds, sent):
+    db, reader, ses, batch = ctx
+    follow(ses, clock, seconds=seconds)
+    assert tick(db, reader, ses, RUN, batch, T + 2 * HOUR, until=120) == sent
+    assert len(ses.sent) == db.execute("SELECT count(*) FROM delivery").fetchone()[0] == sent
+    # Half an hour later its turn comes again.
+    clock.now = 0
+    assert tick(db, reader, ses, RUN, batch, T + 3 * HOUR, until=10_000) == 1 - sent
 
 
 def test_metrics_dedup_and_preview_separation(ctx):

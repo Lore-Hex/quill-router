@@ -27,6 +27,10 @@ BUCKET = "tr-welcome-quill-cloud-proxy"
 # check still guards the retry. Other failures stay fatal.
 WRITE_SPACING = 1.05
 RETRY_429 = (1, 2, 4, 8)
+# The task is stopped after 270 seconds (infra/main.tf). A send that is cut off by
+# that has to be reconciled by hand, so none starts later than this into the run:
+# the other 150 seconds are for one send with every wait and retry it can have.
+SENDS_START_WITHIN = 120
 ROLE = "arn:aws:iam::330422590279:role/tr-welcome-cloud-run"
 
 
@@ -154,6 +158,7 @@ def verify_insights(db, ses, now):
 
 
 def run_job(mode):
+    until = time.monotonic() + SENDS_START_WITHIN
     live = mode == "live"
     require(mode in {"stage", "verify", "canary", "live"}, "invalid phase")
     require(os.getenv("CLOUD_RUN_JOB") == "trusted-router-welcome", "not hosted job")
@@ -209,7 +214,9 @@ def run_job(mode):
                 )
             )
             return
-        sent = tick(db, reader, ses, run, messages(False), now, checkpoint=store.checkpoint)
+        sent = tick(
+            db, reader, ses, run, messages(False), now, checkpoint=store.checkpoint, until=until
+        )
     store.checkpoint(db)
     refresh(db, ses, int(time.time()))
     with db:

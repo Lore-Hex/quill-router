@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -205,14 +206,18 @@ def enroll(db, a, now):
         )
 
 
-def discover(db, reader, ses, run, now):
+def discover(db, reader, ses, run, now, until=math.inf):
     # The end is exclusive. Advance only after the whole window is durably assigned.
+    # A window that takes longer than the run has goes on in the next one, which
+    # does not look up those who are enrolled by then.
     lo = run["cursor"]
     hi = min(now - 600, lo + HOUR)
     if lo >= hi:
         return
     workspaces = reader.recent(lo, hi)
     for a in reader.accounts(workspaces):
+        if time.monotonic() >= until:
+            return
         if (
             lo <= a.signup < hi
             and a.signup >= run["start"]
@@ -299,8 +304,11 @@ def verify_reply_route(db, now):
         db.execute("INSERT OR REPLACE INTO reply_verified VALUES(1,?)", (now,))
 
 
-def tick(db, reader, ses, run, batch, now, reply_check=has_reply, *, checkpoint=None):
-    discover(db, reader, ses, run, now)
+def tick(
+    db, reader, ses, run, batch, now, reply_check=has_reply, *, checkpoint=None, until=math.inf
+):
+    """Enroll and send. Neither starts anything once time.monotonic() has reached `until`."""
+    discover(db, reader, ses, run, now, until)
     # No unbounded history walk. Keep the identifiers only while the account is active.
     with db:
         db.execute(
@@ -333,6 +341,8 @@ def tick(db, reader, ses, run, batch, now, reply_check=has_reply, *, checkpoint=
     found = {a.workspace: a for a in reader.accounts(pending)}
     count = 0
     for ws, m in pending.items():
+        if time.monotonic() >= until:
+            break
         aid = m["aid"]
         a = found.get(ws)
         if (
@@ -384,6 +394,8 @@ def tick(db, reader, ses, run, batch, now, reply_check=has_reply, *, checkpoint=
             or not eligible(ses, a.address, allow_new=bool(run["allow_new"]))
         ):
             continue
+        if time.monotonic() >= until:
+            break
         count += int(
             send_once(db, ses, aid, step, a.address, batch[step], now, checkpoint=checkpoint)
         )

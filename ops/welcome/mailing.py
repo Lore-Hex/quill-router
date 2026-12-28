@@ -25,8 +25,7 @@ LIST = "trustedrouter-marketing"
 EXPERIMENT = "welcome-v1"
 # SES answers about one lookup of a subscriber a second, and a tick makes two for
 # each email. A lookup changes nothing, so one that is throttled is asked again;
-# a send never is. The waits are short: the task is stopped after 270 seconds, and
-# a send that is cut off by that has to be reconciled by hand.
+# a send never is.
 RETRY_LOOKUP = (1, 2, 4)
 UNSUB = "{{amazonSESUnsubscribeUrl}}"
 POSTAL = "Lore Hex Corp, 1111 Brickell Ave, FL 10, Miami, FL 33131"
