@@ -321,15 +321,15 @@ the cap. It is not bounded by the room that was left when the burst began.
 A key with under ten holds of room is not answered by any process.
 
 *Afterwards.* Once the answered requests settle, every node reads the key
-under ten holds and passes it (`key_cap.near`), and Python answers. On a key
-with one row that is the 402, from the first request past the cap.
+under ten holds and passes it (`key_cap.near`), and Python answers. A key with
+one row that is past its cap is refused with 402 from the next request on.
 
 A key split over several rows is refused later, because Python reserves row
 by row. An edge charge can take one row past its share, and the key as a
 whole past its cap, while another row still has room. Python goes on taking
-requests on that row until it is full, and only then answers the 402. In the
-end the key is past its cap by what the edge's charges took beyond their
-rows' shares. The bound above covers that, and is narrower for such a key:
+each request whose estimate fits on one of the rows, and answers the 402 to
+one that fits on none. In the end the key is past its cap by no more than
+what the edge's charges took beyond their rows' shares. The bound above covers that, and is narrower for such a key:
 the room a node reads is that of the row with the least. Python's own charges
 above their estimates already do the same
 (`test_a_key_of_several_rows_is_refused_once_none_has_room`).
@@ -662,13 +662,16 @@ literal in `rollout.sh`, and the test that holds it
 (`test_rollout_renders_soft_caps_as_a_literal_enforce`). Then e2-decide §9's
 levers.
 
+The two releases above are history: `fastpath-deploy.md` lets no node go back
+that far today, with this setting or without it.
+
 The setting stops new answers and drains nothing. What the edge already
-answered ends as any leased authorization does, a marked one through its
-node's auditor, and its pending sums age out unread. So the setting alone
-does not make it safe to take a node's release, the routers' code or the
-marks' own settings back: that goes by "Stopping, and going back" and
-"Stopping heartbeat marks, and going back" in
-[`fastpath-deploy.md`](../runbooks/fastpath-deploy.md).
+answered ends as any leased authorization does. A marked settle that wins is
+booked by the cell's auditor, a refund or a reap by Python, and the pending
+sums age out unread. So the setting alone does not make it safe to take a
+node's release, the routers' code or the marks' own settings back: that goes
+by "Stopping, and going back" and "Stopping heartbeat marks, and going back"
+in [`fastpath-deploy.md`](../runbooks/fastpath-deploy.md).
 
 ## 10. What stays on Python
 

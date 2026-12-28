@@ -816,7 +816,8 @@ never more than what is unspent under the cap. A request that runs longer
 than five minutes, or whose charge is booked later than that (the drain
 after an outage, a reaped stream's last snapshot), is outside that bound.
 After an overshoot the key reads no room, the edge passes it, and Python
-answers the 402.
+answers: 402 to a request whose estimate fits on none of the key's rows
+(design §4.5).
 
 The shadow line's `soft_cap` map counts the classes of these keys'
 decisions and its `caps` map the checks. `fastpathwatch edge` gives
@@ -878,14 +879,14 @@ The gate was met on 2026-12-28 (design §6), and the setting is `enforce` from
 | Reason | When |
 |---|---|
 | `key.key_cap` | goes on for keys that only Python admits (each chat page's key), for strict keys, and for a cap or windows the edge does not read exactly |
-| `key_cap.near` | keys close to their cap or past it |
-| `key_cap.busy` | keys with many answers of this node in the last five minutes |
-| `key_cap.untracked` | for five minutes after the node's own process started, whenever the setting moved |
+| `key_cap.near` | the row of the key with the least room has room for fewer than ten of the request's holds |
+| `key_cap.busy` | it has room for ten, but not with what this node answered on the key in the last five minutes on top, be it one request |
+| `key_cap.untracked` | for five minutes after the node's own process started, whenever the setting moved; later only for a key that finds the node's table of 16,384 keys full |
 
 `edge_would_admit_python_refused` stays silent. Read a few capped keys that
 finished a burst too: their usage may stand over the cap (design §4.5). Such a
-key is refused with 402 once none of its rows has room, which on a key with
-one row is the next request.
+key's next request is refused with 402 when its estimate fits on none of the
+key's rows; with one row it fits on none.
 
 ## The way back, fastest first
 
@@ -913,10 +914,12 @@ untouched, and what the edge admitted settles through Python as before.
    `off` in `scripts/deploy/rollout.sh`, with the literal that
    `tests/test_edge_policy_publish.py` holds, and a Python deploy; the edge
    passes every capped key `key.key_cap` within the policy's 60 s life, before
-   any read (§8). What it already answered ends as before, a marked request
-   through its node's auditor, so this alone does not free a node's release or
-   the marks to go back ("Stopping, and going back" and "Stopping heartbeat
-   marks, and going back" in [`fastpath-deploy.md`](fastpath-deploy.md)).
+   any read (§8). What it already answered ends as before: a marked settle
+   that wins is booked by the cell's auditor, a refund or a reap by Python. So
+   this alone does not free a node's release or the marks to go back
+   ("Stopping, and going back" and "Stopping heartbeat marks, and going back"
+   in [`fastpath-deploy.md`](fastpath-deploy.md), which today lets no node go
+   back as far as the two releases named next).
    Do this first, and wait out the 60 s, before pinning any node back to a
    release from before #3109 (`ddde9504f`): such a release refuses a policy
    that carries `fastpath_pilot_soft_caps` and passes every request as
