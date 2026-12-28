@@ -47,6 +47,37 @@ def test_restricted_opening_cannot_delegate(capped, gateway_key, changes):
     assert len(db.gateway_authorizations) == 1
 
 
+@pytest.mark.parametrize("key_tags", [
+    {"project": "latency"},
+    {"purpose": "synthetic_monitoring", "analytics": "excluded", "spend_control": "workspace_funding_only"},
+])
+@pytest.mark.parametrize("capped,request_tags", [
+    (False, None), (True, None), (False, {"project": "latency"}), (False, {"project": "other"}),
+])
+def test_key_accounting_defaults_stay_on_the_paid_opening(key_tags, capped, request_tags):
+    store, db, body, call = fixture(capped=False, gateway_key=True)
+    _, key = store.api_keys.create(
+        workspace_id="peanut-test", name="tagged", creator_user_id="peanut-test-owner",
+        tags=key_tags, limit_microdollars=1_000_000 if capped else None,
+    )
+    body["api_key_lookup_hash"] = key.lookup_hash
+    if request_tags is not None:
+        body["tags"] = request_tags
+    first, _ = call("authorize", body)
+    proof = first["peanut_open_v1"]
+    auth_id = first["data"]["authorization_id"]
+    assert store.get_gateway_authorization(auth_id).tags == {**key_tags, **(request_tags or {})}
+    if capped or request_tags is not None:
+        assert "repeat_window_ms" not in proof
+    else:
+        assert proof["repeat_window_ms"] == 1000
+    terminal = dict(authorization_id=auth_id, selected_endpoint=PEANUT_ENDPOINT,
+                    streamed=True, actual_input_tokens=13, actual_output_tokens=16, finish_reason="stop")
+    call("settle", terminal)
+    call("settle", terminal)
+    assert balance_state(db) == (0, 1)
+
+
 def test_paid_opening_delegates_only_once_and_cannot_replace_another_hold():
     _, db, body, call = fixture(capped=False, gateway_key=True)
     first, raw = call("authorize", body)
