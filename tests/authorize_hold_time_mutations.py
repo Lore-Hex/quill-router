@@ -22,9 +22,9 @@ MUTATIONS = [
     ('a: separate credit RPC', AUTHORIZE, [('    batch_credit = has_credit_candidate and not strict_budget and (speculative or skip_key_limit)', '    batch_credit = False')], 'test_only_commit_after_first_credit_write[speculative-True]'),
     ('b: accept zero credit count', AUTHORIZE, [('if batch_credit and counts and counts[0] == 0:', 'if False and batch_credit and counts and counts[0] == 0:'), ('transaction, statements, [(1,)] * len(statements), check_prefix=check_prefix,', 'transaction, statements, ([(0, 1)] + [(1,)] * (len(statements) - 1)), check_prefix=check_prefix,')], 'test_frozen_main_matrix[False-True-speculative-fresh-none-False-accepted]'),
     ('c: drop pause predicate', COUNTERS, [('" AND COALESCE(ARRAY_LENGTH(billing_pause_causes), 0) = 0" if check_pause else ""', '"" if check_pause else ""')], 'test_frozen_main_matrix[True-True-speculative-fresh-first-True-accepted]'),
-    ('d: key before credit', AUTHORIZE, [('        statements.extend([reservation_statement, authorization_statement])', '        if batch_credit and speculative:\n            statements.reverse()\n        statements.extend([reservation_statement, authorization_statement])')], 'tests/test_authorize_speculative_batch.py::test_speculative_inserts_follow_credit_and_key'),
-    ('e: RPC after batch', AUTHORIZE, [('            transaction, statements, [(1,)] * len(statements), check_prefix=check_prefix,\n        )', '            transaction, statements, [(1,)] * len(statements), check_prefix=check_prefix,\n        )\n        read_reservation_by_idempotency(transaction, pt, idempotency_scope)')], 'test_only_commit_after_first_credit_write[speculative-True]'),
-    ('f: change fallback estimate', AUTHORIZE, [('                        transaction, pt, workspace_id, estimate, shard=candidate,', '                        transaction, pt, workspace_id, estimate + 1, shard=candidate,')], 'test_frozen_main_matrix[True-True-speculative-fresh-later-False-accepted]'),
+    ('d: key before credit', AUTHORIZE, [('        statements.extend((reservation_statement, authorization_statement, *design_inserts))', '        if batch_credit and speculative:\n            statements.reverse()\n        statements.extend((reservation_statement, authorization_statement, *design_inserts))')], 'tests/test_authorize_speculative_batch.py::test_speculative_inserts_follow_credit_and_key'),
+    ('e: RPC after batch', AUTHORIZE, [('            transaction, statements, [(1,)] * len(statements), check_prefix=check_prefix,\n        )', '            transaction, statements, [(1,)] * len(statements), check_prefix=check_prefix,\n        )\n        read_gateway_authorization(transaction, pt, authorization_id)')], 'test_only_commit_after_first_credit_write[speculative-True]'),
+    ('f: change fallback estimate', AUTHORIZE, [('reserve_credit_with_pause(\n                        transaction, pt, workspace_id, hold,', 'reserve_credit_with_pause(\n                        transaction, pt, workspace_id, hold + 1,')], 'test_frozen_main_matrix[True-True-speculative-fresh-later-False-accepted]'),
     ('g: remove idempotency read', AUTHORIZE, [('    def txn(transaction: Any) -> dict:\n        if idempotency_scope is not None:', '    def txn(transaction: Any) -> dict:\n        if False and idempotency_scope is not None:')], 'test_only_commit_after_first_credit_write[speculative-True]'),
     ('h: empty array counts as paused', COUNTERS, [('COALESCE(ARRAY_LENGTH(billing_pause_causes), 0) = 0', 'COALESCE(ARRAY_LENGTH(billing_pause_causes), 0) = 1')], 'test_pause_predicate_matches_python_for_ddl_values[causes1]'),
 ]
@@ -37,7 +37,8 @@ def main() -> None:
         for name in ('src', 'tests', 'scripts', 'clickhouse', 'docs'):
             shutil.copytree(ROOT / name, target / name,
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc'), symlinks=True)
-        shutil.copy(ROOT / 'pyproject.toml', target / 'pyproject.toml')
+        for name in ('pyproject.toml', '.python-version'):
+            shutil.copy(ROOT / name, target / name)
         for index, (label, relative, replacements, selection) in enumerate(MUTATIONS):
             path = target / relative
             original = path.read_text()

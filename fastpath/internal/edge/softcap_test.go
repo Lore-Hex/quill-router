@@ -581,6 +581,14 @@ func TestACappedKeyIsNeverAdmittedUnread(t *testing.T) {
 			h.edge.DecideCounts().Passed[keycap.PassUnread] != 2 {
 			t.Fatalf("a late cap read: %d, %d admits, passed %v", rec.Code, len(admits), h.edge.DecideCounts().Passed)
 		}
+		// A third within the period is no longer a slow read or two: it is told.
+		a := &alerts{}
+		h.edge.decider.cfg.Alert = a.raise
+		h.send(t, c)
+		h.edge.decider.flush()
+		if raised := a.taken(); len(raised[AlertCapUnread]) != 1 {
+			t.Fatalf("three reads that failed: raised %v, want %s once", raised, AlertCapUnread)
+		}
 	})
 }
 

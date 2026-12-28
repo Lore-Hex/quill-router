@@ -169,6 +169,9 @@ def _live_model_rows() -> dict[str, dict[str, Any]]:
             "endpoints": ["chat/completions"],
             "context_length": context_length,
             "supports_image_in": bool(raw.get("supports_image_in")),
+            # Routing reads only input_modalities, and takes a row without it as
+            # text only. Video stays out: the gateway sends Kimi no video.
+            "input_modalities": ["text", "image"] if raw.get("supports_image_in") is True else ["text"],
             "supports_video_in": bool(raw.get("supports_video_in")),
             "supports_reasoning": bool(raw.get("supports_reasoning")),
         }

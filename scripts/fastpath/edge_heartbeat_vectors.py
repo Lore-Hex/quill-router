@@ -46,6 +46,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -270,6 +271,9 @@ TIERED_TIERS = (
 )
 TIERED_OPENAI_EP = _endpoint(
     OPENAI_MODEL, OPENAI_PROVIDER, prompt_rate=1_000_000, completion_rate=2_000_000, tiers=TIERED_TIERS
+)
+TIERED_CLAUDE_EP = _endpoint(
+    ANTHROPIC_MODEL, ANTHROPIC_PROVIDER, prompt_rate=1_000_000, completion_rate=2_000_000, tiers=TIERED_TIERS
 )
 FUGU_EP = _endpoint(
     FUGU_MODEL, FUGU_PROVIDER, prompt_rate=1_000_000, completion_rate=2_000_000, tiers=TIERED_TIERS
@@ -1242,26 +1246,29 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         req_dict=_hb_body(a.id, usage={"input_tokens": 0, "output_tokens": 51}),
     ))
 
-    # 11. Cache-exclusive vs cache-inclusive providers (direct + resellers + retired fallback).
-    # Anthropic (cache-exclusive): total_prompt = input + cache_read + cache_creation.
+    # 11. A heartbeat's input is the whole prompt, its cached tokens included, for every
+    # provider: total_prompt = input, uncached = input - cache_read - cache_creation. So
+    # also for Claude (direct, resold and retired), whose own counts leave the cached
+    # tokens out: the enclave adds them before it sends. Adding them again here would
+    # put each of Claude's at-budget cases over its budget.
     a = _auth("gwa-v-anthropic", endpoints=[ANTHROPIC_EP], estimated_microdollars=10_000, prompt_tokens=100, max_output_tokens=50)
     cases.append(_run_handler_case(
-        name="accept_anthropic_cache_exclusive_at_budget",
+        name="accept_anthropic_cached_input_at_budget",
         catalog_endpoints=all_eps,
         auth=a,
         req_dict=_hb_body(a.id, endpoint_id=ANTHROPIC_ENDPOINT, usage={
-            "input_tokens": 60, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+            "input_tokens": 90, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
         }),
     ))
     cases.append(_run_handler_case(
-        name="refuse_anthropic_cache_exclusive_over_budget",
+        name="refuse_anthropic_cached_input_over_budget",
         catalog_endpoints=all_eps,
         auth=a,
         req_dict=_hb_body(a.id, endpoint_id=ANTHROPIC_ENDPOINT, usage={
-            "input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+            "input_tokens": 90, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
         }),
     ))
-    # Fallback candidate on Bedrock Claude (cache-exclusive) while row primary is OpenAI (cache-inclusive).
+    # Fallback candidate on Bedrock Claude while row primary is OpenAI.
     a = _auth(
         "gwa-v-fallback-bedrock-claude",
         endpoints=[OPENAI_EP, BEDROCK_CLAUDE_EP, BEDROCK_META_EP, VERTEX_CLAUDE_EP, VERTEX_GEMINI_EP, AT_EP],
@@ -1274,11 +1281,11 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         catalog_endpoints=all_eps,
         auth=a,
         req_dict=_hb_body(a.id, endpoint_id=BEDROCK_CLAUDE_ENDPOINT, usage={
-            "input_tokens": 60, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+            "input_tokens": 90, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
         }),
     ))
     cases.append(_run_handler_case(
-        name="accept_fallback_bedrock_meta_cache_inclusive",
+        name="accept_fallback_bedrock_meta_cached_input",
         catalog_endpoints=all_eps,
         auth=a,
         req_dict=_hb_body(a.id, endpoint_id=BEDROCK_META_ENDPOINT, usage={
@@ -1290,7 +1297,7 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         catalog_endpoints=[],  # Retired from catalog: fallback reads provider & model from endpoint id!
         auth=a,
         req_dict=_hb_body(a.id, endpoint_id=VERTEX_CLAUDE_ENDPOINT, usage={
-            "input_tokens": 60, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+            "input_tokens": 90, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
         }),
     ))
     cases.append(_run_handler_case(
@@ -1298,11 +1305,11 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         catalog_endpoints=[],
         auth=a,
         req_dict=_hb_body(a.id, endpoint_id=VERTEX_CLAUDE_ENDPOINT, usage={
-            "input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+            "input_tokens": 90, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
         }),
     ))
     cases.append(_run_handler_case(
-        name="accept_fallback_vertex_gemini_retired_cache_inclusive",
+        name="accept_fallback_vertex_gemini_retired_cached_input",
         catalog_endpoints=[],
         auth=a,
         req_dict=_hb_body(a.id, endpoint_id=VERTEX_GEMINI_ENDPOINT, usage={
@@ -1315,7 +1322,7 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         auth=a,
         req_dict=_hb_body(a.id, endpoint_id=AT_ENDPOINT, usage={"input_tokens": 80, "output_tokens": 20}),
     ))
-    # Azure Foundry native Claude 5.6 models (cache-exclusive) vs other Azure models (cache-inclusive).
+    # Azure Foundry's native Claude 5.6 models and other Azure models.
     a_az = _auth(
         "gwa-v-azure-claude",
         endpoints=[AZURE_CLAUDE_OPUS_EP, AZURE_CLAUDE_SONNET_EP, AZURE_CLAUDE_OTHER_EP, AZURE_OPENAI_EP],
@@ -1324,19 +1331,19 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         max_output_tokens=50,
     )
     cases.append(_run_handler_case(
-        name="accept_azure_claude_opus_5_6_cache_exclusive_at_budget",
+        name="accept_azure_claude_opus_5_6_cached_input_at_budget",
         catalog_endpoints=all_eps,
         auth=a_az,
         req_dict=_hb_body(a_az.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, usage={
-            "input_tokens": 60, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+            "input_tokens": 90, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
         }),
     ))
     cases.append(_run_handler_case(
-        name="refuse_azure_claude_opus_5_6_cache_exclusive_over_budget",
+        name="refuse_azure_claude_opus_5_6_cached_input_over_budget",
         catalog_endpoints=all_eps,
         auth=a_az,
         req_dict=_hb_body(a_az.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, usage={
-            "input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+            "input_tokens": 90, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
         }),
     ))
     cases.append(_run_handler_case(
@@ -1344,7 +1351,7 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         catalog_endpoints=[],
         auth=a_az,
         req_dict=_hb_body(a_az.id, endpoint_id=AZURE_CLAUDE_SONNET_ENDPOINT, usage={
-            "input_tokens": 60, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+            "input_tokens": 90, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
         }),
     ))
     cases.append(_run_handler_case(
@@ -1352,11 +1359,11 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         catalog_endpoints=[],
         auth=a_az,
         req_dict=_hb_body(a_az.id, endpoint_id=AZURE_CLAUDE_SONNET_ENDPOINT, usage={
-            "input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+            "input_tokens": 90, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
         }),
     ))
     cases.append(_run_handler_case(
-        name="accept_azure_non_5_6_claude_cache_inclusive",
+        name="accept_azure_non_5_6_claude_cached_input",
         catalog_endpoints=all_eps,
         auth=a_az,
         req_dict=_hb_body(a_az.id, endpoint_id=AZURE_CLAUDE_OTHER_ENDPOINT, usage={
@@ -1364,16 +1371,16 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         }),
     ))
     cases.append(_run_handler_case(
-        name="accept_azure_openai_cache_inclusive",
+        name="accept_azure_openai_cached_input",
         catalog_endpoints=all_eps,
         auth=a_az,
         req_dict=_hb_body(a_az.id, endpoint_id=AZURE_OPENAI_ENDPOINT, usage={
             "input_tokens": 60, "output_tokens": 90, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
         }),
     ))
-    # Cache-inclusive where cached + created > input_tokens: uncached clamps to 0 (no error).
+    # Where cached + created > input_tokens: uncached clamps to 0 (no error).
     cases.append(_run_handler_case(
-        name="accept_cache_inclusive_cached_exceeds_input_clamps_uncached",
+        name="accept_cached_exceeds_input_clamps_uncached",
         catalog_endpoints=all_eps,
         auth=a,
         req_dict=_hb_body(a.id, endpoint_id=OPENAI_ENDPOINT, usage={
@@ -1430,6 +1437,28 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         auth=a,
         req_dict=_hb_body(a.id, usage={"input_tokens": 101, "output_tokens": 10, "price_tier_input_tokens": 50}),
     ))
+    # Claude's cached tokens are in its input once: a prompt at the boundary stays in its tier.
+    a = _auth("gwa-v-tiered-claude", endpoints=[TIERED_CLAUDE_EP], estimated_microdollars=10_000, prompt_tokens=500, max_output_tokens=100)
+    for name, prompt in (("accept_tiered_claude_cached_input_at_boundary_100", 100),
+                         ("accept_tiered_claude_cached_input_above_boundary_101", 101)):
+        cases.append(_run_handler_case(
+            name=name,
+            catalog_endpoints=[TIERED_CLAUDE_EP],
+            auth=a,
+            req_dict=_hb_body(a.id, endpoint_id=ANTHROPIC_ENDPOINT, usage={
+                "input_tokens": prompt, "output_tokens": 10, "cache_read_input_tokens": 60, "cache_creation_input_tokens": 20,
+            }),
+        ))
+    # Cached counts above the input: the uncached part is 0, not less, so the tier is that of the
+    # 110 cached tokens. A negative one would leave 50 and the lower tier.
+    cases.append(_run_handler_case(
+        name="accept_tiered_cached_exceeds_input_clamps_uncached",
+        catalog_endpoints=[TIERED_CLAUDE_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=ANTHROPIC_ENDPOINT, usage={
+            "input_tokens": 50, "output_tokens": 10, "cache_read_input_tokens": 80, "cache_creation_input_tokens": 30,
+        }),
+    ))
     a = _auth("gwa-v-fugu", endpoints=[FUGU_EP], estimated_microdollars=10_000, prompt_tokens=500, max_output_tokens=100)
     cases.append(_run_handler_case(
         name="accept_fugu_honors_price_tier_basis_in_catalog",
@@ -1453,6 +1482,20 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         auth=a,
         req_dict=_hb_body(a.id, endpoint_id=FUGU_ENDPOINT, usage={
             "input_tokens": 101, "output_tokens": 10, "price_tier_input_tokens": 200,
+        }),
+    ))
+    # Fugu as a fallback of another provider's row, retired from the catalog: only the endpoint's
+    # own id says that it is Fugu, whose tier count is read. By the row's provider it would be 484.
+    a = _auth(
+        "gwa-v-fallback-fugu", endpoints=[OPENAI_EP, FUGU_EP], estimated_microdollars=10_000, prompt_tokens=500,
+        max_output_tokens=100,
+    )
+    cases.append(_run_handler_case(
+        name="accept_fallback_fugu_retired_honors_price_tier_basis",
+        catalog_endpoints=[],
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=FUGU_ENDPOINT, usage={
+            "input_tokens": 101, "output_tokens": 10, "price_tier_input_tokens": 50,
         }),
     ))
 
@@ -1662,30 +1705,27 @@ def _build_pure_cases() -> list[dict[str, Any]]:
             "expect": expect,
         })
 
-    alias_ep_id = "alias/model@amazon-bedrock/prepaid"
-    alias_snap = canonical_pricing_snapshot({
-        **legacy_doc,
-        "candidates": [{**legacy_cand, "endpoint_id": alias_ep_id}],
-    })
-    alias_cat_ep = ModelEndpoint(
-        id=alias_ep_id,
-        model_id="anthropic/claude-alias-made-up",
-        provider="amazon-bedrock",
-        usage_type=UsageType.CREDITS,
-    )
-    add_pure(
-        "catalog_precedes_id_shape_cache_exclusive",
-        provider="openai",
-        model_id="openai/gpt-made-up",
-        pricing_snapshot=alias_snap,
-        endpoint_id=alias_ep_id,
-        catalog_endpoints=[alias_cat_ep],
-        prompt_tokens=100,
-        max_output_tokens=50,
-        estimated_microdollars=10_000,
-        usage={"input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10},
-    )
-    add_pure("legacy_fallback_row_provider_anthropic", usage={"input_tokens": 60, "output_tokens": 10, "cache_read_input_tokens": 20})
+    # Whose endpoint it is matters for one thing alone: only Fugu's own tier count is
+    # read in a billing snapshot. The catalog says so before the endpoint's id does, and
+    # the row where neither can.
+    for name, endpoint_id, provider, model_id, listed in (
+        ("catalog_precedes_id_shape_private_price_tier", "alias/model@amazon-bedrock/prepaid",
+         OPENAI_PROVIDER, OPENAI_MODEL, True),
+        ("row_identity_without_id_shape_private_price_tier", "fugu/test", FUGU_PROVIDER, FUGU_MODEL, False),
+    ):
+        fugu_ep = replace(FUGU_EP, id=endpoint_id)
+        add_pure(
+            name,
+            provider=provider,
+            model_id=model_id,
+            pricing_snapshot=canonical_pricing_snapshot(endpoint_pricing_document((fugu_ep,))),
+            endpoint_id=endpoint_id,
+            catalog_endpoints=[fugu_ep] if listed else [],
+            prompt_tokens=500,
+            estimated_microdollars=10_000,
+            usage={"input_tokens": 101, "output_tokens": 10, "price_tier_input_tokens": 50},
+        )
+    add_pure("legacy_claude_cached_input", usage={"input_tokens": 80, "output_tokens": 10, "cache_read_input_tokens": 20})
     add_pure("legacy_receipt_and_app_fees", receipt_fee_bps=1200, app_markup_bps=1250, estimated_microdollars=500)
     add_pure("legacy_receipt_and_app_fees_prompt_overrun", receipt_fee_bps=1200, app_markup_bps=1250, estimated_microdollars=200, usage={"input_tokens": 200, "output_tokens": 10})
     add_pure("legacy_non_billing_snapshot_honors_price_tier_basis", app_markup_bps=100, estimated_microdollars=1000, usage={"input_tokens": 120, "output_tokens": 10, "price_tier_input_tokens": 50})
@@ -2256,8 +2296,8 @@ def _run_stream_case(
 
 def _build_stream_cases() -> list[dict[str, Any]]:
     """Whole multi-heartbeat streams run through Python's real handler on open
-    second-marked rows: for each cache/reasoning accounting convention covered
-    by the vectors, all five section 8.1 item 2 streams (under estimate, prompt
+    second-marked rows: for each kind of provider covered by the vectors (Claude's
+    count their cached tokens apart, and the enclave adds them to the input), all five section 8.1 item 2 streams (under estimate, prompt
     overrun, fallback before first heartbeat, usage arriving in steps, and
     retried at every heartbeat), plus an initial seq-2 gap stream."""
     all_eps = [
@@ -2270,6 +2310,7 @@ def _build_stream_cases() -> list[dict[str, Any]]:
     ]
     cases: list[dict[str, Any]] = []
 
+    # The last word: whether it is Claude, at Claude's prices.
     conventions: list[tuple[str, ModelEndpoint, ModelEndpoint, bool]] = [
         ("openai", OPENAI_EP, AZURE_OPENAI_EP, False),
         ("anthropic", ANTHROPIC_EP, OPENAI_EP, True),
@@ -2278,12 +2319,12 @@ def _build_stream_cases() -> list[dict[str, Any]]:
         ("vertex_claude", VERTEX_CLAUDE_EP, OPENAI_EP, True),
     ]
 
-    for conv_name, ep, fallback_primary, cache_exclusive in conventions:
-        base_in = 40 if cache_exclusive else 60
-        overrun_in = 120 if cache_exclusive else 160
-        step_in = 60 if cache_exclusive else 70
-        step_cache_read = 20 if cache_exclusive else 15
-        step_cache_create = 10 if cache_exclusive else 5
+    for conv_name, ep, fallback_primary, claude in conventions:
+        base_in = 60
+        overrun_in = 150 if claude else 160
+        step_in = 90 if claude else 70
+        step_cache_read = 20 if claude else 15
+        step_cache_create = 10 if claude else 5
 
         # 1. Under its estimate: prompt under limit, running total under cap at every step.
         a_under = _auth(
@@ -2316,8 +2357,8 @@ def _build_stream_cases() -> list[dict[str, Any]]:
         # 2. Prompt overruns its estimate: early step under cap (unclamped),
         # growing steps genuinely clamped to cap, then monetary ceiling refusal
         # while still inside the token budget.
-        overrun_cap = 1_050 if cache_exclusive else 200
-        mid_out = 45 if cache_exclusive else 30
+        overrun_cap = 1_050 if claude else 200
+        mid_out = 45 if claude else 30
         a_over = _auth(
             f"gwa-s-{conv_name}-overrun",
             endpoints=[ep],
@@ -2352,7 +2393,7 @@ def _build_stream_cases() -> list[dict[str, Any]]:
         # 3. Falls back to a second endpoint before its first heartbeat: row's
         # primary candidate is fallback_primary, stream runs on ep from seq 1,
         # tests owner refusal on switching back to primary, then hits cap.
-        fb_cap = 800 if cache_exclusive else 140
+        fb_cap = 800 if claude else 140
         a_fb = _auth(
             f"gwa-s-{conv_name}-fallback",
             endpoints=[fallback_primary, ep],
@@ -2386,9 +2427,9 @@ def _build_stream_cases() -> list[dict[str, Any]]:
 
         # 4. Usage arriving in steps: strictly growing usage across steps with
         # a sequence gap, a stale-seq owner refusal, and ending at token budget.
-        max_step_out = 60 if cache_exclusive else 80
-        mid_step_out = 35 if cache_exclusive else 40
-        stale_out = 45 if cache_exclusive else 50
+        max_step_out = 60 if claude else 80
+        mid_step_out = 35 if claude else 40
+        stale_out = 45 if claude else 50
         a_steps = _auth(
             f"gwa-s-{conv_name}-steps",
             endpoints=[ep],
@@ -2484,6 +2525,27 @@ def _build_stream_cases() -> list[dict[str, Any]]:
         step_specs=[
             ("seq1_initial", _hb_body(a_reg.id, seq=1, elapsed_ms=200, usage={"input_tokens": 40, "output_tokens": 20})),
             ("seq2_usage_regression_owner_refusal", _hb_body(a_reg.id, seq=2, elapsed_ms=400, usage={"input_tokens": 40, "output_tokens": 10})),
+        ],
+    ))
+    # A cache count that comes after the prompt: no count falls and the charge does, since those
+    # tokens move to the cheaper cached rate. The owner takes the lower charge.
+    a_late = _auth(
+        "gwa-s-late-cache-count", endpoints=[TIERED_CLAUDE_EP], estimated_microdollars=1_000, prompt_tokens=100,
+        max_output_tokens=50,
+    )
+    late = _hb_body(a_late.id, endpoint_id=ANTHROPIC_ENDPOINT, seq=2, elapsed_ms=400, usage={
+        "input_tokens": 100, "output_tokens": 15, "cache_read_input_tokens": 80,
+    })
+    cases.append(_run_stream_case(
+        name="stream_claude_late_cache_count",
+        catalog_endpoints=[TIERED_CLAUDE_EP],
+        auth=a_late,
+        step_specs=[
+            ("seq1_uncached", _hb_body(a_late.id, endpoint_id=ANTHROPIC_ENDPOINT, seq=1, elapsed_ms=200, usage={
+                "input_tokens": 100, "output_tokens": 10,
+            })),
+            ("seq2_lower_charge", late),
+            ("seq2_lower_charge_replay", late),
         ],
     ))
     return cases

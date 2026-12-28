@@ -925,11 +925,11 @@ _INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
 
 
 def counts_fit(counts: Mapping[str, int]) -> bool:
-    """Whether a heartbeat's counts fit a signed 64-bit integer, each of them and the
-    sums that are made of them: its scalar usage, input plus output, which the lease's
-    owner keeps, and the prompt of the generation that a reap makes of it, which has
-    the cached tokens too for some providers (normalized_delivered_prompt), and is held
-    to the bound as if for all."""
+    """Whether a heartbeat's counts fit a signed 64-bit integer: each of them, and the
+    sum of input, output, cache read and cache creation. The lease's owner keeps input
+    plus output as the scalar usage. The input has the cached tokens in it already
+    (normalized_delivered_prompt), so adding them here asks for more than any sum that
+    is made of the counts."""
     tokens = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
     return max(sum(counts[name] for name in tokens), *counts.values()) <= _INT64_MAX
 

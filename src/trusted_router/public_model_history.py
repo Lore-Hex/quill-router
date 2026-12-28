@@ -2,14 +2,14 @@
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
 from trusted_router.catalog import META_MODEL_IDS, MODELS, is_publicly_listed
 from trusted_router.model_changes import active_history, load_history
-from trusted_router.provider_lifecycle import provider_retirements
+from trusted_router.provider_lifecycle import _utc_now, provider_retirements
 from trusted_router.public_catalog_aliases import canonical_public_model_id
 
 
@@ -65,7 +65,8 @@ def model_history(model_id: str) -> ModelHistory | None:
         return None
     if canonical_public_model_id(model_id, MODELS) != model_id:
         return None
-    now = datetime.now(UTC)
+    # The catalog's own clock, so a model never leaves it before its archive opens.
+    now = _utc_now()
     entry = _removed_routes().get(model_id)
     notices = [r for r in provider_retirements() if model_id in r.model_ids and r.effective_at <= now]
     replacements = tuple(sorted({

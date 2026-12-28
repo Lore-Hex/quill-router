@@ -184,6 +184,11 @@ def free_candidate_models(limit: int = 16) -> list[Model]:
 CHEAP_MAX_COMPLETION_MICRODOLLARS_PER_MILLION = 2_000_000
 
 
+def _graded_model_ids() -> set[str]:
+    """Return every model ID graded by the daily Token Index."""
+    return {member for grade in GRADE_MEMBERS.values() for member in grade}
+
+
 def cheap_candidate_models(limit: int = 8) -> list[Model]:
     """Each lab's cheapest paid model that the day's Token Index grades,
     cheapest first.
@@ -196,7 +201,7 @@ def cheap_candidate_models(limit: int = 8) -> list[Model]:
     from trusted_router.catalog import effective_endpoint  # it imports this module
 
     window = MODELS[CHEAP_MODEL_ID].context_length
-    graded = {member for grade in GRADE_MEMBERS.values() for member in grade}
+    graded = _graded_model_ids()
     routes: dict[str, list[ModelEndpoint]] = {}
     for endpoint in MODEL_ENDPOINTS.values():
         if (
@@ -325,8 +330,9 @@ def _privacy_candidate_models(
     """
     if limit <= 0:
         return []
+    graded = _graded_model_ids()
     provider_rank = {provider: index for index, provider in enumerate(preferred_providers)}
-    eligible: list[tuple[int, int, int, str, Model]] = []
+    eligible: list[tuple[int, int, int, int, str, Model]] = []
     per_provider: dict[str, list[tuple[int, int, Model]]] = {}
     for endpoint in MODEL_ENDPOINTS.values():
         if not endpoint.catalog_is_current():
@@ -350,7 +356,10 @@ def _privacy_candidate_models(
         )
         usage_rank = 0 if endpoint.usage_type == "Credits" else 1
         rank = provider_rank.get(endpoint.provider, len(provider_rank))
-        eligible.append((rank, usage_rank, price, endpoint.provider, model))
+        # Outside preferred providers, take index-graded models before ungraded
+        # ones so cheap small or old models do not fill the remaining slots.
+        grade_rank = 0 if endpoint.provider in provider_rank or model.id in graded else 1
+        eligible.append((rank, usage_rank, grade_rank, price, endpoint.provider, model))
         per_provider.setdefault(endpoint.provider, []).append((usage_rank, price, model))
 
     result: list[Model] = []
@@ -375,9 +384,9 @@ def _privacy_candidate_models(
         if len(result) >= limit:
             return result
 
-    for _rank, _usage_rank, _price, _provider, model in sorted(
+    for _rank, _usage_rank, _grade_rank, _price, _provider, model in sorted(
         eligible,
-        key=lambda item: (item[0], item[1], item[2], item[3], item[4].provider, item[4].id),
+        key=lambda item: (item[0], item[1], item[2], item[3], item[4], item[5].provider, item[5].id),
     ):
         if model.id in seen:
             continue
