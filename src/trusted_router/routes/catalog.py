@@ -98,6 +98,9 @@ _COMPACT_TRUSTEDROUTER_FIELDS = (
     "available_privacy_tier",
     "zero_data_retention_available",
     "us_provider_available",
+    # Gateway reads them to leave out image models without a route; clients see what can be called.
+    "prepaid_available",
+    "byok_available",
 )
 _INCLUDE_ENDPOINTS = "endpoints"
 _VIEW_COMPACT = "compact"
@@ -529,7 +532,7 @@ def _public_model_matches_filters(shape: dict[str, Any], request: Request) -> bo
 
 
 def _has_public_model_filters(request: Request) -> bool:
-    return any(
+    if any(
         key in request.query_params
         for key in (
             "featherless",
@@ -539,10 +542,12 @@ def _has_public_model_filters(request: Request) -> bool:
             "provider[region]",
             "provider.region",
             "region",
-            "output_modalities",
             "supported_parameters",
         )
-    )
+    ):
+        return True
+    requested_output_modalities = _query_tokens(request, "output_modalities")
+    return bool(requested_output_modalities) and "all" not in requested_output_modalities
 
 
 def _image_model_shape(model: Any) -> dict[str, Any]:

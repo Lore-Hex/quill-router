@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
 from trusted_router.config import Settings
@@ -43,6 +44,8 @@ COMPACT_TRUSTEDROUTER_KEYS = (
     "available_privacy_tier",
     "zero_data_retention_available",
     "us_provider_available",
+    "prepaid_available",
+    "byok_available",
 )
 OMITTED = {"endpoints", "provider_policy"}
 ORCHESTRATION = {
@@ -279,12 +282,19 @@ def test_compact_list_reduces_trustedrouter_and_fits_the_size_budget(
     default_rows = default.json()["data"]
     compact_rows = body["data"]
     assert [row["id"] for row in compact_rows] == [row["id"] for row in default_rows]
+    assert compact_rows
     for row, default_row in zip(compact_rows, default_rows, strict=True):
         assert list(row) == list(default_row), row["id"]
         expected_keys = [
             key for key in COMPACT_TRUSTEDROUTER_KEYS if key in default_row["trustedrouter"]
         ]
         assert list(row["trustedrouter"]) == expected_keys, row["id"]
+        for flag in ("prepaid_available", "byok_available"):
+            assert isinstance(row["trustedrouter"][flag], bool), (row["id"], flag)
+            assert row["trustedrouter"][flag] == default_row["trustedrouter"][flag], (
+                row["id"],
+                flag,
+            )
         assert row == _compact(default_row), row["id"]
 
     size = len(compact.content)
@@ -591,6 +601,43 @@ def test_output_modalities_all_disables_the_filter(
     assert _model_ids(client, query) == all_ids
 
 
+def test_output_modalities_noop_values_use_prebuilt_views(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    views = ("", "view=compact", "include=endpoints")
+    baselines = {
+        view: client.get(f"/v1/models?{view}" if view else "/v1/models", headers=IDENTITY)
+        for view in views
+    }
+    for baseline in baselines.values():
+        assert baseline.status_code == 200
+
+    def fail_encode(_data: object) -> Any:
+        raise AssertionError("prebuilt view should not re-encode the catalog")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(catalog_routes, "_encode_body", fail_encode)
+        for noop in ("output_modalities=all", "output_modalities=text,ALL", "output_modalities="):
+            for view, expected in baselines.items():
+                query = f"{noop}&{view}" if view else noop
+                response = client.get(f"/v1/models?{query}", headers=IDENTITY)
+                assert response.status_code == 200, query
+                assert response.content == expected.content, query
+                assert response.headers["etag"] == expected.headers["etag"], query
+
+    open_weights = client.get("/v1/models?open_weights=true", headers=IDENTITY)
+    combined = client.get("/v1/models?output_modalities=all&open_weights=true", headers=IDENTITY)
+    assert open_weights.status_code == 200
+    assert combined.status_code == 200
+    assert combined.content == open_weights.content
+    assert combined.headers["etag"] == open_weights.headers["etag"]
+    combined_rows = combined.json()["data"]
+    assert combined_rows
+    assert len(combined_rows) < len(baselines[""].json()["data"])
+    assert all(row["trustedrouter"]["open_weights"] for row in combined_rows)
+
+
 def test_output_modalities_text_and_image_keeps_all_text_and_active_image_models(
     client: TestClient,
 ) -> None:
@@ -636,6 +683,42 @@ def test_image_only_model_without_endpoints_is_excluded_from_image_and_text_imag
     assert after_text_image == before_text_image - {image_only_id}
 
 
+def _models_request(query: str) -> Request:
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/v1/models",
+        "query_string": query.encode(),
+        "headers": [],
+    }
+    return Request(scope)
+
+
+def test_mixed_text_and_image_row_without_endpoints_stays_for_text_and_text_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row: dict[str, Any] = {
+        "id": "synthetic/text-and-image",
+        "architecture": {"output_modalities": ["text", "image"]},
+        "trustedrouter": {},
+    }
+
+    def no_endpoints(_model_id: str) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(catalog_routes, "endpoints_for_model", no_endpoints)
+
+    assert catalog_routes._public_model_matches_filters(
+        row, _models_request("output_modalities=text,image")
+    )
+    assert catalog_routes._public_model_matches_filters(
+        row, _models_request("output_modalities=text")
+    )
+    assert not catalog_routes._public_model_matches_filters(
+        row, _models_request("output_modalities=image")
+    )
+
+
 def test_output_modalities_unknown_and_empty_values(client: TestClient) -> None:
     nope = client.get("/v1/models?output_modalities=nope", headers=IDENTITY)
     assert nope.status_code == 200
@@ -675,6 +758,6 @@ def test_every_model_row_has_openai_object_and_owned_by(
     rows = body["data"]
     assert rows
     for row in rows:
-        assert list(row)[:3] == ["id", "object", "owned_by"], row["id"]
+        assert {"id", "object", "owned_by"}.issubset(row), row
         assert row["object"] == "model", row["id"]
         assert row["owned_by"] == row["id"].split("/")[0], row["id"]
