@@ -22,10 +22,10 @@ ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = Path(__file__).with_name("import_as_in_production.py")
 
 
-def import_as_in_production(tmp_path: Path, *arguments: str) -> dict[str, Any]:
+def import_as_in_production(tmp_path: Path, directory: Path) -> dict[str, Any]:
     """In a process of its own, with no settings and nothing of the checkout beside it."""
     done = subprocess.run(  # noqa: S603 -- this interpreter on a file beside this one
-        [sys.executable, str(PROGRAM), *arguments],
+        [sys.executable, str(PROGRAM), str(directory)],
         cwd=tmp_path,
         env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"},
         capture_output=True,
@@ -38,19 +38,30 @@ def import_as_in_production(tmp_path: Path, *arguments: str) -> dict[str, Any]:
 
 
 def test_every_production_module_imports_without_the_dev_packages(tmp_path: Path) -> None:
-    result = import_as_in_production(tmp_path, "trusted_router")
+    result = import_as_in_production(tmp_path, ROOT / "src")
     assert result["failed"] == {}, "add the package to [project] dependencies, or do without it"
     assert result["imported"] > 400
 
 
+def committed(name: str) -> dict[str, Any]:
+    show = subprocess.run(  # noqa: S603 -- fixed arguments
+        ["git", "show", f"HEAD:{name}"],  # noqa: S607
+        cwd=ROOT, capture_output=True, text=True, check=True,
+    )
+    return tomllib.loads(show.stdout)
+
+
 def test_the_lock_carries_the_production_dependencies() -> None:
-    """The image installs uv.lock as it is (`--frozen`), whatever pyproject.toml says."""
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    """The image installs uv.lock as it is (`--frozen`), whatever pyproject.toml says.
+
+    Both are read as committed: `uv run` brings a stale uv.lock up to date.
+    """
+    project = committed("pyproject.toml")["project"]
     wanted = {
         (canonicalize_name(item.name), frozenset(item.extras), item.specifier)
         for item in map(Requirement, project["dependencies"])
     }
-    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    lock = committed("uv.lock")
     [own] = [package for package in lock["package"] if package["name"] == "trusted-router"]
     locked = {
         (canonicalize_name(item["name"]), frozenset(item.get("extras", [])), SpecifierSet(item.get("specifier", "")))
@@ -60,8 +71,8 @@ def test_the_lock_carries_the_production_dependencies() -> None:
 
 
 def test_a_dev_only_import_is_found_wherever_it_stands(tmp_path: Path) -> None:
-    package = tmp_path / "sample"
-    package.mkdir()
+    package = tmp_path / "code" / "sample"
+    (package / "bare").mkdir(parents=True)
     (package / "__init__.py").write_text("")
     modules = {
         "plain": "from PIL import Image\n",
@@ -69,11 +80,13 @@ def test_a_dev_only_import_is_found_wherever_it_stands(tmp_path: Path) -> None:
         "handler": "try:\n    import no_such_module\nexcept ImportError:\n    import PIL\n",
         "matched": "match 1:\n    case 1:\n        import PIL\n",
         "optional": "from bs4.builder import LXMLTreeBuilder\n",
+        "bare/inside": "import PIL\n",
+        "version": "from importlib.metadata import version\nversion('pillow')\n",
         "fine": "import bs4\nimport httpx\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import PIL\n",
         "later": "def draw():\n    import PIL\n",
     }
     for name, source in modules.items():
         (package / f"{name}.py").write_text(source)
-    result = import_as_in_production(tmp_path, "sample", str(tmp_path))
-    assert set(result["failed"]) == {f"sample.{name}" for name in ("plain", "branch", "handler", "matched", "optional")}
-    assert result["imported"] == 2
+    result = import_as_in_production(tmp_path, tmp_path / "code")
+    assert set(result["failed"]) == {f"sample.{name.replace('/', '.')}" for name in modules} - {"sample.fine", "sample.later"}
+    assert result["imported"] == 3

@@ -1,19 +1,19 @@
-"""Import every module of a package with the dev-only packages hidden.
+"""Import every module under a directory with the dev-only packages hidden.
 
 Run as a program, in a process of its own, by test_production_imports.py:
-`python import_as_in_production.py PACKAGE [DIRECTORY]`. It prints a JSON
-object: how many modules it imported, and the error of each that failed.
+`python import_as_in_production.py DIRECTORY`. It prints a JSON object: how
+many modules it imported, and the error of each that failed.
 """
 
 from __future__ import annotations
 
 import importlib
 import json
-import pkgutil
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from importlib import metadata
 from importlib.machinery import ModuleSpec, PathFinder
+from pathlib import Path
 from types import ModuleType
 
 from packaging.requirements import Requirement
@@ -63,24 +63,34 @@ class ProductionFinder(PathFinder):
         spec = super().find_spec(fullname, path, target)
         return None if spec is not None and spec.origin in HIDDEN else spec
 
+    @staticmethod
+    def find_distributions(
+        context: metadata.DistributionFinder.Context = metadata.DistributionFinder.Context(),  # noqa: B008
+    ) -> Iterable[metadata.Distribution]:
+        for distribution in PathFinder.find_distributions(context):
+            if str(canonicalize_name(distribution.metadata["Name"])) in PRODUCTION:
+                yield distribution
 
-def main(package: str, directory: str | None = None) -> None:
-    if directory is not None:
-        sys.path.insert(0, directory)
+
+def main(directory: str) -> None:
     for name, module in list(sys.modules.items()):
         if getattr(module, "__file__", None) in HIDDEN:
             del sys.modules[name]
     sys.meta_path[sys.meta_path.index(PathFinder)] = ProductionFinder
+    sys.path.insert(0, directory)
     imported, failed = 0, {}
-    walk = pkgutil.walk_packages(importlib.import_module(package).__path__, f"{package}.", onerror=lambda _: None)
-    for module_info in walk:
+    # By file, not by package: `python -m` also runs a module whose directory
+    # has no __init__.py.
+    for file in sorted(Path(directory).rglob("*.py")):
+        parts = file.relative_to(directory).with_suffix("").parts
+        name = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
         try:
-            importlib.import_module(module_info.name)
+            importlib.import_module(name)
             imported += 1
         except Exception as error:
-            failed[module_info.name] = f"{type(error).__name__}: {error}"
+            failed[name] = f"{type(error).__name__}: {error}"
     print(json.dumps({"imported": imported, "failed": failed}))
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    main(sys.argv[1])
