@@ -59,8 +59,11 @@ def parse_systemd_unit(text: str) -> dict[str, dict[str, list[str]]]:
 
     Follows systemd.syntax(7) comment lines (# or ;) and trailing-backslash
     line continuations so harmless rewrites (line wrapping, key order) produce
-    the same parsed structure.
+    the same parsed structure. It refuses what systemd and Python may read each in
+    a way of its own: any character but plain ones, and a section's name that does
+    not stand alone on its line.
     """
+    assert re.fullmatch(r"[ -~\n]*", text), f"not in plain characters: {text!a}"
     sections: dict[str, dict[str, list[str]]] = {}
     current: dict[str, list[str]] | None = None
     lines = text.splitlines()
@@ -85,8 +88,8 @@ def parse_systemd_unit(text: str) -> dict[str, dict[str, list[str]]]:
                 break
         line = buf.strip()
         if line.startswith("[") and line.endswith("]"):
-            name = line[1:-1].strip()
-            assert name, f"empty section header: {line!r}"
+            name = raw[1:-1]
+            assert re.fullmatch(r"\[[A-Za-z]+\]", raw), f"no section's name: {raw!r}"
             current = sections.setdefault(name, {})
             continue
         assert current is not None, f"assignment outside section: {line!r}"
@@ -532,10 +535,13 @@ def test_a_node_of_the_second_region_checks_itself_every_minute(tmp_path: Path, 
     assert _start(host, node) == []
     # The timer runs from now on, and the start waits for no check.
     assert host.units() == ({SERVICE, TIMER}, {SERVICE, TIMER, CHECK}, {SERVICE, TIMER, CHECK})
+    at_first = dict(host.loaded)
 
     host.boot()
     assert set(host.active) == {SERVICE, TIMER}
+    assert host.loaded == at_first
 
+    assert len(parse_systemd_unit(host.loaded[CHECK])["Service"]["ExecStart"]) == 1
     check, timer = (_goes_by(unit, host.loaded[unit]) for unit in (CHECK, TIMER))
     service = check["Service"]
     (command,) = service.pop("ExecStart")
@@ -672,6 +678,12 @@ def test_a_commands_switch_is_read_as_go_reads_it(word: str, read: bool) -> None
 def test_a_command_that_is_not_plainly_the_checks_is_refused(words: str) -> None:
     with pytest.raises(AssertionError):
         parse_exec_argv(f"loadgen {words}")
+
+
+@pytest.mark.parametrize("text", ["[Service ]\nType=oneshot\n", " [Service]\n", "[]\n", "[Service]\nType=oneshot\u00a0\n", "[Service]\nType=\toneshot\n"])
+def test_a_unit_that_systemd_may_read_otherwise_is_refused(text: str) -> None:
+    with pytest.raises(AssertionError):
+        parse_systemd_unit(text)
 
 
 # --- Terraform evaluation via tests/terraform_eval.py ------------------------
