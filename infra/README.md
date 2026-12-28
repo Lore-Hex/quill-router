@@ -57,6 +57,10 @@ reputation destinations, and DKIM, MAIL FROM and DMARC records. The send-only
 IAM user's permission to send from them is operator-managed (see
 `docs/runbooks/ses-notices.md`).
 
+`java_sdk_maven.tf` is the DNS record of `maven.trustedrouter.com`, the Java
+SDK's Maven repository, which GitHub Pages serves from
+Lore-Hex/trusted-router-java.
+
 The Token Exchange certificate domains are listed in
 `token_exchange_certificate_domains.json`; see "Control load balancer
 certificates" below.
