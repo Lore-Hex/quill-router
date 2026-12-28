@@ -28,10 +28,11 @@ That is about 20 KB. At the target of
 average, it is some 52 billion requests and 1,000 TB a month. Two things in the table are
 plain waste:
 
-- **`tr_lease_record` holds a settle's full record twice.** The auditor writes a
-  `generation` row and an `activity` row with the same body
-  (`fastpath/internal/auditor/pending.go`, `record`). Whoever reads one reads the
-  `generation` row (`store.ReadLeaseRecords`, `store.WrittenDisposition`).
+- **`tr_lease_record` holds a full record twice.** For each settle, and for each request that
+  the reaper ends, the auditor writes a `generation` row and an `activity` row with the same
+  body (`fastpath/internal/auditor/pending.go`, `record`). Whoever reads one reads the
+  `generation` row (`store.ReadLeaseRecords`), or takes it first where both are there
+  (`store.WrittenDisposition`).
 - **Nothing deletes from it.** It has no row deletion policy, and no code removes a row.
 
 ## 2. Why the rows cannot simply go, or go sooner
@@ -48,15 +49,16 @@ break, so **the 30 days stay**:
 | A customer's question about a request or a settlement, by its ID or its trace | `routes/activity.py`, `routes/settlements.py`, `routes/mcp.py` |
 | Payouts to app owners and custom models, reconciled after the fact | `scripts/reconcile_app_markup_payouts.py`, `scripts/reconcile_custom_model_payouts.py` |
 | A video job's cost, asked for after the job | `routes/internal/video_jobs.py` |
-| A workspace's usage, held to the requests behind it | `storage_gcp_counter_reconcile.py` |
+| A workspace's usage, held to the requests behind it. This holds for requests without a lease: a leased one's reservation says zero, and its charge is counted by the lease | `storage_gcp_counter_reconcile.py` |
 
 What they need is the row, its keys and its small columns. The large columns are read in the
 first minutes and then almost never.
 
 ## 3. Step 1: nothing twice, nothing for good
 
-1. The auditor writes one row for a settle to `tr_lease_record`, the `generation` row, and
-   no `activity` row.
+1. The auditor writes one row for a settle or a reap to `tr_lease_record`, the `generation`
+   row, and no `activity` row. `store.WrittenDisposition` keeps reading an `activity` row
+   that stands alone.
 2. `tr_lease_record` gets a column `written_at`, set as the row is written, and a policy that
    deletes a row 30 days after it. That is as long as the authorization beside it answers how
    the request ended. A row without the time is never deleted by the policy: the rows of
@@ -71,10 +73,15 @@ this step: that index goes with the change that is under way
   that sets the column and leaves out the `activity` row; then the script.
 - *Gate:* a full day on the new release is closed off as the runbook has it ("Closing off a
   day, or a size"), so that every pack of the day has its records. The comparer reads
-  neither the new column nor whether a second row is there, and it counts refunds and
-  releases without reading their records. So three more things are looked at. For fresh
-  requests of each outcome, read by their primary key: one row each, with its time. In the
-  schema: the policy, as written. And from the script: that it came to the end.
+  neither the new column nor whether a second row is there, and it counts reaps, refunds and
+  releases without reading their records. So three more things are looked at:
+  - Fresh winners of each kind, taken from their packs and read by primary key, with the
+    authorization ID that the lease has. A settle and a reap have one `generation` row and
+    nothing else, a refund and a release that was asked for have one `disposition` row, and
+    each has its time. A request that a closing lease released by itself is in no pack and
+    has no row, which is right.
+  - In the schema, the policy as written.
+  - From the script, that it came to the end.
 - *Way back:* the release before. It writes both rows again, without a time, and nothing has
   missed the second. The policy stays on, and a deleted row does not come back. After
   rolling forward again the script runs once more, for the rows without a time.
@@ -100,20 +107,27 @@ What changes: Spanner moves a body between 3 and 10 days after it was written, a
 on it is read from a hard disk, some 1,000 reads a second for each node and region.
 
 - Most of section 2's readers ask for one old body by its key, and seldom.
-- The two payout scripts read every body since a date. That is 48 hours unless told
-  otherwise, so on the fast disks. A longer recovery reads old bodies in bulk: how long one
-  takes is measured before this step.
+- The two payout scripts, run by hand, are the exception. They ask for every settled
+  authorization since a date, 48 hours back unless told otherwise. No index has that date, so
+  they go through the whole table and carry each payload of those hours, whoever is to be
+  paid. At the target 48 hours are 3.5 billion requests. That cannot run on the serving
+  database, with this step or without it. So before this step they get a way to their rows
+  that is no scan, and both the 48 hours and a longer recovery are measured on a separate
+  database of a real shape, on both kinds of disk.
 - Two rare repairs write an old body again: that of an activity, and a settle that comes
   after its request was closed at zero. The new body goes to the fast disks and moves again
   later.
 
 - *Order:* `tr_lease_record` first, since no customer waits for it, then `tr_generation`,
   then the authorizations, a week apart.
-- *Gate for each:* the authorize's and the settle's times are as before, since a body in a
-  group of its own is a second place to read from, new or old. `instance/disk_load` stays
-  low.
-- *Way back:* the group's storage is set to solid-state, and Spanner moves the data back
-  within about a week.
+- *Gate for each:* the authorize's and the settle's times are as before. A settle reads the
+  large columns with the small ones and writes to both in one transaction, and a column in a
+  group of its own is a second place to do that in, on the fast disks too.
+  `instance/disk_load` stays low.
+- *Way back:* the columns go back to their table's own group, by an `ALTER COLUMN` that names
+  the `default` one, which Spanner carries out within about a week. Then the times of the
+  gate are looked at again. To set the group's storage to solid-state helps only where the
+  hard disks are what is slow: the second place stays.
 - *When:* once the database passes 1 TiB. Below that it saves less than $200 a month.
 
 ## 5. What it costs
@@ -121,7 +135,9 @@ on it is read from a hard disk, some 1,000 reads a second for each node and regi
 A month of 52 billion requests held for 30 days, before discounts. Spanner's prices are
 those of the multi-region table for North America in Enterprise Plus: $3.705 a node-hour,
 about $0.52 a GiB-month on solid-state and $0.104 on hard disk. A node holds 10 TiB of both
-together. Bodies are taken to leave the fast disks after 10 days, the slowest.
+together, and the autoscaler keeps a twentieth of it free, so it would ask for 100 where the
+table says 95. (Its ceiling is ten nodes today.) Bodies are taken to leave the fast disks after
+10 days, the slowest.
 
 | | Bytes a request | Storage a month | Nodes only to hold it | Those nodes a month |
 |---|---|---|---|---|
@@ -168,13 +184,21 @@ over. Each needs an answer, with a test, before a row is left out:
    the requests that began without one.
 5. **A client's own retry key** keeps one atomic row for its 30 days, whichever path admits
    the request. It has what a lost answer is made of again: the fingerprint, the nonce, the
-   candidates, the terms.
+   candidates, the terms. The gateway makes a key for a client that sent none, and only
+   Python can tell the two apart today: by the signed boot, by what that boot declared and by
+   the key's shape (`idempotency_key_source` in `routes/internal/gateway.py`). Go leaves the
+   mark out of what it reads (`gwauth/request.go`). Both have to decide alike, and whatever
+   is not surely the gateway's own keeps its row. The shape alone proves nothing.
 6. **Usage of a key counted once.** A mark for each winner, written in the same transaction
    as the key's usage and the follow-up work, takes the place of the claim.
 7. **ClickHouse has all that section 2 asks for:** the authorization's ID, the payee, the
    trace and the owner of the key, for refunds and releases as well. Those have no
    generation, and a late settle after a zero reap has one that costs nothing. A comparison
-   counts each kind by itself.
+   counts each kind by itself. **It is also late.** The status of a settlement and the
+   gateway's own recovery first look at the authorization to see who asks, and only then ask
+   the lease (`routes/settlements.py`, `routes/internal/gateway.py`). Until ClickHouse has the
+   request, something else must say whose it is, so that its owner is told "pending" and
+   anyone else 404. The test holds the topic back while it asks.
 8. **Something independent to compare with.** Once the auditor writes no generation, a row
    that ClickHouse lost must still be missed: by the packs while they are kept, and by the
    archive after.
@@ -193,10 +217,13 @@ over. Each needs an answer, with a test, before a row is left out:
     Today the open row still shows that the request was there, and the reaper ends it. Without
     the row neither a pack nor the archive names it. The count of open rows by which an old
     envelope key is retired (`store/census.go`) needs another source too.
-14. **A generation that the topic never had.** A settle whose full record is over 2 MiB, or
-    cannot be written, sends a short one, and Python writes the rest. And a settle that comes
-    after its request was closed at zero writes its free generation itself, with no message.
-    Each needs a lasting source of its own, and a check that it arrived.
+14. **A generation that the topic never had.** An unmarked settle whose full record is over
+    2 MiB, or cannot be written, sends a short one, and Python writes the rest. A marked one
+    is refused instead: 503, nothing sent, and the lease has charged nothing, so the gateway
+    tries again (`fastpath_settle.marked_record`). Without a row that refusal must stay.
+    Nobody may expect Python to mend such a settle later. And a settle that comes after its
+    request was closed at zero writes its free generation itself, with no message. That one
+    needs a lasting source of its own, and a check that it arrived.
 
 What takes the rows' place for the same month: Pub/Sub, about $37,000 for 6 KB a request
 published, read once and archived ($40, $40 and $50 a TiB); Cloud Storage, about $6,000 a

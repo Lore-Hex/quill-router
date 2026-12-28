@@ -1648,8 +1648,9 @@ the workspace by the key, turns it off at a later run and may hold that back.
 ## 6. Stage C: no row
 
 A separate design, with its own spec, reviewed before any of it is built.
-[`fast-admission-records.md`](fast-admission-records.md) proposes one. It has
-to answer:
+[`fast-admission-records.md`](fast-admission-records.md) says what the rows
+guard today (section 2) and what such a design has to settle (section 6). It
+has to answer:
 
 - one authorization id, and how a terminal finds its lease, bound to the
   request and its boot;
