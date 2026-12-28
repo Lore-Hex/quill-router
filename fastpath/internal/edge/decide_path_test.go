@@ -2862,6 +2862,7 @@ func TestTheEdgesAlertKindsAreTheFiles(t *testing.T) {
 	if err := json.Unmarshal(raw, &want); err != nil {
 		t.Fatal(err)
 	}
+	slices.Sort(want)
 	kinds := checkGo(t, ".", goModule{t: t, read: map[string]*types.Package{}}).strings(t, "Alert", "")
 	if got := slices.Sorted(maps.Values(kinds)); !slices.Equal(got, want) {
 		t.Fatalf("the edge raises %q, and the file has %q", got, want)
@@ -2879,7 +2880,7 @@ func TestUnreadChecksAreAlerted(t *testing.T) {
 			reads, unread int64
 			said          string // How many of how many the alert says, if it is raised.
 		}{
-			{0, 3, "3 of 3"}, // No reader: no read was made, and none was answered.
+			{0, 3, "3 of 3"}, // No reader: no read was made, or counted, and none was answered.
 			{3, 3, "3 of 3"},
 			{299, 3, "3 of 299"},
 			{300, 3, ""},
@@ -2897,7 +2898,10 @@ func TestUnreadChecksAreAlerted(t *testing.T) {
 				a := &alerts{}
 				h.edge.decider.cfg.Alert = a.raise
 				h.edge.decider.count(func(t *decideTally) {
-					counts(t)["reads"], counts(t)["unread"] = v.reads, v.unread
+					counts(t)["unread"] = v.unread
+					if v.reads > 0 {
+						counts(t)["reads"] = v.reads
+					}
 				})
 				h.edge.decider.flush()
 				raised := a.taken()
