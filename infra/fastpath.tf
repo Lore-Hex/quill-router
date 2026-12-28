@@ -843,9 +843,7 @@ locals {
   #   region does. No flag of the unit, policy member, permission or startup
   #   attribute is new. The nodes, one at a time with the other serving, then the
   #   load generator ("Taking a pinned release"). The way back is 42d333d6d, in the
-  #   same order, and only while us-east4 has no node: the load generator of that
-  #   release knows no -check, so that cell is given up first
-  #   (docs/design/fast-admission-regions.md, section 7).
+  #   same order.
   fastpath_release        = "f04ded16c3af9befee6cd6bf6823b1fb250b6c77"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"

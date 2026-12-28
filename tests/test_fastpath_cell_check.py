@@ -716,7 +716,8 @@ def _is_second(node: Any) -> bool:
 def test_the_second_regions_nodes_alone_have_the_check() -> None:
     for infra in (Infra(), _fleet()):
         for name, node in infra.of(NODE).items():
-            assert node.get("metadata").get("fastpath-cell-check") == (SYNTHETIC_WORKSPACE if _is_second(node) else None), name
+            given = {key: value for key, value in node.get("metadata").items() if key == "fastpath-cell-check"}
+            assert given == ({"fastpath-cell-check": SYNTHETIC_WORKSPACE} if _is_second(node) else {}), name
     assert _node("east")[1]["fastpath-cell-check"] == SYNTHETIC_WORKSPACE
 
     # The workspace that the enabler keeps enabled.

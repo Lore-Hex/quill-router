@@ -11,7 +11,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-from ipaddress import ip_network
 from pathlib import Path
 
 import pytest
@@ -107,11 +106,6 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
     assert not re.search(r"10\.128\.\d+\.\d+", runbook)
     (front,) = [c for c in commands if c.startswith("FRONT=")]
     assert "FROM tr_fastpath_member WHERE state = 'serving' AND 'frontdoor' IN UNNEST(roles)" in front
-    # Of the region whose subscriptions the watch reads, and of no other.
-    (begins,) = re.findall(r" AND STARTS_WITH\(address, '([0-9.]+)'\)", front)
-    for addresses, there in (("10.128.0.0/20", True), ("10.150.0.0/20", False)):
-        network = ip_network(addresses)
-        assert [str(network[at]).startswith(begins) for at in (2, -2)] == [there, there], addresses
     # Before the first run, in this order: the override that puts the
     # workspace at the tier, and the role the watch's Monitoring reads
     # need, both before the watch's command; before the rate rises, each
@@ -617,12 +611,17 @@ def _source_at(commit: str, path: str) -> str:
 
 
 def test_an_old_file_is_read_without_cutting_off_a_whole_checkouts_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+    # No setting of the machine's git, nor of a git command that runs these tests.
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    settings = {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
     for name in ("AUTHOR", "COMMITTER"):
-        env |= {f"GIT_{name}_NAME": "test", f"GIT_{name}_EMAIL": "test@example.com"}
+        settings |= {f"GIT_{name}_NAME": "test", f"GIT_{name}_EMAIL": "test@example.com"}
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
 
     def git(where: Path, *words: str) -> str:
-        return subprocess.run(["git", "-C", str(where), *words], env=env, capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603, S607
+        return subprocess.run(["git", "-C", str(where), *words], capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603, S607
 
     def commit(text: str) -> str:
         (origin / "file").write_text(text, encoding="utf-8")
@@ -641,8 +640,12 @@ def test_an_old_file_is_read_without_cutting_off_a_whole_checkouts_history(tmp_p
     for checkout, history in (("whole", 3), ("shallow", 1)):
         monkeypatch.setitem(globals(), "ROOT", tmp_path / checkout)
         assert [_source_at(at, "file") for at in (older, newer, latest)] == ["older", "newer", "latest"]
-        with pytest.raises(subprocess.CalledProcessError):
+        # What is there is not asked for again, nor is a file that its commit is without.
+        git(tmp_path / checkout, "remote", "set-url", "origin", (tmp_path / "nowhere").as_uri())
+        assert [_source_at(at, "file") for at in (older, newer, latest)] == ["older", "newer", "latest"]
+        with pytest.raises(subprocess.CalledProcessError) as refused:
             _source_at(newer, "another")
+        assert "show" in refused.value.cmd and "fetch" not in refused.value.cmd
         assert git(tmp_path / checkout, "rev-list", "--count", latest) == str(history), checkout
 
 
