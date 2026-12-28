@@ -229,7 +229,7 @@
     "model_id_pattern": "^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._/-]*$",
     "owner_pattern": "^[a-z0-9][a-z0-9._-]*$"
   },
-  "contract_version": "9790a26e8223d931b549bffbd74b5285c2c0340b3ffa2be02cc0a5fea32d484e",
+  "contract_version": "7a07f79791d1d48e32422bd37b66327210dd91a0231b65dd506c4afae782d2ae",
   "decision_tables": [
     {
       "max_tokens": 512,
@@ -4702,7 +4702,7 @@
     "leaderboard._excluded_from_uptime": "3a6e0743ea938a9d1f4964f1e5016e70c91f86e0b52a8d04d0cbbb5a2e773a1a",
     "leaderboard._percentile": "f400388aa9334b49eef0e7005a79478c39c5c7868c2b0a6a3909b1f443f95742",
     "leaderboard._sort_key": "ce505ca4b7d577416f080b19c67feb6791f7f3e446374677e402f5f8a10891b4",
-    "leaderboard.aggregate_leaderboard": "06b429dc61d12fa260a76237da0c9db55b1794b2e642246a834647a258d22485",
+    "leaderboard.aggregate_leaderboard": "01ef00f8988489d4e9a92f6186bc05ed94879cc7031b06d2c009699f93d7f504",
     "probes._chat_text": "d93e2345277c7fc9f2f201a308768f3cc42b2d53a9715a5cfe7801e3a0f2a3bb",
     "probes._elapsed_ms_with_clock": "ffe5c0dcede88715e77c5e15672aee78b2b3eb40731a98cbce277642d82a22a4",
     "probes._first_int": "29a2c84649a74c53afb4bfe4d017f9b799908bcd08704a26d1e4d2b7ac46c64a",

@@ -33,7 +33,7 @@ from trusted_router.storage_models import ProviderBenchmarkSample
 
 # GCP release 51795894404 finished restoring canonical traffic at this point.
 # The earlier two-RPC path is not comparable to the combined opening.
-_PEANUT_CUTOVER = datetime(2026, 12, 25, 16, 33, 38, tzinfo=UTC)
+PEANUT_CUTOVER = datetime(2026, 12, 25, 16, 33, 38, tzinfo=UTC)
 
 
 def current_leaderboard_samples(samples: Iterable[ProviderBenchmarkSample]) -> list[ProviderBenchmarkSample]:
@@ -42,7 +42,7 @@ def current_leaderboard_samples(samples: Iterable[ProviderBenchmarkSample]) -> l
     for sample in samples:
         if sample.model == PEANUT_ID and sample.provider in {"hixtube", "trustedrouter"}:
             observed = snapshot_time_utc(sample.created_at)
-            if observed is None or observed < _PEANUT_CUTOVER:
+            if observed is None or observed < PEANUT_CUTOVER:
                 continue
         current.append(sample)
     return current
@@ -365,8 +365,20 @@ def _sort_key(p50_ttft_ms: int | None) -> tuple[int, int]:
     return (0 if p50_ttft_ms is not None else 1, p50_ttft_ms or 0)
 
 
+@dataclass(frozen=True)
+class SuccessfulStarts:
+    """Ordinary successes for one route, never sustained probes or failures."""
+
+    provider: str
+    model: str
+    created_at: str
+    ordinary_successes: int
+    ttft: list[int]
+    ttfb: list[int]
+
+
 def aggregate_leaderboard(
-    samples: Iterable[ProviderBenchmarkSample],
+    samples: Iterable[ProviderBenchmarkSample | SuccessfulStarts],
     *,
     min_samples: int = 1,
     model_rank_min_samples: int = 1,
@@ -400,6 +412,24 @@ def aggregate_leaderboard(
             completion_output_tokens[key] = []
             provider_ttft.setdefault(sample.provider, [])
             provider_ttfb.setdefault(sample.provider, [])
+        if stats.last_seen is None or sample.created_at > stats.last_seen:
+            stats.last_seen = sample.created_at
+        if isinstance(sample, SuccessfulStarts):
+            stats.sample_count += sample.ordinary_successes
+            stats.success_count += sample.ordinary_successes
+            stats.effective_attempt_count += sample.ordinary_successes
+            stats.effective_success_count += sample.ordinary_successes
+            stats.provider_sample_count += sample.ordinary_successes
+            stats.provider_success_count += sample.ordinary_successes
+            stats.capacity_attempt_count += sample.ordinary_successes
+            stats.deadline_sample_count += len(sample.ttft)
+            deadline = model_deadlines(sample.model, provider=sample.provider).first_token_seconds * 1000
+            stats.within_deadline_count += sum(t <= deadline for t in sample.ttft)
+            ttft[key].extend(sample.ttft)
+            ttfb[key].extend(sample.ttfb)
+            provider_ttft[sample.provider].extend(sample.ttft)
+            provider_ttfb[sample.provider].extend(sample.ttfb)
+            continue
         if sample.source == "synthetic_throughput":
             effective_tps, elapsed = _effective_throughput(sample)
             if sample.status == "success" and effective_tps is not None:
@@ -408,8 +438,6 @@ def aggregate_leaderboard(
                 if elapsed is not None:
                     completion_ms[key].append(elapsed)
                     completion_output_tokens[key].append(sample.output_tokens)
-            if stats.last_seen is None or sample.created_at > stats.last_seen:
-                stats.last_seen = sample.created_at
             # Long probes are intentionally excluded from availability and
             # TTFT. The short PONG probe already measures both without making a
             # slow 512-token completion look like provider downtime.
@@ -434,8 +462,6 @@ def aggregate_leaderboard(
         if _excluded_from_uptime(sample):
             stats.excluded_count += 1
             stats.excluded_reasons[label] += 1
-            if stats.last_seen is None or sample.created_at > stats.last_seen:
-                stats.last_seen = sample.created_at
             continue
         stats.sample_count += 1
         if sample.status == "success":
@@ -469,9 +495,6 @@ def aggregate_leaderboard(
         if sample.ttfb_milliseconds is not None:
             ttfb[key].append(sample.ttfb_milliseconds)
             provider_ttfb[sample.provider].append(sample.ttfb_milliseconds)
-        if stats.last_seen is None or sample.created_at > stats.last_seen:
-            stats.last_seen = sample.created_at
-
     for key, stats in by_model.items():
         stats.ttft_sample_count = len(ttft[key])
         stats.p50_ttft_ms = _percentile(ttft[key], 50)

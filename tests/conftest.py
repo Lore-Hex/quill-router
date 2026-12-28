@@ -673,11 +673,20 @@ FROZEN_POOL_GRADES: dict[str, tuple[str, ...]] = {
 }
 
 
-@pytest.fixture
-def frozen_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
+def freeze_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.catalog_data import ModelEndpoint
     from trusted_router.token_auction import offerable
 
     monkeypatch.setattr(offerable, "GRADE_MEMBERS", FROZEN_POOL_GRADES)
+    # The confidential route that these tests offer, sold by the catalog or not.
+    route = ModelEndpoint(id="moonshotai/kimi-k3@chutes/prepaid", model_id="moonshotai/kimi-k3",
+                          provider="chutes", usage_type="Credits", upstream_id="moonshotai/Kimi-K3-TEE")
+    monkeypatch.setattr(offerable, "MODEL_ENDPOINTS", {**offerable.MODEL_ENDPOINTS, route.id: route})
+
+
+@pytest.fixture
+def frozen_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_pool_grades(monkeypatch)
 
 
 class _EveryTriple(frozenset):
