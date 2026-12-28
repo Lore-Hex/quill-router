@@ -519,7 +519,8 @@ CREATE INDEX tr_lease_drain_by_commit ON tr_lease_drain (workspace_id, lease_id,
 -- The records the pending work writes (§4.9): a settle's or a reap's
 -- generation record, and any other end's disposition record. An activity
 -- record is one of a release that wrote a settle's twice. Keyed by
--- authorization, so writing one twice leaves one row; they outlive the lease.
+-- authorization, so writing one twice leaves one row. A row stays for 30
+-- days, as a rule longer than its lease.
 CREATE TABLE tr_lease_record (
   authorization_id STRING(64) NOT NULL,
   kind STRING(16) NOT NULL,

@@ -25,7 +25,7 @@ var created = regexp.MustCompile(`^CREATE (TABLE|(?:UNIQUE )?(?:NULL_FILTERED )?
 // (table.column), "default" (table.column.default), or "policy"
 // (table.policy).
 func object(s string) (kind, name string, ok bool) {
-	m := created.FindStringSubmatch(s)
+	m := created.FindStringSubmatch(words(s))
 	switch {
 	case m == nil:
 		return "", "", false
@@ -41,8 +41,19 @@ func object(s string) (kind, name string, ok bool) {
 	return "index", m[2], true
 }
 
-// words is a statement with its whitespace made single spaces.
-func words(s string) string { return strings.Join(strings.Fields(s), " ") }
+// tight is a mark with the spaces beside it, which SQL does not read.
+var tight = regexp.MustCompile(` ?([(),]) ?`)
+
+// words is a statement with its whitespace made single spaces. A row deletion
+// policy, which holds no text of its own, is also in small letters and without
+// spaces beside its marks, so that it is the same however it is written.
+func words(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if m := created.FindStringSubmatch(s); m != nil && m[7] != "" {
+		return strings.ToLower(tight.ReplaceAllString(s, "$1"))
+	}
+	return s
+}
 
 // production names fastpath.sql's copies of production's own tables and
 // index, which the migration leaves alone.
@@ -437,7 +448,7 @@ func TestAPolicyIsSetOnceAndNeverReplaced(t *testing.T) {
 				t.Errorf("%v, the policy %q: ended well %v, applied %q, want %v and %q\n%s", env, policy, ok, d.applied(t), c.ok, c.applied, out)
 			}
 			events := d.events(t)
-			if last := events[len(events)-1]; !c.ok && !strings.Contains(last, "ROW_DELETION_POLICY_EXPRESSION") {
+			if last := events[len(events)-1]; !c.ok && !strings.Contains(strings.ToUpper(last), "ROW_DELETION_POLICY_EXPRESSION") {
 				t.Errorf("%v, the policy %q: the run went on to %q", env, policy, last)
 			}
 		}

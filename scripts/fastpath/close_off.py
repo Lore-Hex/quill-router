@@ -164,8 +164,9 @@ _P99_BUCKET_SET = frozenset(P99_BUCKET_UPPERS)
 #   Pending.Do writes tr_lease_record before MarkPackDone sets work_done_at
 #   (pending.go), the body is pinned to the pack's SHA-256 digest, and
 #   tr_lease_record keeps a row for 30 days (fastpath.sql). That is longer than
-#   its pack, unless the pack waited for another's record for weeks, which
-#   pending_work_overdue pages for each hour.
+#   its pack, unless something kept the lease from being retired for weeks: a
+#   record that a pack waits for, for which pending_work_overdue is raised each
+#   hour, or an authorization that stays open.
 # Fields that may differ between complete readings of one window:
 # - compared, equal, harmless, harmless_names, differing, diff_fields,
 #   row_missing come from Python's mutable tables (tr_gateway_authorization,
