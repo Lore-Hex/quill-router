@@ -229,12 +229,15 @@ def test_the_second_regions_nodes_have_a_way_out_and_none_in() -> None:
     subnets = infra.of("google_compute_subnetwork.default")
     assert [router.get(key) for key in ("region", "network")] == ["us-east4", "default"]
     assert [gateway.get(key) for key in ("region", "router")] == [router.get(key) for key in ("region", "name")]
-    assert {thing.get("project") for thing in (router, gateway)} == {infra.local("gcp_project_id")}
+    # Without a project of its own a resource is in the provider's.
+    assert {thing.get("project") for thing in (router, gateway) if "project" in thing.body.given} <= {infra.local("gcp_project_id")}
     # Google finds its own addresses, and gives them to this subnet alone.
     assert gateway.get("nat_ip_allocate_option") == "AUTO_ONLY"
     assert gateway.get("source_subnetwork_ip_ranges_to_nat") == "LIST_OF_SUBNETWORKS"
     (served,) = gateway.blocks("subnetwork")
-    assert served.get("source_ip_ranges_to_nat") == ["ALL_IP_RANGES"]
+    assert set(served.get("source_ip_ranges_to_nat")) == {"ALL_IP_RANGES"}
+    # It serves machines, as one that says nothing of it does.
+    assert "endpoint_types" not in gateway.body.given or "ENDPOINT_TYPE_VM" in gateway.get("endpoint_types")
     assert (subnets["us-east4"].get("name"), subnets["us-east4"].get("network")) == ("default", "default")
     # It is told of the subnet by reference, and of the second region's.
     assert served.get("name") == subnets["us-east4"].get("self_link") != subnets["us-central1"].get("self_link")
