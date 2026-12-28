@@ -204,7 +204,8 @@ the probes' workspaces.
 
 `TR_FASTPATH_PILOT_REGIONS` is `us-central1` and stays so until the fast
 path has nodes elsewhere. With more than one region, and the pilot on, it needs
-`TR_FASTPATH_CELLS`, or no router starts. `TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS` is the
+`TR_FASTPATH_CELLS`, or no router starts. That list names the first region's
+nodes since before the second had any. `TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS` is the
 whole budget of one call, 1.5 s, spent inline on a customer request; past
 it the request takes today's path. The front door answers every call within
 1.2 s however slow its owner and peer are (`frontdoor.Config.AnswerWithin`,

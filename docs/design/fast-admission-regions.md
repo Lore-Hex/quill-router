@@ -248,8 +248,13 @@ has it.
    setting, but has no cell in the list, takes its ordinary way for a new
    request, and still asks the listed cells what a lease decides. A cell on
    trial is not in the list, and taking it out is how its nodes stop getting
-   work from Python. With an empty list, as today, there is one cell, and every
-   serving member is of it.
+   work from Python. With an empty list there is one cell, and every serving
+   member is of it: a node on trial too. So the list names us-central1 in every
+   region, and on the settle drain, before us-east4 has a node. A cell joins the
+   list before the balancer sends to it, so that what its edge admits is asked of
+   its own front doors and not across the two regions; a test holds that every
+   region that the balancer sends to is in the list. Section 7 has how a cell
+   leaves both.
 
 ### In Terraform
 
@@ -332,8 +337,8 @@ prefers them again. An owner whose process lived on may still have its leases,
 and goes on with them. One that started again asks for new ones. If it was
 away for weeks, section 4 stops what is too old to judge.
 
-**A cell that is given up** stops in this order: out of the balancer and out of
-Python's list; then a wait until no router can still have it in its memory, and
+**A cell that is given up** stops in this order: out of the balancer, and then out
+of Python's list, since a router whose own cell is listed admits there; then a wait until no router can still have it in its memory, and
 its front doors have had no request, terminals for the other cell's leases
 among them; no new grant; every one of its leases **closed**; its records
 staged to the last. Only then do its auditors and stager stop. A record that a
@@ -369,7 +374,7 @@ front door published there may be the one that the other cell's work waits for.
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |
 | 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, the two policies below, and the rule below | the cell is given up as section 7 says |
 | 9 | The load run | a week of 8 with nothing paged | stop it |
-| 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both |
+| 10 | us-east4 in Python's list; and, once every region's routers and the settle drain have it, in the edge's backend, not preferred | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both, the backend first |
 | 11 | The first planned day | a week of 10 | turn it round |
 
 Step 7 may come before 5 and 6 are on every node: nothing reads or writes what it
