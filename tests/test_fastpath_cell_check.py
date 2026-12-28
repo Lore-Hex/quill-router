@@ -160,6 +160,8 @@ class _Metadata(BaseHTTPRequestHandler):
             code = 421
         elif self.headers["Metadata-Flavor"] != "Google":
             code = 403
+        elif urlsplit(self.path).query not in ("", "alt=text"):
+            code = 400
         elif asked == f"attributes/{self.server.failing}":
             code = 500
         elif asked in self.server.answers:
@@ -856,7 +858,7 @@ def test_the_runbooks_query_finds_the_second_regions_lines(tmp_path: Path, runbo
     asked = _arguments(words, options="--project --freshness --limit --format --order")
     logging, read, query = asked.rest
     assert (command, logging, read, asked.project) == ("gcloud", "logging", "read", ["quill-cloud-proxy"])
-    assert [re.sub(r",\s+", ",", form) for form in asked.format] in SHOWN
+    assert [re.sub(r"\s*([(),])\s*", r"\1", form.strip()) for form in asked.format] in SHOWN
     lines = {True: "fastpath cell check: ok=true took_ms=9", False: "fastpath cell check: ok=false took_ms=9 what={}"}
     for zone in ("us-east4-b", "us-east4-c"):
         assert matches(query, _journal_entry(lines[good], zone=zone))
