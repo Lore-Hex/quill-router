@@ -2476,6 +2476,10 @@ its `fastpath/testdata/cell_check_command_v1.json` is the unit's
 (`tests/test_fastpath_cell_check.py` holds it). To go back to a release without that
 file, give up that cell first, in the order of section 7 of
 `docs/design/fast-admission-regions.md`: its nodes are gone before the pin changes.
+Gone is deleted, not only switched off: a change takes them out of
+`google_compute_instance.fastpath_node` (`infra/fastpath.tf`), and is applied by hand,
+since the workflow refuses a plan that deletes (`infra/README.md`, "Every apply
+re-asserts the whole root").
 
 ## A flag the unit passes
 
@@ -3884,13 +3888,16 @@ restart none of them meanwhile. A start sets the timer up again; if one happens,
 stop its timer again. The silence policy pages a quarter of an hour later. Snooze
 it first.
 
-**The last node of the region** may leave one thing behind. For as long as it runs it
-also finishes work of the other region's leases, and publishes each outcome to its own
-region's record topic. One that is published while the node stops stays in
-`stager-us-east4`, which nothing reads then: no charge is lost by it, but the
-subscription's lag pages. So five minutes after the last node has stopped, read in
-Monitoring the subscription's `oldest_unacked_message_age`. If it is not 0, start the
-node again, stop its timer, wait until the age is 0, stop the node, and read once more.
+**The last node of the region** may leave messages that nothing reads then, though
+every lease is closed and every record staged. One is the last message of a lease in
+`auditor-us-east4`, which is acknowledged only after the lease's close has committed.
+Another is in `stager-us-east4`: for as long as it runs, the node also finishes work of
+the other region's leases, and publishes each outcome to its own region's record topic.
+No charge is lost by either, but each subscription's lag pages. So five minutes after
+the last node has stopped, read in Monitoring the `oldest_unacked_message_age` of both,
+in points from after the stop. If one is not 0, start the node again and give the cell
+up once more, in the same order: its start sets the timer up, and a check may have
+asked for a lease before the timer is stopped. Then stop the node, and read both again.
 
 The check does not wait until its leases are booked and closed. That is watched
 by the policies that are there already (`infra/fastpath_alerts.tf`): the ones on

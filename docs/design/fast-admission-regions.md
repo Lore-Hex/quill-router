@@ -372,9 +372,9 @@ still have it in its memory, and its front doors have had no request, terminals
 for the other cell's leases among them; no new grant; every one of its leases
 **closed**; its records staged to the last. Only then do its auditors and stager
 stop. A record that a front door published there may be the one that the other
-cell's work waits for. The last node finishes the other cell's work too until it stops,
-so it can leave an outcome in its stager's subscription; the same section of the runbook
-says how that is seen and cleared.
+cell's work waits for. The last node can still leave a message in each of its two
+subscriptions that nothing reads then; the same section of the runbook says how that is
+seen and cleared.
 
 ## 8. What must be shown
 
