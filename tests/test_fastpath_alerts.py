@@ -226,6 +226,7 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
         for kind in re.findall(r'^(?:const |\t)Alert\w+\s+= "(\w+)"$', path.read_text(encoding="utf-8"), re.M)
     ]
     assert sorted(edge_kinds) == [
+        "edge_decide_cap_unread",
         "edge_decide_pass_slow",
         "edge_decide_unavailable",
         "edge_decide_unavailable_sustained",

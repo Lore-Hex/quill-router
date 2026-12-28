@@ -2849,30 +2849,42 @@ func lateIn(t *testing.T, f authorizeFile, c authorizeCase, h *decideEdge,
 	return time.Since(start), rec
 }
 
-// TestUnreadWindowChecksAreAlerted: a period whose window reads failed past
-// WindowUnreadShare, at least WindowUnreadMin of them, raises
-// AlertWindowUnread once; fewer, or none, raise nothing.
-func TestUnreadWindowChecksAreAlerted(t *testing.T) {
+// TestUnreadChecksAreAlerted: a period in which more than 1% of the window
+// reads failed, at least three of them, raises their alert once, and one in
+// which the cap reads did raises theirs; fewer, or none, raise nothing, and
+// neither raises the other's.
+func TestUnreadChecksAreAlerted(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		for _, v := range []struct {
 			reads, unread int64
 			alert         bool
 		}{
+			{0, 3, true}, // No reader: none was made, and none was answered.
 			{3, 3, true},
-			{200, 3, true},
-			{400, 3, false},
+			{299, 3, true},
+			{300, 3, false},
+			{301, 3, false},
+			{10_000, 100, false},
+			{10_000, 101, true},
 			{2, 2, false},
 			{100, 0, false},
 		} {
-			h, _ := baseDecide(t)
-			a := &alerts{}
-			h.edge.decider.cfg.Alert = a.raise
-			h.edge.decider.count(func(t *decideTally) {
-				t.windows["reads"], t.windows["unread"] = v.reads, v.unread
-			})
-			h.edge.decider.flush()
-			if got := len(a.taken()[AlertWindowUnread]); (got == 1) != v.alert || got > 1 {
-				t.Errorf("%d unread of %d: %d alerts", v.unread, v.reads, got)
+			for alert, counts := range map[string]func(*decideTally) map[string]int64{
+				"edge_decide_window_unread": func(t *decideTally) map[string]int64 { return t.windows },
+				"edge_decide_cap_unread":    func(t *decideTally) map[string]int64 { return t.caps },
+			} {
+				h, _ := baseDecide(t)
+				a := &alerts{}
+				h.edge.decider.cfg.Alert = a.raise
+				h.edge.decider.count(func(t *decideTally) {
+					counts(t)["reads"], counts(t)["unread"] = v.reads, v.unread
+				})
+				h.edge.decider.flush()
+				h.edge.decider.flush() // The next period has none of them.
+				raised := a.taken()
+				if got := len(raised[alert]); (got == 1) != v.alert || got > 1 || len(raised) != got {
+					t.Errorf("%s, %d unread of %d: raised %v", alert, v.unread, v.reads, raised)
+				}
 			}
 		}
 	})

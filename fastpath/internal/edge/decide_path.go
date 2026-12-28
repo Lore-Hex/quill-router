@@ -112,6 +112,9 @@ const (
 	// reads (at least WindowUnreadMin of them) failed or ran past their
 	// deadline, so those windowed keys passed to Python (key_window.unread).
 	AlertWindowUnread = "edge_decide_window_unread"
+	// AlertCapUnread is AlertWindowUnread's for the reads of capped keys
+	// (key_cap.unread), by the same share and least number.
+	AlertCapUnread = "edge_decide_cap_unread"
 )
 
 const (
@@ -148,9 +151,10 @@ const (
 	// or more never raise it, however often they come; the decide line
 	// counts each.
 	SlowBootPeriods = 10
-	// WindowUnreadShare and WindowUnreadMin make AlertWindowUnread: ten
-	// times the rollout gate's 0.1% (key-windows section 8.3), and not for
-	// one or two slow reads in a quiet minute.
+	// WindowUnreadShare and WindowUnreadMin make AlertWindowUnread and
+	// AlertCapUnread: ten times the rollout gates' 0.1% (key-windows section
+	// 8.3, soft-caps section 6), and not for one or two slow reads in a
+	// quiet minute.
 	WindowUnreadShare = 0.01
 	WindowUnreadMin   = 3
 )
@@ -1412,10 +1416,15 @@ func (dp *decider) flush() {
 			"periods: %d; at_edge.boot in the last %d periods: %d", dp.slowAtEdge, dp.slowInAll, jsonOf(p.slow),
 			SlowBodyPeriods, bodyRecent, SlowBootPeriods, bootRecent))
 	}
-	if unread, reads := p.windows["unread"], p.windows["reads"]; unread >= WindowUnreadMin &&
-		float64(unread) > WindowUnreadShare*float64(max(reads, unread)) {
-		dp.alert(AlertWindowUnread, fmt.Sprintf("%d of %d window checks passed unread (key_window.unread): their "+
-			"read failed or ran past its deadline; the window counts: %s", unread, reads, jsonOf(p.windows)))
+	for _, checks := range []struct {
+		alert, of string
+		counts    map[string]int64
+	}{{AlertWindowUnread, "window", p.windows}, {AlertCapUnread, "cap", p.caps}} {
+		if unread, reads := checks.counts["unread"], checks.counts["reads"]; unread >= WindowUnreadMin &&
+			float64(unread) > WindowUnreadShare*float64(max(reads, unread)) {
+			dp.alert(checks.alert, fmt.Sprintf("%d of %d %s checks passed unread (key_%[3]s.unread): their "+
+				"read failed or ran past its deadline; the %[3]s counts: %[4]s", unread, reads, checks.of, jsonOf(checks.counts)))
+		}
 	}
 }
 
