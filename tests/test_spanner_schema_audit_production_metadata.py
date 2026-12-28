@@ -98,10 +98,12 @@ def test_verified_baseline_contains_only_the_reviewed_exact_differences():
     # mailer's four, and the index that no script makes and production still has.
     assert len(entries) == 38
     (index,) = (entry for entry in entries if entry["object"].startswith("index/") and entry["fixture"] is None)
+    # As production's INFORMATION_SCHEMA had it on 2026-12-28.
     assert (index["object"], index["attribute"]) == ("index/tr_generation/tr_generation_by_terminal_at", "object")
-    assert index["production"]["INDEX_STATE"] == "READ_WRITE" and not index["production"]["IS_UNIQUE"]
-    assert [(one["COLUMN_NAME"], one["COLUMN_ORDERING"]) for one in index["production"]["columns"]] == [
-        ("terminal_at", "DESC"), ("payload", None)]
+    assert audit.exact_value(index["production"], {
+        "INDEX_STATE": "READ_WRITE", "INDEX_TYPE": "INDEX", "IS_NULL_FILTERED": False, "IS_UNIQUE": False, "PARENT_TABLE_NAME": "",
+        "columns": [{"COLUMN_NAME": "terminal_at", "ORDINAL_POSITION": 1, "COLUMN_ORDERING": "DESC"},
+                    {"COLUMN_NAME": "payload", "ORDINAL_POSITION": None, "COLUMN_ORDERING": None}]})
     view_entries = [e for e in entries if e["object"].startswith(("column/tr_workspace_directory_source/", "column/tr_welcome_"))]
     assert Counter(e["object"].split("/")[1] for e in view_entries) == {
         "tr_workspace_directory_source": 7, "tr_welcome_acquisition_attribution": 6, "tr_welcome_queue": 3, "tr_welcome_user": 7, "tr_welcome_workspace": 4}

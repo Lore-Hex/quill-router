@@ -519,8 +519,6 @@ def test_dry_run_prints_the_statements_and_changes_nothing(
     assert run.ddl_statements == []
     assert run.state_polls == 0
     assert run.sleeps == []
-    told = _words(run.stdout + run.stderr)
-    every = [EXPECTED_TABLE_DDL, EXPECTED_COLUMN_DDL, EXPECTED_END_INDEX_DDL]
-    assert [statement for statement in every if statement in told] == planned
-    # And no other: each has one word of its own that begins it.
-    assert len(re.findall(r"\b(?:CREATE|ALTER|DROP|GRANT|REVOKE)\b", told)) == len(planned)
+    # A statement stands after "DDL:" and goes on to the next line that has a time.
+    lines = re.split(r"^\[\d\d:\d\d:\d\d\] ", run.stdout + run.stderr, flags=re.M)
+    assert [_words(line.split("DDL:", 1)[1]) for line in lines if "DDL:" in line] == planned
