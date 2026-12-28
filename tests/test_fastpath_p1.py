@@ -640,12 +640,15 @@ def test_an_old_file_is_read_without_cutting_off_a_whole_checkouts_history(tmp_p
     for checkout, history in (("whole", 3), ("shallow", 1)):
         monkeypatch.setitem(globals(), "ROOT", tmp_path / checkout)
         assert [_source_at(at, "file") for at in (older, newer, latest)] == ["older", "newer", "latest"]
-        # What is there is not asked for again, nor is a file that its commit is without.
-        git(tmp_path / checkout, "remote", "set-url", "origin", (tmp_path / "nowhere").as_uri())
-        assert [_source_at(at, "file") for at in (older, newer, latest)] == ["older", "newer", "latest"]
-        with pytest.raises(subprocess.CalledProcessError) as refused:
-            _source_at(newer, "another")
-        assert "show" in refused.value.cmd and "fetch" not in refused.value.cmd
+        # What is there is not asked for again, nor is a file that its commit is without,
+        # whether the remote answers or not. The last commit fetched is still the latest.
+        for remote in (origin, tmp_path / "nowhere"):
+            git(tmp_path / checkout, "remote", "set-url", "origin", remote.as_uri())
+            assert [_source_at(at, "file") for at in (older, newer, latest)] == ["older", "newer", "latest"]
+            with pytest.raises(subprocess.CalledProcessError) as refused:
+                _source_at(newer, "another")
+            assert "fetch" not in refused.value.cmd
+            assert git(tmp_path / checkout, "rev-parse", "FETCH_HEAD") == latest
         assert git(tmp_path / checkout, "rev-list", "--count", latest) == str(history), checkout
 
 

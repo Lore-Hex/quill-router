@@ -11,7 +11,7 @@ on `main`.
 **Not while `us-east4` has a node.** This page is of one region. The second region's
 nodes serve front doors too, which `FRONT` below would name and the watch would not see,
 and their check has this workspace admitted each minute ("The second region's check" in
-`fastpath-deploy.md`), which a `disable` or a stop of the watch ends. A run then needs
+`fastpath-deploy.md`), which a `disable` or a trip of the watch ends. A run then needs
 this page written for two regions first.
 
 ## What is done by hand, once
