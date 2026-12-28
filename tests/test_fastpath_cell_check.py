@@ -4,13 +4,13 @@ lines, the policy on their absence, and the runbooks' queries."""
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import re
 import shlex
 import shutil
 import subprocess
-from datetime import datetime
-from itertools import pairwise
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -30,14 +30,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SYNTHETIC_WORKSPACE = "8b682b96-d8ef-4631-b0ee-bbf41816f1f8"
 RELEASE = "0123456789abcdef0123456789abcdef01234567"
 ALL_FILES = ("fastpath", "fastpathctl", "loadgen", "fastpathwatch", "load-mix.json")
-PROTECTION_KEYS = (
-    "DynamicUser",
-    "CapabilityBoundingSet",
-    "PrivateDevices",
-    "ProtectControlGroups",
-    "ProtectKernelModules",
-    "ProtectKernelTunables",
-)
 
 
 def _sha(data: bytes) -> str:
@@ -155,6 +147,8 @@ class FakeNodeHost:
         self.enabled: set[str] = set()
         self.started: list[str] = []
         self.asked_before_serving: set[str] = set()
+        # The priority of each line that the script says once it has started the service.
+        self.said: list[str] = []
         self._run_count = 0
 
     def seed_release(self, bucket_name: str, files: dict[str, bytes]) -> tuple[bytes, dict[str, str]]:
@@ -196,7 +190,10 @@ class FakeNodeHost:
             '  [ -e "$LOG/serving" ] || echo "$1" >> "$LOG/asked"\n'
             '  [ "$1" != "$FAILING" ] || exit 1; if [ -e "$NODE/$1" ]; then cat "$NODE/$1"; fi\n'
             "}\n"
-            'systemd-cat() { cat >&2; [ "$FAILING" != systemd-cat ]; }\n'
+            "systemd-cat() {\n"
+            '  cat > /dev/null; if [ -e "$LOG/serving" ]; then printf "%s\\n" "$*" >> "$LOG/said"; fi\n'
+            '  [ "$FAILING" != systemd-cat ]\n'
+            "}\n"
             "gcloud() {\n"
             '  [ "$1 $2" = "storage cp" ] || return 2\n'
             '  local obj="$BUCKET_DIR/${3#gs://}"\n'
@@ -209,11 +206,20 @@ class FakeNodeHost:
             "calls=100\n"
             "systemctl() {\n"
             '  calls=$((calls + 1)); cp -R "$SYSTEMD_DIR" "$LOG/$calls"\n'
-            '  local rc=0 unit="${!#}"\n'
-            '  case "$unit" in *.*) ;; *) unit="$unit.service" ;; esac\n'
-            '  if [ "$1" != daemon-reload ] && [ ! -f "$SYSTEMD_DIR/$unit" ]; then rc=5; fi\n'
-            '  if [ -e "$LOG/serving" ] && [ "$1" = "$FAILING" ]; then rc=1; fi\n'
-            '  case "$unit $*" in fastpath.service*start*|fastpath.service*--now*) touch "$LOG/serving" ;; esac\n'
+            '  local rc=0 verb="" now="" waits=yes serves="" word\n'
+            '  for word in "$@"; do\n'
+            '    case "$word" in\n'
+            '      --now) now=yes; continue ;;\n'
+            '      --no-block) waits=""; continue ;;\n'
+            "      -*) continue ;;\n"
+            "    esac\n"
+            '    if [ -z "$verb" ]; then verb="$word"; continue; fi\n'
+            '    case "$word" in *.*) ;; *) word="$word.service" ;; esac\n'
+            '    if [ ! -f "$SYSTEMD_DIR/$word" ]; then rc=5; fi\n'
+            '    if [ "$word" = fastpath.service ]; then serves=yes; fi\n'
+            "  done\n"
+            '  if [ -e "$LOG/serving" ] && [ "$verb" = "$FAILING" ]; then rc=1; fi\n'
+            '  case "$verb$now" in start|restart|enableyes) if [ "$serves$waits" = yesyes ]; then touch "$LOG/serving"; fi ;; esac\n'
             '  printf "%s\\n" "$rc" "$@" > "$LOG/$calls.call"\n'
             '  return "$rc"\n'
             "}\n"
@@ -239,6 +245,8 @@ class FakeNodeHost:
         )
         asked = log / "asked"
         self.asked_before_serving = set(asked.read_text(encoding="utf-8").split()) if asked.exists() else set()
+        said = log / "said"
+        self.said = [_priority(line) for line in said.read_text(encoding="utf-8").splitlines()] if said.exists() else []
         self._systemd_does(log)
         return ran
 
@@ -254,27 +262,33 @@ class FakeNodeHost:
     def _systemd_does(self, log: Path) -> None:
         self.started = []
         for call in sorted(log.glob("*.call")):
-            rc, verb, *words = call.read_text(encoding="utf-8").splitlines()
-            now = "--now" in words
-            units = [word if "." in word else f"{word}.service" for word in words if not word.startswith("-")]
+            rc, *words = call.read_text(encoding="utf-8").splitlines()
+            options = {word for word in words if word.startswith("-")}
+            verb, *units = [word for word in words if word not in options]
+            units = [unit if "." in unit else f"{unit}.service" for unit in units]
+            # Whatever else a call may be, this doesn't know what it does.
+            assert options <= {"--now", "--no-block", "--quiet", "-q"}, words
+            assert verb in {"daemon-reload", "enable", "disable", "start", "stop", "restart", "try-restart"}, words
             if rc != "0":
                 continue
-            if verb == "daemon-reload":
-                self.loaded = self._read(call.with_suffix(""))
+            # Both change the links of a unit's file as it is, and read all units again.
+            files = self._read(call.with_suffix(""))
+            if verb == "enable":
+                self.enabled |= {unit for unit in units if "Install" in parse_systemd_unit(files[unit])}
+            if verb == "disable":
+                self.enabled -= set(units)
+            if verb in ("daemon-reload", "enable", "disable"):
+                self.loaded = files
+            now = "--now" in options
             for unit in units:
-                if verb in ("stop", "restart") or verb == "disable" and now:
+                ran = unit in self.active
+                if verb in ("stop", "restart", "try-restart") or verb == "disable" and now:
                     self.active.pop(unit, None)
-                if verb == "disable":
-                    self.enabled.discard(unit)
-                if verb in ("stop", "disable"):
-                    continue
-                assert unit in self.loaded, f"{verb} {unit} before systemd has read it"
-                # A unit with no [Install] section can't be enabled.
-                if verb == "enable" and "Install" in parse_systemd_unit(self.loaded[unit]):
-                    self.enabled.add(unit)
-                if (now or verb in ("start", "restart")) and unit not in self.active:
-                    self.active[unit] = self.loaded[unit]
-                    self.started.append(unit)
+                if verb in ("start", "restart") or verb == "try-restart" and ran or verb == "enable" and now:
+                    if unit not in self.active:
+                        # A unit that systemd has not read yet is read as it starts.
+                        self.active[unit] = self.loaded.setdefault(unit, files[unit])
+                        self.started.append(unit)
 
     def units(self) -> tuple[set[str], set[str], set[str]]:
         """The units that run, those that systemd knows, and those with a file."""
@@ -286,16 +300,78 @@ SERVES_ALONE = ({SERVICE}, {SERVICE}, {SERVICE})
 EVERY_MINUTE = {"minutely", "*:*", "*:*:00", "*:0/1", "*-*-* *:*:00"}
 
 
-def _effective(section: dict[str, list[str]], key: str, default: str = "") -> str:
-    """What systemd goes by: the last assignment, or its own default."""
-    return section.get(key, [default])[-1]
+PRIORITIES = ("emerg", "alert", "crit", "err", "warning", "notice", "info", "debug")
+
+
+def _priority(words: str) -> str:
+    """A systemd-cat call's priority, which is info where it gives none."""
+    given = re.findall(r"(?:^| )(?:-p ?|--priority[= ])(\w+)", words)
+    return PRIORITIES[int(given[-1])] if given and given[-1].isdigit() else given[-1] if given else "info"
+
+
+def _warns(said: list[str]) -> bool:
+    return any(priority in PRIORITIES[:5] for priority in said)
 
 
 def _seconds(text: str) -> int:
-    """A time span of systemd.time(7) in seconds and minutes."""
-    whole = re.fullmatch(r"\s*(?:(\d+)\s*(?:m|min|minutes?))?\s*(?:(\d+)\s*(?:s|sec|seconds?)?)?\s*", text)
-    assert whole and any(whole.groups()), text
-    return 60 * int(whole.group(1) or 0) + int(whole.group(2) or 0)
+    """A time span of systemd.time(7) in whole seconds."""
+    units = {"": 1, "s": 1, "sec": 1, "second": 1, "seconds": 1, "m": 60, "min": 60, "minute": 60, "minutes": 60,
+             "h": 3600, "hr": 3600, "hour": 3600, "hours": 3600}
+    parts = re.findall(r"(\d+)\s*([a-z]*)", text)
+    assert parts and not re.sub(r"(\d+)\s*([a-z]*)", "", text).strip(), text
+    return sum(int(number) * units[unit] for number, unit in parts)
+
+
+def _flag(text: str) -> bool:
+    """A boolean of systemd.syntax(7)."""
+    said = {"1": True, "yes": True, "true": True, "on": True, "0": False, "no": False, "false": False, "off": False}
+    return said[text.lower()]
+
+
+def _listed(values: list[str]) -> list[str]:
+    """What is left of a list, which an empty assignment empties."""
+    left: list[str] = []
+    for value in values:
+        left = [*left, value] if value else []
+    return left
+
+
+# What systemd takes a setting for that a unit doesn't give, of the settings that
+# the check's two units may give at all: any other one, or another section, has to
+# be thought about here first.
+DEFAULTS: dict[str, dict[str, Any]] = {
+    CHECK: {
+        "Unit": {"Description": "", "Documentation": ""},
+        "Service": {
+            "Type": "simple", "ExecStart": [], "RemainAfterExit": "no", "Restart": "no", "TimeoutStartSec": "90s",
+            "DynamicUser": "no", "CapabilityBoundingSet": ["every one"], "PrivateDevices": "no",
+            "ProtectControlGroups": "no", "ProtectKernelModules": "no", "ProtectKernelTunables": "no",
+        },
+    },
+    TIMER: {
+        "Unit": {"Description": "", "Documentation": ""},
+        "Timer": {"OnCalendar": [], "Unit": CHECK, "AccuracySec": "1min", "RandomizedDelaySec": "0",
+                  "FixedRandomDelay": "no", "Persistent": "no"},
+        "Install": {"WantedBy": []},
+    },
+}
+
+
+def _goes_by(name: str, text: str) -> dict[str, dict[str, Any]]:
+    """The settings that systemd goes by: of a list all of them since an empty one,
+    of anything else the last one, and its own default for one that is not given or
+    is given empty."""
+    given = parse_systemd_unit(text)
+    assert set(given) <= set(DEFAULTS[name]), given.keys()
+    settings = {}
+    for section, defaults in DEFAULTS[name].items():
+        assigned = given.get(section, {})
+        assert set(assigned) <= set(defaults), assigned.keys()
+        settings[section] = {
+            key: default if key not in assigned else
+            _listed(assigned[key]) if isinstance(default, list) else assigned[key][-1] or default
+            for key, default in defaults.items()}
+    return settings
 
 
 def _node(name: str) -> tuple[str, dict[str, str], str]:
@@ -330,9 +406,10 @@ def _journal_entry(
 
 
 def _start(host: FakeNodeHost, node: str = "east", *, loadgen: bool = True, failing: str = "",
-           without: str = "", **given: str) -> str:
+           without: str = "", **given: str) -> list[str]:
     """One start of a node, whose service has to be up, and started once and before
-    its check is looked at, whatever becomes of that. Returns what was said."""
+    its check is looked at, whatever becomes of that. Returns the priorities of what
+    was said from then on."""
     script, meta, bucket = _node(node)
     _, pins = host.seed_release(bucket, _release_files(with_loadgen=loadgen))
     meta = {key: value for key, value in meta.items() if not (without and key.startswith(without))}
@@ -344,42 +421,44 @@ def _start(host: FakeNodeHost, node: str = "east", *, loadgen: bool = True, fail
     assert SERVICE in host.enabled
     assert host.started.count(SERVICE) == (0 if served else 1)
     assert "fastpath-cell-check" not in host.asked_before_serving
-    return ran.stderr
+    return host.said
 
 
 def test_a_node_of_the_second_region_checks_itself_every_minute(tmp_path: Path) -> None:
     host = FakeNodeHost(tmp_path)
-    assert _start(host) == ""
+    assert _start(host) == []
     # The timer runs from now on, and the start waits for no check.
     assert host.units() == ({SERVICE, TIMER}, {SERVICE, TIMER, CHECK}, {SERVICE, TIMER, CHECK})
 
     host.boot()
     assert set(host.active) == {SERVICE, TIMER}
 
-    main, timer, check = (parse_systemd_unit(host.loaded[unit]) for unit in (SERVICE, TIMER, CHECK))
+    check, timer = (_goes_by(unit, host.loaded[unit]) for unit in (CHECK, TIMER))
     service = check["Service"]
-    (command,) = service["ExecStart"]
+    (command,) = service.pop("ExecStart")
     assert parse_exec_argv(command) == ("/opt/fastpath/loadgen", {
         "check": True, "front": f"http://{ADDRESS['east']}:8080", "edge": f"http://{ADDRESS['east']}:8081",
         "workspace": SYNTHETIC_WORKSPACE}, [])
     # A oneshot, so that no two run at once, which has ended when it exits, so that
     # the timer starts the next. It ends by itself in 45 seconds.
-    assert _effective(service, "Type") == "oneshot"
-    assert _effective(service, "RemainAfterExit", "no").lower() in ("no", "false", "off", "0")
-    assert _effective(service, "Restart", "no") == "no"
-    assert 45 < _seconds(_effective(service, "TimeoutStartSec")) <= 60
-    for key in PROTECTION_KEYS:
-        assert _effective(service, key) == _effective(main["Service"], key), key
+    assert service.pop("Type") == "oneshot"
+    assert service.pop("Restart") == "no"
+    assert 45 < _seconds(service.pop("TimeoutStartSec")) <= 60
+    assert not _flag(service.pop("RemainAfterExit"))
+    # As little as it needs: no user of its own to keep, no capability, no device.
+    assert service.pop("CapabilityBoundingSet") == []
+    assert {key: _flag(value) for key, value in service.items()} == dict.fromkeys((
+        "DynamicUser", "PrivateDevices", "ProtectControlGroups", "ProtectKernelModules", "ProtectKernelTunables"), True)
 
-    assert _effective(timer["Timer"], "Unit", CHECK) == CHECK
-    assert set(timer["Timer"]["OnCalendar"]) <= EVERY_MINUTE
-    assert _seconds(_effective(timer["Timer"], "RandomizedDelaySec")) < 60
+    every = timer["Timer"]
+    assert every["Unit"] == CHECK
+    assert every["OnCalendar"] and set(every["OnCalendar"]) <= EVERY_MINUTE
+    assert _seconds(every["AccuracySec"]) <= 60
+    assert _seconds(every["RandomizedDelaySec"]) < 60
     assert "timers.target" in " ".join(timer["Install"]["WantedBy"]).split()
 
-    # Neither unit has a word on the service, nor the service one on them.
-    for section in (check["Unit"], timer["Unit"]):
-        for key, values in section.items():
-            assert key in ("Description", "Documentation") or not any("fastpath" in value for value in values), key
+    # The service has no word on them either.
+    main = parse_systemd_unit(host.loaded[SERVICE])
     assert not any("fastpath-check" in value for part in main.values() for values in part.values() for value in values)
 
 
@@ -395,7 +474,7 @@ def test_a_node_without_the_attribute_has_no_check_and_keeps_none(
     host = FakeNodeHost(tmp_path)
     if earlier:
         _start(host)
-    assert _start(host, node, **given) == ""
+    assert _start(host, node, **given) == []
     assert host.units() == SERVES_ALONE
 
 
@@ -422,7 +501,7 @@ def test_a_check_that_cannot_be_set_up_is_said_and_the_node_serves(
     host = FakeNodeHost(tmp_path)
     if earlier:
         _start(host)
-    assert _start(host, **given).strip()
+    assert _warns(_start(host, **given))
     assert host.units() == SERVES_ALONE
     assert host.enabled == {SERVICE}
 
@@ -436,14 +515,14 @@ def test_a_node_serves_when_a_step_of_its_check_fails(
     host = FakeNodeHost(tmp_path)
     if earlier:
         _start(host)
-    assert _start(host, failing=failing, loadgen=loadgen).strip()
+    assert _warns(_start(host, failing=failing, loadgen=loadgen))
     assert set(host.active) == {SERVICE}
     assert host.enabled == {SERVICE}
 
 
 def test_a_node_starts_when_it_cannot_even_say_that_its_check_failed(tmp_path: Path) -> None:
     host = FakeNodeHost(tmp_path)
-    _start(host, failing="systemd-cat", fastpath_cell_check="none")
+    assert _start(host, failing="systemd-cat", fastpath_cell_check="none")
     assert host.units() == SERVES_ALONE
 
 
@@ -619,35 +698,58 @@ def test_no_logging_exclusion_or_ops_agent_filter_drops_cell_check_lines() -> No
 # --- The runbooks' queries ----------------------------------------------------
 
 
+APPLIED, NOW = "2026-12-01T02:03:04Z", "2026-12-01T03:14:15Z"
+
+
 def _runs(tmp_path: Path, runbook: str, about: str) -> list[list[str]]:
     """The arguments that a runbook's blocks about something hand to gcloud and to
-    curl, as Bash makes them out of the text."""
+    curl, as Bash makes them out of the text at one time, far from UTC's."""
     text = (ROOT / "docs" / "runbooks" / runbook).read_text(encoding="utf-8")
     blocks = [block for block in re.findall(r"```bash\n(.*?)```", text, re.S) if about in block]
     bash = shutil.which("bash")
     assert bash and blocks
-    log = tmp_path / "said"
+    log, date = tmp_path / "said", tmp_path / "date.py"
+    date.write_text(
+        "import sys\n"
+        "from datetime import datetime, timedelta\n"
+        "utc = [w for w in sys.argv[1:] if w in ('-u', '--utc', '--universal')]\n"
+        "(form,) = [w for w in sys.argv[1:] if w not in utc]\n"
+        "assert form[0] == '+'\n"
+        f"now = datetime.fromisoformat({NOW!r}) + timedelta(hours=0 if utc else 5)\n"
+        "print(now.strftime(form[1:].replace('%F', '%Y-%m-%d').replace('%T', '%H:%M:%S')))\n", encoding="utf-8")
     standins = (
         'note() { printf "%s\\0" "$@" >> "$LOG"; printf "\\n\\0" >> "$LOG"; }\n'
         'gcloud() { if [ "$1 $2" = "auth print-access-token" ]; then echo a-token; else note gcloud "$@"; fi; }\n'
         'curl() { note curl "$@"; }\n'
-        "sudo() { :; }\n"
+        'date() { "$PYTHON" -I "$DATE" "$@"; }\n'
     )
     for block in blocks:
         subprocess.run(  # noqa: S603 - bash on the repository's own runbook
             [bash, "-euc", standins + block], check=True, stdin=subprocess.DEVNULL,
-            env={"PATH": "/usr/bin:/bin", "LOG": str(log), "APPLY_TIME": APPLIED})
+            env={"PATH": "/usr/bin:/bin", "LOG": str(log), "APPLY_TIME": APPLIED,
+                 "PYTHON": sys.executable, "DATE": str(date)})
     calls = log.read_text(encoding="utf-8").split("\0\n\0")
     return [call.split("\0") for call in calls if call]
 
 
-APPLIED = "2026-12-01T02:03:04Z"
+def _arguments(words: list[str], flags: str = "", options: str = "") -> argparse.Namespace:
+    """A call's words in whatever order: its flags, its options with their values,
+    and the rest, and none that isn't named here."""
+    parser = argparse.ArgumentParser(allow_abbrev=False, add_help=False, exit_on_error=False)
+    for names in flags.split():
+        parser.add_argument(*names.split("|"), action="store_true")
+    for names in options.split():
+        parser.add_argument(*names.split("|"), action="append", default=[])
+    parser.add_argument("rest", nargs="*")
+    return parser.parse_intermixed_args(words)
 
 
 @pytest.mark.parametrize("runbook, good", [("fastpath-alerts.md", False), ("fastpath-deploy.md", True)])
 def test_the_runbooks_query_finds_the_second_regions_lines(tmp_path: Path, runbook: str, good: bool) -> None:
-    ((*command, query),) = [call[:4] for call in _runs(tmp_path, runbook, "fastpath cell check: ")]
-    assert command == ["gcloud", "logging", "read"]
+    ((command, *words),) = _runs(tmp_path, runbook, "fastpath cell check: ")
+    asked = _arguments(words, options="--project --freshness --limit --format --order")
+    logging, read, query = asked.rest
+    assert (command, logging, read, asked.project) == ("gcloud", "logging", "read", ["quill-cloud-proxy"])
     lines = {True: "fastpath cell check: ok=true took_ms=9", False: "fastpath cell check: ok=false took_ms=9 what={}"}
     for zone in ("us-east4-b", "us-east4-c"):
         assert matches(query, _journal_entry(lines[good], zone=zone))
@@ -660,15 +762,22 @@ def test_the_new_cells_gate_asks_monitoring_for_a_point_since_the_apply(tmp_path
     """An absence policy watches a series only once it has seen a point of it, so
     a line in the journal doesn't say that it would page."""
     ((command, *words),) = _runs(tmp_path, "fastpath-deploy.md", "fastpath_cell_check_ok")
-    assert command == "curl"
-    asked = dict(word.split("=", 1) for flag, word in pairwise(words) if flag == "--data-urlencode")
-    assert datetime.fromisoformat(asked["interval.startTime"]) == datetime.fromisoformat(APPLIED)
-    assert datetime.fromisoformat(asked["interval.endTime"]) > datetime.fromisoformat(APPLIED)
+    call = _arguments(words, "-s|--silent -S|--show-error -f|--fail -G|--get", "-H|--header --data-urlencode --url")
+    # A GET, whose data are its query: without -G, curl posts them.
+    assert command == "curl" and call.get
+    assert [*call.url, *call.rest] == ["https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries"]
+    assert [re.sub(r":\s*", ": ", header) for header in call.header] == ["Authorization: Bearer a-token"]
+    asked = [word.split("=", 1) for word in call.data_urlencode]
     # The points that the policy itself looks at.
     policy = Infra().of("google_monitoring_alert_policy.fastpath_cell_check_absent")
     (condition,) = policy.blocks("conditions")
     (absent,) = condition.blocks("condition_absent")
-    assert _clauses(asked["filter"]) == _clauses(absent.get("filter"))
+    assert sorted((name, _clauses(value) if name == "filter" else value) for name, value in asked) == [
+        ("filter", _clauses(absent.get("filter"))),
+        ("interval.endTime", NOW),
+        ("interval.startTime", APPLIED),
+        ("view", "HEADERS"),
+    ]
 
 
 def _clauses(monitoring_filter: str) -> set[str]:

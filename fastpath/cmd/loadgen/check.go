@@ -84,8 +84,8 @@ type edgeReport struct {
 
 // checkedGateway is the node's front door, asked as a marked request's callers ask
 // it (internal/edge): each call after the authorize states the row that its answer
-// would make, which the front door holds to the envelope. An answer that they could
-// not use is an error.
+// would make, which the front door holds to the envelope, and a heartbeat asks for
+// the hold. An answer that they could not use is an error.
 type checkedGateway struct {
 	loadgen.Gateway
 	row frontdoor.RowOf
@@ -93,39 +93,52 @@ type checkedGateway struct {
 
 var errUnusable = errors.New("an answer that no caller could use")
 
+// usable is a call's error, or that its answer came as its time ended or, where
+// the answer is a good one, is not whole.
+func usable(ctx context.Context, err error, good, whole bool) error {
+	switch {
+	case err != nil:
+		return err
+	case ended(ctx, "") != "":
+		return context.DeadlineExceeded
+	case good && !whole:
+		return errUnusable
+	default:
+		return nil
+	}
+}
+
 func (c *checkedGateway) Authorize(ctx context.Context, a frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
 	a.Admission = marks.Admission(a.Request, "", "", "", a.Estimate)
 	got, err := c.Gateway.Authorize(ctx, a)
-	if err == nil && got.Status == frontdoor.Admitted &&
-		(got.Envelope == "" || got.Lease == "" || !got.EndOfLife.After(time.Now())) {
-		err = errUnusable
-	}
 	c.row = frontdoor.RowOf{Admission: a.Admission, Lease: got.Lease, EndOfLife: got.EndOfLife.Truncate(time.Microsecond)}
-	return got, err
+	return got, usable(ctx, err, got.Status == frontdoor.Admitted,
+		got.Envelope != "" && got.Lease != "" && got.EndOfLife.After(time.Now()))
 }
 
 func (c *checkedGateway) Heartbeat(ctx context.Context, hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
-	hb.Row = &c.row
+	hb.Row, hb.Tell = &c.row, true
+	hb.Counts, hb.Endpoint = &record.Counts{OutputTokens: hb.Usage}, "cell-check"
 	got, err := c.Gateway.Heartbeat(ctx, hb)
-	if err == nil && got.Status == frontdoor.Accepted && !got.Deadline.After(time.Now()) {
-		err = errUnusable
-	}
-	return got, err
+	// Before is the sequence that the hold was at: the one before, or this one if
+	// an earlier try of it arrived.
+	hold := got.Hold
+	return got, usable(ctx, err, got.Status == frontdoor.Accepted, got.Deadline.After(time.Now()) &&
+		hold != nil && hold.Rule == "" && hold.Before >= min(1, hb.GatewaySeq-1) && hold.Before <= hb.GatewaySeq &&
+		hold.Counts != nil && *hold.Counts == *hb.Counts && hold.Endpoint == hb.Endpoint)
 }
 
 func (c *checkedGateway) Settle(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
 	s.Row = &c.row
 	got, err := c.Gateway.Settle(ctx, s)
 	want := sha256.Sum256(s.Full)
-	if err == nil && got.Status == frontdoor.Won && got.Kind == record.Settle && !bytes.Equal(got.Digest, want[:]) {
-		err = errUnusable
-	}
-	return got, err
+	return got, usable(ctx, err, got.Status == frontdoor.Won && got.Kind == record.Settle, bytes.Equal(got.Digest, want[:]))
 }
 
 func (c *checkedGateway) Refund(ctx context.Context, r frontdoor.RefundOf) (frontdoor.TerminalAnswer, error) {
 	r.Row = &c.row
-	return c.Gateway.Refund(ctx, r)
+	got, err := c.Gateway.Refund(ctx, r)
+	return got, usable(ctx, err, false, false)
 }
 
 // checkCell is the second region's check (docs/design/fast-admission-regions.md,
@@ -173,7 +186,7 @@ func checkRequest(ctx context.Context, front, workspace string, stream bool, opt
 		// One generation: the rate's first within the duration.
 		Rate: 1000, Duration: time.Millisecond, MaxInFlight: 1,
 		Workspaces: []string{workspace}, Mix: mix, Seed: opts.seed(), Log: &logged,
-		OpenHeartbeat: true, HeartbeatEvery: opts.heartbeatEvery, HeartbeatWait: 5 * time.Second,
+		OpenHeartbeat: true, EchoGranted: true, HeartbeatEvery: opts.heartbeatEvery, HeartbeatWait: 5 * time.Second,
 		Boot: []byte("cell-check"), Enclaves: 1, RetryDelays: opts.retryDelays, RetryQueue: 1, CallWait: 28 * time.Second,
 	}); err != nil {
 		return partReport{Outcome: "not_run"}

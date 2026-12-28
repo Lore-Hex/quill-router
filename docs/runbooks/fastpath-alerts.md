@@ -683,8 +683,8 @@ Read `what` on the failing lines (words and counts only, never an envelope, an
 id or a reply body). Each of the three parts points to a different layer:
 
 - `stream` (`"ok":false`): the streaming authorize (with open heartbeat
-  declared), two heartbeats a second apart echoing the granted deadline, and
-  settle on the node's own front door (`-front`).
+  declared), two heartbeats a second apart, which ask as the edge's do for the
+  hold that the owner recorded, and settle on the node's own front door (`-front`).
   - `authorize_failed` with `authorized="off"`: a node's copy of the switches has
     the workspace off. It is this node's, or that of the node that owns the
     workspace's shard: read both nodes' journals. Either the workspace is off
@@ -697,17 +697,20 @@ id or a reply body). Each of the three parts points to a different layer:
     envelope, or this node could not open it: the two nodes' envelope keys differ
     (`docs/runbooks/fastpath-key-rotation.md`).
   - `authorize_failed` with `authorized="error"`: the node's front door did not
-    answer, or admitted without a lease or a time that it ends.
+    answer in time, or admitted without a lease or a time that it ends.
   - `heartbeat_failed` (`streamed="refused"` or `"stopped"`): the owner rejected
-    a heartbeat, could not be reached, or accepted one without a deadline to come;
-    or the lease or the end of life that the authorize answered is not the
-    envelope's (`terminal="invalid"` on the refund says the same).
+    a heartbeat, could not be reached, or accepted one without a deadline to come
+    or without the hold as the heartbeat gave it; or the front door did not take the
+    row: the admission, the lease or the end of life that the authorize answered is
+    not the envelope's.
   - `terminal_failed`, `wrong_winner`, or `wrong_charge`: the settle failed to
     publish to `us-east4`'s settle log or record topic (check whether the node
     withdrew from Pub/Sub), the owner or peer failed, the hold was already
     decided otherwise, or the answer had another record's digest.
 - `refund` (`"ok":false`): the non-streaming authorize and refund on `-front`.
   `authorize_failed` points to front door, owner or Spanner admission as above;
+  `terminal="invalid"` means a row that the front door did not take (as for a
+  heartbeat), or a hold that its owner does not know;
   `terminal_failed`, `wrong_winner`, or `wrong_charge` points to the owner, peer
   link or `us-east4`'s settle log publish path on a refund.
 - `edge` (`"ok":false`): `GET {edge}/health`, which the node's edge proxies to

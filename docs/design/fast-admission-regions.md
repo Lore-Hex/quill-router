@@ -311,13 +311,14 @@ while.
   internal test workspace of `docs/runbooks/fastpath-p1.md`
   (`fastpath-synthetic`, named in `scripts/deploy/fastpath_lists.sh`). One after
   the other, it sends: a stream (an authorize with the open heartbeat declared,
-  two heartbeats a second apart that echo what was granted, and a settle), a
+  two heartbeats a second apart that ask as the edge's do, and a settle), a
   request that does not stream (an authorize and a refund), and `GET
   {edge}/health`, which the edge passes to us-east4's router. Estimates are a
   few micro-credits so a day of checks costs next to nothing. Each answer has to
-  be one that the edge could use: a lease and a time that it ends, which every
-  later call states as a marked request's row does, a deadline that a heartbeat
-  won, a settle's own digest. The workspace has one shard, so
+  be one that the edge could use, and come in its own call's time: a lease and a
+  time that it ends, which every later call states as a marked request's row does,
+  a deadline that a heartbeat won with the hold that the owner recorded for it, a
+  settle's own digest. The workspace has one shard, so
   of two nodes the one that does not own it asks the other. The check does not
   sign requests as a gateway and holds no token: only an attested gateway has a key
   that the edge accepts, and a key made for a test would take that away. What

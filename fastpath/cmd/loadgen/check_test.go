@@ -142,7 +142,6 @@ type fakeCellServer struct {
 	authorizes   []frontdoor.AuthorizeOf
 	heartbeats   []frontdoor.HeartbeatOf
 	heartbeatAt  []time.Time
-	granted      []time.Time
 	settles      []frontdoor.SettleOf
 	refunds      []frontdoor.RefundOf
 	healthHits   int
@@ -190,8 +189,8 @@ func newFakeCellServer() *fakeCellServer {
 	}
 	s.heartbeat = func(_ int, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
 		until := time.Now().Add(time.Hour + time.Duration(hb.GatewaySeq)*time.Second)
-		s.granted = append(s.granted, until)
-		return frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: until}
+		return frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: until,
+			Hold: &frontdoor.HeartbeatHold{Before: hb.GatewaySeq - 1, Counts: hb.Counts, Endpoint: hb.Endpoint}}
 	}
 	s.settle = func(_ int, req frontdoor.SettleOf) frontdoor.TerminalAnswer {
 		return wonSettle(req, req.Charge)
@@ -457,6 +456,8 @@ func realCell(t *testing.T, change func(*frontdoor.Authorized), judge func(t *te
 			Node:             frontAddr,
 			RenewEvery:       time.Hour,
 			Window:           30 * time.Second,
+			// As the service has it: an owner says of a heartbeat what it recorded.
+			RecordFullHeartbeat: true,
 			TopUps: owner.TopUps{
 				LowWater:  10,
 				Cooldown:  time.Millisecond,
@@ -607,8 +608,16 @@ func TestCellCheckGoodRequestsAndTiming(t *testing.T) {
 		if hb1.GatewaySeq != 1 || hb1.EchoGranted || !hb1.Echoed.IsZero() || len(hb1.Basis) == 0 {
 			t.Fatalf("hb1 = %+v", hb1)
 		}
-		if hb2.GatewaySeq != 2 || hb2.EchoGranted || !hb2.Echoed.Equal(srv.granted[0]) {
-			t.Fatalf("hb2 = %+v, want Echoed %v", hb2, srv.granted[0])
+		if hb2.GatewaySeq != 2 || !hb2.EchoGranted || !hb2.Echoed.IsZero() {
+			t.Fatalf("hb2 = %+v", hb2)
+		}
+		// None of the prompt is counted, then ten tokens of an answer.
+		for i, hb := range srv.heartbeats {
+			tokens := int64(10 * i)
+			if !hb.Tell || hb.Check || hb.Endpoint == "" || hb.Usage != tokens || hb.Counts == nil ||
+				*hb.Counts != (record.Counts{OutputTokens: tokens}) {
+				t.Fatalf("heartbeat %d = %+v", i+1, hb)
+			}
 		}
 		if len(srv.settles) != 1 || srv.settles[0].Charge != 2 || srv.settles[0].Origin != "sync" {
 			t.Fatalf("settles = %+v", srv.settles)
@@ -623,6 +632,9 @@ func TestCellCheckGoodRequestsAndTiming(t *testing.T) {
 		}
 		if row := srv.refunds[0].Row; row == nil || row.Unmarked || row.Admission != aRefund.Admission || row.Lease != "lease-secret-id" {
 			t.Fatalf("the refund states the row %+v", row)
+		}
+		if aStream.Admission == aRefund.Admission {
+			t.Fatal("two requests have one admission")
 		}
 		if srv.healthHits != 1 {
 			t.Fatalf("edge /health hits = %d, want 1", srv.healthHits)
@@ -840,11 +852,12 @@ func TestCellCheckEachPartBadInTurn(t *testing.T) {
 		{
 			name: "first heartbeat refused",
 			setup: func(s *fakeCellServer, _ *meshTransport) {
-				s.heartbeat = func(_ int, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+				accept := s.heartbeat
+				s.heartbeat = func(attempt int, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
 					if hb.GatewaySeq == 1 {
 						return frontdoor.HeartbeatAnswer{Status: frontdoor.Rejected}
 					}
-					return frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: time.Now().Add(time.Minute)}
+					return accept(attempt, hb)
 				}
 			},
 			check: func(t *testing.T, rep *checkReport, _ *fakeCellServer) {
@@ -858,11 +871,12 @@ func TestCellCheckEachPartBadInTurn(t *testing.T) {
 		{
 			name: "second heartbeat refused",
 			setup: func(s *fakeCellServer, _ *meshTransport) {
-				s.heartbeat = func(_ int, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+				accept := s.heartbeat
+				s.heartbeat = func(attempt int, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
 					if hb.GatewaySeq == 2 {
 						return frontdoor.HeartbeatAnswer{Status: frontdoor.Rejected}
 					}
-					return frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: time.Now().Add(time.Minute)}
+					return accept(attempt, hb)
 				}
 			},
 			check: func(t *testing.T, rep *checkReport, _ *fakeCellServer) {
@@ -1078,10 +1092,8 @@ func TestCellCheckEachPartBadInTurn(t *testing.T) {
 		{
 			name: "settle answered with a status that no one knows",
 			setup: func(s *fakeCellServer, _ *meshTransport) {
-				s.settle = func(_ int, req frontdoor.SettleOf) frontdoor.TerminalAnswer {
-					got := wonSettle(req, req.Charge)
-					got = frontdoor.TerminalAnswer{Status: frontdoor.Status(replySecret)}
-					return got
+				s.settle = func(int, frontdoor.SettleOf) frontdoor.TerminalAnswer {
+					return frontdoor.TerminalAnswer{Status: frontdoor.Status(replySecret)}
 				}
 			},
 			check: func(t *testing.T, rep *checkReport, _ *fakeCellServer) {
@@ -1333,25 +1345,103 @@ func TestCellCheckEachPartBadInTurn(t *testing.T) {
 	}
 }
 
-// lateBody answers the edge's /health well, with a body that ends as the
-// request's time does, and leaves the rest to the mesh.
-type lateBody struct{ mesh http.RoundTripper }
+// lateContext is one whose time has ended and which has not said so yet.
+type lateContext struct{ context.Context }
 
-func (l lateBody) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Path != "/health" {
-		return l.mesh.RoundTrip(req)
-	}
-	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: req,
-		Body: io.NopCloser(readerFunc(func(p []byte) (int, error) {
-			until, _ := req.Context().Deadline()
-			<-time.After(time.Until(until))
-			return copy(p, `{"status":"ok"}`), io.EOF
-		}))}, nil
+func (lateContext) Deadline() (time.Time, bool) { return time.Now(), true }
+
+// goodGateway answers each call as a caller needs it.
+type goodGateway struct {
+	hold func(*frontdoor.HeartbeatHold)
 }
 
-type readerFunc func([]byte) (int, error)
+func (goodGateway) Authorize(context.Context, frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+	return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: "e", Lease: "l", EndOfLife: time.Now().Add(time.Hour)}, nil
+}
 
-func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+func (g goodGateway) Heartbeat(_ context.Context, hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+	counts := *hb.Counts
+	hold := &frontdoor.HeartbeatHold{Before: hb.GatewaySeq - 1, Counts: &counts, Endpoint: hb.Endpoint}
+	got := frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: time.Now().Add(time.Hour), Hold: hold}
+	if g.hold != nil {
+		g.hold(hold)
+		if hold.Before < 0 {
+			got.Hold = nil
+		}
+	}
+	return got, nil
+}
+
+func (goodGateway) Settle(_ context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
+	return wonSettle(s, s.Charge), nil
+}
+
+func (goodGateway) Refund(context.Context, frontdoor.RefundOf) (frontdoor.TerminalAnswer, error) {
+	return frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Refund}, nil
+}
+
+func TestCellCheckTakesNoAnswerAsItsTimeEnds(t *testing.T) {
+	gateway := &checkedGateway{Gateway: goodGateway{}}
+	for name, call := range map[string]func(context.Context) error{
+		"authorize": func(ctx context.Context) error {
+			_, err := gateway.Authorize(ctx, frontdoor.AuthorizeOf{Request: "r"})
+			return err
+		},
+		"heartbeat": func(ctx context.Context) error {
+			_, err := gateway.Heartbeat(ctx, frontdoor.HeartbeatOf{GatewaySeq: 1})
+			return err
+		},
+		"settle": func(ctx context.Context) error {
+			_, err := gateway.Settle(ctx, frontdoor.SettleOf{Charge: 2, Full: []byte("{}")})
+			return err
+		},
+		"refund": func(ctx context.Context) error {
+			_, err := gateway.Refund(ctx, frontdoor.RefundOf{})
+			return err
+		},
+	} {
+		if err := call(context.Background()); err != nil {
+			t.Errorf("%s in its time: %v", name, err)
+		}
+		if err := call(lateContext{context.Background()}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s as its time ends: %v", name, err)
+		}
+	}
+	edge := &meshTransport{handlers: map[string]http.Handler{"node-edge:8081": newFakeCellServer().edgeHandler()}}
+	if got := checkEdge(context.Background(), "http://node-edge:8081", &http.Client{Transport: edge}); !got.OK {
+		t.Errorf("health in its time: %+v", got)
+	}
+	if got := checkEdge(lateContext{context.Background()}, "http://node-edge:8081", &http.Client{Transport: edge}); got.OK || got.Outcome != "timeout" {
+		t.Errorf("health as its time ends: %+v", got)
+	}
+}
+
+// The edge refuses an accepted heartbeat whose hold is not the one it asked with.
+func TestCellCheckTakesNoHeartbeatWithoutItsHold(t *testing.T) {
+	for name, tc := range map[string]struct {
+		seq  int64
+		hold func(*frontdoor.HeartbeatHold)
+		good bool
+	}{
+		"the first":              {1, nil, true},
+		"the second":             {2, nil, true},
+		"the first, said twice":  {1, func(h *frontdoor.HeartbeatHold) { h.Before = 1 }, true},
+		"the second, said twice": {2, func(h *frontdoor.HeartbeatHold) { h.Before = 2 }, true},
+		"no hold":                {1, func(h *frontdoor.HeartbeatHold) { h.Before = -1 }, false},
+		"a rule":                 {1, func(h *frontdoor.HeartbeatHold) { h.Rule = owner.RuleStaleSeq }, false},
+		"a later one before":     {1, func(h *frontdoor.HeartbeatHold) { h.Before = 2 }, false},
+		"none before the second": {2, func(h *frontdoor.HeartbeatHold) { h.Before = 0 }, false},
+		"no counts":              {2, func(h *frontdoor.HeartbeatHold) { h.Counts = nil }, false},
+		"other counts":           {2, func(h *frontdoor.HeartbeatHold) { h.Counts.InputTokens++ }, false},
+		"no endpoint":            {2, func(h *frontdoor.HeartbeatHold) { h.Endpoint = "" }, false},
+	} {
+		gateway := &checkedGateway{Gateway: goodGateway{hold: tc.hold}}
+		_, err := gateway.Heartbeat(context.Background(), frontdoor.HeartbeatOf{GatewaySeq: tc.seq, Usage: 10})
+		if tc.good && err != nil || !tc.good && !errors.Is(err, errUnusable) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
 
 // TestCellCheckDeadlineStopsHungNode verifies the 45-second context deadline
 // stops a hung node without real waiting (synthetic clock inside bubble.Test),
@@ -1417,25 +1507,6 @@ func TestCellCheckDeadlineStopsHungNode(t *testing.T) {
 				t.Fatalf("took_ms = %d, want %d", tookMS, int64(45_000))
 			}
 			if !rep.Stream.OK || !rep.Refund.OK || rep.Edge.OK || rep.Edge.Outcome != "timeout" {
-				t.Fatalf("unexpected report: %+v", rep)
-			}
-		})
-	})
-
-	t.Run("a good reply that is read as the time ends is late", func(t *testing.T) {
-		bubble.Test(t, func(t *testing.T) {
-			srv := newFakeCellServer()
-			mesh := &meshTransport{handlers: map[string]http.Handler{"node-front:8080": srv.frontHandler()}}
-			opts := defaultCheckOptions()
-			opts.client = &http.Client{Transport: lateBody{mesh}}
-			var out bytes.Buffer
-			err := runWith(context.Background(), []string{"-check", "-front", "http://node-front:8080",
-				"-edge", "http://node-edge:8081", "-workspace", "ws-late"}, &out, nil, opts)
-			ok, tookMS, rep := parseCheckLine(t, out.String())
-			if !errors.Is(err, errCheckFailed) || ok || tookMS != 45_000 {
-				t.Fatalf("err=%v line=%q", err, out.String())
-			}
-			if !rep.Stream.OK || !rep.Refund.OK || rep.Edge.Outcome != "timeout" {
 				t.Fatalf("unexpected report: %+v", rep)
 			}
 		})
