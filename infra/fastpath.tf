@@ -833,7 +833,18 @@ locals {
   #   with the other serving, then the load generator ("Taking a pinned release").
   #   The way back is 1c3331c58, in the same order, until a setting of step 17 has
   #   been on ("The range of a region's nodes" has its own way back).
-  fastpath_release        = "42d333d6d0142e15d533c83ec44926418e9e052d"
+  # f04ded16c (#4146): for a settled or reaped request the auditor writes one row of
+  #   the lease's records, the generation, where it wrote the activity beside it
+  #   (#4137; no one read the second, and the table's rows go after 30 days). An
+  #   edge tells of cap checks whose read failed, as it does of window checks
+  #   (#4135), and its shadow holds a refusal for a debt mark that had gone by its
+  #   own read to the facts it decided on (#4142). The load generator has -check,
+  #   which a node of the second region runs every minute (#4122); no node of this
+  #   region does. No flag of the unit, policy member, permission or startup
+  #   attribute is new. The nodes, one at a time with the other serving, then the
+  #   load generator ("Taking a pinned release"). The way back is 42d333d6d, in the
+  #   same order.
+  fastpath_release        = "f04ded16c3af9befee6cd6bf6823b1fb250b6c77"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -854,6 +865,10 @@ locals {
     "42d333d6d0142e15d533c83ec44926418e9e052d" = {
       fastpath   = "2da221f6b83666aa65d3d5fe1bb85582ea1fd665e79483fcbfa755dc29021516"
       sha256sums = "50d95d03f6cebaa839d7139b98847d9711491a81fa5439ad176501ec154a5d6d"
+    }
+    "f04ded16c3af9befee6cd6bf6823b1fb250b6c77" = {
+      fastpath   = "698c2f71686a42eca282b7da625ecc1d1ebfe227e176cc96c6c2afa82a4ba249"
+      sha256sums = "0b7b72822bbdc6a623c34736321dbd9323ae81b52c963efed5b6747bc345d1b1"
     }
     "1c3331c58eef0111d8deb654e00b7c40e96c1ff8" = {
       fastpath   = "98dfa6c06e85c1c4869af6cce6d7ec59574e555f5381bf9ba5fb1bad513cb853"
