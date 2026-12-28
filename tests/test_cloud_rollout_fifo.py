@@ -196,7 +196,8 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(
             try:
                 leases[ticket] = lease = admit(own[ticket], ticket)
                 assert (lease["operation_id"], lease["owner"]) == (ticket, QR.format(tickets.index(ticket)))
-            except rollout.Busy:
+            except rollout.Busy as wait:
+                assert "contention" not in str(wait), "a lost journal is no wait for a turn"
                 busy.append(ticket)
         except Exception as error:
             # The journal was lost each time that it was tried, and nothing was
