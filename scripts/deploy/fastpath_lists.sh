@@ -83,7 +83,8 @@ TR_FASTPATH_HEARTBEAT_MARK_PERCENT="100"
 # (step 17 of docs/design/fast-admission-not-streaming.md;
 # services/fastpath_marks.py). Requires TR_FASTPATH_SETTLE_MARK_PERCENT="100".
 # Rendered by rollout.sh and copied by the settle-drain worker. A tenth, the
-# first size: the edge leaves each of their settles to Python and compares it.
+# first size: the edge leaves their settles to Python and compares the marked
+# ones' that have a ticket.
 # docs/runbooks/fastpath-deploy.md, "Requests that do not stream", has the steps
 # and the floors below which no release goes back from here on. 0 here stops new
 # freezing and marks, and existing marked rows keep theirs until settled.

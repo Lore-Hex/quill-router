@@ -577,16 +577,25 @@ many waited to be; a node that is killed first writes no such line. A release fr
 before that line (a9ddb48ee is one) writes the difference only after it has
 looked for the other record, with the members in it.
 
-Any difference, in step 10 or in step 11, blocks the next size and restarts the
+Any difference, in step 10, 11 or 17, blocks the next size and restarts the
 hold (`docs/design/fast-admission-terminals.md` section 8.1). In step 11 that
 is one of the reference hundredth or one of a workspace that the edge does not
-answer yet, which is compared all the same.
+answer yet, which is compared all the same. From step 17's first size on it can
+be a request that does not stream.
+
 Read the named authorization row and its lease record by primary key at low
-priority; if step 11 is answering settles and the cause is not immediately
-cleared, stop edge settle answers first by clearing
-`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and setting
-`TR_FASTPATH_EDGE_SETTLE_PERCENT=0` (`fastpath-deploy.md`, "6. The way back"),
-then add the cause to the synthetic match corpus before restarting the hold.
+priority. The row's `stage_d_reason` says which it is: `ok` for a stream, and
+`leased_not_streaming` for a request that does not stream. If the cause is not
+cleared at once, stop first what is at fault (`fastpath-deploy.md`):
+
+- **A stream** whose settle the edge answers: "To stop" in "Answering settles".
+- **A request that does not stream**: the table at "To stop" in "Requests that do
+  not stream" has the stop for each fault. For one in the marks or in what reads
+  them that is the full one, which sets `TR_FASTPATH_NOT_STREAMING_PERCENT` to `0`.
+  The stop of a stream leaves that share as it is, and customers go on getting
+  the marks.
+
+Then add the cause to the synthetic match corpus before restarting the hold.
 
 ## Edge heartbeat differences (`heartbeat_differs`)
 
