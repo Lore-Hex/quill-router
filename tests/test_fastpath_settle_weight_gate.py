@@ -17043,7 +17043,7 @@ def test_every_read_of_a_routes_steps_takes_its_own_regions_nodes_alone(tmp_path
         for read in journals:
             said = [_journal_filter_takes(read, f"{region}-{zone}") for zone in "abcf"]
             assert said[0] and all(one == said[0] for one in said), read
-            for zone in ("us-east4-a", "europe-west4-b", "southamerica-east1-c"):
+            for zone in ("us-east4-a", "us-east4-b", "us-east4-c", "europe-west4-b", "southamerica-east1-c"):
                 assert not _journal_filter_takes(read, zone), read
 
 

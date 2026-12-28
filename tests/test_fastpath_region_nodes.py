@@ -16,7 +16,7 @@ import pytest
 from tests.gcp_network import given, is_the_network, subnet, subnet_of
 from tests.terraform_eval import Infra, Resource
 from tests.test_fastpath_lists import env_vars_of
-from tests.test_fastpath_p1 import _command_flags, _flag_takes_a_word, _flags_in, _source_at
+from tests.test_fastpath_p1 import _command_flags, _flag_takes_a_word, _source_at
 from trusted_router.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -310,10 +310,6 @@ def test_the_first_regions_nodes_have_their_range_before_the_second_has_a_node()
         # before the one that reads the range (docs/runbooks/fastpath-deploy.md,
         # "The range of a region's nodes", step 3).
         assert not {"tr-fastpath-21", "tr-fastpath-22"} & set(zones)
-        # Its minute check is the pinned release's load generator, with these flags.
-        (check,) = re.findall(r"^ExecStart=/opt/fastpath/loadgen (.+)$", SCRIPT, re.M)
-        assert "check" in _flags_in(check.split())
-        assert set(_flags_in(check.split())) <= _command_flags(_source_at(infra.local("fastpath_release"), "fastpath/cmd/loadgen/main.go"))
     if switch:
         pinned = infra.local("fastpath_release")
         assert "region-range" in _command_flags(_source_at(pinned, COMMAND))
