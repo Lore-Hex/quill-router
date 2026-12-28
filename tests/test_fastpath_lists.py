@@ -417,9 +417,9 @@ def _check_deployed_marks_and_step_sizes(
     # Nor anywhere else in the script, in any quoting or case.
     script = code_of(rollout)
     assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_WORKSPACES", script, re.I)
-    # Step 13: the same of second-marked heartbeats, whose answers wait for step 14.
+    # Steps 13 and 14: the same of second-marked heartbeats.
     assert deployed["TR_FASTPATH_EDGE_HEARTBEATS"] == "true"
-    assert not re.findall(r"TR_FASTPATH_EDGE_HEARTBEAT_(?:WORKSPACES|PERCENT)", script, re.I)
+    assert not re.findall(r"TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES", script, re.I)
     # Each is named nowhere else in the script, in any case, but by its own
     # element of the array, which names it twice if it gives a list: what is read
     # here is what a router gets. Whatever sets it for a region of its own, adds
@@ -440,7 +440,8 @@ def _check_deployed_marks_and_step_sizes(
     assert not settings.fastpath_edge_settle_workspace_ids
     assert str(settings.fastpath_edge_settle_percent) == deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"]
     assert settings.fastpath_edge_heartbeats
-    assert not settings.fastpath_edge_heartbeat_workspace_ids and settings.fastpath_edge_heartbeat_percent == 0
+    assert not settings.fastpath_edge_heartbeat_workspace_ids
+    assert str(settings.fastpath_edge_heartbeat_percent) == deployed["TR_FASTPATH_EDGE_HEARTBEAT_PERCENT"]
     assert str(settings.fastpath_settle_mark_percent) == lists["TR_FASTPATH_SETTLE_MARK_PERCENT"]
     assert settings.fastpath_settle_mark_workspace_ids == frozenset(
         part.strip() for part in lists["TR_FASTPATH_SETTLE_MARK_WORKSPACES"].split(",") if part.strip())
@@ -461,6 +462,7 @@ def _check_deployed_marks_and_step_sizes(
         "TR_FASTPATH_EDGE_SETTLE_PERCENT": "0",
         "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "",
         "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "0",
+        "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT": "0",
         "TR_FASTPATH_NOT_STREAMING_PERCENT": "0",
         "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "false",
     }
@@ -475,6 +477,7 @@ def _check_deployed_marks_and_step_sizes(
         "TR_FASTPATH_EDGE_SETTLES": "true",
         "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "",
         "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "0",
+        "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT": "0",
         "TR_FASTPATH_NOT_STREAMING_PERCENT": "0",
         "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "false",
     }
@@ -503,6 +506,7 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     # Step 11: the edge answers the marked settles of every workspace, none of
     # them by name, but for the hundredth that Python answers and it compares.
     assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "100"
+    assert deployed["TR_FASTPATH_EDGE_HEARTBEAT_PERCENT"] == "10"
     assert settings.fastpath_edge_settle_percent == 100
     assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
     assert not settings.fastpath_edge_settle_not_streaming
