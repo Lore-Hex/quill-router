@@ -9291,6 +9291,7 @@ from unittest.mock import patch
 from google.api_core.exceptions import Aborted
 from tests import test_settle_outbox_apply as apply_tests
 from tests.fakes.spanner import FakeSpannerDatabase, make_fake_store
+from tests.settle_budget_clock import pinned_settle_handler_budgets
 from tests.terminal_corpus import async_v1, async_v1_answers
 from tests.terminal_corpus._async_v1_test_helpers import seed_open_reservation_for_case
 from trusted_router import storage_gcp_io
@@ -9301,6 +9302,10 @@ from trusted_router.services import async_settle_handler as handler, settle_outb
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_gcp_io import run_in_transaction_with_retry
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+# As conftest does for the tests: no handoff budget is spent by a busy machine.
+budgets = pinned_settle_handler_budgets()
+budgets.__enter__()
 
 typed_fid = "finish_sync_settle_legacy_entity_authorization_typed_zero_fallback"
 leased_fid = "finish_leased_paid_settle_finalizes"
