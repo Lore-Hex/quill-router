@@ -39,8 +39,9 @@ table_exists() {
   n=$(gcloud spanner databases execute-sql "$DATABASE" \
         --instance="$INSTANCE" "${PROJECT_ARG[@]}" \
         --sql="SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE table_name='${name}'" \
-        --format='value(rows[0])' 2>/dev/null || echo 0)
-  [ "${n:-0}" != "0" ]
+        --format='value(rows[0])') || exit $?
+  [[ "$n" =~ ^[0-9]+$ ]] || exit 1
+  [ "$n" != "0" ]
 }
 
 index_exists() {
@@ -49,8 +50,9 @@ index_exists() {
   n=$(gcloud spanner databases execute-sql "$DATABASE" \
         --instance="$INSTANCE" "${PROJECT_ARG[@]}" \
         --sql="SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE index_name='${name}'" \
-        --format='value(rows[0])' 2>/dev/null || echo 0)
-  [ "${n:-0}" != "0" ]
+        --format='value(rows[0])') || exit $?
+  [[ "$n" =~ ^[0-9]+$ ]] || exit 1
+  [ "$n" != "0" ]
 }
 
 apply_ddl() {
@@ -71,8 +73,9 @@ ensure_commit_ts_col() {
         --sql="SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMN_OPTIONS
                WHERE table_name='${table}' AND column_name='${col}'
                  AND option_name='allow_commit_timestamp' AND option_value='TRUE'" \
-        --format='value(rows[0])' 2>/dev/null || echo 0)
-  if [ "${n:-0}" = "0" ]; then
+        --format='value(rows[0])') || exit $?
+  [[ "$n" =~ ^[0-9]+$ ]] || exit 1
+  if [ "$n" = "0" ]; then
     apply_ddl "ALTER TABLE ${table} ALTER COLUMN ${col} SET OPTIONS (allow_commit_timestamp=true)"
   else
     log "${table}.${col} already has allow_commit_timestamp, skip"
@@ -151,6 +154,8 @@ if table_exists tr_reservation; then log "tr_reservation exists, skip"; else
     created_at TIMESTAMP OPTIONS (allow_commit_timestamp=true),
     expires_at TIMESTAMP,
     terminal_at TIMESTAMP,
+    open_shard INT64 AS (IF(settled, NULL, MOD(MOD(FARM_FINGERPRINT(reservation_id), 16) + 16, 16))),
+    open_expires_at TIMESTAMP AS (IF(settled, NULL, COALESCE(expires_at, TIMESTAMP '9999-12-31T23:59:59.999999999Z'))),
   ) PRIMARY KEY (reservation_id)"
 fi
 
@@ -180,8 +185,9 @@ column_exists() {
         --instance="$INSTANCE" "${PROJECT_ARG[@]}" \
         --sql="SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
                WHERE table_name='${table}' AND column_name='${col}'" \
-        --format='value(rows[0])' 2>/dev/null || echo 0)
-  [ "${n:-0}" != "0" ]
+        --format='value(rows[0])') || exit $?
+  [[ "$n" =~ ^[0-9]+$ ]] || exit 1
+  [ "$n" != "0" ]
 }
 
 ensure_column() {
@@ -196,11 +202,13 @@ ensure_column() {
 wait_generated_column_committed() {
   local table="$1" col="$2" state=""
   for _ in $(seq 1 360); do
-    state=$(gcloud spanner databases execute-sql "$DATABASE" \
+    if ! state=$(gcloud spanner databases execute-sql "$DATABASE" \
       --instance="$INSTANCE" "${PROJECT_ARG[@]}" \
       --sql="SELECT SPANNER_STATE FROM INFORMATION_SCHEMA.COLUMNS
              WHERE table_name='${table}' AND column_name='${col}'" \
-      --format='value(rows[0])' 2>/dev/null || true)
+      --format='value(rows[0])'); then
+      state=""
+    fi
     if [ "$state" = "COMMITTED" ]; then
       log "${table}.${col} is committed"
       return 0
@@ -214,14 +222,17 @@ wait_generated_column_committed() {
 
 # At most 360 polls with 5-second sleeps, plus RPC time; this is not an overall
 # 30-minute deadline. Initial synchronous index creation finishes before polling.
+# A failed read clears state so it is never taken for READ_WRITE.
 wait_index_read_write() {
   local name="$1" state=""
   for _ in $(seq 1 360); do
-    state=$(gcloud spanner databases execute-sql "$DATABASE" \
+    if ! state=$(gcloud spanner databases execute-sql "$DATABASE" \
       --instance="$INSTANCE" "${PROJECT_ARG[@]}" \
       --sql="SELECT INDEX_STATE FROM INFORMATION_SCHEMA.INDEXES
              WHERE index_name='${name}'" \
-      --format='value(rows[0])' 2>/dev/null || true)
+      --format='value(rows[0])'); then
+      state=""
+    fi
     if [ "$state" = "READ_WRITE" ]; then
       log "${name} is read-write"
       return 0
@@ -250,6 +261,20 @@ if index_exists tr_reservation_by_terminal; then log "tr_reservation_by_terminal
     STORING (hold_usage_type, actual_micro, credit_reserved_micro)"
 fi
 wait_index_read_write tr_reservation_by_terminal
+
+# Spread open reservations over sixteen shards by expiry (index 2 of
+# docs/design/fast-admission-time-ordered-indexes.md). Non-stored computed
+# columns rewrite no rows; both are NULL once settled, and an open row without
+# an expiry sorts last.
+ensure_column tr_reservation open_shard \
+  "INT64 AS (IF(settled, NULL, MOD(MOD(FARM_FINGERPRINT(reservation_id), 16) + 16, 16)))"
+ensure_column tr_reservation open_expires_at \
+  "TIMESTAMP AS (IF(settled, NULL, COALESCE(expires_at, TIMESTAMP '9999-12-31T23:59:59.999999999Z')))"
+if index_exists tr_reservation_open_by_expiry; then log "tr_reservation_open_by_expiry exists, skip"; else
+  apply_ddl "CREATE NULL_FILTERED INDEX tr_reservation_open_by_expiry
+    ON tr_reservation (open_shard, open_expires_at)"
+fi
+wait_index_read_write tr_reservation_open_by_expiry
 
 # Converged trust-tier facts. These additions are nullable/defaulted so the DDL
 # does not rewrite existing balance rows. The explicit backfill below is safe

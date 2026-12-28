@@ -572,6 +572,8 @@ CREATE TABLE tr_reservation ( reservation_id STRING(64) NOT NULL,
   created_at TIMESTAMP OPTIONS (allow_commit_timestamp=true),
   expires_at TIMESTAMP,
   terminal_at TIMESTAMP,
+  open_shard INT64 AS (IF(settled, NULL, MOD(MOD(FARM_FINGERPRINT(reservation_id), 16) + 16, 16))),
+  open_expires_at TIMESTAMP AS (IF(settled, NULL, COALESCE(expires_at, TIMESTAMP '9999-12-31T23:59:59.999999999Z'))),
   ) PRIMARY KEY (reservation_id)
 ALTER TABLE tr_reservation ADD ROW DELETION POLICY (OLDER_THAN(terminal_at, INTERVAL 30 DAY))
 ```
@@ -707,6 +709,7 @@ CREATE UNIQUE NULL_FILTERED INDEX tr_reservation_by_idemp ON tr_reservation (ide
 CREATE INDEX tr_reservation_by_expiry ON tr_reservation (settled, expires_at)
 CREATE NULL_FILTERED INDEX tr_reservation_by_authorization ON tr_reservation (authorization_id)
 CREATE NULL_FILTERED INDEX tr_reservation_by_terminal ON tr_reservation (settled, terminal_at) STORING (hold_usage_type, actual_micro, credit_reserved_micro)
+CREATE NULL_FILTERED INDEX tr_reservation_open_by_expiry ON tr_reservation (open_shard, open_expires_at)
 CREATE UNIQUE NULL_FILTERED INDEX tr_trust_event_adverse_dedup ON tr_trust_event (provider, adverse_ref, kind)
 CREATE UNIQUE NULL_FILTERED INDEX tr_trust_event_payment_dedup ON tr_trust_event (provider, original_payment_ref, kind)
 CREATE NULL_FILTERED INDEX tr_settle_outbox_due_v2 ON tr_settle_outbox (queue_shard, next_attempt_at)

@@ -96,6 +96,7 @@ func TestSchemaIsAsWritten(t *testing.T) {
 		"tr_lease_staged_by_lease ON tr_lease_staged IN , tr_lease_winners_by_work ON tr_lease_winners IN , " +
 		"tr_reservation_by_authorization ON tr_reservation IN  NULL_FILTERED, tr_reservation_by_expiry ON tr_reservation IN , " +
 		"tr_reservation_by_idemp ON tr_reservation IN  UNIQUE NULL_FILTERED, " +
+		"tr_reservation_open_by_expiry ON tr_reservation IN  NULL_FILTERED, " +
 		"tr_settle_followup_by_due ON tr_settle_followup IN  NULL_FILTERED"
 	if got := strings.Join(indexes, ", "); got != wantIndexes {
 		t.Errorf("the indexes are %s", got)

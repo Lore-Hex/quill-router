@@ -60,7 +60,7 @@ func TestStatementsAreTheFastPathsTablesAndIndexes(t *testing.T) {
 		names = append(names, name)
 	}
 	want := "tr_credit_balance tr_key_limit tr_reservation tr_reservation_by_expiry tr_reservation_by_idemp " +
-		"tr_reservation_by_authorization tr_gateway_authorization tr_gateway_authorization_by_lease " +
+		"tr_reservation_by_authorization tr_reservation_open_by_expiry tr_gateway_authorization tr_gateway_authorization_by_lease " +
 		"tr_gateway_authorization_by_zero_reap tr_gateway_authorization_by_mark tr_generation " +
 		"tr_generation_by_end tr_settle_outbox tr_operational_analytics_outbox tr_analytics_outbox " +
 		"tr_entities tr_lease tr_lease_by_state tr_lease_by_owner tr_lease_by_id tr_lease_by_retirement " +
@@ -221,14 +221,16 @@ func ourStatement(t *testing.T, prefix string) string {
 
 // TestReservationIndexesAreProductions holds fastpath.sql's
 // tr_reservation_by_idemp, the unique index that arbitrates a retried
-// authorization, and tr_reservation_by_authorization, by which an
-// authorization's reservation is read back, to the indexes production makes
+// authorization, tr_reservation_by_authorization, by which an authorization's
+// reservation is read back, and tr_reservation_open_by_expiry, the sharded
+// open-reservation index, to the indexes production makes
 // (scripts/deploy/migrate_typed_counters.sh), up to whitespace.
 func TestReservationIndexesAreProductions(t *testing.T) {
 	script := deployScript(t, "migrate_typed_counters.sh")
 	for index, ours := range map[string]string{
 		"tr_reservation_by_idemp":         "CREATE UNIQUE NULL_FILTERED INDEX tr_reservation_by_idemp ",
 		"tr_reservation_by_authorization": "CREATE NULL_FILTERED INDEX tr_reservation_by_authorization ",
+		"tr_reservation_open_by_expiry":   "CREATE NULL_FILTERED INDEX tr_reservation_open_by_expiry ",
 	} {
 		made := regexp.MustCompile(`(?s)"(CREATE [A-Z_ ]*INDEX `+index+`\s.*?)"`).FindAllSubmatch(script, -1)
 		if len(made) != 1 {
@@ -238,6 +240,9 @@ func TestReservationIndexesAreProductions(t *testing.T) {
 		if got := ourStatement(t, ours); got != want {
 			t.Errorf("fastpath.sql's %s:\n%s\nproduction's:\n%s", index, got, want)
 		}
+	}
+	if wait := []byte("\nfi\nwait_index_read_write tr_reservation_open_by_expiry\n"); bytes.Count(script, wait) != 1 {
+		t.Errorf("the script does not wait once for tr_reservation_open_by_expiry, after making it or finding it")
 	}
 }
 

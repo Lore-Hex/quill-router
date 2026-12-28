@@ -44,7 +44,8 @@ func words(s string) string { return strings.Join(strings.Fields(s), " ") }
 // index, which the migration leaves alone.
 var production = map[string]bool{"tr_credit_balance": true, "tr_key_limit": true, "tr_reservation": true,
 	"tr_reservation_by_expiry": true, "tr_reservation_by_idemp": true, "tr_reservation_by_authorization": true,
-	"tr_entities": true, "tr_gateway_authorization": true, "tr_gateway_authorization_by_lease": true,
+	"tr_reservation_open_by_expiry": true,
+	"tr_entities":                   true, "tr_gateway_authorization": true, "tr_gateway_authorization_by_lease": true,
 	"tr_gateway_authorization_by_zero_reap": true, "tr_gateway_authorization_by_mark": true,
 	"tr_generation": true, "tr_generation_by_end": true, "tr_settle_outbox": true,
 	"tr_operational_analytics_outbox": true, "tr_analytics_outbox": true}
