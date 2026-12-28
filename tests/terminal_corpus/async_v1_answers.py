@@ -9798,7 +9798,12 @@ def _record_credit_and_debt_fault(fault_id: str, ctx: _FaultContext) -> dict[str
         with _swap_store(store), _pinned_wall_time(async_v1.NOW):
             for idx, (shard, hold, actual) in enumerate(holds_plan):
                 cand_order = (shard, *(x for x in (0, 1, 2) if x != shard))
-                with _patch_attr(type(store), "_credit_shard_candidates", lambda _s, _w, co=cand_order: co):
+                with (
+                    _patch_attr(type(store), "_credit_shard_candidates", lambda _s, _w, co=cand_order: co),
+                    # Two of these holds each move credit between the shards. The cooldown between
+                    # such moves is half a real second, which the second one would wait out.
+                    _patch_attr(type(store), "_credit_rebalance_cooldown_allows", lambda _s, _w: True),
+                ):
                     out_s, auth_s = store.authorize_gateway_typed(
                         workspace_id=async_v1.WORKSPACE_ID, key_hash=claims.key_id,
                         authorization_id=f"auth-setup-ms-{idx}", estimate=hold, has_credit_candidate=True,

@@ -344,10 +344,11 @@ func (s *Store) RetiredStaged(ctx context.Context, limit int) ([]StagedKey, erro
 	return out, err
 }
 
-// LeaseRecord is a record the pending work writes (§4.9): an
-// authorization's generation and activity records, standing for production's,
-// or a refund's or a release's disposition record. Cost is NULL when it is
-// not known, never zero in its place.
+// LeaseRecord is a record the pending work writes (§4.9): a settle's or a
+// reap's generation record, its full record as it was staged, or a refund's or
+// a release's disposition record. A release from before wrote the full record a
+// second time, as an "activity" row (docs/design/fast-admission-records.md,
+// section 3). Cost is NULL when it is not known, never zero in its place.
 type LeaseRecord struct {
 	AuthorizationID string
 	Kind            string

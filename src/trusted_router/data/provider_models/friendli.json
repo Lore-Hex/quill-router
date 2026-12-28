@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for FriendliAI serverless Model API routes. Verified against https://api.friendli.ai/serverless/v1/models on 2026-06-22.",
   "provider": "friendli",
   "source": "https://api.friendli.ai/serverless/v1/models",
-  "generated_at": "2026-12-27T23:47:21Z",
+  "generated_at": "2026-12-28T19:29:53Z",
   "model_count": 14,
   "models": [
     {
@@ -259,7 +259,10 @@
         "structured-outputs",
         "reasoning"
       ],
-      "retirement_at": "2026-12-28T00:00:00Z"
+      "retirement_at": "2026-12-28T00:00:00Z",
+      "missing_since": "2026-12-28",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "google/gemma-4-31B-it",
@@ -357,9 +360,9 @@
       "id": "z-ai/glm-5.3",
       "upstream_id": "zai-org/GLM-5.3",
       "context_length": 1048576,
-      "input_token_price_per_m": 1260000,
-      "output_token_price_per_m": 3960000,
-      "cached_input_token_price_per_m": 234000,
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000,
       "supported_features": [
         "tools",
         "tool-choice",
@@ -392,9 +395,9 @@
         "reasoning"
       ],
       "context_length": 1048576,
-      "input_token_price_per_m": 1260000,
-      "output_token_price_per_m": 3960000,
-      "cached_input_token_price_per_m": 234000
+      "input_token_price_per_m": 1190000,
+      "output_token_price_per_m": 3740000,
+      "cached_input_token_price_per_m": 221000
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",

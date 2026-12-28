@@ -527,3 +527,54 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 systemctl enable --now fastpath
+# The second region's check (docs/design/fast-admission-regions.md, section 6), on a
+# node whose fastpath-cell-check names the workspace that it uses. The service has
+# started by now, and whatever fails here fails the check alone: its silence pages.
+set +e
+(
+  set -e
+  systemctl disable --now fastpath-check.timer 2>/dev/null || true
+  rm -f /etc/systemd/system/fastpath-check.timer /etc/systemd/system/fastpath-check.service
+  systemctl daemon-reload
+  workspace="$(attribute fastpath-cell-check)"
+  if [ -z "$workspace" ]; then exit 0; fi
+  # Explicit hex digits: a range could take upper-case letters by the locale.
+  if ! [[ "$workspace" =~ ^[0123456789abcdef]{8}(-[0123456789abcdef]{4}){3}-[0123456789abcdef]{12}$ ]] ||
+    [ -z "$edge_flags" ] || [[ " $staged " != *" loadgen "* ]]; then
+    exit 1
+  fi
+  cat > /etc/systemd/system/fastpath-check.service <<CHECK
+[Unit]
+Description=TrustedRouter fast path cell check ($release)
+
+[Service]
+Type=oneshot
+ExecStart=/opt/fastpath/loadgen -check -front http://$address -edge http://$${address%:*}:${edge_port} -workspace $workspace
+TimeoutStartSec=60
+DynamicUser=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+CHECK
+  cat > /etc/systemd/system/fastpath-check.timer <<'CHECK'
+[Unit]
+Description=Every minute, the TrustedRouter fast path cell check
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+RandomizedDelaySec=50s
+FixedRandomDelay=yes
+
+[Install]
+WantedBy=timers.target
+CHECK
+  systemctl daemon-reload
+  systemctl enable --now fastpath-check.timer
+)
+if [ $? != 0 ]; then
+  echo "fastpath: the cell check is not set up: it needs a workspace's lower-case UUID, the edge and a release with loadgen" |
+    systemd-cat -t fastpath -p warning || true
+fi

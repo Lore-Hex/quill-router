@@ -4,6 +4,7 @@ runbook)."""
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from datetime import timedelta
@@ -216,24 +217,11 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     kinds = re.findall(r'^\tAlert\w+:\s+"(\w+)",$', alerts, re.M)
     assert len(kinds) == len(re.findall(r"^\tAlert\w+\s+= ", alerts, re.M)) == 22
     assert 'return "other"' in alerts
-    # The edge's decide shadow and decide path raise their own kinds through
-    # the service's alert line (writeAlertOf): a const line each, or a line
-    # of a const block, in any of the edge's files.
-    edge_kinds = [
-        kind
-        for path in sorted((ROOT / "fastpath" / "internal" / "edge").glob("*.go"))
-        if not path.name.endswith("_test.go")
-        for kind in re.findall(r'^(?:const |\t)Alert\w+\s+= "(\w+)"$', path.read_text(encoding="utf-8"), re.M)
-    ]
-    assert sorted(edge_kinds) == [
-        "edge_decide_pass_slow",
-        "edge_decide_unavailable",
-        "edge_decide_unavailable_sustained",
-        "edge_decide_window_unread",
-        "edge_funding_race",
-        "edge_window_race",
-        "edge_would_admit_python_refused",
-    ]
+    # The edge's decide shadow and decide path raise their own kinds through the
+    # service's alert line (writeAlertOf). The file has what its constants are
+    # worth: internal/edge's TestTheEdgesAlertKindsAreTheFiles.
+    edge_kinds = json.loads(_read("fastpath", "testdata", "edge_alert_kinds_v1.json"))
+    assert len(edge_kinds) == len(set(edge_kinds)) > 0
     kinds += edge_kinds
     # The fleet audit gives its alerts their kinds itself, as the edge does:
     # the Kind constants of fleet.go.
@@ -254,8 +242,8 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     assert "## Retirement overdue" in runbook
     unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
     assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
-    # All nine alert policies point at the runbook, and the service's comment names it.
-    assert policies.count("docs/runbooks/fastpath-alerts.md") == 11
+    # All twelve alert policies point at the runbook, and the service's comment names it.
+    assert policies.count("docs/runbooks/fastpath-alerts.md") == 12
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
 
 
@@ -337,12 +325,12 @@ def test_the_channels_are_read_not_managed() -> None:
     for script in ("gateway_reliability.sh", "clickhouse_reliability.sh"):
         assert 'ALERT_CHANNEL_DISPLAY_NAME:-TrustedRouter Spanner on-call}' in _read("scripts", "deploy", script)
     assert 'display_name = "TrustedRouter Spanner on-call"' in tf
-    # The on-call channel alone is the list every policy notifies: ten
+    # The on-call channel alone is the list every policy notifies: eleven
     # policies always, the per-kind one but for its unnotified kinds.
     assert _local_list(tf, "fastpath_alert_channels") == [
         "data.google_monitoring_notification_channel.fastpath_oncall.name"]
     by_kind = "contains(local.fastpath_alert_kinds_unnotified, each.key) ? [] : local.fastpath_alert_channels"
-    assert sorted(_channels(tf)) == [by_kind, *["local.fastpath_alert_channels"] * 10]
+    assert sorted(_channels(tf)) == [by_kind, *["local.fastpath_alert_channels"] * 11]
 
 
 def test_the_auditor_has_its_own_tighter_policies() -> None:

@@ -11,7 +11,6 @@ from typing import Any, Literal
 from trusted_router.app_markup_billing import app_markup_microdollars
 from trusted_router.catalog import endpoint_provider_and_model
 from trusted_router.pricing import signed_receipt_price_microdollars
-from trusted_router.provider_contracts import provider_input_excludes_cache
 from trusted_router.stage_d import (
     NOT_STREAMING_SNAPSHOT_REASON,
     billing_pricing_snapshot,
@@ -78,7 +77,7 @@ def evaluate_heartbeat_pure(
         return HeartbeatResult(accepted=False, reason="out_of_cohort")
     if type(seq) is not int or not 1 <= seq <= _INT64_MAX:
         return HeartbeatResult(accepted=False, reason="endpoint_mismatch")
-    if _usage_exceeds_authorized_tokens(authorization, usage, selected_endpoint_id):
+    if _usage_exceeds_authorized_tokens(authorization, usage):
         return HeartbeatResult(accepted=False, reason="usage_exceeds_cap")
     document = parse_pricing_snapshot(authorization.pricing_snapshot)
     selected_provider = _selected_provider(authorization, selected_endpoint_id)
@@ -209,7 +208,7 @@ def heartbeat_gateway_atomic(
             return reject("endpoint_mismatch", held_seq=stored_seq, owner_rule=True)
         if any(int(usage[name]) < stored_usage[name] for name in usage):
             return reject("usage_regression", held_seq=stored_seq, owner_rule=True)
-        if _usage_exceeds_authorized_tokens(authorization, usage, selected_endpoint_id):
+        if _usage_exceeds_authorized_tokens(authorization, usage):
             return reject("usage_exceeds_cap", held_seq=stored_seq)
 
         document = parse_pricing_snapshot(authorization.pricing_snapshot)
@@ -354,32 +353,29 @@ def delivered_usage_counts(value: str | None) -> dict[str, int]:
     return {name: int(parsed.get(name, 0)) for name in empty}
 
 
-def normalized_delivered_prompt(
-    provider: str, usage: dict[str, int], *, model_id: str | None = None
-) -> tuple[int, int]:
-    """(uncached input, total prompt) of a stream's delivered usage, by the
-    settle path's own convention rule over the provider slug and the model id
-    (provider_contracts.provider_input_excludes_cache; a caller passing the
-    slug alone gets the slug's answer)."""
+def normalized_delivered_prompt(usage: dict[str, int]) -> tuple[int, int]:
+    """(uncached input, total prompt) of a stream's delivered usage.
+
+    A heartbeat's ``input_tokens`` is the whole prompt, its cached tokens
+    included, whatever the provider: the enclave's meter adds the cached tokens
+    of a provider that counts them apart to the input before it sends them
+    (quill-cloud-proxy ``stageDController.observeUsage``). A settle's count
+    follows its provider instead
+    (provider_contracts.provider_input_excludes_cache), so that rule is not
+    asked here: it would add the cached tokens a second time.
+    """
     reported = int(usage["input_tokens"])
     cached = int(usage["cache_read_input_tokens"])
     created = int(usage["cache_creation_input_tokens"])
-    if cached or created:
-        if provider_input_excludes_cache(provider, model_id):
-            return reported, reported + cached + created
-        return max(reported - cached - created, 0), reported
-    return reported, reported
+    return max(reported - cached - created, 0), reported
 
 
 def delivered_usage_cost_microdollars(
     document: dict[str, Any],
-    provider: str,
     endpoint_id: str,
     usage: dict[str, int],
-    *,
-    model_id: str | None = None,
 ) -> int:
-    uncached, _total_prompt = normalized_delivered_prompt(provider, usage, model_id=model_id)
+    uncached, _total_prompt = normalized_delivered_prompt(usage)
     return endpoint_cost_microdollars_from_document(
         document,
         endpoint_id,
@@ -408,13 +404,7 @@ def delivered_usage_charge_microdollars(
         if provider != "sakana" or model_id != "sakana-ai/fugu-ultra-v1.1":
             usage = {**usage, "price_tier_input_tokens": 0}
         document = billing_snapshot
-    charge = delivered_usage_cost_microdollars(
-        document,
-        provider,
-        endpoint_id,
-        usage,
-        model_id=model_id,
-    )
+    charge = delivered_usage_cost_microdollars(document, endpoint_id, usage)
     receipt_fee_basis_points = int(authorization.receipt_fee_basis_points or 0)
     if receipt_fee_basis_points > 0:
         charge = signed_receipt_price_microdollars(
@@ -427,20 +417,12 @@ def delivered_usage_charge_microdollars(
     return charge
 
 
-def _usage_exceeds_authorized_tokens(
-    authorization: Any, usage: dict[str, int], selected_endpoint_id: str
-) -> bool:
+def _usage_exceeds_authorized_tokens(authorization: Any, usage: dict[str, int]) -> bool:
     prompt_limit = authorization.stage_d_prompt_tokens
     output_limit = authorization.stage_d_max_output_tokens
     if prompt_limit is None or output_limit is None:
         return True
-    # The delivered prompt is read in the selected endpoint's convention, as
-    # the running charge below reads it.
-    _uncached, total_prompt = normalized_delivered_prompt(
-        _selected_provider(authorization, selected_endpoint_id),
-        usage,
-        model_id=_selected_model_id(authorization, selected_endpoint_id),
-    )
+    _uncached, total_prompt = normalized_delivered_prompt(usage)
     # The prompt the provider reports is the prompt it took: the enclave's
     # estimate of it (chars/4 over the messages, no tools) is no bound on it,
     # and the stream cannot un-send it. A prompt above the estimate therefore

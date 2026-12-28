@@ -1416,6 +1416,17 @@ jobs:
           SPANNER_DATABASE_ID: trusted-router
         run: scripts/deploy/retire_settle_outbox_hot_index.sh
 
+      - name: Retire the index of generations by time alone
+        # It is left where it is while anything reads it. That is no fault of
+        # this deploy, and every region serves by now.
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GCP_PROJECT_ID: quill-cloud-proxy
+          SPANNER_INSTANCE_ID: trusted-router-nam6
+          SPANNER_DATABASE_ID: trusted-router
+        run: scripts/deploy/retire_generation_time_index.sh
+
       - name: Sweep staged-probe tags from never-ramped regions
         if: ${{ failure() || cancelled() }}
         # A warmed-but-never-ramped candidate keeps the staged-probe tag, and

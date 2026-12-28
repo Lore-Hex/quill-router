@@ -254,7 +254,10 @@ was created or last changed. These policies have one:
   `google_logging_metric.fastpath_record_compare_window`;
 - `google_monitoring_alert_policy.fastpath_compared_absent`
   (`fastpath_alerts.tf`), one for settles and one for heartbeats, on the metrics
-  of `google_logging_metric.fastpath_compared`.
+  of `google_logging_metric.fastpath_compared`;
+- `google_monitoring_alert_policy.fastpath_cell_check_absent`
+  (`fastpath_alerts.tf`), on the metric of
+  `google_logging_metric.fastpath_cell_check_ok`.
 
 If the DNS reconciler job, or what another of them watches, is already stalled
 when an apply creates or edits its policy, the policy stays silent until the job
@@ -262,8 +265,9 @@ writes its first completion line. After any apply that creates or changes that p
 or its metric, confirm the metric has a point newer than the apply, and do not
 count on the stall alert until it does. A policy that is switched off
 (`enabled = false`: each of `fastpath_compared_absent` unless its route is there
-at the weight 100) tells no one whatever its metric has: confirm the point after the
-apply that switches it on. The commands are the DNS reconciler's;
+at the weight 100, and `fastpath_cell_check_absent` until us-east4 has a node)
+tells no one whatever its metric has: confirm the point after the apply that
+switches it on. The commands are the DNS reconciler's;
 for another policy put its metric's name in. In Metrics Explorer, look at
 `logging.googleapis.com/user/dns_reconciler_pass_completed`. Or, read-only,
 with `APPLY_TIME` set to the apply's finish in UTC (for example

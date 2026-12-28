@@ -35,8 +35,9 @@ import (
 //   - no row marked, and neither a row's headroom nor their sum at or above
 //     the hold: the balance ran out, funding_unchecked, counted and never
 //     paged;
-//   - a row marked now, and none when Go read the facts it decided on, within
-//     factsAge of the decision: funding_lag, counted and never paged;
+//   - a row marked now, or at the read Python's refusal names (below), and
+//     none when Go read the facts it decided on, within factsAge of the
+//     decision: funding_lag, counted and never paged;
 //   - a row marked then too, a row or the sum covering the hold, or no read:
 //     it stays the would-admit and pages, with the reason beside it.
 //
@@ -83,8 +84,9 @@ import (
 // on (CreditRefusalReadHeader), and rows that cover are settled by it
 // (fundingRefusal.covered): Python's own read short of the hold and, when it
 // was a snapshot, the same rows re-read at its exact read timestamp short and
-// unmarked too, is ClassFundingRace, counted and never paged; anything else
-// still pages, the reason beside it.
+// unmarked too, is ClassFundingRace, counted and never paged. A mark at that
+// timestamp, gone by the shadow's read, is held to the facts Go decided on as
+// one that stands is. Anything else still pages, the reason beside it.
 
 // ShadowCreditReader reads a workspace's credit rows
 // (store.Store.ReadCreditStanding) for the shadow's settling of a credit
@@ -114,8 +116,9 @@ const ClassFundingUnchecked = "funding_unchecked"
 const ClassFundingRace = "funding_race"
 
 // ClassFundingLag: Python refused the request for credit, Go would have
-// answered, and the workspace's rows read after the refusal carry a debt
-// mark they did not carry when Go read the facts it decided on (or, sharing
+// answered, and the workspace's rows carry a debt mark, read after the
+// refusal or, where they cover the hold by then, at the read it stands on,
+// which they did not carry when Go read the facts it decided on (or, sharing
 // a burst's re-read, at an instant of the factsAge before its decision): the
 // 15 s lag decision 17 allows. Neither an agreement nor a would-admit:
 // counted, never paged.
@@ -231,9 +234,10 @@ const (
 	// or late read, a timestamp past the version retention).
 	raceLimiter = "limiter"
 	raceUnread  = "unread"
-	// raceRereadMarked, raceRereadCovers: the rows re-read at Python's read
-	// timestamp carried a debt mark, or reached the hold: not the rows
-	// Python's figures say it read.
+	// raceRereadMarked: the rows re-read at Python's read timestamp carried a
+	// debt mark, gone by the shadow's own read: no race, and settled as a lag
+	// is (fundingRead.lag). raceRereadCovers: they reached the hold, and are
+	// not the rows Python's figures say it read.
 	raceRereadMarked = "reread_marked"
 	raceRereadCovers = "reread_covers"
 )
@@ -469,10 +473,14 @@ func (p *fundingRefusal) covered() bool {
 
 // reread settles a covered refusal by the workspace's rows as they stood at
 // the read timestamp Python's 402 names.
-func (p *fundingRefusal) reread(standing store.CreditStanding, err error) {
+//
+// Rows marked then, and no more when the shadow read them, are no race. That
+// mark is held to the facts Go decided on, as one that stands is (marked:
+// false when it needs those).
+func (p *fundingRefusal) reread(standing store.CreditStanding, err error) bool {
 	if err != nil {
 		p.race(raceUnread)
-		return
+		return true
 	}
 	f := p.r.funding
 	covers, sum, most := creditCovers(standing.Headroom, f.hold)
@@ -482,11 +490,13 @@ func (p *fundingRefusal) reread(standing store.CreditStanding, err error) {
 		p.race(raceRows)
 	case standing.Marked:
 		p.race(raceRereadMarked)
+		return p.marked()
 	case covers:
 		p.race(raceRereadCovers)
 	default:
 		p.race(raceConfirmed)
 	}
+	return true
 }
 
 // race is why a covered refusal is or is not a race.
@@ -497,26 +507,29 @@ func (p *fundingRefusal) race(why string) {
 	}
 }
 
-// marked settles a credit refusal whose rows, read after it, were marked:
-// not by them (false), but by the same rows as Go read the facts it decided
-// on (rereadFacts), or, when those were not read in the factsAge before it
-// decided, as the would-admit.
+// marked settles a credit refusal whose rows were marked, read after it or
+// re-read at Python's read: not by them (false), but by the same rows as Go
+// read the facts it decided on (rereadFacts), or, when those were not read in
+// the factsAge before it decided, as the would-admit.
 func (p *fundingRefusal) marked() bool {
 	if p.snapshot.IsZero() || p.facts.IsZero() || p.facts.After(p.decided) || p.decided.Sub(p.facts) > factsAge {
 		p.lag(lagFactsAged)
 		return true
 	}
-	p.needs = needsFacts
+	if p.needs = needsFacts; p.r.funding.race != "" {
+		p.needs = needsOwnFacts
+	}
 	return false
 }
 
 // rereadFacts settles a marked refusal by the workspace's rows as they stood
 // at the instant at, the snapshot of the facts Go decided on or of others read
 // in the factsAge before its decision (fundingLane.turn): no mark then is a
-// lag, a mark or no read leaves the would-admit.
+// lag, a mark or no read leaves the would-admit. The line's rows re-read are
+// these from here on, and none when this read failed.
 func (p *fundingRefusal) rereadFacts(at time.Time, standing store.CreditStanding, err error) {
 	f := p.r.funding
-	f.lagAt = at
+	f.lagAt, f.reread = at, nil
 	if err != nil || len(standing.Headroom) == 0 {
 		p.lag(lagUnread)
 		return
@@ -543,7 +556,7 @@ func (p *fundingRefusal) limited() {
 	switch p.needs {
 	case needsPython:
 		p.race(raceLimiter)
-	case needsFacts:
+	case needsFacts, needsOwnFacts:
 		p.lag(lagLimiter)
 	default:
 		p.r.funding.outcome = fundingLimiter
@@ -561,6 +574,9 @@ const (
 	// needsPython: rows that cover as they stood at the read timestamp
 	// Python's 402 names.
 	needsPython
+	// needsOwnFacts: rows marked at that read timestamp and no more at the
+	// shadow's own read, as they stood at the refusal's own facts.
+	needsOwnFacts
 	fundingNeeds
 )
 
@@ -577,8 +593,9 @@ const fundingWait = 2 * time.Second
 // fifth of a second apart (the only workspace refused, its rows short, its
 // reads quick) it reaches its bound at some 2,500 refusals a second. Marked
 // rows, whose refusals wait for two shared reads, reach it at some 850, and
-// covered refusals, which each wait for a re-read of their own, at some 250,
-// where nearly all of them page for want of a token.
+// covered refusals, which each wait for a re-read of their own (and, where
+// that finds a mark, for one more at their facts), at some 250, where nearly
+// all of them page for want of a token.
 const (
 	fundingHeld     = 4096
 	fundingHeldEach = 512
@@ -595,8 +612,9 @@ const (
 // refused on: a burst of one workspace is settled by the bucket's reads, each
 // refusal by a read begun after it. Or a re-read for the marked refusals
 // (fundingLane.turn). Or one at the read timestamp one covered refusal's 402
-// names, which no other can use. A lane that has several kinds to make takes
-// them in turn. So a lane waits for at most one read of each other lane at
+// names, which no other can use. Or one at the facts of the refusals whose
+// mark had gone, for those decided on the very same facts alone. A lane that
+// has several kinds to make takes them in turn. So a lane waits for at most one read of each other lane at
 // each of its turns, and no workspace's burst starves another's.
 //
 // A refusal still waiting at its until, at the shadow's stop, or past
@@ -653,6 +671,10 @@ func (l *fundingLane) waits() bool {
 // gate that works pages none. A refusal whose own facts, read later, had a
 // mark the earliest had not is a lag here; alone, or decided factsAge after
 // the mark, it pages.
+//
+// Refusals whose mark had gone (needsOwnFacts) share a re-read only at the
+// same snapshot, and none with those: so each is held to the facts it was
+// decided on, and what the others share is theirs alone.
 func (l *fundingLane) turn() (need fundingNeed, at time.Time, ps []*fundingRefusal) {
 	for need = l.next; len(l.waiting[need]) == 0; {
 		need = (need + 1) % fundingNeeds
@@ -681,6 +703,17 @@ func (l *fundingLane) turn() (need fundingNeed, at time.Time, ps []*fundingRefus
 		}
 		l.waiting[need] = others
 		return need, earliest.snapshot, ps
+	case needsOwnFacts:
+		var others []*fundingRefusal
+		for _, p := range waiting {
+			if p.snapshot.Equal(first.snapshot) {
+				ps = append(ps, p)
+			} else {
+				others = append(others, p)
+			}
+		}
+		l.waiting[need] = others
+		return need, first.snapshot, ps
 	}
 	l.waiting[need] = nil
 	return need, at, waiting
@@ -810,18 +843,20 @@ func (q *fundingQueue) read(l *fundingLane, need fundingNeed, at time.Time, ps [
 	})
 	var settled, again []*fundingRefusal
 	for _, p := range ps {
+		done := true
 		switch need {
 		case needsPython:
-			p.reread(standing, err)
-		case needsFacts:
+			done = p.reread(standing, err)
+		case needsFacts, needsOwnFacts:
 			p.rereadFacts(at, standing, err)
 		default:
-			if !p.read(standing, err) {
-				again = append(again, p)
-				continue
-			}
+			done = p.read(standing, err)
 		}
-		settled = append(settled, p)
+		if done {
+			settled = append(settled, p)
+		} else {
+			again = append(again, p)
+		}
 	}
 	if len(again) > 0 {
 		q.mu.Lock()

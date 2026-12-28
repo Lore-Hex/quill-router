@@ -33,8 +33,7 @@
       "output_token_price_per_m": 0,
       "unserved_hold_count": 2,
       "unserved_lifted_at": "2026-12-27T06:57:12Z",
-      "routable": false,
-      "routable_reason": "provider-canary-failed"
+      "routable": true
     },
     {
       "display_name": "ScaleDown Compress",
@@ -98,8 +97,7 @@
       },
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 0,
-      "routable": false,
-      "routable_reason": "provider-canary-failed"
+      "routable": true
     },
     {
       "display_name": "ScaleDown Summarize",
@@ -131,13 +129,12 @@
       },
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 0,
-      "routable": false,
-      "routable_reason": "provider-canary-failed"
+      "routable": true
     }
   ],
   "source": "https://docs.scaledown.ai/quickstart",
   "pricing_source": "https://scaledown.ai/#pricing",
-  "generated_at": "2026-12-27T23:47:21Z",
+  "generated_at": "2026-12-28T19:29:53Z",
   "price_scale": "microdollars_per_million",
   "model_count": 4
 }

@@ -111,7 +111,7 @@ repeated replans without an export still trip `growth_export_stopped` after an
 hour; the limit, gateway-lag, and stale-directory alerts read all lines. At 70%
 it logs a warning, and at 85% an alert is mailed; separate alerts are mailed
 when nothing was exported for an hour, when the gateway cursor is behind the
-export and an hour behind run time, or when the billing-owner directory has been
+export and two hours behind run time, or when the billing-owner directory has been
 stale or unavailable for an hour (`infra/growth_export_alerts.tf`). The limits are
 500,000 acquisition events, 150,000 usage rows, 300 MB of JSON, 130 MB of gzip,
 1,200,000 projection hashes, 20,000 retained gateway audits, 50,000 gateway
@@ -177,11 +177,10 @@ what to do, depends on which resource is near or over its limit:
   inside `collect_gateway`; acquisition and daily usage keep committing, while
   the gateway collector stops advancing (`gateway_status=unavailable`) and the
   writer trial stops receiving reference receipts. When `gateway_lag_seconds`
-  reaches 3600 (one hour behind run time while behind the export cursor; one
+  reaches 7200 (two hours behind run time while behind the export cursor; one
   slow cycle or a healthy export catch-up where both cursors match does not fire
-  it), `growth_export_gateway_stalled` fires (during a healthy replay after an
-  interruption, `gateway_lag_seconds` falls from line to line until it catches
-  up). Inspect
+  it), `growth_export_gateway_stalled` fires. While the collector catches up,
+  `gateway_lag_seconds` falls over several runs; if it does not, inspect
   `growth.gateway_collection_failed` (`error_class` and `failed_at`) and
   `growth.gateway_replanned` for the failure cause, and `limiting_resource` for
   the nearest saved limit, before raising the audit or milestone bound or
@@ -241,6 +240,18 @@ moving the cursor. All windows share the existing twenty-page / 20,000-source-re
 budget and a sixty-second source deadline. Page requests use at most ten seconds.
 This runs off the inference path, with no Spanner access or additional worker.
 Dense or slow windows retry next run; incomplete pages never advance the cursor.
+Where a window and its overlap hold more audits than twenty pages (about 1,300 a
+minute for the whole fifteen minutes, or a shorter and denser burst), the cursor
+stands still until the window is an hour old and is read without the overlap. The
+collector then runs about an hour late,
+and usually comes back to the present once traffic is light again; while traffic
+stays steady it can remain most of an hour behind, which fires no alert. The lag's
+alert is therefore at two hours, not at one, where it fired just as the catching up
+began (December 28). A settled window that is too dense for one run is narrowed
+for the next one (below, "Gateway audit replay has a separate budget"), which costs
+some runs. Two things keep the cursor where it is, and then the alert is right:
+more audits than twenty pages hold in the one re-read of a settled tail, which is
+never narrowed, and more audits than the checkpoint's cap.
 The 20,000-audit checkpoint cap still fails rather than truncating records.
 The source filter and projector read the audit line from `jsonPayload.message`
 or `jsonPayload.MESSAGE`: Confidential Space launcher images wrote `MESSAGE`

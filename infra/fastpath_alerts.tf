@@ -92,6 +92,7 @@ locals {
     "edge_decide_unavailable_sustained",
     "edge_decide_pass_slow",
     "edge_decide_window_unread",
+    "edge_decide_cap_unread",
     "edge_window_race",
     "edge_funding_race",
     "other",
@@ -206,7 +207,7 @@ resource "google_monitoring_alert_policy" "fastpath_record_lag_one_hour" {
   # staged full record; of a settle that has no mark the router writes both
   # itself (typed_finalize_leased_result). stager stages full records for unretired
   # leases so pending packs with settle or reap winners can write the
-  # tr_lease_record generation and activity stand-ins (outcome messages and
+  # tr_lease_record generation rows (outcome messages and
   # retired leases need no staging, and refunds and releases need no staged
   # body), while records-archive copies every topic message to Cloud Storage.
   # On a stalled
@@ -315,7 +316,7 @@ resource "google_monitoring_alert_policy" "fastpath_record_lag_seven_days" {
   # winners need no staged body (fastpath/internal/auditor/pending.go), so
   # dropping a message from stager sticks a pack only when it is a full record
   # matching an active settle or reap winner (blocking its tr_lease_record
-  # generation and activity stand-in writes in fastpath/internal/store/records.go,
+  # generation row in fastpath/internal/store/records.go,
   # outcome publishes and lease retirement, and, of a marked settle, its
   # production generation record and key usage); dropping a message from
   # records-archive alone loses only its archived Avro copy without sticking
@@ -767,6 +768,78 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
 
   documentation {
     content   = "For about twelve hours Monitoring has had no point of a ${each.key} that a fast path node compared with Python's, so a wrong one may raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}
+
+# The second region's check (docs/design/fast-admission-regions.md, section 6):
+# each of its nodes checks itself every minute and writes one line. No passing one
+# from any of them for fifteen minutes pages; one bad minute pages no one. On while
+# the region has a node.
+locals {
+  fastpath_cell_check_ok_filter = join(" AND ", [
+    "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
+    "labels.unit=\"fastpath-check.service\"",
+    "jsonPayload.MESSAGE=~\"^fastpath cell check: ok=true took_ms=[0-9]+$\"",
+  ])
+  fastpath_second_region_has_nodes = length([
+    for node in google_compute_instance.fastpath_node : node.zone
+    if local.fastpath_zones[node.zone].region == local.fastpath_second_region
+  ]) > 0
+}
+
+resource "google_logging_metric" "fastpath_cell_check_ok" {
+  project     = local.gcp_project_id
+  name        = "fastpath_cell_check_ok"
+  description = "A second-region fast path node passed its minute cell check (docs/design/fast-admission-regions.md section 6)."
+  filter      = local.fastpath_cell_check_ok_filter
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "fastpath_cell_check_absent" {
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: second region cell check silent"
+  combiner     = "OR"
+  severity     = "ERROR"
+  enabled      = local.fastpath_second_region_has_nodes
+
+  conditions {
+    display_name = "No second-region fast path node passed the cell check for 15 minutes"
+    condition_absent {
+      filter = join(" AND ", [
+        "resource.type = \"gce_instance\"",
+        "metric.type = \"logging.googleapis.com/user/${google_logging_metric.fastpath_cell_check_ok.name}\"",
+        "resource.labels.zone = starts_with(\"${local.fastpath_second_region}-\")",
+      ])
+      # With the minute that a point stays in the window below: fifteen minutes.
+      duration = "840s"
+
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  # The longest there is, as for "nothing compared" above: here no data is the fault.
+  alert_strategy {
+    auto_close = "604800s"
+  }
+
+  documentation {
+    content   = "No fast path node in ${local.fastpath_second_region} has passed its check of itself for 15 minutes. Customers depend on that region as soon as TR_FASTPATH_CELLS names it or a load balancer leads to it. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 

@@ -11,9 +11,9 @@ SOURCE_DIGESTS = {'ops/welcome/infra/welcome.sql': '6b359f6d2c142b4984dc8d18ced4
  'scripts/deploy/migrate_async_settle_drain_health.sh': '588828c2e795532cf485fd3c771bf524a133015d57e0bdfad0d3208fc62bfb61',
  'scripts/deploy/migrate_clickhouse_node_role.sh': 'f99add3916f65e14ba3d61fb02c027553a8ba1bbb9319ca744d9ae5894006254',
  'scripts/deploy/migrate_entity_ttl.sh': 'ad4f59b3608ff39a158244b71405ed427b5e47542665afb85370afd2cbebaa9f',
- 'scripts/deploy/migrate_fastpath.sh': 'f30ec758503202160703374d0e4f528508e439540a778407f01ecffc0825177a',
+ 'scripts/deploy/migrate_fastpath.sh': 'c79dc0518d2a6280db0495d36e0ad42f0c8f5858bbcefa85e0a9879b1c26f910',
  'scripts/deploy/migrate_gateway_request_index.sh': '5b9a4b18007649f3108214ab2274d216b989909a5098cf38944cad7c7ad480f2',
- 'scripts/deploy/migrate_generation_records.sh': '1d4ff3c4d42aaefea29c678bfc217346a3c41318eea8f8b5b1366a5335e88240',
+ 'scripts/deploy/migrate_generation_records.sh': '0d192b0284eb7d1e9078572d4a2caf69429acc2c58a12d27bac8db84326b065c',
  'scripts/deploy/migrate_money_primitives.sh': 'a35e4012706fa88f48be8f8d6b5abc7a3f828d36bceea59191784b58007d7e41',
  'scripts/deploy/migrate_operational_analytics_outbox.sh': 'ff4a7d8cdcfcf616065bec75a2da5927534ebde9d57e63c47c636227d78e4970',
  'scripts/deploy/migrate_operational_outbox_heartbeat.sh': '86e3386063e494e0fd1ddfeeceec5d9ada4de38af675b8715906203959f30406',
@@ -23,6 +23,7 @@ SOURCE_DIGESTS = {'ops/welcome/infra/welcome.sql': '6b359f6d2c142b4984dc8d18ced4
  'scripts/deploy/migrate_spend_lease.sh': 'bd00812f7083a2c53f1650a7fcf808907b95c294ac32dd931acdf4f5856b8cda',
  'scripts/deploy/migrate_trust_reconciliation.sh': '7864237a2a0a187f5db14da4812e96481f105b28c4737bc2cfc83b481321140c',
  'scripts/deploy/migrate_typed_counters.sh': '68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809',
+ 'scripts/deploy/retire_generation_time_index.sh': 'ab71f4faf1c2f90d0efdc850c6712586033c48cd3a20a6a2e3ece721bf090f9e',
  'scripts/deploy/retire_settle_outbox_hot_index.sh': 'ce6bac93d3c5442eccfe88aa74eeff151033905161b2d6c87489b4ec9c08cd45'}
 
 DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT NULL, body '
@@ -295,6 +296,7 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  'ALTER TABLE tr_lease_drain ADD COLUMN origin STRING(32)',
  'ALTER TABLE tr_lease_drain ADD COLUMN publish_began TIMESTAMP',
  'ALTER TABLE tr_lease_drain ADD COLUMN publish_acked TIMESTAMP',
+ 'ALTER TABLE tr_lease_record ADD COLUMN written_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP())',
  'ALTER TABLE tr_lease_staged ADD COLUMN origins ARRAY<STRING(32)>',
  'ALTER TABLE tr_entities ADD COLUMN kid STRING(43)',
  'ALTER TABLE tr_entities ADD COLUMN att_sha256 STRING(43)',
@@ -343,8 +345,6 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  'due_at) STORING (claimed_until)',
  'CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_trace_id ON tr_gateway_authorization '
  '(gateway_request_id)',
- 'CREATE INDEX tr_generation_by_terminal_at ON tr_generation(terminal_at DESC) STORING '
- '(payload)',
  'CREATE INDEX tr_generation_by_end ON tr_generation(end_shard, terminal_at DESC)',
  'CREATE INDEX tr_credit_movement_by_time ON tr_credit_movement (account_id, created_at DESC)',
  'CREATE NULL_FILTERED INDEX tr_receipt_key_versions ON tr_entities (kid, att_sha256)',
@@ -373,6 +373,8 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  'CREATE NULL_FILTERED INDEX tr_settle_outbox_auto_refill_due ON tr_settle_outbox '
  '(queue_shard, auto_refill_next_attempt_at)',
  'ALTER TABLE tr_entities ADD ROW DELETION POLICY (OLDER_THAN(ephemeral_expires_at, INTERVAL 1 '
+ 'DAY))',
+ 'ALTER TABLE tr_lease_record ADD ROW DELETION POLICY (OLDER_THAN(written_at, INTERVAL 30 '
  'DAY))',
  'ALTER TABLE tr_gateway_authorization ADD ROW DELETION POLICY (OLDER_THAN(terminal_at, '
  'INTERVAL 30 DAY))',
