@@ -31,6 +31,9 @@ from trusted_router.provider_reliability import (
 from trusted_router.public_analytics_snapshots import snapshot_time_utc
 from trusted_router.storage_models import ProviderBenchmarkSample
 
+# Match the minimum output already required to use a timed probe in the picker.
+PUBLIC_THROUGHPUT_MIN_TOKENS = 128
+
 # GCP release 51795894404 finished restoring canonical traffic at this point.
 # The earlier two-RPC path is not comparable to the combined opening.
 PEANUT_CUTOVER = datetime(2026, 12, 25, 16, 33, 38, tzinfo=UTC)
@@ -115,6 +118,7 @@ class ProviderModelStats:
     capacity_rejection_count: int = 0
     ttft_sample_count: int = 0
     throughput_sample_count: int = 0
+    short_throughput_sample_count: int = 0
     rank: int | None = None
     rank_eligible: bool = False
     p50_ttft_ms: int | None = None
@@ -210,6 +214,7 @@ class ProviderModelStats:
             "excluded_count": self.excluded_count,
             "ttft_sample_count": self.ttft_sample_count,
             "throughput_sample_count": self.throughput_sample_count,
+            "short_throughput_sample_count": self.short_throughput_sample_count,
             "rank": self.rank,
             "rank_eligible": self.rank_eligible,
             "top_error": self.top_error,
@@ -252,6 +257,7 @@ class ProviderStats:
     capacity_rejection_count: int = 0
     ttft_sample_count: int = 0
     throughput_sample_count: int = 0
+    short_throughput_sample_count: int = 0
     rank: int | None = None
     rank_eligible: bool = False
     p50_ttft_ms: int | None = None
@@ -340,6 +346,7 @@ class ProviderStats:
             "excluded_count": self.excluded_count,
             "ttft_sample_count": self.ttft_sample_count,
             "throughput_sample_count": self.throughput_sample_count,
+            "short_throughput_sample_count": self.short_throughput_sample_count,
             "rank": self.rank,
             "rank_eligible": self.rank_eligible,
             "top_error": self.top_error,
@@ -384,11 +391,14 @@ def aggregate_leaderboard(
     model_rank_min_samples: int = 1,
     provider_rank_min_samples: int = 1,
     rank_min_ttft_samples: int = 1,
+    min_throughput_tokens: int = 0,
 ) -> dict[str, Any]:
     """Aggregate samples into ranked per-model and per-provider stats.
 
     Models/providers with fewer than ``min_samples`` are excluded from the
     ranked lists (callers surface a "limited data" note for thin coverage).
+    A positive output floor requires timed completions. Keep shorter replies
+    visible without mixing their startup costs into sustained throughput.
     """
     by_model: dict[tuple[str, str], ProviderModelStats] = {}
     ttft: dict[tuple[str, str], list[int]] = {}
@@ -433,6 +443,12 @@ def aggregate_leaderboard(
         if sample.source == "synthetic_throughput":
             effective_tps, elapsed = _effective_throughput(sample)
             if sample.status == "success" and effective_tps is not None:
+                if min_throughput_tokens > 0:
+                    if elapsed is None:
+                        continue
+                    if sample.output_tokens < min_throughput_tokens:
+                        stats.short_throughput_sample_count += 1
+                        continue
                 sustained_tps[key].append(effective_tps)
                 stats.throughput_sample_count += 1
                 if elapsed is not None:
@@ -518,7 +534,7 @@ def aggregate_leaderboard(
         stats
         for stats in by_model.values()
         if stats.sample_count >= min_samples
-        or stats.throughput_sample_count >= min_samples
+        or stats.throughput_sample_count + stats.short_throughput_sample_count >= min_samples
         or stats.excluded_count > 0
     ]
     models.sort(
@@ -587,6 +603,7 @@ def _aggregate_providers(
         agg.capacity_rejection_count += model_stat.capacity_rejection_count
         agg.ttft_sample_count += model_stat.ttft_sample_count
         agg.throughput_sample_count += model_stat.throughput_sample_count
+        agg.short_throughput_sample_count += model_stat.short_throughput_sample_count
         agg.errors.update(model_stat.errors)
         agg.excluded_reasons.update(model_stat.excluded_reasons)
         agg.failure_owners.update(model_stat.failure_owners)
