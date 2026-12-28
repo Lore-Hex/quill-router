@@ -224,19 +224,22 @@ def test_the_second_regions_nodes_have_a_way_out_and_none_in() -> None:
     project = infra.local("gcp_project_id")
     path = f"projects/{project}/global/networks/default"
     the_network = {"default", path, f"https://www.googleapis.com/compute/v1/{path}"}
-    for name, node in infra.of(NODE).items():
-        (network,) = node.blocks("network_interface")
-        assert not network.blocks("access_config") and not network.blocks("ipv6_access_config"), name
-        assert network.get("network") in the_network and network.get("subnetwork") == "default", name
-    router, gateway = (infra.of(f"google_compute_{kind}.fastpath_second") for kind in ("router", "router_nat"))
-    subnets = infra.of("google_compute_subnetwork.default")
-    assert router.get("region") == "us-east4" and router.get("network") in the_network
-    assert [gateway.get(key) for key in ("region", "router")] == [router.get(key) for key in ("region", "name")]
 
     def given(thing: Resource, name: str, default: Any) -> Any:
         """What it says, or what the provider takes when it says nothing, or null."""
         value = thing.get(name) if name in thing.body.given else None
         return default if value is None else value
+
+    for name, node in infra.of(NODE).items():
+        (network,) = node.blocks("network_interface")
+        assert not network.blocks("access_config") and not network.blocks("ipv6_access_config"), name
+        # The subnet says which network it is.
+        assert (network.get("subnetwork"), given(network, "subnetwork_project", project)) == ("default", project), name
+        assert given(network, "network", "default") in the_network, name
+    router, gateway = (infra.of(f"google_compute_{kind}.fastpath_second") for kind in ("router", "router_nat"))
+    subnets = infra.of("google_compute_subnetwork.default")
+    assert router.get("region") == "us-east4" and router.get("network") in the_network
+    assert [gateway.get(key) for key in ("region", "router")] == [router.get(key) for key in ("region", "name")]
 
     assert {given(thing, "project", project) for thing in (router, gateway, subnets["us-east4"], *infra.of(NODE).values())} == {project}
     # Google finds its own addresses, and gives them to this subnet alone.

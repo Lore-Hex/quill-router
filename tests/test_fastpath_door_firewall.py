@@ -51,9 +51,10 @@ def test_the_rules_cover_every_node_before_it_starts() -> None:
                for node in infra.of("google_compute_instance.fastpath_node").values()}
     assert "us-central1" in regions
     assert {infra.local("flow_log_subnets")[region] for region in regions} <= set(infra.local("fastpath_door_ranges"))
-    nodes = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
-    node = nodes[nodes.index('resource "google_compute_instance" "fastpath_node" {'):]
-    assert re.search(r'^  network_interface \{\n    network    = "default"\n    subnetwork = "default"\n', node[:node.index("\n}\n")], re.M)
+    # The subnet says which network it is.
+    for node in infra.of("google_compute_instance.fastpath_node").values():
+        (network,) = node.blocks("network_interface")
+        assert network.get("subnetwork") == "default"
     script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
     (address,) = re.findall(r'^address=.*$', script, re.M)
     assert address.endswith(f'/network-interfaces/0/ip\'):{PORT}"')
