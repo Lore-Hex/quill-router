@@ -799,7 +799,7 @@ says why:
 | `key_cap.near` | under ten holds of room: near the cap, or past it |
 | `key_cap.busy` | ten holds of room, but not beside this node's own answers of the last five minutes, which may not have settled |
 | `key_cap.untracked` | the node cannot say what it answered on the key lately: it started within the last five minutes, or its table of pending sums is full. The rows are not read. Expect it on every capped key for five minutes after an edge restart or deploy |
-| `key_cap.unread` | the read failed or ran past its deadline: 300 ms, or what the request has left (`edge_decide_cap_unread` tells of more than a few, `fastpath-alerts.md`) |
+| `key_cap.unread` | the read failed or ran past its deadline: 300 ms, or what the request has left; or the edge has no reader (`edge_decide_cap_unread` tells of more than a few, `fastpath-alerts.md`) |
 | `key_cap.rows` | rows missing, or not as Python's writers leave them |
 | `key_cap.config_drift` | the cap changed since the edge read the key |
 | `key_cap.overflow` | a sum left int64 |

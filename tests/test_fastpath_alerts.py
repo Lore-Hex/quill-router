@@ -4,6 +4,7 @@ runbook)."""
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from datetime import timedelta
@@ -216,26 +217,11 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     kinds = re.findall(r'^\tAlert\w+:\s+"(\w+)",$', alerts, re.M)
     assert len(kinds) == len(re.findall(r"^\tAlert\w+\s+= ", alerts, re.M)) == 22
     assert 'return "other"' in alerts
-    # The edge's decide shadow and decide path raise their own kinds through
-    # the service's alert line (writeAlertOf): a const line each, or a line
-    # of a const block, in any of the edge's files.
-    edge_kinds = [
-        kind
-        for path in sorted((ROOT / "fastpath" / "internal" / "edge").glob("*.go"))
-        if not path.name.endswith("_test.go")
-        for kind in re.findall(
-            r'^\s*(?:const\s+)?Alert\w+\s*(?:string\s*)?=\s*"(\w+)"', path.read_text(encoding="utf-8"), re.M)
-    ]
-    assert sorted(edge_kinds) == [
-        "edge_decide_cap_unread",
-        "edge_decide_pass_slow",
-        "edge_decide_unavailable",
-        "edge_decide_unavailable_sustained",
-        "edge_decide_window_unread",
-        "edge_funding_race",
-        "edge_window_race",
-        "edge_would_admit_python_refused",
-    ]
+    # The edge's decide shadow and decide path raise their own kinds through the
+    # service's alert line (writeAlertOf). The file has what its constants are
+    # worth: internal/edge's TestTheEdgesAlertKindsAreTheFiles.
+    edge_kinds = json.loads(_read("fastpath", "testdata", "edge_alert_kinds_v1.json"))
+    assert len(edge_kinds) == len(set(edge_kinds)) > 0
     kinds += edge_kinds
     # The fleet audit gives its alerts their kinds itself, as the edge does:
     # the Kind constants of fleet.go.

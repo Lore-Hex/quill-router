@@ -12,6 +12,7 @@ import (
 	"go/ast"
 	"go/parser"
 	gotoken "go/token"
+	"go/types"
 	"io"
 	"maps"
 	"net/http"
@@ -2849,6 +2850,24 @@ func lateIn(t *testing.T, f authorizeFile, c authorizeCase, h *decideEdge,
 	return time.Since(start), rec
 }
 
+// TestTheEdgesAlertKindsAreTheFiles: what the edge's Alert constants are worth is
+// fastpath/testdata/edge_alert_kinds_v1.json, by which tests/test_fastpath_alerts.py
+// holds that each has its policy and its entry in the runbook.
+func TestTheEdgesAlertKindsAreTheFiles(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_alert_kinds_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	kinds := checkGo(t, ".", goModule{t: t, read: map[string]*types.Package{}}).strings(t, "Alert", "")
+	if got := slices.Sorted(maps.Values(kinds)); !slices.Equal(got, want) {
+		t.Fatalf("the edge raises %q, and the file has %q", got, want)
+	}
+}
+
 // TestUnreadChecksAreAlerted: a period in which more than 1% of the window
 // reads failed, at least three of them, raises their alert once, and one in
 // which the cap reads did raises theirs; fewer, or none, raise nothing, and
@@ -2858,17 +2877,17 @@ func TestUnreadChecksAreAlerted(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		for _, v := range []struct {
 			reads, unread int64
-			alert         bool
+			said          string // How many of how many the alert says, if it is raised.
 		}{
-			{0, 3, true}, // No reader: none was made, and none was answered.
-			{3, 3, true},
-			{299, 3, true},
-			{300, 3, false},
-			{301, 3, false},
-			{10_000, 100, false},
-			{10_000, 101, true},
-			{2, 2, false},
-			{100, 0, false},
+			{0, 3, "3 of 3"}, // No reader: no read was made, and none was answered.
+			{3, 3, "3 of 3"},
+			{299, 3, "3 of 299"},
+			{300, 3, ""},
+			{301, 3, ""},
+			{10_000, 100, ""},
+			{10_000, 101, "101 of 10000"},
+			{2, 2, ""},
+			{100, 0, ""},
 		} {
 			for alert, counts := range map[string]func(*decideTally) map[string]int64{
 				"edge_decide_window_unread": func(t *decideTally) map[string]int64 { return t.windows },
@@ -2882,8 +2901,10 @@ func TestUnreadChecksAreAlerted(t *testing.T) {
 				})
 				h.edge.decider.flush()
 				raised := a.taken()
-				if got := len(raised[alert]); (got == 1) != v.alert || got > 1 || len(raised) != got {
-					t.Errorf("%s, %d unread of %d: raised %v", alert, v.unread, v.reads, raised)
+				told := raised[alert]
+				if v.said == "" && len(raised) != 0 || v.said != "" && (len(raised) != 1 || len(told) != 1 ||
+					!strings.HasPrefix(told[0], "edge decide: "+v.said+" ")) {
+					t.Errorf("%s, %d unread of %d: raised %q, want one of %q", alert, v.unread, v.reads, raised, v.said)
 				}
 				h.edge.decider.flush()
 				if raised := a.taken(); len(raised) != 0 {
@@ -2907,6 +2928,10 @@ func TestUnreadChecksAreAlerted(t *testing.T) {
 		}
 		if raised := a.taken(); !maps.EqualFunc(raised, want, slices.Equal) {
 			t.Errorf("a period with both raised %q, want %q", raised, want)
+		}
+		h.edge.decider.flush()
+		if raised := a.taken(); len(raised) != 0 {
+			t.Errorf("the period after one with both raised %q", raised)
 		}
 	})
 }
