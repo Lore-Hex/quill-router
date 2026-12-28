@@ -570,6 +570,7 @@ def register(app: FastAPI) -> None:
             result = capture_paypal_order_for_workspace(
                 order_id=token,
                 workspace_id=workspace_id,
+                capture_user_id=ctx.user.id,
                 settings=settings,
             )
         except HTTPException as exc:

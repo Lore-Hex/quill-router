@@ -581,8 +581,9 @@ def _paypal_calls(monkeypatch: pytest.MonkeyPatch, workspace_id: str, user_id: s
     {"email": "owner@gmail.con"},
 ])
 def test_refused_payer_capture_reads_the_order_but_never_captures(
-    monkeypatch: pytest.MonkeyPatch, order_kwargs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch, order_kwargs: dict[str, Any], caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="trusted_router.services.paypal_funnel")
     workspace_id, user_id = _account()
     calls = _paypal_calls(monkeypatch, workspace_id, user_id, **order_kwargs)
     before = STORE.get_credit_account(workspace_id)
@@ -593,6 +594,11 @@ def test_refused_payer_capture_reads_the_order_but_never_captures(
     assert _refusal(raised) == (403, GUARD_CODE_UNAVAILABLE)
     assert calls == ["GET /v2/checkout/orders/ORDER-APPROVED"]
     assert STORE.get_credit_account(workspace_id) == before
+    (refusal,) = [getattr(r, "paypal_funnel", None) for r in caplog.records if hasattr(r, "paypal_funnel")]
+    assert refusal.stage == "capture"
+    assert refusal.credit_cents == 2000 and refusal.gross_cents == 2085
+    assert refusal.reasons and refusal.user and refusal.workspace
+    assert user_id not in str(refusal) and workspace_id not in str(refusal)
 
 
 def test_verified_matching_payer_capture_is_credited(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -848,7 +854,8 @@ def _named_capture(
     """Return from PayPal for `workspace_id`; the workspaces captured for, and where it led."""
     seen: list[str] = []
 
-    def capture(*, order_id: str, workspace_id: str, settings: Settings) -> Any:
+    def capture(*, order_id: str, workspace_id: str, capture_user_id: str, settings: Settings) -> Any:
+        assert capture_user_id
         assert order_id == "ORDER-APPROVED"
         seen.append(workspace_id)
         return paypal_billing.PayPalCaptureResult(
