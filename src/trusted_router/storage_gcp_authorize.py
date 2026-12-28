@@ -1744,9 +1744,7 @@ def snapshot_generation(authorization: Any, *, snapshot: Any) -> Generation:
     selected_provider, selected_model_id = selected_endpoint_identity(
         authorization, snapshot.endpoint
     )
-    _uncached_input, total_input = normalized_delivered_prompt(
-        selected_provider, usage, model_id=selected_model_id
-    )
+    _uncached_input, total_input = normalized_delivered_prompt(usage)
     provider = PROVIDERS.get(selected_provider)
     app_markup_micro = (
         app_markup_microdollars_from_charge(actual_micro, authorization.app_markup_basis_points)
@@ -1912,11 +1910,7 @@ def _finalize_reaped_reservation_atomic(
                 authorization.selected_endpoint_id,
                 usage,
             )
-            _uncached_input, total_input = normalized_delivered_prompt(
-                selected_provider,
-                usage,
-                model_id=selected_model_id,
-            )
+            _uncached_input, total_input = normalized_delivered_prompt(usage)
             provider = PROVIDERS.get(selected_provider)
             app_markup_micro = 0
             if authorization.app_markup_basis_points > 0:

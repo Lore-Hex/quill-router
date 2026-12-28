@@ -337,11 +337,7 @@ It is read by `normalized_prompt_accounting` (now taking `model_id=`, passed
 by the settle handler from the selected endpoint and by the outbox repair
 path from the row; a caller passing the slug alone gets the slug's answer),
 by the async settle boundary's repair body, by `Candidate` and
-`build_snapshot`, by the edge (`inputExcludesCache(provider, model)`), and by
-Stage D's delivered-usage billing (`storage_gcp_stage_d.normalized_delivered_prompt`,
-taking `model_id=` from the selected endpoint at every caller: the
-heartbeat's running charge and authorized-token cap check, the reaper's
-snapshot booking and the generation it records, and `snapshot_generation`).
+`build_snapshot`, and by the edge (`inputExcludesCache(provider, model)`).
 `tests/test_resold_claude_cache_accounting.py` holds the rule to the
 enclave's dispatch conditions over every endpoint of the catalog (and to
 `BEDROCK_RUNTIME_PROFILES`), and settles the four real-path cases through
@@ -353,12 +349,18 @@ Azure Foundry's Anthropic client for a `claude-*` model id, the legacy
 model id; the catalog has no such endpoint today, the test's enclave side
 includes all three conditions, and the day such an endpoint appears the
 test fails and the rule must grow on both sides (router and enclave) first.
-Stage D's delivered-usage billing (the heartbeat's running charge and cap
-check, the reaper's snapshot booking) reads the same rule; the test file
-settles the reviewer's scenario (input 2,000 beside 100,000 cache reads and
-500 output tokens on Claude via amazon-bedrock) through the heartbeat and
-the reaper: 33,655 microdollars and a 102,000-token prompt, where the
-slug-only reading booked 29,013 and a 2,000-token prompt.
+A heartbeat is not on this wire. Its input count is the whole prompt, cached
+tokens included, for every provider: the enclave adds them before it sends
+(`stageDController.observeUsage`). So Stage D's delivered-usage billing
+(`storage_gcp_stage_d.normalized_delivered_prompt`, and
+`edgeheartbeat.NormalizedDeliveredPrompt` at the edge: the heartbeat's running
+charge and authorized-token cap check, the reaper's snapshot booking and the
+generation it records, and `snapshot_generation`) takes the cached tokens off
+the input and does not read this rule. It did once, and counted a Claude
+stream's cached tokens twice. The test file takes a prompt of 102,000 tokens,
+100,000 of them cache reads, and 500 output tokens through the heartbeat and
+the reaper: 33,655 microdollars and a 102,000-token prompt, where the double
+count came to 265,755 and 202,000.
 Supplement vectors: `bedrock_anthropic_cache`, `vertex_anthropic_cache`,
 `bedrock_other_publisher_cache`, the four `*_prompt_agreement` refusals, the
 two `builder_*` cases, and the `convention_*` and `builder_convention_*`

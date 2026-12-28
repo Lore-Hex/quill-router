@@ -501,7 +501,7 @@
   ],
   "provider": "anthropic",
   "source": "https://www.anthropic.com/pricing",
-  "generated_at": "2026-12-28T16:45:58Z",
+  "generated_at": "2026-12-28T17:46:06Z",
   "price_scale": "microdollars_per_million",
   "model_count": 17
 }
