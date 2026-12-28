@@ -503,6 +503,11 @@ def run_recurring_reconciliation(
                 continue
             if outstanding_is_beyond_horizon(refreshed, now=now):
                 alert_horizon(refreshed)
+                # Record what the provider said before retiring the row. The
+                # horizon status is ours and says nothing of the dispute: put
+                # in place of a chargeback first seen here, it would drop the
+                # evidence and the claim, and no later refetch looks again.
+                repository.write_adverse_fact(event)
                 event = dataclasses.replace(
                     event,
                     lifecycle_status="terminal_by_horizon",

@@ -5421,6 +5421,15 @@ class PostgresStore(OperationalAnalyticsReads):
                 return AdverseTrustResult(
                     "illegal", workspace_id=payment.workspace_id, provider=event.provider
                 )
+            if adverse_event_latches(event):
+                # Before the transition is classified: a stale or repeated
+                # observation is evidence too. Only the first one writes.
+                conn.execute(
+                    "UPDATE tr_credit_balance SET trust_latched_at = CURRENT_TIMESTAMP, "
+                    "updated_at = CURRENT_TIMESTAMP "
+                    "WHERE workspace_id = %s AND trust_latched_at IS NULL",
+                    (payment.workspace_id,),
+                )
             outcome = adverse_transition_outcome(
                 kind=event.kind,
                 old_status=existing.lifecycle_status if existing else None,
@@ -5509,13 +5518,6 @@ class PostgresStore(OperationalAnalyticsReads):
                 (payment.workspace_id,),
                 prepare=False,
             ).fetchall()
-            if adverse_event_latches(event):
-                conn.execute(
-                    "UPDATE tr_credit_balance SET trust_latched_at = "
-                    "COALESCE(trust_latched_at, CURRENT_TIMESTAMP), "
-                    "updated_at = CURRENT_TIMESTAMP WHERE workspace_id = %s",
-                    (payment.workspace_id,),
-                )
             adverse_rows = conn.execute(
                 "SELECT " + self._trust_event_select() + " FROM tr_trust_event "  # noqa: S608 - fixed columns.
                 "WHERE workspace_id = %s AND provider = %s "
@@ -5595,6 +5597,13 @@ class PostgresStore(OperationalAnalyticsReads):
                     adverse_event_id,
                 ),
             )
+            # The pause is the workspace's, the claim one payment's: a payment
+            # that owes nothing must not lift the pause another payment holds.
+            owing = unrecovered > 0 or conn.execute(
+                "SELECT 1 FROM tr_trust_event WHERE workspace_id = %s "
+                "AND kind = 'payment' AND unrecovered_micro > 0 LIMIT 1",
+                (payment.workspace_id,),
+            ).fetchone() is not None
             causes = set()
             if balance_rows:
                 raw_causes = balance_rows[0][4]
@@ -5603,7 +5612,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 elif raw_causes:
                     causes = set(raw_causes)
             before = set(causes)
-            if unrecovered:
+            if owing:
                 causes.add("principal_recovery")
             else:
                 causes.discard("principal_recovery")
@@ -5624,7 +5633,7 @@ class PostgresStore(OperationalAnalyticsReads):
                     )
                     workspace.billing_paused = bool(workspace.billing_pause_causes)
                     workspace.billing_pause_reason = (
-                        "principal_recovery" if unrecovered else ""
+                        "principal_recovery" if owing else ""
                     )
                     self._write_entity_tx(conn, "workspace", workspace.id, workspace)
             return AdverseTrustResult(

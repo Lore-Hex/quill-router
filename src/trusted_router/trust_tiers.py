@@ -165,15 +165,19 @@ _ADYEN_NON_FRAUD_DISPUTE_SUBTYPES = frozenset(
 
 
 def adverse_event_latches(event: AdverseTrustEvent) -> bool:
-    """Whether an applied adverse observation sets the write-once trust latch.
+    """Whether an adverse observation sets the write-once trust latch.
 
-    Only evidence of fraud latches. Every backend asks this one question at
-    the same point (an ``applied`` lifecycle transition), so a fact that first
-    arrives in a non-latching stage latches when a later transition makes it
-    evidence, and nothing here ever clears a latch.
+    Only evidence of fraud latches. Every backend asks this one question of
+    every observation it can tie to a payment, before it classifies the
+    lifecycle transition: a ``stale`` or ``replay`` observation moves no money
+    but is evidence all the same, so the latch does not depend on the order in
+    which a provider delivers its events (Stripe stamps an inquiry and its
+    chargeback with whole seconds, and can deliver them in either order). A
+    fact that first arrives in a non-latching stage latches when a later
+    observation makes it evidence, and nothing here ever clears a latch.
 
     * A refund latches when its reason is ``fraudulent``, at whatever status
-      it is applied (pending, succeeded, failed, cancelled, reversed): the
+      it is observed (pending, succeeded, failed, cancelled, reversed): the
       operator's fraud call is the evidence whether or not the money moved,
       and a refund to a stolen card often fails. A refund with another reason
       or none (a courtesy refund) never latches.

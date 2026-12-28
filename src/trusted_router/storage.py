@@ -195,6 +195,20 @@ from trusted_router.trust_tiers import (
 from trusted_router.types import IdentityVerificationStatus, UsageType
 
 
+def _new_trust_shard() -> dict[str, Any]:
+    """The trust columns of one credit row, as a new row has them."""
+
+    return {
+        "trust_tier": 0,
+        "trust_computed_at": None,
+        "trust_latched_at": None,
+        "trust_override_tier": None,
+        "billing_pause_causes": [],
+        "pause_epoch": 0,
+        "trust_reconciled_through": None,
+    }
+
+
 class InMemoryStore:
     """Local/test implementation of the Spanner + ClickHouse store boundary.
 
@@ -884,15 +898,7 @@ class InMemoryStore:
             owner = self.users.get(owner_user_id)
             if owner is not None:
                 owner.owner_workspace_count = len(owned) + 1
-            self.credit_trust_shards[(workspace.id, 0)] = {
-                "trust_tier": 0,
-                "trust_computed_at": None,
-                "trust_latched_at": None,
-                "trust_override_tier": None,
-                "billing_pause_causes": [],
-                "pause_epoch": 0,
-                "trust_reconciled_through": None,
-            }
+            self.credit_trust_shards[(workspace.id, 0)] = _new_trust_shard()
             if initial_total > 0:
                 recorded_at = dt.datetime.now(dt.UTC)
                 event_id = f"provisioning:{workspace.id}"
@@ -1698,6 +1704,10 @@ class InMemoryStore:
             # a balance a completed credit transfer already funded.
             self.credits.setdefault(workspace.id, CreditAccount(workspace_id=workspace.id))
             self.credit_money.setdefault(workspace.id, CreditMoney())
+            # The database stores keep money and trust columns in one row, so a
+            # shadow that can be paid can also be latched; here they are apart.
+            for shard in range(self.credits[workspace.id].shard_count):
+                self.credit_trust_shards.setdefault((workspace.id, shard), _new_trust_shard())
             # BOTH the entity and its lookup index. Writing only `keys` made
             # the first federated request work (the resolve returns the record
             # directly) and every one after it miss — the same defect the
@@ -2463,6 +2473,13 @@ class InMemoryStore:
             return AdverseTrustResult(
                 "illegal", workspace_id=payment.workspace_id, provider=event.provider
             )
+        now = dt.datetime.now(dt.UTC)
+        if adverse_event_latches(event):
+            # The same write-once latch the Spanner and Postgres writers set,
+            # at the same point: a stale or repeated observation is evidence too.
+            for shard in range(self.credits[payment.workspace_id].shard_count):
+                row = self.credit_trust_shards[(payment.workspace_id, shard)]
+                row["trust_latched_at"] = row["trust_latched_at"] or now
         transition = adverse_transition_outcome(
             kind=event.kind,
             old_status=existing.lifecycle_status if existing else None,
@@ -2488,7 +2505,6 @@ class InMemoryStore:
                 int(payment.unrecovered_micro or 0),
                 event.provider,
             )
-        now = dt.datetime.now(dt.UTC)
         if existing is None:
             existing = TrustEvent(
                 payment.workspace_id,
@@ -2520,11 +2536,6 @@ class InMemoryStore:
             existing.provider_subtype = event.provider_subtype
             existing.lifecycle_status = event.lifecycle_status
             existing.provider_ordering_watermark = event.provider_ordering_watermark
-        if adverse_event_latches(event):
-            # The same write-once latch the Spanner and Postgres writers set.
-            for shard in range(self.credits[payment.workspace_id].shard_count):
-                row = self.credit_trust_shards[(payment.workspace_id, shard)]
-                row["trust_latched_at"] = row["trust_latched_at"] or now
         adverse = [
             row
             for row in self.trust_events.values()

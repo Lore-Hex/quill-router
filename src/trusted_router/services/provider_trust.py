@@ -9,6 +9,7 @@ from typing import Any
 
 from trusted_router.errors import api_error
 from trusted_router.storage_models import AdverseTrustEvent
+from trusted_router.trust_tiers import adverse_event_latches
 from trusted_router.types import ErrorType
 
 
@@ -76,10 +77,15 @@ def provider_inbox_key(event: AdverseTrustEvent) -> str:
     """Retain every provider lifecycle observation until its payment arrives.
 
     The payload retains the canonical adverse id; this is only the inbox key.
-    Existing Stripe/x402 inbox identities are unchanged.
+    Stripe/x402 keep the first observation under the adverse id, and the first
+    one that is evidence of fraud under its own key beside it: an inquiry (or
+    a refund seen without its reason) that arrives first must not swallow the
+    chargeback that follows, or the payment would arrive to an inbox that no
+    longer says fraud. Keeping two rows at most, not one per Event, keeps the
+    stale-inbox alert at one or two pages per adverse object.
     """
     if event.provider not in {"paypal", "adyen"}:
-        return event.adverse_ref
+        return f"{event.adverse_ref}:fraud" if adverse_event_latches(event) else event.adverse_ref
     identity = repr((event.kind, event.adverse_ref, event.provider_ordering_watermark,
                      event.lifecycle_status, event.original_payment_ref, event.amount_micro))
     return "observation:" + hashlib.sha256(identity.encode()).hexdigest()
