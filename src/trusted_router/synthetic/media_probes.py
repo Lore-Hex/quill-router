@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
+import struct
 import time
+import zlib
 from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 from functools import cache
@@ -17,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from PIL import Image
 
 from trusted_router import tencent_media
 from trusted_router.image_generation import IMAGE_JOB_COUNTS, image_supported_parameters
@@ -92,12 +92,24 @@ def valid_image(image: dict[str, Any]) -> bool:
 
 @cache
 def source_frame() -> str:
-    """Synthetic reference: a blue square on a white 16:9 frame."""
-    frame = Image.new("RGB", (960, 540), "white")
-    frame.paste("blue", (320, 110, 640, 430))
-    data = io.BytesIO()
-    frame.save(data, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(data.getvalue()).decode("ascii")
+    """Synthetic reference: a blue square on a white 960x540 frame, as a PNG.
+
+    Drawn by hand because the production image has no Pillow (a dev dependency).
+    """
+    white, blue = b"\xff\xff\xff", b"\x00\x00\xff"
+    plain = b"\x00" + white * 960
+    square = b"\x00" + white * 320 + blue * 320 + white * 320
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 960, 540, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(plain * 110 + square * 320 + plain * 110))
+        + chunk(b"IEND", b"")
+    )
+    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
 
 
 def image_request(model: str) -> dict[str, Any]:

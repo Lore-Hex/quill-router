@@ -472,10 +472,11 @@ def test_the_prompt_allowance_is_priced_through_the_frozen_fee_layers() -> None:
 
 def test_a_cache_write_above_the_estimate_is_part_of_the_prompts_excess() -> None:
     """A cache write bills 1.25 times the input rate (the fixture's
-    1,250,000): 300 cache-written tokens over the estimated 100 run past the
-    300 cap at once, and stay within it plus the prompt's excess."""
+    1,250,000): a prompt of 400 tokens, 300 of them cache-written, over the
+    estimated 100 runs past the 300 cap at once, and stays within it plus the
+    prompt's excess."""
     db, _authorization = _seed()
-    usage = {**_usage(input_tokens=100, output_tokens=10), "cache_creation_input_tokens": 300}
+    usage = {**_usage(input_tokens=400, output_tokens=10), "cache_creation_input_tokens": 300}
 
     result = _heartbeat(db, usage=usage)
 

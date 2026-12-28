@@ -202,9 +202,12 @@ empty since, its three workspaces stay on the switch and on the enabler's
 include list (`TR_FASTPATH_ENABLER_INCLUDE`), and the exclude list names
 the probes' workspaces.
 
-`TR_FASTPATH_PILOT_REGIONS` is `us-central1` and stays so until the fast
-path has nodes elsewhere. With more than one region, and the pilot on, it needs
-`TR_FASTPATH_CELLS`, or no router starts. `TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS` is the
+`TR_FASTPATH_PILOT_REGIONS` names the regions whose own edge may admit,
+`us-central1` and `us-east4`, the second since before it has nodes
+(`fast-admission-regions.md`, section 5 rule 7). With more than one region, and
+the pilot on, it needs `TR_FASTPATH_CELLS`, or no router starts. That list names
+the first region's nodes alone until the second's have been tried, and a router
+admits only in a region that both name. `TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS` is the
 whole budget of one call, 1.5 s, spent inline on a customer request; past
 it the request takes today's path. The front door answers every call within
 1.2 s however slow its owner and peer are (`frontdoor.Config.AnswerWithin`,

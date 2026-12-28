@@ -167,6 +167,10 @@ DEEPINFRA_DREX_MAX_RETIREMENT_AT = datetime(2026, 12, 19, 6, 27, tzinfo=UTC)
 # 2026 (its public model list: deprecated 1798122140, 20 seconds later) and
 # then redirects it to the different model thinkingmachines/Inkling-2-Small.
 DEEPINFRA_INKLING_SMALL_RETIREMENT_AT = datetime(2026, 12, 24, 14, 22, tzinfo=UTC)
+# DeepInfra deprecates inclusionAI/Ling-3.2-flash at 09:32 UTC on 4 Jan 2027
+# (its public model list: deprecated 1799055152, 32 seconds later) and then
+# redirects it to the different model inclusionAI/Ling-3.3-flash.
+DEEPINFRA_LING_32_FLASH_RETIREMENT_AT = datetime(2027, 1, 4, 9, 32, tzinfo=UTC)
 # Decart's December 2026 changelog retires Lucy Image 2 (lucy-image-2 and its
 # aliases) with no replacement image-editing model; POST
 # /v1/generate/lucy-image-2 returns HTTP 410 Gone. The hourly refresh still
@@ -2068,6 +2072,18 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"thinkingmachines/Inkling-Small"}),
         effective_at=DEEPINFRA_INKLING_SMALL_RETIREMENT_AT,
         replacement_model_ids=("thinkingmachines/inkling-2-small",),
+    ),
+    # DeepInfra's December 28 notice: inclusionAI/Ling-3.2-flash "will be
+    # deprecated on 2027-01-04 at 09:32 UTC." Later requests are redirected to
+    # Ling-3.3-flash at the same price. Those are different weights, so retire
+    # DeepInfra's route instead of accepting the substitution and quote the
+    # successor. No other provider's route changes.
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"inclusionai/ling-3.2-flash"}),
+        upstream_ids=frozenset({"inclusionAI/Ling-3.2-flash"}),
+        effective_at=DEEPINFRA_LING_32_FLASH_RETIREMENT_AT,
+        replacement_model_ids=("inclusionai/ling-3.3-flash",),
     ),
     # Decart's December 2026 changelog (https://docs.platform.decart.ai/changelog)
     # retires Lucy Image 2 (lucy-image-2 and aliases lucy-image-latest,

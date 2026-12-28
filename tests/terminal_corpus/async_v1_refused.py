@@ -2394,7 +2394,7 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "finish_ordinary_reaper_snapshot_fallback_model_cache_convention",
         "settle_outbox_drain.drain_settle_outbox",
-        "Two-candidate non-leased streamed Stage D authorization (primary a-lab/billing-v1 includes_cache, fallback anthropic/billing-v1@amazon-bedrock/prepaid excludes_cache) with both prices frozen and an eligible ticket from snapshot_projection: first heartbeat selects the fallback with 100 input, 40 output, and 10 cache_read_input_tokens, so reaper snapshot booking at NOW + 61 records model anthropic/billing-v1 and prompt count 110 on generation, authorization, and activity at charge 75.",
+        "Two-candidate non-leased streamed Stage D authorization (primary a-lab/billing-v1 includes_cache, fallback anthropic/billing-v1@amazon-bedrock/prepaid excludes_cache) with both prices frozen and an eligible ticket from snapshot_projection: first heartbeat selects the fallback with 100 input, 40 output, and 10 cache_read_input_tokens, so reaper snapshot booking at NOW + 61 records model anthropic/billing-v1 and prompt count 100 on generation, authorization, and activity at charge 70: a heartbeat's input holds its cached tokens whatever the endpoint's convention.",
     ),
     ReplayStorageFault(
         "finish_ordinary_reaper_heartbeated_leased_skips_reap",

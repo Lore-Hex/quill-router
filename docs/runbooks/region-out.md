@@ -88,8 +88,8 @@ section 5: `docs/design/two-cloud-rollouts.md`, "Recovery".
 
 ## 3. Take us-central1 out
 
-First the terminals: retried settles, all refunds, and most heartbeats. us-central1
-goes only when us-east4 is there, so that there is never none.
+First the terminals: retried settles, all refunds, and the heartbeats that do not go
+to the nodes. us-central1 goes only when us-east4 is there, so that there is never none.
 
 ```bash
 B=trusted-router-control-terminal-c1-backend

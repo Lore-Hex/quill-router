@@ -31,7 +31,13 @@ from tests.gateway_origin_contract import (
     PROVIDER_REGIONS,
     requires_explicit_origin,
 )
-from trusted_router import catalog_data, catalog_registry, provider_ranking, routing
+from trusted_router import (
+    catalog_data,
+    catalog_registry,
+    provider_ranking,
+    routing,
+    routing_snapshot,
+)
 from trusted_router.billing_snapshot import raw_prices_valid
 from trusted_router.catalog import effective_endpoint
 from trusted_router.catalog_privacy import (
@@ -51,6 +57,7 @@ from trusted_router.provider_contracts import (
     CREDENTIAL_GATEWAY_REGIONS,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
+    GEMINI_1K_IMAGES,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     provider_model_available_from_gateway_region,
 )
@@ -741,6 +748,20 @@ def test_sponsored_pricing_is_resolved_by_the_control_plane(live) -> None:
     assert entry.expands_to == (model,)
     assert not entry.private_proxy and entry.refused_status is None
     assert _requested(snapshot, [model]) == ([model], {})
+
+
+def test_a_model_of_one_image_is_resolved_by_the_control_plane(live, settings, monkeypatch) -> None:
+    snapshot, inputs = live
+    listed = {row.id: row for row in snapshot.requested_models}
+    on_sale = {model.id for model in inputs.models}
+    assert set(GEMINI_1K_IMAGES) & on_sale <= listed.keys()
+    # Whichever they are, and only while they are models.
+    plain = min(on_sale - listed.keys())
+    monkeypatch.setattr(routing_snapshot, "GEMINI_1K_IMAGES", (plain, "nobody/no-such-model"))
+    requested = {row.id: row for row in routing_snapshot.live_requested_models(settings)}
+    assert requested.keys() - listed.keys() == {plain}
+    entry = requested[plain]
+    assert entry.expands_to == (plain,) and entry.refused_status is None and not entry.private_proxy
 
 
 def test_each_requested_model_means_what_routing_says(live, settings) -> None:

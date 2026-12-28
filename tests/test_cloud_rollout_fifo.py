@@ -13,14 +13,13 @@ import json
 import subprocess
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from scripts.deploy import cloud_rollout as rollout
-from tests.patience import HANG
 
 QR = "https://github.com/Lore-Hex/quill-router/actions/runs/{}"
 QCP = "https://github.com/Lore-Hex/quill-cloud-proxy/actions/runs/{}"
@@ -140,30 +139,91 @@ def test_two_free_slots_admit_two_earliest_clouds_in_any_poll_order(system):
     assert queued(system) == [gcp]
 
 
-def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(system):
-    arrivals = list(itertools.islice(itertools.cycle(rollout.CLOUDS), 9))
-    tickets = [(cloud, enqueue(system, cloud, QR.format(i), ("control-plane", "gateway")[i % 2]))
-               for i, cloud in enumerate(arrivals)]
+@pytest.mark.parametrize("between", [0, 1, 2, 5])
+@pytest.mark.parametrize("first_to_ask", [
+    pytest.param(lambda tickets: tickets, id="as they came"),
+    pytest.param(lambda tickets: tickets[::-1], id="the last to come first"),
+    pytest.param(lambda tickets: tickets[1::2] + tickets[::2], id="every other one first"),
+])
+@pytest.mark.parametrize("components", [
+    pytest.param(("control-plane",), id="control planes alone"),
+    pytest.param(("gateway",), id="gateways alone"),
+    pytest.param(("control-plane", "gateway"), id="a control plane and a gateway of each cloud"),
+])
+def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(
+    system, first_to_ask, between, components
+):
+    """Nine deploys or twelve, each a process of its own, take turns: one that waits asks,
+    and one that has its lease gives it back. `between` others take theirs after
+    one has read the journal and before it writes, each inside the one before it,
+    so that it loses the journal to them. The turns are in a fixed order, with no
+    thread and no clock in it."""
+    each = len(components)
+    arrivals = [cloud for cloud in rollout.CLOUDS for _ in range(each)] * (4 - each)
     order = {cloud: [QR.format(i) for i, c in enumerate(arrivals) if c == cloud] for cloud in rollout.CLOUDS}
-    start = threading.Barrier(len(tickets))
+    tickets = [enqueue(system, cloud, QR.format(i), components[i % each]) for i, cloud in enumerate(arrivals)]
+    # Whose turn it is, and what each does in it.
+    turns, inside, lost, busy = deque(first_to_ask(tickets)), [], [], []
+    taken = itertools.count(1)
+    leases: dict[str, dict] = {}
 
-    def waiter(item):
-        cloud, ticket = item
-        start.wait(timeout=HANG)
-        while True:
+    class Read(MemoryStore):
+        """The one journal, as a deploy reads it: others' turns come before it goes on."""
+        beaten = False  # whether the last that it did in this turn was a write that others came before
+
+        def read(self):
+            self.beaten = False
+            seen = system.store.read()
+            if len(inside) <= between and turns:
+                take_a_turn()
+            return seen
+
+        def write(self, record, generation):
             try:
-                lease = admit(system, ticket)
-                break
-            except rollout.Busy:
-                continue
-        system.coordinator.release(cloud, lease["operation_id"], True)
+                system.store.write(record, generation)
+            except rollout.Conflict:
+                self.beaten = True
+                lost.append(inside[-1])
+                raise
 
-    with ThreadPoolExecutor(max_workers=len(tickets)) as workers:
-        list(workers.map(waiter, tickets))
+    own = {ticket: SimpleNamespace(coordinator=rollout.Coordinator(
+        Read(), lambda cloud: system.health[cloud], lambda: system.clock[0])) for ticket in tickets}
+
+    def take_a_turn():
+        assert next(taken) <= 1000, "they do not come to an end"
+        ticket = turns.popleft()
+        inside.append(ticket)
+        own[ticket].coordinator.store.beaten = False
+        try:
+            if lease := leases.get(ticket):
+                own[ticket].coordinator.release(lease["cloud"], ticket, True)
+                return
+            try:
+                leases[ticket] = lease = admit(own[ticket], ticket)
+                assert (lease["operation_id"], lease["owner"]) == (ticket, QR.format(tickets.index(ticket)))
+            except rollout.Busy:
+                assert not own[ticket].coordinator.store.beaten, "a lost journal is no wait for a turn"
+                busy.append(ticket)
+        except Exception as error:
+            # The journal was lost each time that it was tried, and nothing was
+            # written. Anything else ends the test: as a failure of its own kind,
+            # since the coordinator of the turn around this one takes a Busy or a
+            # Conflict for its own.
+            if type(error) is not rollout.Refused or not own[ticket].coordinator.store.beaten:
+                raise AssertionError(f"the turn of {ticket} failed") from error
+        finally:
+            inside.pop()
+        turns.append(ticket)
+
+    while turns:
+        take_a_turn()
+    assert leases.keys() == set(tickets)
     assert system.store.max_leases <= 2
     for cloud in rollout.CLOUDS:
         assert [owner for c, owner in system.store.history if c == cloud] == order[cloud]
     assert system.store.record == {"schema_version": 2, "leases": {}, "holdback": None}
+    # Some were told to wait, and with others in between some lost the journal.
+    assert busy and bool(lost) == bool(between)
 
 
 # Per-component exclusion (unchanged: one lease per cloud) --------------------
