@@ -178,9 +178,7 @@ def test_robots_and_sitemap_are_public(client: TestClient) -> None:
 
 
 def test_sitemap_lastmod_is_a_real_content_date(client: TestClient) -> None:
-    from datetime import UTC, datetime
-
-    from trusted_router import dashboard
+    from trusted_router import dashboard, provider_lifecycle
     from trusted_router.content.blog import published_posts
     from trusted_router.public_model_history import model_history
 
@@ -202,7 +200,7 @@ def test_sitemap_lastmod_is_a_real_content_date(client: TestClient) -> None:
     # Live model and comparison pages show prices and measurements that change
     # without a recorded date, so they carry no lastmod. Archives keep the
     # date the model left the catalog.
-    today = datetime.now(UTC).date().isoformat()
+    today = provider_lifecycle._utc_now().date().isoformat()
     models = client.get("/sitemap-models.xml").text
     archived = live = 0
     for loc, lastmod in re.findall(r"<loc>https://trustedrouter\.com/models/([^<]+)</loc>(?:<lastmod>([^<]+)</lastmod>)?", models):
