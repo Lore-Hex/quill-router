@@ -2031,8 +2031,8 @@ counts, per snapshot and policy digest:
   Python's own read reaching the hold (`python_covers`), no re-read
   (`limiter`, `unread`), or rows re-read at Python's instant that reach
   the hold (`reread_covers`). Rows marked at Python's instant and no more
-  at the shadow's read (`reread_marked`) are a workspace that owed for a
-  moment: no race, but a lag when Go's facts had no mark (below).
+  at the shadow's read (`reread_marked`) are no race, but a lag when Go's
+  facts had no mark (below).
   `edge_funding_race` alerts, apart from the critical page, when the last
   hour's races pass 5% of the credit refusals whose rows the shadow read
   (at least 5): a defect that passed the race test every time would turn
@@ -2057,7 +2057,8 @@ counts, per snapshot and policy digest:
   The refusals of a burst that wait together share one re-read, of the
   earliest of their facts, when each was decided within 15 s of them: a
   strong read begun in each one's own 15 s, and one in which a gate that
-  works found no mark. Counted, never paged. Anything else stays the
+  works found no mark. Those whose mark had gone share one only with
+  refusals decided on the very same facts. Counted, never paged. Anything else stays the
   would-admit and pages with `lag=<why>`: rows marked then too
   (`reread_marked`), facts that old, read after the decision or at no
   known time (`facts_aged`), or no re-read (`limiter`, `unread`). The
@@ -2065,7 +2066,7 @@ counts, per snapshot and policy digest:
   first 15 s called a lag, and the refusals after them page. Before the
   re-read every mark paged, as one 3.8 s old did on 2026-12-07 at
   01:43Z. A mark that was gone when the shadow read paged until it was held
-  to Go's facts too, as one that stood for under ten seconds did on
+  to Go's facts too, as one that stood for about ten seconds did on
   2026-12-28 at 09:06Z.
 - `stale.<cache>`: Go would pass for `cache.<cache>`.
 - `python_unavailable` (decision 1's 503: Python's own insert outcome) and
