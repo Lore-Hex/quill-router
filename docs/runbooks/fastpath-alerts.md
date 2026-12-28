@@ -585,10 +585,14 @@ be a request that does not stream.
 
 Read the named authorization row and its lease record by primary key at low
 priority. The row's `stage_d_reason` says which it is: `ok` for a stream, and
-`leased_not_streaming` for a request that does not stream. If the cause is not
-cleared at once, stop first what is at fault (`fastpath-deploy.md`):
+`leased_not_streaming` for a request that does not stream. The settle itself was
+Python's, since the edge compares none that it answers. But the edge may answer
+others of the same kind with the same fault. So stop those answers first, at once
+while a size is counted, and otherwise if the cause is not cleared at once
+(`fastpath-deploy.md`):
 
-- **A stream** whose settle the edge answers: "To stop" in "Answering settles".
+- **A stream**, whoever answered it: "To stop" in "Answering settles", whenever the
+  edge answers any stream's settle.
 - **A request that does not stream**: the table at "To stop" in "Requests that do
   not stream" has the stop for each fault. For one in the marks or in what reads
   them that is the full one, which sets `TR_FASTPATH_NOT_STREAMING_PERCENT` to `0`.

@@ -933,7 +933,8 @@ const (
 // stream's, and a leased request's that does not stream (step 17), unless it has a
 // receipt's fee, which they do not price
 // (billing_pricing_snapshot in stage_d.py). At OpenAI's priority tier it is billed
-// by the catalog all the same, though only at an endpoint it was let in to.
+// by the code's own rates all the same (openai_service_tiers.py), though only at an
+// endpoint it was let in to.
 func (c *settleCompare) frozen() bool {
 	reason := c.admission["stage_d_reason"]
 	return (reason == gwauth.StageDOK || reason == gwauth.StageDLeasedNotStreaming) &&

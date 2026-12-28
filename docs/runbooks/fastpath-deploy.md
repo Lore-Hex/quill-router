@@ -5053,8 +5053,9 @@ design):
 1. `TR_FASTPATH_NOT_STREAMING_PERCENT`, in `scripts/deploy/fastpath_lists.sh`: the
    share of the workspaces whose requests that do not stream are marked so. The
    edge leaves their settles to Python, and compares each of a marked one that has
-   a ticket. One request in a hundred has its prices frozen and no mark, and it is
-   not compared, and neither is a settle on the older wire.
+   a ticket. One request in a hundred has its prices frozen and no mark: the edge does
+   not compare it, and the auditor's comparer still does. Nor does the edge compare a
+   settle on the older wire.
 2. `TR_ASYNC_SETTLE_IMAGE_INPUT`, added to `ENV_VARS` in
    `scripts/deploy/rollout.sh` once every workspace is marked so (it is absent
    there today and defaults to `false`): a chat or responses request with an image
@@ -5283,9 +5284,10 @@ release"), between a floor's From and its To.
    thirty days after they ended, but one that waits for a dead intent or a quarantined
    settle has no such end (section 7 of the design), so no day comes by itself on
    which a release from before them could. A router from before #4050 reads them but
-   for one: with its route held in the meantime, a request of several candidates waits
-   there for a heartbeat, which one that does not stream never has, and its settle is
-   answered 503. This exits 0 for a release that holds #4050, and so reads them all:
+   for one: an unmarked request of several candidates, whose settle comes on the older
+   wire after its route was held. It waits there for a heartbeat, which one that does
+   not stream never has, and the settle is answered 503. This exits 0 for a release
+   that holds #4050, and so reads them all:
 
    ```bash
    git merge-base --is-ancestor c0505f352e8698b284cef81f134d6a1139d0e1bc HEAD

@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -648,10 +649,14 @@ def test_a_release_goes_back_only_to_one_that_reads_the_rows(tmp_path: Path) -> 
     first, second = _items("**The releases do not go back.**")
     assert not first.count("git grep") and not second.count("git grep")
     assert _items("**Before the first size**")[2].count("git grep") == 1
-    command = _block("merge-base --is-ancestor")
-    (floor,) = re.findall(r"\b[0-9a-f]{40}\b", command)
+    # The command of the first floor itself, as a shell gives it to git.
+    part = SECTION.split("**The releases do not go back.**", 1)[1].split("\n1. ", 1)[1].split("\n2. ", 1)[0]
+    (block,) = re.findall(r"^ *```bash\n(.*?)^ *```$", part, flags=re.M | re.S)
+    floor = "c0505f352e8698b284cef81f134d6a1139d0e1bc"
+    command = shlex.split(block.replace("\\\n", " "))
+    assert command.count(floor) == command.count("HEAD") == 1
 
-    # That change, and an earlier one, which reads all but a held route's.
+    # That change (#4050), and an earlier one, which reads all but a held route's.
     reason = "leased_not_streaming"
     readers = ("src/trusted_router/stage_d.py", "fastpath/internal/gwauth/stage_d.go")
     router = "src/trusted_router/routes/internal/gateway.py"
@@ -675,9 +680,8 @@ def test_a_release_goes_back_only_to_one_that_reads_the_rows(tmp_path: Path) -> 
     releases["beside"] = commit_of("beside")
 
     def goes(release: str) -> bool:
-        assert command.count(" HEAD") == 1
-        done = subprocess.run(  # noqa: S603
-            ["bash", "-c", command.replace(floor, releases["floor"]).replace(" HEAD", f" {release}")], cwd=tmp_path, env=env, capture_output=True, text=True, check=False)  # noqa: S607
+        words = [{floor: releases["floor"], "HEAD": release}.get(word, word) for word in command]
+        done = subprocess.run(words, cwd=tmp_path, env=env, capture_output=True, text=True, check=False)  # noqa: S603
         assert not done.stderr, done
         return done.returncode == 0
 
