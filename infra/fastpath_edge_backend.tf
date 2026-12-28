@@ -19,10 +19,12 @@
 locals {
   # Nodes on their way out: drained, out of the backend, removed next.
   # Each node of infra/fastpath.tf has a group here, and those of the regions
-  # below are backends, but for a retiring one's. None is retiring: 21 and 22 serve
-  # in the place of 19 and 20, which are removed ("A flag the unit passes" in
-  # docs/runbooks/fastpath-deploy.md).
-  fastpath_edge_retiring = []
+  # below are backends, but for a retiring one's. 21 and 22 are retiring: 23 and 24
+  # serve in their place, and know their region's range. The hand-over ("For each
+  # node replaced" in docs/runbooks/fastpath-deploy.md) drained 21 and 22 and
+  # switched them off. Their groups leave the backend one apply before their
+  # removal.
+  fastpath_edge_retiring = ["tr-fastpath-21", "tr-fastpath-22"]
   # The regions whose nodes are backends. The second one's are in none until
   # that cell is known to work (docs/design/fast-admission-regions.md, section 9,
   # step 10).
