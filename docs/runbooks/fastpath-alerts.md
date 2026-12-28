@@ -688,14 +688,18 @@ id or a reply body). Each of the three parts points to a different layer:
   hold that the owner recorded, and settle on the node's own front door (`-front`).
   - `authorize_failed` with `authorized="off"`: a node's copy of the switches has
     the workspace off. It is this node's, or that of the node that owns the
-    workspace's shard: read both nodes' journals. Either the workspace is off
+    workspace's shard, which is this one too while the region has one node: read the
+    journal of each that there is. Either the workspace is off
     (`fastpathctl -database $DB status 8b682b96-d8ef-4631-b0ee-bbf41816f1f8`), or the
     copy is too old to go by, which every workspace then has.
   - `authorize_failed` with `authorized="busy"`: the shard's owner has no lease
     with room, gets no grant, or cannot be reached from this node; the workspace
     lacks credit; or the front door has withdrawn.
   - `authorize_failed` with `authorized="failed"`: the owner could not seal the
-    envelope, or this node could not open it: the two nodes' envelope keys differ
+    envelope, or what it sealed did not pass this node's look at it. The second is
+    counted as `failed_admit_envelope` in the node's lines `fastpath front door:`, and
+    the first is not in the journal. A node that cannot read its envelope key does not start. Where the
+    owner is another node, its key may be one that this node does not take
     (`docs/runbooks/fastpath-key-rotation.md`).
   - `authorize_failed` with `authorized="error"`: the node's front door did not
     answer in time, or not with a 200 and a reply that can be read, or it admitted

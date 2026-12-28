@@ -16,6 +16,7 @@ import threading
 from collections.abc import Callable
 from datetime import datetime
 from fractions import Fraction
+from functools import partial
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingTCPServer
@@ -26,6 +27,7 @@ import pytest
 
 from tests.patience import HANG
 from tests.terraform_eval import Infra
+from tests.test_fastpath_p1 import _source_at
 from tests.test_fastpath_region_nodes import ADDRESS, NODE, _fleet
 from tests.test_logging_sampling import (
     EXCLUSIONS,
@@ -60,19 +62,21 @@ def parse_systemd_unit(text: str) -> dict[str, dict[str, list[str]]]:
     Follows systemd.syntax(7) comment lines (# or ;) and trailing-backslash
     line continuations so harmless rewrites (line wrapping, key order) produce
     the same parsed structure. It refuses what systemd and Python may read each in
-    a way of its own: any character but plain ones, and a section's name that does
-    not stand alone on its line.
+    a way of its own: a control character anywhere, any but a plain character
+    outside of a comment, and a section's name that does not stand alone on its line.
     """
-    assert re.fullmatch(r"[ -~\n]*", text), f"not in plain characters: {text!a}"
+    assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f]", text), f"a control character: {text!a}"
     sections: dict[str, dict[str, list[str]]] = {}
     current: dict[str, list[str]] | None = None
-    lines = text.splitlines()
+    lines = text.split("\n")
+    comment = re.compile(r" *(?:[#;].*)?")
+    for line in lines:
+        assert comment.fullmatch(line) or line.isascii(), f"not in plain characters: {line!a}"
     i = 0
     while i < len(lines):
         raw = lines[i]
-        stripped = raw.strip()
         i += 1
-        if not stripped or stripped[0] in ("#", ";"):
+        if comment.fullmatch(raw):
             continue
         # Join trailing-backslash continuations (skipping comment lines inside
         # a continuation, as systemd does).
@@ -82,7 +86,7 @@ def parse_systemd_unit(text: str) -> dict[str, dict[str, list[str]]]:
             while i < len(lines):
                 nxt = lines[i]
                 i += 1
-                if nxt.strip().startswith(("#", ";")):
+                if re.match(r" *[#;]", nxt):
                     continue
                 buf += nxt.lstrip()
                 break
@@ -485,6 +489,10 @@ def _node(name: str) -> tuple[str, dict[str, str], str]:
     return script, dict(node.get("metadata")), bucket
 
 
+# Each zone that a node of the second region may be in.
+ZONES = ("us-east4-a", "us-east4-b", "us-east4-c")
+
+
 def _journal_entry(
     message: str,
     *,
@@ -527,6 +535,20 @@ def _start(host: FakeNodeHost, node: str = "east", *, loadgen: bool = True, fail
     # Of the metadata server, or of systemd.
     assert not host.asked_before_serving & {"fastpath-cell-check", CHECK, TIMER}
     return host.said
+
+
+@pytest.mark.xdist_group("fastpath-pinned-source")
+def test_the_pinned_release_takes_the_checks_command_while_the_second_region_has_a_node() -> None:
+    """Each check of a node there runs the load generator that is pinned. The file of
+    that release has the command that its own tests ran with its flags
+    (TestCellCheckTakesTheNodesCommand), and it is published only when they passed. The
+    unit is held to the file that is here (below). While the region has no node, a
+    release from before the file may be pinned, as on the way back."""
+    infra, name = Infra(), "fastpath/testdata/cell_check_command_v1.json"
+    if any(_is_second(node) for node in infra.of(NODE).values()):
+        there, here = (parse_exec_argv(shlex.join(["loadgen", *json.loads(text)])) for text in (
+            _source_at(infra.local("fastpath_release"), name), (ROOT / name).read_text(encoding="utf-8")))
+        assert there == here
 
 
 @pytest.mark.parametrize("node", ["east", "east-plain"])
@@ -696,7 +718,8 @@ def _is_second(node: Any) -> bool:
 def test_the_second_regions_nodes_alone_have_the_check() -> None:
     for infra in (Infra(), _fleet()):
         for name, node in infra.of(NODE).items():
-            assert ("fastpath-cell-check" in node.get("metadata")) is _is_second(node), name
+            given = {key: value for key, value in node.get("metadata").items() if key == "fastpath-cell-check"}
+            assert given == ({"fastpath-cell-check": SYNTHETIC_WORKSPACE} if _is_second(node) else {}), name
     assert _node("east")[1]["fastpath-cell-check"] == SYNTHETIC_WORKSPACE
 
     # The workspace that the enabler keeps enabled.
@@ -726,6 +749,8 @@ def test_metric_and_alert_policy_configuration() -> None:
     # Metric: counter delta INT64 labelled by nothing extra.
     assert metric.get("project") == infra.local("gcp_project_id")
     assert metric.get("name") == "fastpath_cell_check_ok"
+    # One that is disabled counts nothing, and says nothing of that.
+    assert "disabled" not in metric.body.given or metric.get("disabled") is False
     assert "label_extractors" not in metric.body.given
     assert "value_extractor" not in metric.body.given
     (desc,) = metric.blocks("metric_descriptor")
@@ -771,50 +796,54 @@ def test_metric_and_alert_policy_configuration() -> None:
 # --- Log metric filter against made-up log entries ---------------------------
 
 
-def test_metric_filter_matches_only_good_check_lines() -> None:
+@pytest.mark.parametrize("zone", ZONES)
+def test_metric_filter_matches_only_good_check_lines(zone: str) -> None:
+    entry = partial(_journal_entry, zone=zone)
     metric_filter = Infra().of("google_logging_metric.fastpath_cell_check_ok").get("filter")
 
     # Good lines, including zero and longer took_ms values.
-    assert matches(metric_filter, _journal_entry("fastpath cell check: ok=true took_ms=42"))
-    assert matches(metric_filter, _journal_entry("fastpath cell check: ok=true took_ms=0"))
-    assert matches(metric_filter, _journal_entry("fastpath cell check: ok=true took_ms=1234567890123"))
+    assert matches(metric_filter, entry("fastpath cell check: ok=true took_ms=42"))
+    assert matches(metric_filter, entry("fastpath cell check: ok=true took_ms=0"))
+    assert matches(metric_filter, entry("fastpath cell check: ok=true took_ms=1234567890123"))
 
     # Bad line.
     assert not matches(
         metric_filter,
-        _journal_entry('fastpath cell check: ok=false took_ms=42 what={"stream":{"ok":false,"outcome":"authorize_failed"}}'),
+        entry('fastpath cell check: ok=false took_ms=42 what={"stream":{"ok":false,"outcome":"authorize_failed"}}'),
     )
     # Same words from another unit or missing unit.
-    assert not matches(metric_filter, _journal_entry("fastpath cell check: ok=true took_ms=42", unit="fastpath.service"))
-    assert not matches(metric_filter, _journal_entry("fastpath cell check: ok=true took_ms=42", unit="other.service"))
-    assert not matches(metric_filter, _journal_entry("fastpath cell check: ok=true took_ms=42", unit=None))
+    assert not matches(metric_filter, entry("fastpath cell check: ok=true took_ms=42", unit="fastpath.service"))
+    assert not matches(metric_filter, entry("fastpath cell check: ok=true took_ms=42", unit="other.service"))
+    assert not matches(metric_filter, entry("fastpath cell check: ok=true took_ms=42", unit=None))
 
     # Words that only contain it (not at start, no trailing space, extra suffix).
-    assert not matches(metric_filter, _journal_entry("note: fastpath cell check: ok=true took_ms=42"))
-    assert not matches(metric_filter, _journal_entry("2026/12/27 00:00:00 fastpath cell check: ok=true took_ms=42"))
-    assert not matches(metric_filter, _journal_entry("fastpath cell check: ok=true2 took_ms=42"))
-    assert not matches(metric_filter, _journal_entry("fastpath cell check: ok=true"))
-    assert not matches(metric_filter, _journal_entry("fastpath cell check: ok=true took_ms="))
-    assert not matches(metric_filter, _journal_entry("fastpath cell check: ok=true took_ms=soon"))
-    assert not matches(metric_filter, _journal_entry("fastpath cell check: ok=true garbage"))
-    assert not matches(metric_filter, _journal_entry("fastpath cell check: ok=true took_ms=42 what={}"))
-    assert not matches(metric_filter, _journal_entry("fastpath cell check: ok=true\ttook_ms=42"))
-    assert not matches(metric_filter, _journal_entry("line1\nfastpath cell check: ok=true took_ms=42"))
+    assert not matches(metric_filter, entry("note: fastpath cell check: ok=true took_ms=42"))
+    assert not matches(metric_filter, entry("2026/12/27 00:00:00 fastpath cell check: ok=true took_ms=42"))
+    assert not matches(metric_filter, entry("fastpath cell check: ok=true2 took_ms=42"))
+    assert not matches(metric_filter, entry("fastpath cell check: ok=true"))
+    assert not matches(metric_filter, entry("fastpath cell check: ok=true took_ms="))
+    assert not matches(metric_filter, entry("fastpath cell check: ok=true took_ms=soon"))
+    assert not matches(metric_filter, entry("fastpath cell check: ok=true garbage"))
+    assert not matches(metric_filter, entry("fastpath cell check: ok=true took_ms=42 what={}"))
+    assert not matches(metric_filter, entry("fastpath cell check: ok=true\ttook_ms=42"))
+    assert not matches(metric_filter, entry("line1\nfastpath cell check: ok=true took_ms=42"))
 
     # Wrong log or wrong field casing.
     assert not matches(
         metric_filter,
-        _journal_entry("fastpath cell check: ok=true took_ms=42", log_name=PROJECT_LOGS + "syslog"),
+        entry("fastpath cell check: ok=true took_ms=42", log_name=PROJECT_LOGS + "syslog"),
     )
     assert not matches(
         metric_filter,
-        _journal_entry("fastpath cell check: ok=true took_ms=42", payload_field="message"),
+        entry("fastpath cell check: ok=true took_ms=42", payload_field="message"),
     )
 
 
-def test_no_logging_exclusion_or_ops_agent_filter_drops_cell_check_lines() -> None:
-    good = _journal_entry("fastpath cell check: ok=true took_ms=17")
-    bad = _journal_entry('fastpath cell check: ok=false took_ms=17 what={"edge":{"ok":false,"outcome":"bad_status","status":503}}')
+@pytest.mark.parametrize("zone", ZONES)
+def test_no_logging_exclusion_or_ops_agent_filter_drops_cell_check_lines(zone: str) -> None:
+    entry = partial(_journal_entry, zone=zone)
+    good = entry("fastpath cell check: ok=true took_ms=17")
+    bad = entry('fastpath cell check: ok=false took_ms=17 what={"edge":{"ok":false,"outcome":"bad_status","status":503}}')
     for name in EXCLUSIONS:
         flt = _filter(name)
         assert not matches_either_way(flt, good), name
@@ -823,10 +852,10 @@ def test_no_logging_exclusion_or_ops_agent_filter_drops_cell_check_lines() -> No
     # The Ops Agent's own exclude_logs rule must not drop fastpath-check.service lines.
     startup = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
     (agent_rule,) = re.findall(r"match_any:\n\s+- '([^']+)'", startup)
-    for entry in (good, bad):
+    for line in (good, bad):
         raw = {
-            **entry,
-            "jsonPayload": {**entry["jsonPayload"], "_SYSTEMD_UNIT": "fastpath-check.service"},
+            **line,
+            "jsonPayload": {**line["jsonPayload"], "_SYSTEMD_UNIT": "fastpath-check.service"},
         }
         assert not matches(agent_rule, raw)
 
@@ -898,10 +927,11 @@ def test_the_runbooks_query_finds_the_second_regions_lines(tmp_path: Path, runbo
     assert (command, logging, read, asked.project) == ("gcloud", "logging", "read", ["quill-cloud-proxy"])
     assert [re.sub(r"\s*([(),])\s*", r"\1", form.strip()) for form in asked.format] in SHOWN
     lines = {True: "fastpath cell check: ok=true took_ms=9", False: "fastpath cell check: ok=false took_ms=9 what={}"}
-    for zone in ("us-east4-b", "us-east4-c"):
+    for zone in ZONES:
         assert matches(query, _journal_entry(lines[good], zone=zone))
         assert not matches(query, _journal_entry(lines[not good], zone=zone))
-    assert not matches(query, _journal_entry(lines[good], zone="us-central1-a"))
+    for zone in "abcf":
+        assert not matches(query, _journal_entry(lines[good], zone=f"us-central1-{zone}"))
     assert not matches(query, _journal_entry(lines[good], unit="fastpath.service"))
 
 
