@@ -1345,97 +1345,172 @@ func TestCellCheckEachPartBadInTurn(t *testing.T) {
 	}
 }
 
-// lateContext is one whose time has ended and which has not said so yet.
-type lateContext struct{ context.Context }
-
-func (lateContext) Deadline() (time.Time, bool) { return time.Now(), true }
-
-// goodGateway answers each call as a caller needs it.
-type goodGateway struct {
-	hold func(*frontdoor.HeartbeatHold)
+// quietContext is one whose time ends without its saying so.
+type quietContext struct {
+	context.Context
+	until time.Time
 }
 
-func (goodGateway) Authorize(context.Context, frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+func (c quietContext) Deadline() (time.Time, bool) { return c.until, true }
+
+// slowGateway answers each call as a caller needs it, after a time.
+type slowGateway struct {
+	takes time.Duration
+	hold  func(*frontdoor.HeartbeatHold) *frontdoor.HeartbeatHold
+}
+
+func (g slowGateway) Authorize(context.Context, frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+	time.Sleep(g.takes)
 	return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: "e", Lease: "l", EndOfLife: time.Now().Add(time.Hour)}, nil
 }
 
-func (g goodGateway) Heartbeat(_ context.Context, hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+func (g slowGateway) Heartbeat(_ context.Context, hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+	time.Sleep(g.takes)
 	counts := *hb.Counts
 	hold := &frontdoor.HeartbeatHold{Before: hb.GatewaySeq - 1, Counts: &counts, Endpoint: hb.Endpoint}
-	got := frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: time.Now().Add(time.Hour), Hold: hold}
 	if g.hold != nil {
-		g.hold(hold)
-		if hold.Before < 0 {
-			got.Hold = nil
-		}
+		hold = g.hold(hold)
 	}
-	return got, nil
+	return frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: time.Now().Add(time.Hour), Hold: hold}, nil
 }
 
-func (goodGateway) Settle(_ context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
+func (g slowGateway) Settle(_ context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
+	time.Sleep(g.takes)
 	return wonSettle(s, s.Charge), nil
 }
 
-func (goodGateway) Refund(context.Context, frontdoor.RefundOf) (frontdoor.TerminalAnswer, error) {
+func (g slowGateway) Refund(context.Context, frontdoor.RefundOf) (frontdoor.TerminalAnswer, error) {
+	time.Sleep(g.takes)
 	return frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Refund}, nil
 }
 
+// slowBody answers well at once, with a body that takes a time to read.
+type slowBody struct{ takes time.Duration }
+
+func (s slowBody) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: req,
+		Body: io.NopCloser(readerFunc(func(p []byte) (int, error) {
+			time.Sleep(s.takes)
+			return copy(p, `{"status":"ok"}`), io.EOF
+		}))}, nil
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// An answer that comes just before a call's time ends is good, and one that comes
+// as it ends is late, though the context doesn't say so yet.
 func TestCellCheckTakesNoAnswerAsItsTimeEnds(t *testing.T) {
-	gateway := &checkedGateway{Gateway: goodGateway{}}
-	for name, call := range map[string]func(context.Context) error{
-		"authorize": func(ctx context.Context) error {
-			_, err := gateway.Authorize(ctx, frontdoor.AuthorizeOf{Request: "r"})
-			return err
-		},
-		"heartbeat": func(ctx context.Context) error {
-			_, err := gateway.Heartbeat(ctx, frontdoor.HeartbeatOf{GatewaySeq: 1})
-			return err
-		},
-		"settle": func(ctx context.Context) error {
-			_, err := gateway.Settle(ctx, frontdoor.SettleOf{Charge: 2, Full: []byte("{}")})
-			return err
-		},
-		"refund": func(ctx context.Context) error {
-			_, err := gateway.Refund(ctx, frontdoor.RefundOf{})
-			return err
-		},
+	const budget = 5 * time.Second
+	for _, takes := range []time.Duration{budget - 1, budget} {
+		for name, call := range map[string]func(context.Context, *checkedGateway) error{
+			"authorize": func(ctx context.Context, g *checkedGateway) error {
+				_, err := g.Authorize(ctx, frontdoor.AuthorizeOf{Request: "r"})
+				return err
+			},
+			"heartbeat": func(ctx context.Context, g *checkedGateway) error {
+				_, err := g.Heartbeat(ctx, frontdoor.HeartbeatOf{GatewaySeq: 1})
+				return err
+			},
+			"settle": func(ctx context.Context, g *checkedGateway) error {
+				_, err := g.Settle(ctx, frontdoor.SettleOf{Charge: 2, Full: []byte("{}")})
+				return err
+			},
+			"refund": func(ctx context.Context, g *checkedGateway) error {
+				_, err := g.Refund(ctx, frontdoor.RefundOf{})
+				return err
+			},
+			"health": func(ctx context.Context, _ *checkedGateway) error {
+				got := checkEdge(ctx, "http://node-edge:8081", &http.Client{Transport: slowBody{takes}})
+				if got.OK == (got.Outcome == "timeout") {
+					t.Errorf("health in %v: %+v", takes, got)
+				}
+				if !got.OK {
+					return context.DeadlineExceeded
+				}
+				return nil
+			},
+		} {
+			bubble.Test(t, func(t *testing.T) {
+				ctx := quietContext{context.Background(), time.Now().Add(budget)}
+				err := call(ctx, &checkedGateway{Gateway: slowGateway{takes: takes}})
+				if takes < budget && err != nil || takes == budget && !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("%s in %v: %v", name, takes, err)
+				}
+			})
+		}
+	}
+}
+
+// A call that hangs gives up its own time and no more: 5 seconds for a heartbeat
+// with its later tries, 28 for any other call.
+func TestCellCheckGivesEachCallItsOwnTime(t *testing.T) {
+	for path, want := range map[string]struct {
+		took int64
+		ok   bool
+	}{
+		"/v1/authorize": {28_000, false},
+		"/v1/heartbeat": {5_000, false},
+		// The next try is good, a second after the stream's start.
+		"/v1/settle": {29_000, true},
+		"/v1/refund": {29_000, true},
 	} {
-		if err := call(context.Background()); err != nil {
-			t.Errorf("%s in its time: %v", name, err)
-		}
-		if err := call(lateContext{context.Background()}); !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("%s as its time ends: %v", name, err)
-		}
-	}
-	edge := &meshTransport{handlers: map[string]http.Handler{"node-edge:8081": newFakeCellServer().edgeHandler()}}
-	if got := checkEdge(context.Background(), "http://node-edge:8081", &http.Client{Transport: edge}); !got.OK {
-		t.Errorf("health in its time: %+v", got)
-	}
-	if got := checkEdge(lateContext{context.Background()}, "http://node-edge:8081", &http.Client{Transport: edge}); got.OK || got.Outcome != "timeout" {
-		t.Errorf("health as its time ends: %+v", got)
+		bubble.Test(t, func(t *testing.T) {
+			srv := newFakeCellServer()
+			front, hung := srv.frontHandler(), false
+			mesh := &meshTransport{handlers: map[string]http.Handler{
+				"node-edge:8081": srv.edgeHandler(),
+				"node-front:8080": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == path && !hung {
+						hung = true
+						<-r.Context().Done()
+						return
+					}
+					front.ServeHTTP(w, r)
+				}),
+			}}
+			stdout, _ := runCheckInMesh(context.Background(), mesh, "ws-hung")
+			ok, took, rep := parseCheckLine(t, stdout)
+			// Next to nothing else takes time.
+			if ok != want.ok || took < want.took || took > want.took+100 || !ok && (rep.Stream.OK || !rep.Refund.OK || !rep.Edge.OK) {
+				t.Errorf("%s hung: %q", path, stdout)
+			}
+		})
 	}
 }
 
 // The edge refuses an accepted heartbeat whose hold is not the one it asked with.
 func TestCellCheckTakesNoHeartbeatWithoutItsHold(t *testing.T) {
+	type hold = frontdoor.HeartbeatHold
 	for name, tc := range map[string]struct {
-		seq  int64
-		hold func(*frontdoor.HeartbeatHold)
-		good bool
+		seq    int64
+		change func(*hold)
+		good   bool
 	}{
-		"the first":              {1, nil, true},
-		"the second":             {2, nil, true},
-		"the first, said twice":  {1, func(h *frontdoor.HeartbeatHold) { h.Before = 1 }, true},
-		"the second, said twice": {2, func(h *frontdoor.HeartbeatHold) { h.Before = 2 }, true},
-		"no hold":                {1, func(h *frontdoor.HeartbeatHold) { h.Before = -1 }, false},
-		"a rule":                 {1, func(h *frontdoor.HeartbeatHold) { h.Rule = owner.RuleStaleSeq }, false},
-		"a later one before":     {1, func(h *frontdoor.HeartbeatHold) { h.Before = 2 }, false},
-		"none before the second": {2, func(h *frontdoor.HeartbeatHold) { h.Before = 0 }, false},
-		"no counts":              {2, func(h *frontdoor.HeartbeatHold) { h.Counts = nil }, false},
-		"other counts":           {2, func(h *frontdoor.HeartbeatHold) { h.Counts.InputTokens++ }, false},
-		"no endpoint":            {2, func(h *frontdoor.HeartbeatHold) { h.Endpoint = "" }, false},
+		"the first":              {1, func(*hold) {}, true},
+		"the second":             {2, func(*hold) {}, true},
+		"the first, said twice":  {1, func(h *hold) { h.Before = 1 }, true},
+		"the second, said twice": {2, func(h *hold) { h.Before = 2 }, true},
+		"no hold":                {1, nil, false},
+		"a rule":                 {1, func(h *hold) { h.Rule = owner.RuleStaleSeq }, false},
+		"before the first":       {1, func(h *hold) { h.Before = -1 }, false},
+		"a later one":            {1, func(h *hold) { h.Before = 2 }, false},
+		"a later one still":      {2, func(h *hold) { h.Before = 3 }, false},
+		"none before the second": {2, func(h *hold) { h.Before = 0 }, false},
+		"no counts":              {2, func(h *hold) { h.Counts = nil }, false},
+		"other input":            {2, func(h *hold) { h.Counts.InputTokens++ }, false},
+		"other output":           {2, func(h *hold) { h.Counts.OutputTokens-- }, false},
+		"no endpoint":            {2, func(h *hold) { h.Endpoint = "" }, false},
+		"another endpoint":       {2, func(h *hold) { h.Endpoint += "2" }, false},
 	} {
-		gateway := &checkedGateway{Gateway: goodGateway{hold: tc.hold}}
+		gateway := &checkedGateway{Gateway: slowGateway{hold: func(h *hold) *hold {
+			if tc.change == nil {
+				return nil
+			}
+			tc.change(h)
+			return h
+		}}}
 		_, err := gateway.Heartbeat(context.Background(), frontdoor.HeartbeatOf{GatewaySeq: tc.seq, Usage: 10})
 		if tc.good && err != nil || !tc.good && !errors.Is(err, errUnusable) {
 			t.Errorf("%s: %v", name, err)

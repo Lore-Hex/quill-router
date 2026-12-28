@@ -11,6 +11,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -147,7 +149,7 @@ class FakeNodeHost:
         self.enabled: set[str] = set()
         self.started: list[str] = []
         self.asked_before_serving: set[str] = set()
-        # The priority of each line that the script says once it has started the service.
+        # The priority of each text that the script says once it has started the service.
         self.said: list[str] = []
         self._run_count = 0
 
@@ -191,7 +193,8 @@ class FakeNodeHost:
             '  [ "$1" != "$FAILING" ] || exit 1; if [ -e "$NODE/$1" ]; then cat "$NODE/$1"; fi\n'
             "}\n"
             "systemd-cat() {\n"
-            '  cat > /dev/null; if [ -e "$LOG/serving" ]; then printf "%s\\n" "$*" >> "$LOG/said"; fi\n'
+            '  local text; text="$(cat)"\n'
+            '  if [ -e "$LOG/serving" ] && [[ "$text" == *[![:space:]]* ]]; then printf "%s\\n" "$*" >> "$LOG/said"; fi\n'
             '  [ "$FAILING" != systemd-cat ]\n'
             "}\n"
             "gcloud() {\n"
@@ -215,6 +218,7 @@ class FakeNodeHost:
             "    esac\n"
             '    if [ -z "$verb" ]; then verb="$word"; continue; fi\n'
             '    case "$word" in *.*) ;; *) word="$word.service" ;; esac\n'
+            '    [ -e "$LOG/serving" ] || echo "$word" >> "$LOG/asked"\n'
             '    if [ ! -f "$SYSTEMD_DIR/$word" ]; then rc=5; fi\n'
             '    if [ "$word" = fastpath.service ]; then serves=yes; fi\n'
             "  done\n"
@@ -313,9 +317,9 @@ def _warns(said: list[str]) -> bool:
     return any(priority in PRIORITIES[:5] for priority in said)
 
 
-def _seconds(text: str) -> int:
-    """A time span of systemd.time(7) in whole seconds."""
-    units = {"": 1, "s": 1, "sec": 1, "second": 1, "seconds": 1, "m": 60, "min": 60, "minute": 60, "minutes": 60,
+def _seconds(text: str) -> float:
+    """A time span of systemd.time(7) in seconds."""
+    units = {"us": 1e-6, "ms": 1e-3, "": 1, "s": 1, "sec": 1, "second": 1, "seconds": 1, "m": 60, "min": 60, "minute": 60, "minutes": 60,
              "h": 3600, "hr": 3600, "hour": 3600, "hours": 3600}
     parts = re.findall(r"(\d+)\s*([a-z]*)", text)
     assert parts and not re.sub(r"(\d+)\s*([a-z]*)", "", text).strip(), text
@@ -420,7 +424,8 @@ def _start(host: FakeNodeHost, node: str = "east", *, loadgen: bool = True, fail
     assert SERVICE in host.active
     assert SERVICE in host.enabled
     assert host.started.count(SERVICE) == (0 if served else 1)
-    assert "fastpath-cell-check" not in host.asked_before_serving
+    # Of the metadata server, or of systemd.
+    assert not host.asked_before_serving & {"fastpath-cell-check", CHECK, TIMER}
     return host.said
 
 
@@ -454,12 +459,15 @@ def test_a_node_of_the_second_region_checks_itself_every_minute(tmp_path: Path) 
     assert every["Unit"] == CHECK
     assert every["OnCalendar"] and set(every["OnCalendar"]) <= EVERY_MINUTE
     assert _seconds(every["AccuracySec"]) <= 60
+    # A node's own delay, the same each time, so that its checks stay a minute apart.
     assert _seconds(every["RandomizedDelaySec"]) < 60
+    assert _flag(every["FixedRandomDelay"]) or not _seconds(every["RandomizedDelaySec"])
     assert "timers.target" in " ".join(timer["Install"]["WantedBy"]).split()
 
     # The service has no word on them either.
     main = parse_systemd_unit(host.loaded[SERVICE])
-    assert not any("fastpath-check" in value for part in main.values() for values in part.values() for value in values)
+    assert not any("fastpath-check" in value for part in main.values() for key, values in part.items()
+                   if key not in ("Description", "Documentation") for value in values)
 
 
 @pytest.mark.parametrize("earlier", [False, True])
@@ -719,7 +727,7 @@ def _runs(tmp_path: Path, runbook: str, about: str) -> list[list[str]]:
         "print(now.strftime(form[1:].replace('%F', '%Y-%m-%d').replace('%T', '%H:%M:%S')))\n", encoding="utf-8")
     standins = (
         'note() { printf "%s\\0" "$@" >> "$LOG"; printf "\\n\\0" >> "$LOG"; }\n'
-        'gcloud() { if [ "$1 $2" = "auth print-access-token" ]; then echo a-token; else note gcloud "$@"; fi; }\n'
+        'gcloud() { if [ "$*" = "auth print-access-token" ]; then echo a-token; else note gcloud "$@"; fi; }\n'
         'curl() { note curl "$@"; }\n'
         'date() { "$PYTHON" -I "$DATE" "$@"; }\n'
     )
@@ -750,6 +758,8 @@ def test_the_runbooks_query_finds_the_second_regions_lines(tmp_path: Path, runbo
     asked = _arguments(words, options="--project --freshness --limit --format --order")
     logging, read, query = asked.rest
     assert (command, logging, read, asked.project) == ("gcloud", "logging", "read", ["quill-cloud-proxy"])
+    # What the line says is shown, unless whole entries are.
+    assert not asked.format or "jsonPayload.MESSAGE" in asked.format[-1]
     lines = {True: "fastpath cell check: ok=true took_ms=9", False: "fastpath cell check: ok=false took_ms=9 what={}"}
     for zone in ("us-east4-b", "us-east4-c"):
         assert matches(query, _journal_entry(lines[good], zone=zone))
@@ -766,16 +776,20 @@ def test_the_new_cells_gate_asks_monitoring_for_a_point_since_the_apply(tmp_path
     # A GET, whose data are its query: without -G, curl posts them.
     assert command == "curl" and call.get
     assert [*call.url, *call.rest] == ["https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries"]
-    assert [re.sub(r":\s*", ": ", header) for header in call.header] == ["Authorization: Bearer a-token"]
+    ((name, credentials),) = [header.split(":", 1) for header in call.header]
+    assert (name.lower(), credentials.split()) == ("authorization", ["Bearer", "a-token"])
     asked = [word.split("=", 1) for word in call.data_urlencode]
+    read: dict[str, Callable[[str], Any]] = {
+        "filter": _clauses, "interval.startTime": datetime.fromisoformat, "interval.endTime": datetime.fromisoformat,
+    }
     # The points that the policy itself looks at.
     policy = Infra().of("google_monitoring_alert_policy.fastpath_cell_check_absent")
     (condition,) = policy.blocks("conditions")
     (absent,) = condition.blocks("condition_absent")
-    assert sorted((name, _clauses(value) if name == "filter" else value) for name, value in asked) == [
+    assert sorted((name, read.get(name, str)(value)) for name, value in asked) == [
         ("filter", _clauses(absent.get("filter"))),
-        ("interval.endTime", NOW),
-        ("interval.startTime", APPLIED),
+        ("interval.endTime", datetime.fromisoformat(NOW)),
+        ("interval.startTime", datetime.fromisoformat(APPLIED)),
         ("view", "HEADERS"),
     ]
 

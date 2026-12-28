@@ -697,7 +697,8 @@ id or a reply body). Each of the three parts points to a different layer:
     envelope, or this node could not open it: the two nodes' envelope keys differ
     (`docs/runbooks/fastpath-key-rotation.md`).
   - `authorize_failed` with `authorized="error"`: the node's front door did not
-    answer in time, or admitted without a lease or a time that it ends.
+    answer in time, or not with a 200 and a reply that can be read, or it admitted
+    without an envelope, a lease or an end of life to come.
   - `heartbeat_failed` (`streamed="refused"` or `"stopped"`): the owner rejected
     a heartbeat, could not be reached, or accepted one without a deadline to come
     or without the hold as the heartbeat gave it; or the front door did not take the
