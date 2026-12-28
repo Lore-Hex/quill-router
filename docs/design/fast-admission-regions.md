@@ -403,8 +403,11 @@ zone in the read is all that keeps the other cell's out. From step 10 on the
 balancer can send to both cells. The reads then take both, and the gate's list
 names the nodes of both.
 
-Steps 1 to 4 are worth doing whatever becomes of the rest. Part two starts when
-the first cell's own rollout is done, so that two things do not change at once.
+Steps 1 to 4 are worth doing whatever becomes of the rest. Steps 5 to 8 go on
+beside the first cell's own rollout, since none of them gives the second cell a
+customer's request. Two things still do not change at once: no node of the first cell
+is replaced while a size of that rollout is being counted, and step 10 waits until
+the rollout is done.
 
 ## 10. Not decided here
 
