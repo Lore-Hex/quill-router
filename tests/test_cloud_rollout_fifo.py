@@ -169,10 +169,11 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(
 
     class Read(MemoryStore):
         """The one journal, as a deploy reads it: others' turns come before it goes on."""
-        beaten = False  # whether others wrote between its last read and its write
+        beaten = False  # whether the last that it did in this turn was a write that others came before
 
         def read(self):
-            self.beaten, seen = False, system.store.read()
+            self.beaten = False
+            seen = system.store.read()
             if len(inside) <= between and turns:
                 take_a_turn()
             return seen
@@ -192,6 +193,7 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(
         assert next(taken) <= 1000, "they do not come to an end"
         ticket = turns.popleft()
         inside.append(ticket)
+        own[ticket].coordinator.store.beaten = False
         try:
             if lease := leases.get(ticket):
                 own[ticket].coordinator.release(lease["cloud"], ticket, True)
