@@ -156,7 +156,7 @@ from trusted_router.mcp_metadata import (
     MCP_SERVER_NAME,
     MCP_SERVER_TITLE,
 )
-from trusted_router.measured import leaderboard_evidence_snapshot
+from trusted_router.measured import leaderboard_evidence_snapshot, leaderboard_month_snapshot
 from trusted_router.og import OG_PNG_PATH
 from trusted_router.operational_analytics import (
     is_analytics_unavailable,
@@ -2598,10 +2598,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
 
     @public_html_route("/leaderboard")
     async def leaderboard_page(request: Request, background_tasks: BackgroundTasks) -> Response:
-        window = request.query_params.get("window", "24h")
-        if window not in {"24h", "7d"}:
+        window = request.query_params.get("window", "30d")
+        if window not in {"24h", "7d", "30d"}:
             return JSONResponse(
-                {"error": {"type": "bad_request", "message": "window must be 24h or 7d"}},
+                {"error": {"type": "bad_request", "message": "window must be 24h, 7d or 30d"}},
                 status_code=400,
             )
         return await _cached_public_response(
@@ -3565,6 +3565,11 @@ def _status_history_page_html(
 
 
 def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[str, Any]:
+    if window == "30d":
+        if settings.environment != "test":
+            return leaderboard_month_snapshot()
+        samples = public_benchmark_samples(limit=LEADERBOARD_SAMPLE_LIMIT, recent_minutes=30 * 24 * 60)
+        return {**_leaderboard_payload(samples), "window": "30d", "window_label": "30-day window"}
     if window == "7d":
         return _leaderboard_evidence_snapshot(settings)
     if window != "24h":

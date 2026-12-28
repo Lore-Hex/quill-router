@@ -87,7 +87,9 @@ def test_leaderboard_page_renders_measurements() -> None:
     assert resp.status_code == 200
     body = resp.text
     assert "Provider &amp; model performance" in body
-    assert "rolling benchmark set of up to 10,000 samples" in body
+    assert "30-day window" in body
+    assert 'href="/leaderboard" data-lb-window aria-current="page"' in body
+    assert "rolling benchmark set of up to 10,000 samples" in client.get("/leaderboard?window=24h").text
     assert "p50 TTFT" in body  # table header
     assert "Effective throughput" in body
     assert "200 tok/s" in body
