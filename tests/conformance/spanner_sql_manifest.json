@@ -5619,7 +5619,7 @@
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "operational_analytics:public_snapshot:1": {
-      "fingerprint": "25b4c557c6731316346dd48970396ca8bd72a7dd0d264ed2c52a3a69ee3fd658",
+      "fingerprint": "42205bb7d9cf69eb1c815b91ef3584671539764c7b7f88ad3d8704e3ae5b202f",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "operational_analytics_direct:flush:1": {

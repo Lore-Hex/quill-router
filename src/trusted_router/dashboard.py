@@ -5781,8 +5781,8 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     by_model = _canonical_performance_rows(hosts)
     # The recent sample often has only one timed probe per host. Prefer
     # weekly peers, but never mix windows or rank a weekly view against today.
-    if snapshot.get("window") == "7d" or percentile_window == "24h":
-        percentile_window = "7d" if snapshot.get("window") == "7d" else "24h"
+    if snapshot.get("window") in ("7d", "30d", "24h") or percentile_window == "24h":
+        percentile_window = str(snapshot.get("window", "24h"))
         if snapshot["models"] is not comparison["models"]:
             hosts = _performance_hosts_by_model(cast(list[dict[str, Any]], snapshot["models"]))
     hrefs = _indexable_performance_hrefs(by_model)
