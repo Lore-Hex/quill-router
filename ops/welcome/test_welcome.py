@@ -2,6 +2,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import boto3
 import pytest
 
 import mailing
@@ -21,12 +22,25 @@ def preview_address(monkeypatch):
         monkeypatch.setattr(module, "TEST_TO", "preview@nytex.com")
 
 
+@pytest.fixture(autouse=True)
+def naps(monkeypatch):
+    slept = []
+    monkeypatch.setattr(mailing.time, "sleep", slept.append)
+    return slept
+
+
 class Missing(Exception):
     pass
 
 
+class Throttled(Exception):
+    pass
+
+
 class FakeSES:
-    exceptions = SimpleNamespace(NotFoundException=Missing)
+    exceptions = SimpleNamespace(
+        NotFoundException=Missing, TooManyRequestsException=Throttled
+    )
     blocked = False
     events = ()
     enabled = False
@@ -302,6 +316,69 @@ def test_suppression_and_absent_optin():
     s.contact = {}
     s.blocked = True
     assert not mailing.eligible(s, A.address, allow_new=True)
+
+
+def refuse(ses, name, times, error=Throttled):
+    """The next `times` calls of one SES operation fail, and all calls are counted."""
+    ask, calls = getattr(ses, name), []
+
+    def call(**kw):
+        calls.append(kw)
+        if len(calls) <= times:
+            raise error
+        return ask(**kw)
+
+    setattr(ses, name, call)
+    return calls
+
+
+@pytest.mark.parametrize("name", ["get_suppressed_destination", "get_contact"])
+@pytest.mark.parametrize("times", [0, 1, 3])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_a_throttled_lookup_is_asked_again(naps, name, times, blocked):
+    s = FakeSES()
+    if blocked:
+        s.contact = {"UnsubscribeAll": True}
+    calls = refuse(s, name, times)
+    assert mailing.eligible(s, A.address) is not blocked
+    assert naps == [1, 2, 4][:times]
+    assert len(calls) == times + 1
+    assert all(call == calls[0] and call["EmailAddress"] == A.address for call in calls)
+
+
+@pytest.mark.parametrize("name", ["get_suppressed_destination", "get_contact"])
+def test_a_lookup_that_stays_throttled_stops_the_run_before_a_send(ctx, naps, name):
+    db, reader, ses, batch = ctx
+    calls = refuse(ses, name, 4)
+    with pytest.raises(Throttled):
+        tick(db, reader, ses, RUN, batch, T + 2 * HOUR)
+    assert (len(calls), naps, ses.sent) == (4, [1, 2, 4], [])
+    assert not db.execute("SELECT 1 FROM delivery").fetchone()
+
+
+@pytest.mark.parametrize("name", ["get_suppressed_destination", "get_contact"])
+def test_another_lookup_failure_is_not_asked_again(naps, name):
+    s = FakeSES()
+    calls = refuse(s, name, 1, TimeoutError)
+    with pytest.raises(TimeoutError):
+        mailing.eligible(s, A.address)
+    assert (len(calls), naps) == (1, [])
+
+
+def test_a_throttled_send_is_not_sent_again(ctx, naps):
+    db, reader, ses, batch = ctx
+    calls = refuse(ses, "send_email", 1)
+    with pytest.raises(Throttled):
+        tick(db, reader, ses, RUN, batch, T + 2 * HOUR)
+    assert (len(calls), naps, ses.enabled) == (1, [], False)
+
+
+def test_the_real_client_names_the_throttling_error():
+    ses = boto3.client(
+        "sesv2", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x"
+    )
+    code = "TooManyRequestsException"
+    assert ses.exceptions.from_code(code) is ses.exceptions.TooManyRequestsException
 
 
 def test_metrics_dedup_and_preview_separation(ctx):

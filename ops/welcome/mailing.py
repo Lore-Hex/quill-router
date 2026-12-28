@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -22,6 +23,11 @@ if TEST_TO and not re.fullmatch(r"[a-z0-9][a-z0-9._+-]*@nytex\.com", TEST_TO):
 CONFIG = "trustedrouter-welcome"
 LIST = "trustedrouter-marketing"
 EXPERIMENT = "welcome-v1"
+# SES answers about one lookup of a subscriber a second, and a tick makes two for
+# each email. A lookup changes nothing, so one that is throttled is asked again;
+# a send never is. The waits are short: the task is stopped after 270 seconds, and
+# a send that is cut off by that has to be reconciled by hand.
+RETRY_LOOKUP = (1, 2, 4)
 UNSUB = "{{amazonSESUnsubscribeUrl}}"
 POSTAL = "Lore Hex Corp, 1111 Brickell Ave, FL 10, Miami, FL 33131"
 FILES = {
@@ -256,14 +262,23 @@ def preflight(ses):
     ses.get_contact_list(ContactListName=LIST)
 
 
+def lookup(ses, ask, **what):
+    for backoff in RETRY_LOOKUP:
+        try:
+            return ask(**what)
+        except ses.exceptions.TooManyRequestsException:
+            time.sleep(backoff)
+    return ask(**what)
+
+
 def eligible(ses, address, *, allow_new=False):
     try:
-        ses.get_suppressed_destination(EmailAddress=address)
+        lookup(ses, ses.get_suppressed_destination, EmailAddress=address)
         return False
     except ses.exceptions.NotFoundException:
         pass
     try:
-        entry = ses.get_contact(ContactListName=LIST, EmailAddress=address)
+        entry = lookup(ses, ses.get_contact, ContactListName=LIST, EmailAddress=address)
     except ses.exceptions.NotFoundException:
         return allow_new
     return not entry.get("UnsubscribeAll") and not any(

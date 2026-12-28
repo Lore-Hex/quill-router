@@ -93,6 +93,10 @@ Ledger writes are spaced about a second apart and a `429` from Cloud Storage is
 retried a few times; a `429` stores nothing, and the generation check still
 guards the retry. Any other write failure stops the run as before.
 
+SES throttles its two lookups of a subscriber (the suppression list and the
+contact) at about one a second. A throttled lookup is asked again after 1, 2
+and 4 seconds, then the run stops before the send. A send is never repeated.
+
 An alert policy, "Welcome worker is failing or stopped", emails the
 "TrustedRouter security alerts" channel after three failed runs in 30 minutes,
 or 30 minutes without a successful run. One failed run that recovers on the
