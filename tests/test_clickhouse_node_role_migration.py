@@ -9,7 +9,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
+
+from tests.test_spanner_delivery import END, ROWS, START, _Database, delivery_source
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/deploy/migrate_clickhouse_node_role.sh"
@@ -146,24 +149,31 @@ def test_a_run_that_stopped_partway_is_completed_by_the_next(tmp_path: Path) -> 
     ]
 
 
-def test_the_role_reaches_exactly_the_objects_the_node_programs_use(tmp_path: Path) -> None:
+def test_the_role_reaches_exactly_the_objects_the_node_programs_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert _migrate(tmp_path).returncode == 0
     granted = {table for table, _ in _state(tmp_path)["grants"]}
     assert "tr_entities" not in granted
     # Every Spanner object the five node programs name, besides the legacy
     # heartbeat row they skip under a role, must be granted, and nothing else.
-    used: set[str] = set()
+    # One of them reads by keys and has no statement: what it asks for is written down.
+    database = _Database(ROWS)
+    delivery_source(monkeypatch, database).fetch(start=START, end=END, limit=9)
+    used = set(database.tables)
     for program in (
         "ingest_outbox", "ingest_operational_outbox", "refresh_workspace_directory",
-        "verify_spanner_delivery", "rollup_reservation_overruns",
+        "rollup_reservation_overruns",
     ):
         source = (ROOT / f"clickhouse/{program}.py").read_text()
         used |= set(re.findall(r"(?:FROM|INTO|JOIN)\s+(tr_\w+)", source))
         # A statement split across string literals: "... FROM " "tr_x@{FORCE_INDEX=...}".
         used |= set(re.findall(r'"(tr_\w+)@\{FORCE_INDEX', source))
-        used |= set(re.findall(r'^[A-Z_]*TABLE = "(tr_\w+)"', source, re.M))
+        used |= {
+            table for name, table in re.findall(r'^([A-Z_]*TABLE) = "(tr_\w+)"', source, re.M)
+            if (program, name) != ("ingest_operational_outbox", "HEARTBEAT_TABLE")
+        }
         used |= set(re.findall(r'^SOURCE_VIEW = "(tr_\w+)"', source, re.M))
-    used.discard("tr_entities")
     assert used == granted
 
 
