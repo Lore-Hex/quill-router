@@ -221,13 +221,16 @@ def test_the_second_regions_nodes_have_a_way_out_and_none_in() -> None:
     """No node has an address outside the network, and what one installs and calls is
     outside it. The first region's gateway is older than the configuration."""
     infra = _fleet()
+    project = infra.local("gcp_project_id")
+    path = f"projects/{project}/global/networks/default"
+    the_network = {"default", path, f"https://www.googleapis.com/compute/v1/{path}"}
     for name, node in infra.of(NODE).items():
         (network,) = node.blocks("network_interface")
         assert not network.blocks("access_config") and not network.blocks("ipv6_access_config"), name
-        assert (network.get("network"), network.get("subnetwork")) == ("default", "default"), name
+        assert network.get("network") in the_network and network.get("subnetwork") == "default", name
     router, gateway = (infra.of(f"google_compute_{kind}.fastpath_second") for kind in ("router", "router_nat"))
     subnets = infra.of("google_compute_subnetwork.default")
-    assert [router.get(key) for key in ("region", "network")] == ["us-east4", "default"]
+    assert router.get("region") == "us-east4" and router.get("network") in the_network
     assert [gateway.get(key) for key in ("region", "router")] == [router.get(key) for key in ("region", "name")]
 
     def given(thing: Resource, name: str, default: Any) -> Any:
@@ -235,7 +238,7 @@ def test_the_second_regions_nodes_have_a_way_out_and_none_in() -> None:
         value = thing.get(name) if name in thing.body.given else None
         return default if value is None else value
 
-    assert {given(thing, "project", infra.local("gcp_project_id")) for thing in (router, gateway)} == {infra.local("gcp_project_id")}
+    assert {given(thing, "project", project) for thing in (router, gateway, subnets["us-east4"], *infra.of(NODE).values())} == {project}
     # Google finds its own addresses, and gives them to this subnet alone.
     assert gateway.get("nat_ip_allocate_option") == "AUTO_ONLY"
     assert gateway.get("source_subnetwork_ip_ranges_to_nat") == "LIST_OF_SUBNETWORKS"
@@ -243,10 +246,12 @@ def test_the_second_regions_nodes_have_a_way_out_and_none_in() -> None:
     assert set(served.get("source_ip_ranges_to_nat")) == {"ALL_IP_RANGES"}
     # It serves machines, on the way to the outside.
     assert "ENDPOINT_TYPE_VM" in given(gateway, "endpoint_types", ["ENDPOINT_TYPE_VM"])
-    assert given(gateway, "type", "PUBLIC") == "PUBLIC" and not given(gateway, "nat_ips", [])
-    assert (subnets["us-east4"].get("name"), subnets["us-east4"].get("network")) == ("default", "default")
-    # It is told of the subnet by reference, and of the second region's.
-    assert served.get("name") == subnets["us-east4"].get("self_link") != subnets["us-central1"].get("self_link")
+    assert given(gateway, "type", "PUBLIC") == "PUBLIC"
+    assert not given(gateway, "nat_ips", []) and not given(gateway, "initial_nat_ips", [])
+    assert subnets["us-east4"].get("name") == "default" and subnets["us-east4"].get("network") in the_network
+    # It is told of the subnet by either reference, and of the second region's.
+    assert served.get("name") in {subnets["us-east4"].get(key) for key in ("self_link", "id")}
+    assert served.get("name") not in {subnets["us-central1"].get(key) for key in ("self_link", "id")}
 
 
 def test_the_first_regions_nodes_have_their_range_before_the_second_has_a_node() -> None:
