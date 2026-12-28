@@ -270,7 +270,7 @@ def test_the_capacity_limits_match_the_reviewed_contract():
     assert runtime.MAX_STATE_BYTES == 300_000_000
     assert runtime.MAX_COMPRESSED_BYTES == 130_000_000
     assert checkpoint_index.MAX_HASHES == 1_200_000
-    assert gateway_attempts.MAX_AUDITS == 20_000
+    assert gateway_attempts.MAX_AUDITS == 50_000
     assert gateway_attempts.MAX_MILESTONES == 50_000
     assert runtime.MAX_BILLING_OWNERS == 50_000
     assert runtime.MAX_BILLING_DIRECTORY_AGE == dt.timedelta(hours=1)

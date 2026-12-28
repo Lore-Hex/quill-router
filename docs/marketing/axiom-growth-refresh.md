@@ -114,7 +114,7 @@ when nothing was exported for an hour, when the gateway cursor is behind the
 export and an hour behind run time, or when the billing-owner directory has been
 stale or unavailable for an hour (`infra/growth_export_alerts.tf`). The limits are
 500,000 acquisition events, 150,000 usage rows, 300 MB of JSON, 130 MB of gzip,
-1,200,000 projection hashes, 20,000 retained gateway audits, 50,000 gateway
+1,200,000 projection hashes, 50,000 retained gateway audits, 50,000 gateway
 milestones, and 50,000 billing owners (matching `MAX_WORKSPACES` in
 `clickhouse/refresh_workspace_directory.py`).
 Memory and time follow them, so they are raised only with runs at the new ones,
@@ -231,23 +231,29 @@ the present, and never fabricates missing starts.
 
 Each scheduled run can replay up to twelve five-minute windows. A window also
 re-reads the two minutes before it for late deliveries, but never before
-`gateway_settled_through`, the end of the last window read more than twenty
-minutes after its end. That history is final and already compacted, and at peak
+`gateway_settled_through`, the end of the last window read twenty minutes or more
+after its end. That history is final and already compacted, and at peak
 density an overlap of ten minutes alone held about 14,500 audits, so no window fit
 the budget (the cursor stalled at 2026-09-28 06:15Z for a month). Until December 28
 the overlap was ten minutes and history was final after an hour: in a burst a run
 then read one window or none, and the cursor fell an hour behind. A window ends a
-minute before its run, so near the present an audit is missed when it comes more
-than three minutes late. The latest of the 58 days before came after 78 seconds. A
-window too dense to be read with its overlap is read without it once it is twenty
+minute before its run, so every audit that comes within three minutes is found, and
+a later one only sometimes. The latest of the 58 days before came after 78 seconds.
+A window too dense to be read with its overlap is read without it once it is twenty
 minutes old, and in halves if it still does not fit. When a tail read near the
 present has since settled, it is re-read once, alone, before settled replay
 continues; a run that completes only that re-read reports `catching_up` without
 moving the cursor. All windows share the existing twenty-page / 20,000-source-record
 budget and a sixty-second source deadline. Page requests use at most ten seconds.
 This runs off the inference path, with no Spanner access or additional worker.
+The writer trial (`ops/growth-source-replay`) must run the worker's own image: it
+refuses the receipts of a collector that read other windows.
 Dense or slow windows retry next run; incomplete pages never advance the cursor.
-The 20,000-audit checkpoint cap still fails rather than truncating records.
+The checkpoint keeps completed pairs for ten minutes behind the cursor, longer than
+the overlap: a request refused before its workspace was known is attributed by the
+next one of the same credential. With the window that is up to fifteen minutes of
+audits, about 400 bytes each. The cap of 50,000 (20,000 until December 28) still
+fails rather than truncating records.
 The source filter and projector read the audit line from `jsonPayload.message`
 or `jsonPayload.MESSAGE`: Confidential Space launcher images wrote `MESSAGE`
 until VMs picked up a newer image on 2026-10-06. A changed source filter needs
@@ -264,7 +270,7 @@ is 2026-09-28 06:30Z to 2026-10-29 20:40Z. Before calling any future recovery
 complete, confirm the bucket holds audits for the replayed span.
 
 Buffered evidence is projected before compaction. Completed pairs are retained
-through the overlap, unmatched records keep the existing three-day horizon, and
+for those ten minutes, unmatched records keep the existing three-day horizon, and
 first-attempt milestones survive in the compact checkpoint. Expiry follows the
 historical cursor while recovering, so wall time cannot erase a historical start
 before its matching end is read. Axiom ingest must succeed before checkpointing.

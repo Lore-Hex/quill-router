@@ -13,7 +13,7 @@ from clickhouse.refresh_workspace_directory import _project_workspace
 from scripts.axiom_growth import gateway_attempts as ga
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth import runtime
-from tests.test_axiom_growth_worker import NOW, FakeIO, cycle, state
+from tests.test_axiom_growth_worker import NOW, FakeIO, cycle, event, state
 
 
 def audit(stage, *, status=200, workspace='ws-private', instance='vm-1', route='/v1/responses'):
@@ -88,9 +88,19 @@ def test_gateway_health_and_user_controlled_routes_are_not_marketing_events():
 
 def test_gateway_failed_delivery_keeps_watermark_and_replay_ids(monkeypatch):
     monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
+    signup = event(workspace_fingerprint=m.digest('ws-private'), account_fingerprint='b'*64,
+                   _time=(NOW-dt.timedelta(minutes=4)).isoformat())
+    pair = [ga.project(audit('start')), ga.project(audit('end', status=429))]
     class IO(FakeIO):
+        def __init__(self, **given):
+            super().__init__([signup], **given)
+            self.read = []
         def gateway_audits(self, start, end):
-            return [ga.project(audit('start')), ga.project(audit('end', status=429))]
+            found = [r for r in pair if start <= m.date(r['_time']) < end]
+            self.read += found
+            return copy.deepcopy(found)
+        def attempts(self):
+            return [r for r in self.sent if r['event'] == 'growth.gateway_attempt']
     original = state()
     original['watermark'] = (NOW-dt.timedelta(minutes=5)).isoformat()
     before = copy.deepcopy(original)
@@ -99,10 +109,17 @@ def test_gateway_failed_delivery_keeps_watermark_and_replay_ids(monkeypatch):
     assert original == before
     io = IO()
     updated, _ = cycle(original, io, NOW)
-    assert len(updated['gateway_audits']) == 2
-    # The next run comes while the pair is still inside the overlap: it is read again.
-    again, changed = cycle(updated, IO(), NOW+dt.timedelta(seconds=30))
-    assert changed == 0 and len(again['gateway_audits']) == 2
+    assert updated['gateway_watermark'] == (NOW-dt.timedelta(minutes=1)).isoformat()
+    sent, = io.attempts()
+    assert sent['event_id'] == m.digest('gateway-attempt-snapshot:' + pair[0]['attempt_id'])
+    assert (sent['paired'], sent['http_status']) == (True, 429)
+    assert (sent['started_at'], sent['finished_at']) == (pair[0]['_time'], pair[1]['_time'])
+    # The next run reads the pair once more, and has nothing new to send.
+    io = IO()
+    again, changed = cycle(updated, io, NOW+dt.timedelta(minutes=5))
+    assert io.read == pair and changed == 0 and not io.attempts()
+    assert io.sent[-1]['gateway_status'] == 'current'
+    assert again['gateway_watermark'] == (NOW+dt.timedelta(minutes=4)).isoformat()
 
 
 def test_billing_owner_projection_never_claims_historical_caller():

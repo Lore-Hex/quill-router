@@ -221,8 +221,8 @@ def test_gateway_stalled_alert_fires_after_an_hour_and_not_for_one_slow_cycle(
 ) -> None:
     strategy = _only(_policy("growth_export_gateway_stalled"), "alert_strategy")
     assert _only(strategy, "notification_rate_limit").get("period") == "86400s"
-    # Late runs come every five minutes and keep it open; without one it closes within hours, not a day.
-    assert 1800 <= int(strategy.get("auto_close").removesuffix("s")) <= 4 * 3600
+    # Late runs come every five minutes and keep it open; an hour without one closes it.
+    assert strategy.get("auto_close") == "3600s"
     monkeypatch.setenv("GROWTH_GATEWAY_ATTEMPTS_ENABLED", enabled)
     run_at = dt.datetime(2026, 12, 24, 5, 0, 0, tzinfo=dt.UTC)
     watermark = run_at
