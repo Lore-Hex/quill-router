@@ -2758,7 +2758,10 @@ def _authorize_gateway_sync_impl(
             if (peanut_delivery_eligible and not idempotent_replay
                     and not api_key.expires_at and not api_key.python_admission_only
                     and not api_key.management and not api_key.app_id and not api_key.scopes
-                    and not api_key.batch_restriction and not api_key.tags
+                    and not api_key.batch_restriction
+                    # Stored accounting defaults belong to the key, not the
+                    # caller. Each fresh hold must record them unchanged.
+                    and body.tags is None and api_key.tags == effective_tags == authorization.tags
                     and api_key.limit_microdollars is None and api_key.limit_daily_microdollars is None
                     and api_key.limit_weekly_microdollars is None and api_key.limit_monthly_microdollars is None
                     and not body.session_id and not body.inference_receipt and not body.rampart_applied):
