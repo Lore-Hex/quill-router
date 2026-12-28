@@ -178,10 +178,9 @@ what to do, depends on which resource is near or over its limit:
   the gateway collector stops advancing (`gateway_status=unavailable`) and the
   writer trial stops receiving reference receipts. When `gateway_lag_seconds`
   reaches 7200 (two hours behind run time while behind the export cursor; one
-  slow cycle, a burst, or a healthy export catch-up where both cursors match does
-  not fire it), `growth_export_gateway_stalled` fires (during a healthy replay after an
-  interruption, `gateway_lag_seconds` falls from line to line until it catches
-  up). Inspect
+  slow cycle or a healthy export catch-up where both cursors match does not fire
+  it), `growth_export_gateway_stalled` fires. While the collector catches up,
+  `gateway_lag_seconds` falls over several runs; if it does not, inspect
   `growth.gateway_collection_failed` (`error_class` and `failed_at`) and
   `growth.gateway_replanned` for the failure cause, and `limiting_resource` for
   the nearest saved limit, before raising the audit or milestone bound or
@@ -242,11 +241,14 @@ budget and a sixty-second source deadline. Page requests use at most ten seconds
 This runs off the inference path, with no Spanner access or additional worker.
 Dense or slow windows retry next run; incomplete pages never advance the cursor.
 In a burst of more than about 1,300 audits a minute a window with its overlap does
-not fit into twenty pages, so the cursor stands still until the audits are an hour
-old and are read without the overlap: up to about 4,000 a minute then keep pace, an
-hour late, and the cursor is back at the present soon after the burst. So the lag's
-alert fires at two hours, not at one, where it met every burst just as it began to
-heal (December 28).
+not fit into twenty pages, so the cursor stands still until the window is an hour
+old and is read without the overlap. The collector then runs about an hour late,
+and usually comes back to the present once traffic is light again; while traffic
+stays steady it can remain most of an hour behind, which fires no alert. The lag's
+alert is therefore at two hours, not at one, where it fired just as the catching up
+began (December 28). The recovery is not guaranteed: more audits in one window, or
+in the one re-read of a settled tail, than twenty pages hold, or more than the
+checkpoint's cap, keep the cursor where it is, and then the alert is right.
 The 20,000-audit checkpoint cap still fails rather than truncating records.
 The source filter and projector read the audit line from `jsonPayload.message`
 or `jsonPayload.MESSAGE`: Confidential Space launcher images wrote `MESSAGE`

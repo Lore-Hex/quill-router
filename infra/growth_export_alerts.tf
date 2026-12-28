@@ -28,8 +28,8 @@
 # GATEWAY LAGGING. Acquisition and usage keep committing while the gateway
 # collector's cursor is behind the export's and two hours or more behind the run
 # time. Zero when the gateway cursor matches the export cursor, so a healthy
-# export catch-up does not fire it. During a healthy gateway replay after an
-# interruption, `gateway_lag_seconds` falls from line to line. Reads all
+# export catch-up does not fire it. A burst of requests can put the cursor about
+# an hour behind, and it then usually catches up: hence two hours. Reads all
 # committed lines, including replans. One notification a day while it lasts.
 #
 # DIRECTORY STALE. Acquisition and usage keep committing while the billing-owner
@@ -154,7 +154,7 @@ resource "google_monitoring_alert_policy" "growth_export_gateway_stalled" {
   }
 
   documentation {
-    content   = "The growth export's gateway collector cursor is behind the committed export cursor and two hours or more behind run time (`gateway_lag_seconds` on `growth.checkpoint_committed`, which is 0 when the gateway cursor is not behind the export cursor). A burst of requests alone does not do this: its audits are read without the overlap once they are an hour old, and the lag falls again. Acquisition and daily usage continue exporting, but gateway attempts are unavailable or lagging and the independent writer trial cannot get reference receipts. During a healthy replay after an interruption, `gateway_lag_seconds` falls from line to line until it catches up; if it does not fall, read the job's newest lines: `growth.gateway_collection_failed` names the failure cause via `error_class` and `failed_at`, and `growth.gateway_replanned` shows a narrower historical window. `limiting_resource` on `growth.checkpoint_committed` names only the nearest limit of what was saved; a read refused for its size never gets there. Recovery steps: \"Gateway Attempt Recovery\" and \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
+    content   = "The growth export's gateway collector cursor is behind the committed export cursor and two hours or more behind run time (`gateway_lag_seconds` on `growth.checkpoint_committed`, which is 0 when the gateway cursor is not behind the export cursor). A burst of requests can put the cursor about an hour behind, and it then usually catches up; at two hours it has not. Traffic alone can still be the cause, if one window has more than a run may read or the saved state may hold. Acquisition and daily usage continue exporting, but gateway attempts are unavailable or lagging and the independent writer trial cannot get reference receipts. While it catches up, `gateway_lag_seconds` falls over several runs; if it does not, read the job's newest lines: `growth.gateway_collection_failed` names the failure cause via `error_class` and `failed_at`, and `growth.gateway_replanned` shows a narrower historical window. `limiting_resource` on `growth.checkpoint_committed` names only the nearest limit of what was saved; a read refused for its size never gets there. Recovery steps: \"Gateway Attempt Recovery\" and \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
     mime_type = "text/markdown"
   }
 
