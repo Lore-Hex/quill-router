@@ -522,24 +522,60 @@ def test_no_turn_begins_after_the_deadline(ctx, clock, start, seconds, sent):
     assert tick(db, reader, ses, RUN, batch, T + 2 * HOUR + 300) == 2 - sent
 
 
-def test_enrolling_takes_no_time_from_the_emails(ctx, clock):
+@pytest.mark.parametrize(
+    ("due", "until", "sent"),
+    [
+        (2, 1000, 2),
+        (9, 10_000, 8),  # a run is full with eight
+        (2, 100, 1),  # the second turn has no time left
+        (2, 0, 0),
+    ],
+)
+def test_all_emails_of_a_run_are_stored_before_it_enrolls(ctx, clock, due, until, sent):
     db, reader, ses, batch = ctx
-    db.execute("INSERT INTO run VALUES(1,?,?,'',1)", (T, T + 1))
+    db.execute("DELETE FROM members")
+    db.execute("INSERT INTO run VALUES(1,?,?,'',1)", (T, T + 20))
     db.execute("INSERT INTO rollout VALUES(1,?)", (T,))
-    new = [person(f"new{i}", T + 1 + i) for i in range(5)]
-    slow_reader(reader, clock, [A, *new], 0)
+    old = [person(f"old{i}", T + i) for i in range(due)]
+    for one in old:
+        enroll(db, one, T)
+    new = [person(f"new{i}", T + 20 + i) for i in range(5)]
+    slow_reader(reader, clock, [*old, *new], 0)
     follow(ses, clock, seconds=100)
+    send = ses.send_email
+
+    def noted(**kw):
+        clock.events.append(("send", kw["Destination"]["ToAddresses"][0]))
+        return send(**kw)
+
+    def stored(ledger):
+        clock.events.append(
+            ("stored", *[r[0] for r in ledger.execute("SELECT status FROM delivery ORDER BY rowid")])
+        )
+
+    ses.send_email = noted
     run = db.execute("SELECT * FROM run").fetchone()
-    assert tick(db, reader, ses, run, batch, T + 1200, until=120) == 1
-    # The email first, and then every new account, however long that takes.
-    assert [event for event in clock.events if event[0] == "get_contact"] == [
-        ("get_contact", a.address) for a in [A, *new]
-    ]
+    assert tick(db, reader, ses, run, batch, T + 1200, checkpoint=stored, until=until) == sent
+    want = []
+    for number, one in enumerate(old[:sent]):
+        before = ["accepted"] * number
+        want += [
+            *asked("get_suppressed_destination", 0, one.address),
+            *asked("get_contact", 0, one.address),
+            ("stored", *before, "pending"),
+            ("send", one.address),
+            ("stored", *before, "accepted"),
+        ]
+    # Then every new account, however long that takes.
+    for one in new:
+        want += asked("get_suppressed_destination", 0, one.address)
+        want += asked("get_contact", 0, one.address)
+    assert clock.events == want
     assert db.execute("SELECT cursor FROM run").fetchone()[0] == T + 600
-    assert db.execute("SELECT count(*) FROM members").fetchone()[0] == 6
-    # The new ones' emails are due in the next run.
+    assert db.execute("SELECT count(*) FROM members").fetchone()[0] == due + 5
+    # Who is still due has a turn in the next run, and the new ones after them.
     run = db.execute("SELECT * FROM run").fetchone()
-    assert tick(db, reader, ses, run, batch, T + 1500) == 5
+    assert tick(db, reader, ses, run, batch, T + 1500) == min(due - sent + 5, 8)
 
 
 def test_metrics_dedup_and_preview_separation(ctx):
