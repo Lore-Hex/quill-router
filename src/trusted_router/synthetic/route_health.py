@@ -1689,7 +1689,7 @@ def report_image_generation_failures(samples: list[SyntheticProbeSample]) -> Non
 
 
 def report_media_route_failures(samples: list[SyntheticProbeSample]) -> None:
-    """Alert on each image, speech or transcription route that failed both tries."""
+    """Alert on each media route that failed every try: two, or one for music."""
     from trusted_router.synthetic.alerts import ops_alert
     from trusted_router.synthetic.components import MEDIA_ROUTE_PROBE_TYPES
 
@@ -1699,11 +1699,14 @@ def report_media_route_failures(samples: list[SyntheticProbeSample]) -> None:
             key = (sample.provider or "unknown", sample.probe_type, sample.model or "unknown")
             by_route.setdefault(key, []).append(sample)
     for (provider, probe_type, model), tries in by_route.items():
+        if any(sample.status == "up" for sample in tries):
+            continue
         # One failed try alone: the second worked and feeds the public row.
-        if len(tries) < 2 or any(sample.status == "up" for sample in tries):
+        # Music is not tried twice, because each try pays for a whole piece.
+        if len(tries) < 2 and probe_type != "music_route":
             continue
         ops_alert(
-            f"media-route-check: {provider} {probe_type} failed twice: {model} "
+            f"media-route-check: {provider} {probe_type} failed{' twice' if len(tries) > 1 else ''}: {model} "
             f"({tries[-1].error_type or 'unknown'}, HTTP {tries[-1].http_status or 'none'})",
             fingerprint=["media-route-check", provider, probe_type, model],
             tags={"route_provider": provider},

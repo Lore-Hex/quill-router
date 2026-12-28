@@ -531,6 +531,17 @@ def test_a_route_that_failed_both_tries_is_one_alert(alerts: list[tuple[str, lis
     )]
 
 
+def test_music_alerts_on_its_only_try(alerts: list[tuple[str, list[str]]]) -> None:
+    """A second try would pay for a second piece, so there is none to wait for."""
+    failed = _sample(A, "down", kind="music", error_type="invalid_music_payload", http_status=200)
+    report_media_route_failures([failed])
+    report_media_route_failures([_sample(B, kind="music")])
+    assert alerts == [(
+        "media-route-check: a music_route failed: a/1 (invalid_music_payload, HTTP 200)",
+        ["media-route-check", "a", "music_route", "a/1"],
+    )]
+
+
 def test_other_samples_never_raise_a_media_alert(alerts: list[tuple[str, list[str]]]) -> None:
     other = _sample(A, "down")
     other.probe_type = "video_generation"
