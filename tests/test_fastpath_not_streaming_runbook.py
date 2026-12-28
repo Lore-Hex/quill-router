@@ -12,7 +12,6 @@ import os
 import re
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -100,8 +99,9 @@ def _block(has: str) -> str:
 
 
 def _read_of(*names: str) -> list[str]:
-    """The section's one command with these words, as a shell gives them to it."""
-    [found] = _reads_of(SECTION, *names)
+    """The section's one command with these words, as a shell gives them to it. The
+    floors of its last part have a test of their own, which runs them."""
+    [found] = _reads_of(SECTION.split(PARTS[-1], 1)[0], *names)
     return found
 
 
@@ -649,9 +649,11 @@ def test_a_release_goes_back_only_to_one_that_reads_the_rows(tmp_path: Path) -> 
     the command of the first size, for whatever a stop leaves the edge told of."""
     assert len(_items("**The releases do not go back.**")) == 2
     assert _items("**Before the first size**")[2].count("git grep") == 1
-    # The block of the first floor itself, as it is shown and copied.
+    # The block of the first floor itself, as it is shown and copied: without the
+    # indentation of its fence.
     part = SECTION.split("**The releases do not go back.**", 1)[1].split("\n1. ", 1)[1].split("\n2. ", 1)[0]
-    (block,) = re.findall(r"^ *```bash\n(.*?)^ *```$", part, flags=re.M | re.S)
+    [(fence, block)] = re.findall(r"^( *)```bash\n(.*?)^ *```$", part, flags=re.M | re.S)
+    block = re.sub(rf"^ {{0,{len(fence)}}}", "", block, flags=re.M)
     floor = "c0505f352e8698b284cef81f134d6a1139d0e1bc"
     assert floor in block
 
@@ -679,7 +681,7 @@ def test_a_release_goes_back_only_to_one_that_reads_the_rows(tmp_path: Path) -> 
     releases["beside"] = commit_of("beside")
 
     def goes(release: str) -> bool:
-        script = re.sub(r"\bHEAD\b", release, textwrap.dedent(block).replace(floor, releases["floor"]))
+        script = re.sub(r"\bHEAD\b", release, block.replace(floor, releases["floor"]))
         return subprocess.run([BASH, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, check=False).returncode == 0  # noqa: S603
 
     assert {name: goes(release) for name, release in releases.items()} == {"before": False, "floor": True, "after": True, "beside": False}
