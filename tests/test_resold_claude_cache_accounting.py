@@ -639,10 +639,12 @@ def test_cached_tokens_do_not_move_a_prompt_to_a_dearer_tier(
 
 
 def _seed_stream(db: FakeSpannerDatabase, authorization: GatewayAuthorization) -> None:
+    hold = authorization.estimated_microdollars
+
     def seed(transaction: Any) -> None:
         insert_reservation(
             transaction, _ParamTypes, reservation_id="reservation", workspace_id="workspace", key_hash="key",
-            ws_shard=0, credit_shard=0, key_shard=0, credit_reserved_micro=40_000, key_reserved_micro=40_000,
+            ws_shard=0, credit_shard=0, key_shard=0, credit_reserved_micro=hold, key_reserved_micro=hold,
             hold_usage_type="Credits", authorization_id=authorization.id, idempotency_scope=None,
             idempotency_fingerprint=None, expires_at=STREAM_NOW + timedelta(seconds=30),
         )
@@ -650,12 +652,12 @@ def _seed_stream(db: FakeSpannerDatabase, authorization: GatewayAuthorization) -
 
     db.run_in_transaction(seed)
     db.typed.setdefault(CREDIT_BALANCE_TABLE, {})[("workspace", 0)] = {
-        "workspace_id": "workspace", "shard": 0, "total_credits": 1_000_000, "total_usage": 0, "reserved": 40_000,
+        "workspace_id": "workspace", "shard": 0, "total_credits": 1_000_000, "total_usage": 0, "reserved": hold,
         "source_updated_at": None, "updated_at": None,
     }
     db.typed.setdefault(KEY_LIMIT_TABLE, {})[("key", 0)] = {
         "key_hash": "key", "shard": 0, "limit_microdollars": 1_000_000, "include_byok": True, "usage": 0,
-        "byok_usage": 0, "reserved": 40_000, "day_usage": 0, "day_start": None, "week_usage": 0, "week_start": None,
+        "byok_usage": 0, "reserved": hold, "day_usage": 0, "day_start": None, "week_usage": 0, "week_start": None,
         "month_usage": 0, "month_start": None,
     }
 
@@ -725,7 +727,9 @@ def test_the_reaper_books_the_charge_that_a_late_cache_count_lowered(monkeypatch
         db, _ParamTypes, now=STREAM_NOW + timedelta(seconds=301), snapshot_booking_enabled=True)
     assert result.snapshot_bookings == 1
     assert db.reservations["reservation"]["actual_micro"] == STREAM_CHARGE
-    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["total_usage"] == STREAM_CHARGE
+    credit, key = db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)], db.typed[KEY_LIMIT_TABLE][("key", 0)]
+    assert (credit["total_usage"], credit["reserved"]) == (STREAM_CHARGE, 0)
+    assert (key["usage"], key["reserved"]) == (STREAM_CHARGE, 0)
 
 
 @pytest.mark.parametrize(("model_id", "provider", "upstream_id"), STREAMS)
