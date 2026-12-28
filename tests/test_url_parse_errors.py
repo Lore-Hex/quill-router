@@ -16,6 +16,7 @@ from tests.test_paypal_processing_fees import _paypal_signature_headers, _verifi
 from tests.test_provider_trust_slice1b import paypal_event
 from tests.test_request_tagging import _create_tagged_key
 from tests.test_ses_notifications import _envelope, _self_signed_cert_and_key
+from tests.test_ses_topic_allowlist import OURS, _subscription, sign  # noqa: F401 - sign is a fixture
 from trusted_router.main import create_app
 from trusted_router.storage import STORE
 
@@ -215,6 +216,55 @@ def test_sns_valid_cert_url_still_verifies_through_route(client, monkeypatch):
     response = client.post("/internal/ses/notifications", json=message)
     assert response.status_code == 200, response.text
     assert response.json() == {"data": {"kind": "Bounce", "blocked_count": 0, "replayed": False}}
+
+
+SUBSCRIBE_URL = "https://sns.us-east-1.amazonaws.com/?Action=ConfirmSubscription&Token=token"
+
+
+@pytest.mark.parametrize("url", [
+    None,  # Not a URL at all: the refusal that every malformed one shares.
+    *MALFORMED,
+    SUBSCRIBE_URL.replace(".com/", ".com:abc/"),
+    SUBSCRIBE_URL,
+])
+def test_sns_subscribe_url_boundary(client, sign, httpx_mock, url):  # noqa: F811
+    # Catch any accidental fetch, including ports httpx accepts but urllib rejects.
+    httpx_mock.add_response(url=url if url == SUBSCRIBE_URL else None, is_optional=url != SUBSCRIBE_URL)
+    message = sign({**_subscription(OURS, "msg-subscribe-url"), "SubscribeURL": url})
+    response = client.post("/internal/ses/notifications", json=message)
+    if url == SUBSCRIBE_URL:
+        assert response.status_code == 200, response.text
+        assert response.json() == {"data": {"confirmed": True, "topic_arn": OURS}}
+        assert [str(request.url) for request in httpx_mock.get_requests()] == [url]
+    else:
+        assert response.status_code == 400, response.text
+        assert response.json() == _error("missing SubscribeURL")
+        assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.parametrize("url", [
+    SUBSCRIBE_URL.replace("token", "to\nken"),  # httpx.InvalidURL
+    SUBSCRIBE_URL.replace("sns.us-east-1.amazonaws.com", "999.999.999.999"),  # httpx.InvalidURL
+    SUBSCRIBE_URL.replace("sns.us-east-1", "sns."),  # UnicodeError, for the empty host label
+])
+def test_sns_subscribe_url_that_only_the_request_refuses(client, sign, monkeypatch, url):  # noqa: F811
+    # urllib parses these. The real httpx.get refuses each before any lookup, with an error
+    # that is not an HTTPError. A proxy would be sent the host instead, so none is used.
+    monkeypatch.setenv("no_proxy", "*")
+    message = sign({**_subscription(OURS, "msg-subscribe-url"), "SubscribeURL": url})
+    response = client.post("/internal/ses/notifications", json=message)
+    assert response.status_code == 502, response.text
+    assert response.json() == _error("failed to confirm SNS subscription", status=502, kind="internal_error")
+
+
+def test_sns_confirmation_with_a_broken_redirect_can_be_retried(client, sign, httpx_mock):  # noqa: F811
+    # httpx raises InvalidURL for this Location too. The SubscribeURL is good, so the answer
+    # has to be one that SNS retries (a 5xx), not the refusal of a malformed URL.
+    httpx_mock.add_response(url=SUBSCRIBE_URL, status_code=302, headers={"location": "https:bad"})
+    message = sign({**_subscription(OURS, "msg-subscribe-url"), "SubscribeURL": SUBSCRIBE_URL})
+    response = client.post("/internal/ses/notifications", json=message)
+    assert response.status_code == 502, response.text
+    assert response.json() == _error("failed to confirm SNS subscription", status=502, kind="internal_error")
 
 
 @pytest.mark.parametrize("url", [*MALFORMED, "https://api-m.paypal.com/v2/payments/captures/capture1"])
