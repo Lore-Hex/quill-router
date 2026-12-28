@@ -846,13 +846,21 @@ locals {
   #   same order.
   # 9d3c7fabc (#4164): an edge counts a heartbeat's cached input once,
   #   whatever the provider, as Python does since the same change (#4153): a
-  #   heartbeat's input is the whole prompt. Until the routers and the nodes both have
-  #   it, a compared heartbeat of a stream with cached input can differ, so no size of
-  #   step 14 is counted before both do. The release has the file of the second
-  #   region's check, whose command its own tests ran (#4164). No flag of the unit,
-  #   policy member, permission or startup attribute is new. The nodes, one at a time
-  #   with the other serving, then the load generator ("Taking a pinned release"). The
-  #   way back is f04ded16c, in the same order.
+  #   heartbeat's input is the whole prompt. Until then both counted a Claude
+  #   stream's cached tokens twice, which could stop the stream too early and charge
+  #   it too much if it was reaped. The routers have the change first, and an edge of
+  #   an older release goes on as before until its node is rolled or replaced: for the
+  #   heartbeats that it answers (step 14's tenth) nothing gets worse, and one that it
+  #   passes on can differ from Python's answer. So a page "heartbeat_differs" is looked
+  #   up by its authorization first: a Claude stream with cached input is this,
+  #   and any other difference stops step 14 as always. No size of step 14 is counted
+  #   before the routers and every serving node have it. The release's commit has the
+  #   file of the second region's check, whose command its tests ran (#4164). No flag
+  #   of the unit, policy member, permission or startup attribute is new. The nodes,
+  #   one at a time with the other serving, then the load generator ("Taking a pinned
+  #   release"). The way back is f04ded16c, in the same order; its edges count twice
+  #   again, so if the nodes are to stay on it, they answer no heartbeats
+  #   (TR_FASTPATH_EDGE_HEARTBEAT_PERCENT at 0).
   fastpath_release        = "9d3c7fabc0a0f6fe41931c81c5c45c1d2e40b121"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
