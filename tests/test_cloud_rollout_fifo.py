@@ -146,9 +146,8 @@ def test_two_free_slots_admit_two_earliest_clouds_in_any_poll_order(system):
     pytest.param(lambda tickets: tickets[1::2] + tickets[::2], id="every other one first"),
 ])
 @pytest.mark.parametrize("each", [
-    pytest.param(1, id="cloud by cloud"),
-    # Of one cloud, a control plane and a gateway come one right after the other.
-    pytest.param(2, id="two of each cloud"),
+    pytest.param(1, id="control planes alone, cloud by cloud"),
+    pytest.param(2, id="a control plane and a gateway of each cloud"),
 ])
 def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(system, first_to_ask, between, each):
     """Nine deploys or twelve, each a process of its own, take turns: one that waits asks,
@@ -158,7 +157,7 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(sy
     thread and no clock in it."""
     arrivals = [cloud for cloud in rollout.CLOUDS for _ in range(each)] * (4 - each)
     order = {cloud: [QR.format(i) for i, c in enumerate(arrivals) if c == cloud] for cloud in rollout.CLOUDS}
-    tickets = [enqueue(system, cloud, QR.format(i), ("control-plane", "gateway")[i % 2])
+    tickets = [enqueue(system, cloud, QR.format(i), ("control-plane", "gateway")[i % each])
                for i, cloud in enumerate(arrivals)]
     # Whose turn it is, and what each does in it.
     turns, inside, lost, busy = deque(first_to_ask(tickets)), [], [], []
@@ -199,7 +198,8 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(sy
         except rollout.Refused as refusal:
             # The journal was lost each time that it was tried, and nothing was
             # written. A lease that is held is never refused for being busy.
-            assert "contention" in str(refusal)
+            if isinstance(refusal, rollout.Busy) or "contention" not in str(refusal):
+                raise
         finally:
             inside.pop()
         turns.append(ticket)
