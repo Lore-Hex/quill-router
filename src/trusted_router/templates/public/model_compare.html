@@ -15,9 +15,7 @@
     <h1>{{ heading }}</h1>
   </div>
   <p class="compare-lead">{% if board.verdict %}<strong>Practical read:</strong> {# Phones show the short form (compare.css); both come from the same live data. #}<span class="compare-verdict-full">{{ board.verdict }}</span><span class="compare-verdict-short">{{ board.verdict_short }}</span>{% else %}{{ hero_pitch }}{% endif %}</p>
-  {% if left.id == "inclusionai/ling-3.2-flash" and right.id in ("moonshotai/kimi-k3", "moonshotai/kimi-k3.1-pro") %}
-  <p>Looking for Kimi 3.2 Flash? The Flash model in this table is inclusionAI’s Ling. For Moonshot’s model, open <a href="/models/moonshotai/kimi-k3-2-flash">Kimi K3.2 Flash pricing and API details</a>.</p>
-  {% endif %}
+  {% with left_id = left.id, right_id = right.id %}{% include "public/_kimi_flash_pointer.html" %}{% endwith %}
   {% if left.id == 'qwen/qwen3.6-35b-a3b' and right.id == 'qwen/qwen4-max' %}
   <p>Looking for Qwen4 35B A3B? See <a href="/models/qwen/qwen4-35b-a3b">Qwen4 35B A3B pricing, providers and API details</a>.</p>
   {% endif %}
