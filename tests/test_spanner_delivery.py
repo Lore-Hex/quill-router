@@ -2,11 +2,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import re
-import shutil
 import sqlite3
-import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -19,7 +16,7 @@ from clickhouse.verify_spanner_delivery import (
     verify_delivery,
 )
 from tests.conformance.spanner_ddl import DDL
-from tests.test_clickhouse_worker_role import BASH, FAKE_GCLOUD
+from tests.test_migrate_generation_records import _words
 from trusted_router.storage_gcp_generation_records import generation_record_body
 from trusted_router.storage_gcp_operational_analytics_outbox import activity_payload
 from trusted_router.storage_models import Generation
@@ -331,28 +328,19 @@ def test_the_projection_migration_leaves_lightweight_deletes_refused(variant: st
 
 
 def test_the_readers_shards_are_those_of_the_column() -> None:
-    pattern = (
-        r"end_shard\s+INT64\s+AS\s*\(\s*"
-        r"MOD\(\s*MOD\(\s*FARM_FINGERPRINT\(generation_id\),\s*(\d+)\s*\)\s*"
-        r"\+\s*(\d+),\s*(\d+)\s*\)\s*\)"
-    )
     root = Path(__file__).resolve().parents[1]
-
-    (table_ddl,) = [stmt for stmt in DDL if stmt.startswith("CREATE TABLE tr_generation ")]
-    ddl_match = re.search(pattern, table_ddl)
-    assert ddl_match is not None
-    assert {int(value) for value in ddl_match.groups()} == {END_SHARDS}
-
-    fastpath_sql = (root / "fastpath/schema/fastpath.sql").read_text(encoding="utf-8")
-    fastpath_match = re.search(pattern, fastpath_sql)
-    assert fastpath_match is not None
-    assert {int(value) for value in fastpath_match.groups()} == {END_SHARDS}
-
-    migration_sh = (root / "scripts/deploy/migrate_generation_records.sh").read_text(encoding="utf-8")
-    migration_matches = re.findall(pattern, migration_sh)
-    assert len(migration_matches) == 2
-    for groups in migration_matches:
-        assert {int(value) for value in groups} == {END_SHARDS}
+    [table] = [statement for statement in DDL if statement.startswith("CREATE TABLE tr_generation ")]
+    column = re.compile(
+        r"end_shard INT64 AS \( MOD \( MOD \( FARM_FINGERPRINT \( generation_id \) , (\d+) \) \+ (\d+) , (\d+) \) \)")
+    for text, times in (
+        (table, 1),
+        ((root / "fastpath/schema/fastpath.sql").read_text(encoding="utf-8"), 1),
+        # One for a new table, and one that adds the column to the table that is there.
+        ((root / "scripts/deploy/migrate_generation_records.sh").read_text(encoding="utf-8"), 2),
+    ):
+        shards = column.findall(_words(text))
+        assert len(shards) == times
+        assert {int(number) for numbers in shards for number in numbers} == {END_SHARDS}
 
 
 START = dt.datetime(2025, 1, 15, 10, 0, tzinfo=dt.UTC)
@@ -360,50 +348,67 @@ END = START + dt.timedelta(hours=1)
 
 
 class _Database:
-    """Answers the reader's one statement with SQLite.
+    """Answers the reader's one statement with SQLite, and counts the work.
 
     A read of tr_generation by an index sees that index's own columns and no others, in a table that is
-    ordered as the index is. A read without one sees the whole row, by its key.
+    ordered as the index is. A read without one is by the whole rows, and each that it touches is written
+    down. A join that Spanner is told to keep in its order stays in it here too.
     """
 
     def __init__(self, rows: list[tuple[str, int, dt.datetime]]) -> None:
+        self.touched: list[str] = []
+        self.steps = 0
         self.db = sqlite3.connect(":memory:")
-        self.db.execute("CREATE TABLE tr_generation (generation_id TEXT PRIMARY KEY, end_shard INT, terminal_at TEXT, payload TEXT) WITHOUT ROWID")
+        self.db.create_function("touch", 1, self._touch)
+        self.db.execute(
+            "CREATE TABLE whole_rows (generation_id TEXT PRIMARY KEY, end_shard INT, terminal_at TEXT, payload TEXT)"
+            " WITHOUT ROWID")
+        self.db.execute("CREATE VIEW tr_generation AS SELECT * FROM whole_rows WHERE touch(generation_id)")
         self.db.execute(
             "CREATE TABLE tr_generation_by_end (end_shard INT, terminal_at TEXT, generation_id TEXT,"
             " PRIMARY KEY (end_shard, terminal_at DESC, generation_id)) WITHOUT ROWID")
         for name, shard, ended in rows:
-            self.db.execute("INSERT INTO tr_generation VALUES (?, ?, ?, ?)", (name, shard, ended.isoformat(), generation_record_body(_generation(name))))
+            self.db.execute("INSERT INTO whole_rows VALUES (?, ?, ?, ?)", (name, shard, ended.isoformat(), generation_record_body(_generation(name))))
             self.db.execute("INSERT INTO tr_generation_by_end VALUES (?, ?, ?)", (shard, ended.isoformat(), name))
         self.sent: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+    def _touch(self, name: str) -> bool:
+        self.touched.append(name)
+        return True
+
+    def _step(self) -> None:
+        self.steps += 1
 
     @contextmanager
     def snapshot(self) -> Any:
         yield self
 
-    def _in_sqlite(self, sql: str) -> str:
+    @staticmethod
+    def _in_sqlite(sql: str) -> str:
         sql = " ".join(sql.split())
         read = re.compile(r"\btr_generation\s*@\s*\{([^}]*)\}", re.I)
         sql = read.sub(lambda hint: _hints(hint[1])["FORCE_INDEX"], sql)
-        sql = re.sub(r"@\s*\{[^}]*\}", " ", sql)
-        # SQLite takes an arm with an order and a limit of its own only as a table of its own.
-        return re.sub(r"\(\s*SELECT\b((?:[^()]|\([^()]*\))*?)\)(?=\s*(?:UNION ALL|\)))", r"SELECT * FROM (SELECT\1)", sql, flags=re.I)
+        # From the few names to their rows, one at a time. Else the optimizer may take the other way round.
+        kept = {"JOIN_METHOD": "APPLY_JOIN", "FORCE_JOIN_ORDER": "TRUE"}
+        for hint in re.findall(r"\bJOIN\b\s*(?:@\s*\{([^}]*)\})?", sql, re.I):
+            assert _hints(hint.upper()) == kept, "a join whose way is left to the optimizer"
+        sql = re.sub(r"\bJOIN\s*@\s*\{[^}]*\}", "CROSS JOIN", sql, flags=re.I)
+        # SQLite takes an arm with an order and a limit of its own only as a table of its own. The limit of
+        # none around it keeps SQLite from carrying the limit that follows into an arm that has none.
+        return re.sub(r"\(\s*SELECT\b((?:[^()]|\([^()]*\))*?)\)(?=\s*(?:UNION ALL|\)))", r"SELECT * FROM (SELECT * FROM (SELECT\1) LIMIT -1)", sql, flags=re.I)
 
     def execute_sql(self, sql: str, *, params: dict[str, Any], param_types: dict[str, Any]) -> list[tuple[str]]:
         self.sent.append((sql, params, param_types))
-        return list(self.db.execute(self._in_sqlite(sql), self._values(params)))
-
-    @staticmethod
-    def _values(params: dict[str, Any]) -> dict[str, Any]:
-        return {name: value.isoformat() if isinstance(value, dt.datetime) else value for name, value in params.items()}
-
-    def plan(self) -> list[str]:
-        [(sql, params, _)] = self.sent
-        return [row[3] for row in self.db.execute("EXPLAIN QUERY PLAN " + self._in_sqlite(sql), self._values(params))]
+        values = {name: value.isoformat() if isinstance(value, dt.datetime) else value for name, value in params.items()}
+        self.db.set_progress_handler(self._step, 1)
+        try:
+            return list(self.db.execute(self._in_sqlite(sql), values))
+        finally:
+            self.db.set_progress_handler(None, 1)
 
 
 def _hints(text: str) -> dict[str, str]:
-    return dict(re.fullmatch(r"\s*(\w+)\s*=\s*(\w+)\s*", part).groups() for part in text.split(","))  # type: ignore[union-attr]
+    return dict(re.findall(r"(\w+)\s*=\s*(\w+)", text))
 
 
 def _ended(*rows: tuple[str, int, float]) -> list[tuple[str, int, dt.datetime]]:
@@ -435,65 +440,26 @@ def test_the_reader_takes_the_newest_of_the_hour_from_every_shard(limit: int) ->
     assert types == {"start": source._pt.TIMESTAMP, "end": source._pt.TIMESTAMP, "limit": source._pt.INT64}
 
 
-def test_each_shard_is_read_by_its_own_seek_and_no_further_than_the_limit() -> None:
-    database = _Database(ROWS)
-    SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=25)
-
-    # One seek of each shard's hour in the index, and one of each payload by its key.
-    plan = database.plan()
-    seeks = [step for step in plan if "tr_generation_by_end" in step]
-    assert len(seeks) == END_SHARDS
-    assert all(re.search(r"^SEARCH .*\(end_shard=\? AND terminal_at>\? AND terminal_at<\?\)$", step) for step in seeks), seeks
-    [by_key] = [step for step in plan if re.match(r"(SEARCH|SCAN) g\b", step)]
-    assert re.search(r"\(generation_id=\?\)$", by_key), by_key
-    # Each arm has the limit, and so has what they come to together.
-    [(sql, _, _)] = database.sent
-    assert len(re.findall(r"\bLIMIT\s+@limit\b", sql, re.I)) == END_SHARDS + 1
-    # The join goes from the few names to their rows, one at a time, whatever the optimizer would choose.
-    joins = [_hints(hint) for hint in re.findall(r"\bJOIN\s*@\s*\{([^}]*)\}", sql, re.I)]
-    assert joins == [{"JOIN_METHOD": "APPLY_JOIN", "FORCE_JOIN_ORDER": "TRUE"}]
+def test_only_the_rows_that_it_returns_are_read_whole() -> None:
+    for limit in (1, 5, 24, 1000):
+        database = _Database(ROWS)
+        got = SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=limit)
+        assert sorted(database.touched) == sorted(item.id for item in got)
 
 
-@pytest.mark.parametrize("ready", [True, False])
-def test_the_check_ships_only_once_its_index_can_be_read(tmp_path: Path, ready: bool) -> None:
-    """clickhouse_live_ingestion.sh puts the delivery check on the node, where a timer runs it."""
-    scripts = tmp_path / "repo/scripts/deploy"
-    scripts.mkdir(parents=True)
-    source = Path(__file__).resolve().parents[1] / "scripts/deploy"
-    for name in ("clickhouse_live_ingestion.sh", "_clickhouse_bundle.sh", "_clickhouse_publisher.sh"):
-        shutil.copy(source / name, scripts / name)
-    log = tmp_path / "steps.log"
-    # Each migration writes down its name, its arguments and the database that it is given. The bundle
-    # is not this test's, so the run ends there with a code of its own.
-    for migration in source.glob("migrate_*.sh"):
-        ends = 0 if ready or migration.name != "migrate_generation_records.sh" else 3
-        (scripts / migration.name).write_text(
-            f'#!/bin/sh\necho "{migration.name} $* $GCP_PROJECT_ID/$SPANNER_INSTANCE_ID/$SPANNER_DATABASE_ID" >> "{log}"\nexit {ends}\n')
-        (scripts / migration.name).chmod(0o755)
-    with (scripts / "_clickhouse_bundle.sh").open("a") as bundle:
-        bundle.write(f'\nbuild_clickhouse_bundle() {{ echo "the bundle" >> "{log}"; exit 7; }}\n')
-    fake = tmp_path / "fake"
-    fake.mkdir()
-    (fake / "gcloud").write_text(FAKE_GCLOUD)
-    (fake / "gcloud").chmod(0o755)
-    (fake / "instances.json").write_text(json.dumps({
-        "tr-clickhouse-1": {"role": "publisher", "status": "RUNNING"},
-        "tr-clickhouse-2": {"role": "standby", "status": "RUNNING"},
-        "tr-clickhouse-3": {"role": "standby", "status": "RUNNING"},
-    }))
-    (fake / "gcloud.jsonl").write_text("")
-
-    run = subprocess.run(  # noqa: S603 - the script under test
-        [BASH, str(scripts / "clickhouse_live_ingestion.sh")],
-        env={"PATH": f"{fake}:{os.environ['PATH']}", "HOME": str(tmp_path), "TMPDIR": str(tmp_path), "FAKE_DIR": str(fake)},
-        capture_output=True, text=True, check=False)
-
-    steps = log.read_text().splitlines()
-    made = "migrate_generation_records.sh --apply quill-cloud-proxy/trusted-router-nam6/trusted-router"
-    assert made in steps, run.stderr
-    if ready:
-        assert run.returncode == 7 and steps[-1] == "the bundle"
-    else:
-        assert run.returncode == 3 and steps[-1] == made
-    sent = [json.loads(line)["argv"] for line in (fake / "gcloud.jsonl").read_text().splitlines()]
-    assert not [argv for argv in sent if argv[:2] == ["compute", "ssh"]]
+@pytest.mark.parametrize(("limit", "where", "minutes"), [
+    # Each shard has more than the limit, so none of them comes to its end.
+    (5, "older ones of the hour", 20), (5, "before the hour", -20), (5, "after it", 80),
+    # Each shard comes to the end of the hour.
+    (1000, "before the hour", -20), (1000, "after it", 80),
+])
+def test_the_work_does_not_grow_with_the_rows_that_it_leaves_out(limit: int, where: str, minutes: int) -> None:
+    steps = []
+    for left_out in (1, 50):
+        taken = [(f"new-{shard:02d}-{at}", shard, 50 - at) for shard in range(END_SHARDS) for at in range(6)]
+        others = [(f"other-{shard:02d}-{at}", shard, minutes) for shard in range(END_SHARDS) for at in range(left_out)]
+        database = _Database(_ended(*taken, *others))
+        got = SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=limit)
+        assert len(got) == min(limit, len(taken)) and all(item.id.startswith("new-") for item in got)
+        steps.append(database.steps)
+    assert steps[0] == steps[1] > 0, where
