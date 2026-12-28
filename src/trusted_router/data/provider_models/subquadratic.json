@@ -38,10 +38,10 @@
         "response-format"
       ],
       "supports_reasoning": true,
-      "pricing_valid_until": null,
-      "input_token_price_per_m": 100000,
-      "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 10000
+      "pricing_valid_until": "2027-01-04T01:00:00+00:00",
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 250000,
+      "cached_input_token_price_per_m": 5000
     },
     {
       "display_name": "SubQ Savant 1.5",
@@ -80,10 +80,10 @@
         "response-format"
       ],
       "supports_reasoning": true,
-      "pricing_valid_until": null,
-      "input_token_price_per_m": 100000,
-      "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 10000
+      "pricing_valid_until": "2027-01-04T01:00:00+00:00",
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 250000,
+      "cached_input_token_price_per_m": 5000
     },
     {
       "display_name": "SubQ Snap 1.3",
@@ -105,15 +105,15 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "pricing_source": "https://docs.subq.ai/markdown/using-the-api/models.md",
-      "pricing_valid_until": null,
+      "pricing_valid_until": "2027-01-04T01:00:00+00:00",
       "routable": true,
-      "input_token_price_per_m": 40000,
+      "input_token_price_per_m": 20000,
       "output_token_price_per_m": 0
     }
   ],
   "source": "https://api.subq.ai/v1/models",
   "pricing_source": "https://docs.subq.ai/markdown/using-the-api/models.md",
-  "generated_at": "2026-12-28T08:07:04Z",
+  "generated_at": "2026-12-28T08:24:30Z",
   "price_scale": "microdollars_per_million",
   "model_count": 3
 }
