@@ -54,10 +54,9 @@ start is not reconstructed from latency. HTTP 200 may precede a streaming error;
 settled activation remains the successful-inference measurement. Attempts outside
 GCP are not included until their audit sources have independent collectors.
 
-The collector runs off-path. It reads two minutes again for late deliveries, at
-most 20 pages a run, and buffers at most 50,000 audits (see "Gateway Attempt
-Recovery" in [axiom-growth-refresh.md](axiom-growth-refresh.md)).
-Completed pairs leave the buffer after ten minutes; unmatched records have a
+The collector runs off-path with a ten-minute overlap, 20-page query budget and
+a 20,000-row audit buffer cap within the existing 512 MiB worker.
+Completed pairs leave the buffer after 30 minutes; unmatched records have a
 three-day limit. Only workspaces in an observed signup cohort, with attempts
 after signup and before their first retained settled usage, are exported.
 Absence from organic usage is not treated as evidence of a new customer:

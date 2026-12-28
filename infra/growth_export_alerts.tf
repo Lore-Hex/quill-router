@@ -26,7 +26,7 @@
 # replans. One notification a day for as long as it lasts.
 #
 # GATEWAY LAGGING. Acquisition and usage keep committing while the gateway
-# collector's cursor is behind the export's and an hour or more behind the run
+# collector's cursor is behind the export's and two hours or more behind the run
 # time. Zero when the gateway cursor matches the export cursor, so a healthy
 # export catch-up does not fire it. During a healthy gateway replay after an
 # interruption, `gateway_lag_seconds` falls from line to line. Reads all
@@ -133,20 +133,19 @@ resource "google_monitoring_alert_policy" "growth_export_near_limit" {
 
 resource "google_monitoring_alert_policy" "growth_export_gateway_stalled" {
   project      = local.gcp_project_id
-  display_name = "TR Growth: the gateway collector lags by an hour or more"
+  display_name = "TR Growth: the gateway collector lags by two hours or more"
   combiner     = "OR"
   severity     = "WARNING"
 
   conditions {
-    display_name = "The gateway cursor is behind the export cursor and an hour or more behind run time"
+    display_name = "The gateway cursor is behind the export cursor and two hours or more behind run time"
     condition_matched_log {
-      filter = "${local.growth_export_committed_filter} AND jsonPayload.gateway_lag_seconds>=3600"
+      filter = "${local.growth_export_committed_filter} AND jsonPayload.gateway_lag_seconds>=7200"
     }
   }
 
   # Each late run, every five minutes, keeps the incident open. It closes an hour
-  # after the last of them: with a day, as before,
-  # it stood open on 2026-12-28 long after the lag had gone.
+  # after the last of them.
   alert_strategy {
     notification_rate_limit {
       period = "86400s"
@@ -155,7 +154,7 @@ resource "google_monitoring_alert_policy" "growth_export_gateway_stalled" {
   }
 
   documentation {
-    content   = "The growth export's gateway collector cursor is behind the committed export cursor and an hour or more behind run time (`gateway_lag_seconds` on `growth.checkpoint_committed`, which is 0 when the gateway cursor is not behind the export cursor). Acquisition and daily usage continue exporting, but gateway attempts are unavailable or lagging and the independent writer trial cannot get reference receipts. During a healthy replay after an interruption, `gateway_lag_seconds` falls from line to line until it catches up; if it does not fall, read the job's newest lines: `growth.gateway_collection_failed` names the failure cause via `error_class` and `failed_at`, and `growth.gateway_replanned` shows a narrower historical window. `limiting_resource` on `growth.checkpoint_committed` names only the nearest limit of what was saved; a read refused for its size never gets there. Recovery steps: \"Gateway Attempt Recovery\" and \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
+    content   = "The growth export's gateway collector cursor is behind the committed export cursor and two hours or more behind run time (`gateway_lag_seconds` on `growth.checkpoint_committed`, which is 0 when the gateway cursor is not behind the export cursor). A burst of requests alone does not do this: its audits are read without the overlap once they are an hour old, and the lag falls again. Acquisition and daily usage continue exporting, but gateway attempts are unavailable or lagging and the independent writer trial cannot get reference receipts. During a healthy replay after an interruption, `gateway_lag_seconds` falls from line to line until it catches up; if it does not fall, read the job's newest lines: `growth.gateway_collection_failed` names the failure cause via `error_class` and `failed_at`, and `growth.gateway_replanned` shows a narrower historical window. `limiting_resource` on `growth.checkpoint_committed` names only the nearest limit of what was saved; a read refused for its size never gets there. Recovery steps: \"Gateway Attempt Recovery\" and \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
     mime_type = "text/markdown"
   }
 

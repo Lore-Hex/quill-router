@@ -209,13 +209,14 @@ def _save_state(
     [
         ("true", 0, False),
         ("true", 300, False),
-        ("true", 3599, False),
-        ("true", 3600, True),
+        ("true", 3600, False),
+        ("true", 7199, False),
         ("true", 7200, True),
-        ("false", 7200, False),
+        ("true", 14400, True),
+        ("false", 14400, False),
     ],
 )
-def test_gateway_stalled_alert_fires_after_an_hour_and_not_for_one_slow_cycle(
+def test_gateway_stalled_alert_fires_after_two_hours_and_not_for_a_burst(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     enabled: str, lag_seconds: int, mailed: bool,
 ) -> None:

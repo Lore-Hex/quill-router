@@ -111,10 +111,10 @@ repeated replans without an export still trip `growth_export_stopped` after an
 hour; the limit, gateway-lag, and stale-directory alerts read all lines. At 70%
 it logs a warning, and at 85% an alert is mailed; separate alerts are mailed
 when nothing was exported for an hour, when the gateway cursor is behind the
-export and an hour behind run time, or when the billing-owner directory has been
+export and two hours behind run time, or when the billing-owner directory has been
 stale or unavailable for an hour (`infra/growth_export_alerts.tf`). The limits are
 500,000 acquisition events, 150,000 usage rows, 300 MB of JSON, 130 MB of gzip,
-1,200,000 projection hashes, 50,000 retained gateway audits, 50,000 gateway
+1,200,000 projection hashes, 20,000 retained gateway audits, 50,000 gateway
 milestones, and 50,000 billing owners (matching `MAX_WORKSPACES` in
 `clickhouse/refresh_workspace_directory.py`).
 Memory and time follow them, so they are raised only with runs at the new ones,
@@ -177,9 +177,9 @@ what to do, depends on which resource is near or over its limit:
   inside `collect_gateway`; acquisition and daily usage keep committing, while
   the gateway collector stops advancing (`gateway_status=unavailable`) and the
   writer trial stops receiving reference receipts. When `gateway_lag_seconds`
-  reaches 3600 (one hour behind run time while behind the export cursor; one
-  slow cycle or a healthy export catch-up where both cursors match does not fire
-  it), `growth_export_gateway_stalled` fires (during a healthy replay after an
+  reaches 7200 (two hours behind run time while behind the export cursor; one
+  slow cycle, a burst, or a healthy export catch-up where both cursors match does
+  not fire it), `growth_export_gateway_stalled` fires (during a healthy replay after an
   interruption, `gateway_lag_seconds` falls from line to line until it catches
   up). Inspect
   `growth.gateway_collection_failed` (`error_class` and `failed_at`) and
@@ -230,30 +230,24 @@ older than 89 days fails closed for explicit operator recovery, never jumps to
 the present, and never fabricates missing starts.
 
 Each scheduled run can replay up to twelve five-minute windows. A window also
-re-reads the two minutes before it for late deliveries, but never before
-`gateway_settled_through`, the end of the last window read twenty minutes or more
-after its end. That history is final and already compacted, and at peak
-density an overlap of ten minutes alone held about 14,500 audits, so no window fit
-the budget (the cursor stalled at 2026-09-28 06:15Z for a month). Until December 28
-the overlap was ten minutes and history was final after an hour: in a burst a run
-then read one window or none, and the cursor fell an hour behind. A window ends a
-minute before its run, so every audit that comes within three minutes is found, and
-a later one only sometimes. The latest of the 58 days before came after 78 seconds.
-A window too dense to be read with its overlap is read without it once it is twenty
-minutes old, and in halves if it still does not fit. When a tail read near the
+re-reads the ten minutes before it for late deliveries, but never before
+`gateway_settled_through`, the end of the last window read more than an hour
+after its end. That history is final and already compacted, and at peak density
+the overlap alone held about 14,500 audits, so no window fit the budget (the
+cursor stalled at 2026-09-28 06:15Z for a month). When a tail read near the
 present has since settled, it is re-read once, alone, before settled replay
 continues; a run that completes only that re-read reports `catching_up` without
 moving the cursor. All windows share the existing twenty-page / 20,000-source-record
 budget and a sixty-second source deadline. Page requests use at most ten seconds.
 This runs off the inference path, with no Spanner access or additional worker.
-The writer trial (`ops/growth-source-replay`) must run the worker's own image: it
-refuses the receipts of a collector that read other windows.
 Dense or slow windows retry next run; incomplete pages never advance the cursor.
-The checkpoint keeps completed pairs for ten minutes behind the cursor, longer than
-the overlap: a request refused before its workspace was known is attributed by the
-next one of the same credential. With the window that is up to fifteen minutes of
-audits, about 400 bytes each. The cap of 50,000 (20,000 until December 28) still
-fails rather than truncating records.
+In a burst of more than about 1,300 audits a minute a window with its overlap does
+not fit into twenty pages, so the cursor stands still until the audits are an hour
+old and are read without the overlap: up to about 4,000 a minute then keep pace, an
+hour late, and the cursor is back at the present soon after the burst. So the lag's
+alert fires at two hours, not at one, where it met every burst just as it began to
+heal (December 28).
+The 20,000-audit checkpoint cap still fails rather than truncating records.
 The source filter and projector read the audit line from `jsonPayload.message`
 or `jsonPayload.MESSAGE`: Confidential Space launcher images wrote `MESSAGE`
 until VMs picked up a newer image on 2026-10-06. A changed source filter needs
@@ -270,7 +264,7 @@ is 2026-09-28 06:30Z to 2026-10-29 20:40Z. Before calling any future recovery
 complete, confirm the bucket holds audits for the replayed span.
 
 Buffered evidence is projected before compaction. Completed pairs are retained
-for those ten minutes, unmatched records keep the existing three-day horizon, and
+through the overlap, unmatched records keep the existing three-day horizon, and
 first-attempt milestones survive in the compact checkpoint. Expiry follows the
 historical cursor while recovering, so wall time cannot erase a historical start
 before its matching end is read. Axiom ingest must succeed before checkpointing.

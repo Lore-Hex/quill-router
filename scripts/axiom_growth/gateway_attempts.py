@@ -13,29 +13,16 @@ from scripts.axiom_growth import model as m
 
 ROUTES = ('/v1/chat/completions', '/v1/responses', '/v1/messages',
           '/v1/embeddings', '/v1/images/generations', '/v1/audio/speech')
-# A run's pages hold seven minutes of at most ~2,850 audits each, and the
-# checkpoint keeps up to fifteen minutes of them (KEPT and the window).
-MAX_AUDITS = 50_000
+MAX_AUDITS = 20_000
 RETENTION_DAYS = 3
-# Each window near the present reads this much of the time before it again, for late
-# deliveries. A window ends a minute before its run, so whatever comes within three
-# minutes is found; the latest of the 58 days to 2026-12-28 came after 78 seconds.
-# What is read again counts against a run's budget: with ten minutes, a burst let a
-# run read one window, or none, and the cursor fell an hour behind.
-OVERLAP = dt.timedelta(minutes=2)
-# How long a completed pair stays in the checkpoint behind the cursor. A request
-# refused before its workspace was known is attributed by another one of the same
-# credential within this time, and an earlier release, which reads this far back,
-# finds no end without its start.
-KEPT = dt.timedelta(minutes=10)
+OVERLAP = dt.timedelta(minutes=10)
 MAX_MILESTONES = 50_000
 RECOVERY_STEP = dt.timedelta(minutes=5)
-# History read when it was this old is final, and replay never reaches back into
-# it (gateway_settled_through): at 2026-09-28 density an overlap of ten minutes
-# alone was ~14,500 audits, so no historical window fit the source budget and the
-# cursor never moved. A window too dense to be read with its overlap waits until
-# it is this old, so this stays well under the hour of the lag's alert.
-SETTLED = dt.timedelta(minutes=20)
+# Late deliveries land within minutes. History read when it was this old is
+# final, and replay never reaches back into it (gateway_settled_through): at
+# 2026-09-28 density the overlap alone was ~14,500 audits, so no historical
+# window fit the source budget and the cursor never moved.
+SETTLED = dt.timedelta(hours=1)
 # The Confidential Space launcher wrote the line as MESSAGE until the image
 # that VMs picked up on 2026-10-06; it now writes message. History needs both.
 MESSAGE_FIELDS = ('message', 'MESSAGE')
@@ -224,14 +211,13 @@ def collect(state, io, now, end):
     if previous < REPLAY_FLOOR <= end:
         previous = floor = REPLAY_FLOOR
     settled_forward = floor == previous and previous + RECOVERY_STEP <= settled
-    def before(at, by):
-        """That much before it, never into final history."""
-        return at - by if floor is None else max(at - by, floor)
-    kept = before(previous, KEPT)
+    def reach(at):
+        """Re-read the overlap for late deliveries, never into final history."""
+        return at - OVERLAP if floor is None else max(at - OVERLAP, floor)
     if (floor is None or floor < previous) and previous <= settled:
         # The tail was read near the present and may have had late deliveries
         # since. Re-read only that tail, once, before settled replay continues.
-        start, end = before(previous, OVERLAP), previous
+        start, end = reach(previous), previous
     else:
         step = RECOVERY_STEP
         if settled_forward:
@@ -240,10 +226,11 @@ def collect(state, io, now, end):
                 raise ValueError('Invalid gateway recovery width')
             step = dt.timedelta(seconds=seconds)
         end = min(end, previous + step)
-        start = before(previous, OVERLAP)
+        start = reach(previous)
     if end <= settled:
         floor = end
-    horizon = before(end, KEPT)
+    # Keep exactly what the next window can re-read.
+    horizon = reach(end)
     if start < now - dt.timedelta(days=SOURCE_RETENTION_DAYS - 1):
         raise ValueError('Gateway audit backlog exceeds source retention; explicit recovery required')
     try:
@@ -258,7 +245,7 @@ def collect(state, io, now, end):
     cutoff = end - dt.timedelta(days=RETENTION_DAYS)
     recent = state.get('gateway_audits', [])
     completed = {r['attempt_id'] for r in recent if r['stage'] == 'end'
-                 and m.date(r['_time']) < min(kept, horizon)}
+                 and m.date(r['_time']) < min(start, horizon)}
     rows = {r['event_id']: r for r in recent if m.date(r['_time']) >= cutoff
             and r['attempt_id'] not in completed}
     for row in incoming:
@@ -281,7 +268,7 @@ def collect(state, io, now, end):
                  and m.date(r['_time']) < horizon}
     # Return the entire window for projection before compacting its checkpoint.
     # Completed snapshots/milestones survive in Axiom; unmatched starts keep the
-    # existing three-day pairing horizon.
+    # existing three-day pairing horizon, and late deliveries get the overlap.
     retained = [r for r in audits if r['attempt_id'] not in completed]
     state.update(gateway_audits=retained, gateway_watermark=end.isoformat(),
                  gateway_settled_through=floor.isoformat() if floor else None)
