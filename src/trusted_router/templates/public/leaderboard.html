@@ -70,7 +70,7 @@
       output tokens divided by complete request time, so buffered delivery cannot inflate the result.</p>
     <p>{{ speed_method(percentile_window) }}</p>
     <p>Latency ranks require 10 availability samples per model or 30 per provider, each with at least 3 measured first tokens.
-      Throughput ranks require 3 timed responses.
+      Throughput ranks require 3 timed responses{% if snapshot.min_throughput_tokens %} with at least {{ snapshot.min_throughput_tokens }} output tokens each{% endif %}.
       Thin availability and throughput measurements stay visible below the ranked set as limited evidence.
       This describes measurements in the selected window, not provider activation, and does not disable routing.
       Unsupported route and probe-configuration rows are reported separately and do not count as provider downtime.
@@ -132,11 +132,12 @@
           <td data-label="Uptime">{{ percent(row.uptime if row.sample_count else none) }}</td>
           <td data-label="p50 TTFT">{% if row.p50_ttft_ms is not none %}{{ row.p50_ttft_ms }} ms{% else %}Not measured{% endif %}</td>
           <td data-label="Effective throughput">{% if row.p50_tokens_per_second is number and row.throughput_sample_count %}{{ '%.0f'|format(row.p50_tokens_per_second) }} tok/s{% else %}Not measured{% endif %}
-            <small>{{ row.throughput_sample_count }} samples{% if row.throughput_sample_count|default(0) < 3 %}, limited evidence{% endif %}</small></td>
+            <small>{{ row.throughput_sample_count }} {{ 'sample' if row.throughput_sample_count == 1 else 'samples' }}{% if row.throughput_sample_count|default(0) < 3 %}, limited evidence{% endif %}</small></td>
           {% if kind == 'models' %}<td data-label="{{ percentile_label }}">{{ speed_percentile(score) }}</td>{% endif %}
           <td data-label="Availability samples">{{ row.sample_count }}<small>{{ row.ttft_sample_count }} with TTFT</small></td>
           <td class="lb-detail-cell"><details class="lb-details"><summary aria-label="Measurements for {{ row.model|default(row.provider) }}">More</summary>
             <dl>
+              {% if row.short_throughput_sample_count %}<dt>Short replies</dt><dd>{{ row.short_throughput_sample_count }} below {{ snapshot.min_throughput_tokens }} tokens, excluded from throughput</dd>{% endif %}
               <dt>Completion rate</dt><dd>{{ percent(row.completion_rate) }}</dd>
               <dt>Provider availability</dt><dd>{{ percent(row.provider_availability) }} ({{ row.provider_sample_count }} samples)</dd>
               <dt>Within deadline</dt><dd>{{ percent(row.availability_within_deadline) }}</dd>

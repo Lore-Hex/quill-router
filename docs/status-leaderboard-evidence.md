@@ -36,7 +36,10 @@ router-core availability.
 view or `?window=24h` for recent performance. The rank column follows the
 selected metric before filtering and paging. Latency ranks require 10 model
 or 30 provider availability samples and 3 TTFT measurements. Throughput
-ranks require 3 successful timed samples. A throughput observation never
+ranks require 3 successful timed samples with at least 128 output tokens
+each. Use actual output, not the request cap, divided by total elapsed
+time including startup. Short replies are counted in measurement details
+but do not affect sustained speed or completion times. A throughput observation never
 supplies uptime or latency evidence. Probe schedules and budgets are unchanged.
 
 One worker-only query groups records into disjoint age bands (0-1, 1-7,
