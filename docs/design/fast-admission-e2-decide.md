@@ -2057,8 +2057,9 @@ counts, per snapshot and policy digest:
   The refusals of a burst that wait together share one re-read, of the
   earliest of their facts, when each was decided within 15 s of them: a
   strong read begun in each one's own 15 s, and one in which a gate that
-  works found no mark. Those whose mark had gone share one only with
-  refusals decided on the very same facts. Counted, never paged. Anything else stays the
+  works found no mark. A refusal whose mark had gone shares one only with
+  others whose mark had gone, decided on the very same facts, and never
+  with one whose mark stands. Counted, never paged. Anything else stays the
   would-admit and pages with `lag=<why>`: rows marked then too
   (`reread_marked`), facts that old, read after the decision or at no
   known time (`facts_aged`), or no re-read (`limiter`, `unread`). The
