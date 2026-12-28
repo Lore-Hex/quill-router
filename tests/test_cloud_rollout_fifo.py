@@ -145,18 +145,30 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(sy
     tickets = [(cloud, enqueue(system, cloud, QR.format(i), ("control-plane", "gateway")[i % 2]))
                for i, cloud in enumerate(arrivals)]
     order = {cloud: [QR.format(i) for i, c in enumerate(arrivals) if c == cloud] for cloud in rollout.CLOUDS}
-    start = threading.Barrier(len(tickets))
+    start, failed = threading.Barrier(len(tickets)), threading.Event()
+
+    def ask(what):
+        """Again while others are ahead, or while their writes come first: the
+        coordinator gives a journal up that it lost eight times in a row, with
+        nothing written. None once another waiter has failed, whose turn would
+        else be waited for without an end."""
+        while not failed.is_set():
+            try:
+                return what()
+            except rollout.Refused as refusal:
+                if not isinstance(refusal, rollout.Busy) and "contention" not in str(refusal):
+                    raise
+        return None
 
     def waiter(item):
         cloud, ticket = item
-        start.wait(timeout=HANG)
-        while True:
-            try:
-                lease = admit(system, ticket)
-                break
-            except rollout.Busy:
-                continue
-        system.coordinator.release(cloud, lease["operation_id"], True)
+        try:
+            start.wait(timeout=HANG)
+            if lease := ask(lambda: admit(system, ticket)):
+                ask(lambda: system.coordinator.release(cloud, lease["operation_id"], True))
+        except BaseException:
+            failed.set()
+            raise
 
     with ThreadPoolExecutor(max_workers=len(tickets)) as workers:
         list(workers.map(waiter, tickets))
