@@ -62,19 +62,21 @@ def parse_systemd_unit(text: str) -> dict[str, dict[str, list[str]]]:
     Follows systemd.syntax(7) comment lines (# or ;) and trailing-backslash
     line continuations so harmless rewrites (line wrapping, key order) produce
     the same parsed structure. It refuses what systemd and Python may read each in
-    a way of its own: any character but plain ones, and a section's name that does
-    not stand alone on its line.
+    a way of its own: a control character anywhere, any but a plain character
+    outside of a comment, and a section's name that does not stand alone on its line.
     """
-    assert re.fullmatch(r"[ -~\n]*", text), f"not in plain characters: {text!a}"
+    assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f]", text), f"a control character: {text!a}"
     sections: dict[str, dict[str, list[str]]] = {}
     current: dict[str, list[str]] | None = None
-    lines = text.splitlines()
+    lines = text.split("\n")
+    comment = re.compile(r" *(?:[#;].*)?")
+    for line in lines:
+        assert comment.fullmatch(line) or line.isascii(), f"not in plain characters: {line!a}"
     i = 0
     while i < len(lines):
         raw = lines[i]
-        stripped = raw.strip()
         i += 1
-        if not stripped or stripped[0] in ("#", ";"):
+        if comment.fullmatch(raw):
             continue
         # Join trailing-backslash continuations (skipping comment lines inside
         # a continuation, as systemd does).
@@ -84,7 +86,7 @@ def parse_systemd_unit(text: str) -> dict[str, dict[str, list[str]]]:
             while i < len(lines):
                 nxt = lines[i]
                 i += 1
-                if nxt.strip().startswith(("#", ";")):
+                if re.match(r" *[#;]", nxt):
                     continue
                 buf += nxt.lstrip()
                 break

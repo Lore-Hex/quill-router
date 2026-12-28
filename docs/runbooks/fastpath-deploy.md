@@ -3884,6 +3884,14 @@ restart none of them meanwhile. A start sets the timer up again; if one happens,
 stop its timer again. The silence policy pages a quarter of an hour later. Snooze
 it first.
 
+**The last node of the region** may leave one thing behind. For as long as it runs it
+also finishes work of the other region's leases, and publishes each outcome to its own
+region's record topic. One that is published while the node stops stays in
+`stager-us-east4`, which nothing reads then: no charge is lost by it, but the
+subscription's lag pages. So five minutes after the last node has stopped, read in
+Monitoring the subscription's `oldest_unacked_message_age`. If it is not 0, start the
+node again, stop its timer, wait until the age is 0, stop the node, and read once more.
+
 The check does not wait until its leases are booked and closed. That is watched
 by the policies that are there already (`infra/fastpath_alerts.tf`): the ones on
 lag and on acknowledging take both regions' subscriptions, the nodes' own alert

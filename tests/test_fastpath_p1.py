@@ -637,17 +637,19 @@ def test_an_old_file_is_read_without_cutting_off_a_whole_checkouts_history(tmp_p
     git(tmp_path, "clone", "-q", "--depth=1", origin.as_uri(), "shallow")
     latest = commit("latest")
 
-    def fetches() -> int:
-        """The fetches that a git command began since the checkout's turn."""
+    def fetches() -> list[list[str]]:
+        """The words of each fetch that a git command began since the checkout's turn."""
         events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
-        return sum(event["event"] == "cmd_name" and event["name"] == "fetch" for event in events)
+        begun = {event["sid"]: event["argv"] for event in events if event["event"] == "start"}
+        return [begun[event["sid"]] for event in events if event["event"] == "cmd_name" and event["name"] == "fetch"]
 
     for checkout, history, lacking in (("whole", 3, 1), ("shallow", 1, 2)):
         monkeypatch.setitem(globals(), "ROOT", tmp_path / checkout)
         trace = tmp_path / f"{checkout}.trace"
         monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
         assert [_source_at(at, "file") for at in (older, newer, latest)] == ["older", "newer", "latest"]
-        assert fetches() == lacking, checkout
+        first = fetches()
+        assert len(first) == lacking, checkout
         # What is there is not asked for again, nor is a file that its commit is without,
         # whether the remote answers or not.
         for remote in (origin, tmp_path / "nowhere"):
@@ -655,8 +657,12 @@ def test_an_old_file_is_read_without_cutting_off_a_whole_checkouts_history(tmp_p
             assert [_source_at(at, "file") for at in (older, newer, latest)] == ["older", "newer", "latest"]
             with pytest.raises(subprocess.CalledProcessError):
                 _source_at(newer, "another")
-        assert fetches() == lacking, checkout
+        assert fetches() == first, checkout
         assert git(tmp_path / checkout, "rev-list", "--count", latest) == str(history), checkout
+        # The whole one stays whole, however long its history is.
+        if checkout == "whole":
+            assert git(tmp_path / checkout, "rev-parse", "--is-shallow-repository") == "false"
+            assert not [word for words in first for word in words if re.match("--(depth|deepen|shallow)", word)]
 
 
 def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
