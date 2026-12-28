@@ -192,7 +192,7 @@
       "status": 1,
       "id": "z-ai/glm-5.3",
       "upstream_id": "glm-5.3",
-      "context_length": 655360,
+      "context_length": 1048576,
       "max_output_tokens": 32768,
       "supported_features": [
         "chat",
@@ -349,5 +349,5 @@
     }
   ],
   "model_count": 6,
-  "generated_at": "2026-12-28T06:59:10Z"
+  "generated_at": "2026-12-28T07:46:30Z"
 }
