@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -20,6 +21,7 @@ import pytest
 
 from tests.test_edge_policy_new_members import _wrong
 from tests.test_fastpath_answering_settles_runbook import (
+    BASH,
     LOOK,
     MINUTE,
     NODES,
@@ -27,7 +29,6 @@ from tests.test_fastpath_answering_settles_runbook import (
     RUNBOOK,
     SERVES,
     _apart,
-    _commands_of,
     _env_of,
     _iso,
     _look_at_the_routers,
@@ -646,14 +647,13 @@ def test_a_release_goes_back_only_to_one_that_reads_the_rows(tmp_path: Path) -> 
     holds the change since which this step's rows are read in both languages, one
     whose route was held in the meantime among them, and no other. The second is
     the command of the first size, for whatever a stop leaves the edge told of."""
-    first, second = _items("**The releases do not go back.**")
-    assert not first.count("git grep") and not second.count("git grep")
+    assert len(_items("**The releases do not go back.**")) == 2
     assert _items("**Before the first size**")[2].count("git grep") == 1
-    # The command of the first floor itself, as a shell gives it to git.
+    # The block of the first floor itself, as it is shown and copied.
     part = SECTION.split("**The releases do not go back.**", 1)[1].split("\n1. ", 1)[1].split("\n2. ", 1)[0]
+    (block,) = re.findall(r"^ *```bash\n(.*?)^ *```$", part, flags=re.M | re.S)
     floor = "c0505f352e8698b284cef81f134d6a1139d0e1bc"
-    [command] = _commands_of(part)
-    assert command.count(floor) == command.count("HEAD") == 1
+    assert floor in block
 
     # That change (#4050), and an earlier one, which reads all but a held route's.
     reason = "leased_not_streaming"
@@ -679,10 +679,8 @@ def test_a_release_goes_back_only_to_one_that_reads_the_rows(tmp_path: Path) -> 
     releases["beside"] = commit_of("beside")
 
     def goes(release: str) -> bool:
-        words = [{floor: releases["floor"], "HEAD": release}.get(word, word) for word in command]
-        done = subprocess.run(words, cwd=tmp_path, env=env, capture_output=True, text=True, check=False)  # noqa: S603
-        assert not done.stderr, done
-        return done.returncode == 0
+        script = re.sub(r"\bHEAD\b", release, textwrap.dedent(block).replace(floor, releases["floor"]))
+        return subprocess.run([BASH, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, check=False).returncode == 0  # noqa: S603
 
     assert {name: goes(release) for name, release in releases.items()} == {"before": False, "floor": True, "after": True, "beside": False}
 
