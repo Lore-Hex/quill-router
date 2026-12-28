@@ -21,9 +21,10 @@ it carries. Yet each request still leaves its own rows in Spanner:
 | `tr_reservation` | about 1 KB | 30 days after the end | |
 | `tr_generation` | about 4 KB | 30 days | `payload`: 2 KB, and once more in the index by time |
 | `tr_lease_record` | about 7 KB | **for good** | `body`: 3.5 KB, in each of two rows |
-| the outboxes, the staged record, its share of a pack | about 1 KB | until drained, or 7 days after the lease retires | |
+| the analytics outboxes, the staged record, its share of a pack | about 1 KB | until drained, or 7 days after the lease retires | |
 
-That is about 20 KB. At the target of
+That is about 20 KB. (A settle that Python answers by the settle outbox leaves a row there
+too. Its body is cleared when it is done, and the rest stays 30 days.) At the target of
 [`fast-admission-load-20000.md`](fast-admission-load-20000.md), 20,000 requests a second on
 average, it is some 52 billion requests and 1,000 TB a month. Two things in the table are
 plain waste:
@@ -123,12 +124,17 @@ on it is read from a hard disk, some 1,000 reads a second for each node and regi
 - *Gate for each:* the authorize's and the settle's times are as before. A settle reads the
   large columns with the small ones and writes to both in one transaction, and a column in a
   group of its own is a second place to do that in, on the fast disks too.
-  `instance/disk_load` stays low.
+  `instance/disk_load` stays low. **And the auditor is not later than before:** it writes the
+  generation and the lease's records after the customer has the answer, so none of those times
+  shows it when it falls behind, and customers would see their activity, their keys' usage
+  and their limits late. The time from a settle's publish to its pack's `work_done_at` stays
+  within what [`fast-admission-terminals.md`](fast-admission-terminals.md) asks (section
+  4.6): 99% under 30 seconds, none past two minutes. The runbook's close-off measures it.
 - *Way back:* the columns go back to their table's own group, by an `ALTER COLUMN` that names
-  the `default` one, which Spanner carries out within about a week. Then the times of the
-  gate are looked at again. To set the group's storage to solid-state helps only where the
-  hard disks are what is slow: the second place stays.
-- *When:* once the database passes 1 TiB. Below that it saves less than $200 a month.
+  the `default` one, which Spanner carries out within about a week. Then all the times of the
+  gate are looked at again, the auditor's too. To set the group's storage to solid-state helps
+  only where the hard disks are what is slow: the second place stays.
+- *When:* once the database passes 1 TiB. Below that it saves less than about $250 a month.
 
 ## 5. What it costs
 
@@ -197,8 +203,11 @@ over. Each needs an answer, with a test, before a row is left out:
    counts each kind by itself. **It is also late.** The status of a settlement and the
    gateway's own recovery first look at the authorization to see who asks, and only then ask
    the lease (`routes/settlements.py`, `routes/internal/gateway.py`). Until ClickHouse has the
-   request, something else must say whose it is, so that its owner is told "pending" and
-   anyone else 404. The test holds the topic back while it asks.
+   request, something else must say whose it is. The two keep the answers they have, which
+   differ: the status says "pending" to the owner and 404 to anyone else, and the recovery
+   says `intent_durable` to the boot that admitted it, 401 to another and 404 where there is
+   no such request. Once the lease has decided, both say so, also before ClickHouse does.
+   The test holds the topic back while it asks, before the lease has decided and after.
 8. **Something independent to compare with.** Once the auditor writes no generation, a row
    that ClickHouse lost must still be missed: by the packs while they are kept, and by the
    archive after.
