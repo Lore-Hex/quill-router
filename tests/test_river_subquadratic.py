@@ -611,9 +611,9 @@ def test_subquadratic_no_store_scope_eligibility_and_savant_snap_contracts(clien
 def test_subquadratic_sale_deadline_switch_and_spike_guard_with_fixed_clock(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    before = datetime(2026, 12, 28, 7, 58, 59, tzinfo=UTC)
-    at_deadline = datetime(2026, 12, 28, 7, 59, 0, tzinfo=UTC)
-    after = datetime(2026, 12, 28, 8, 5, 0, tzinfo=UTC)
+    before = subquadratic.SALE_ENDS_AT - timedelta(seconds=1)
+    at_deadline = datetime(2027, 1, 4, 1, 0, 0, tzinfo=UTC)
+    after = datetime(2027, 1, 4, 1, 6, 0, tzinfo=UTC)
 
     # Before deadline: publishes whichever approved tariff the page currently states.
     sale_prices, sale_until = subquadratic.parse_prices(_SUBQ_SALE_MD, before)
@@ -826,7 +826,7 @@ def _subq_row_fixture(model_id: str, *, sale: bool, deadline: object = "DEFAULT"
     return row
 
 
-@pytest.mark.parametrize("bad_deadline", ["OMIT", None, "2026-12-28T07:59:00", "2026-12-28T07:59:01+00:00", "2026-12-29T00:00:00Z"])
+@pytest.mark.parametrize("bad_deadline", ["OMIT", None, "2027-01-04T01:00:00", "2027-01-04T01:00:01+00:00", "2027-01-05T00:00:00Z"])
 @pytest.mark.parametrize("model_id", tuple(SUBQ_MODELS.values()))
 def test_subquadratic_policy_and_price_checks_refuse_sale_without_valid_deadline(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model_id: str, bad_deadline: object,
@@ -888,7 +888,7 @@ def test_subquadratic_valid_sale_and_list_rows_respect_deadline_in_policy_and_co
     )
     assert before_warn is None and before_ok is not None
     near_warn, near_ok = check_price_coverage._audit_fallback_manifest(
-        "subquadratic", max_age_days=14, now=datetime(2026, 12, 27, 0, 0, tzinfo=UTC),
+        "subquadratic", max_age_days=14, now=subquadratic.SALE_ENDS_AT - timedelta(days=1),
     )
     assert near_warn is not None and "expires in" in near_warn and near_ok is None
     after_warn, after_ok = check_price_coverage._audit_fallback_manifest(
@@ -899,12 +899,12 @@ def test_subquadratic_valid_sale_and_list_rows_respect_deadline_in_policy_and_co
     # List-price manifest stays current after SALE_ENDS_AT.
     all_list = {
         "provider": "subquadratic",
-        "generated_at": "2026-12-28T08:05:00Z",
+        "generated_at": "2027-01-04T01:06:00Z",
         "models": [_subq_row_fixture(mid, sale=False) for mid in SUBQ_MODELS.values()],
     }
     (tmp_path / "subquadratic.json").write_text(json.dumps(all_list), encoding="utf-8")
     endpoints = _subq_endpoints_from_dir(monkeypatch, tmp_path)
-    after = datetime(2026, 12, 28, 8, 5, tzinfo=UTC)
+    after = datetime(2027, 1, 4, 1, 6, tzinfo=UTC)
     for mid in SUBQ_MODELS.values():
         ep = endpoints[f"{mid}@subquadratic/prepaid"]
         assert ep.catalog_is_current(at=after)
@@ -914,8 +914,8 @@ def test_subquadratic_valid_sale_and_list_rows_respect_deadline_in_policy_and_co
 @pytest.mark.parametrize(
     ("scenario", "refresh_at", "markdown"),
     [
-        ("at_deadline", datetime(2026, 12, 28, 7, 59, tzinfo=UTC), _SUBQ_SALE_MD),
-        ("after_deadline", datetime(2026, 12, 28, 8, 5, tzinfo=UTC), _SUBQ_SALE_MD),
+        ("at_deadline", datetime(2027, 1, 4, 1, 0, tzinfo=UTC), _SUBQ_SALE_MD),
+        ("after_deadline", datetime(2027, 1, 4, 1, 6, tzinfo=UTC), _SUBQ_SALE_MD),
         ("early_list_switch", datetime(2026, 12, 26, 12, 0, tzinfo=UTC), _SUBQ_LIST_MD),
     ],
     ids=["at_deadline", "after_deadline", "early_list_switch"],
@@ -983,7 +983,7 @@ def test_subquadratic_first_miss_preserves_sale_deadline_and_list_rows_stay_live
         missing_mid: subquadratic.SALE_ENDS_AT,
     }
     endpoints = _subq_endpoints_from_dir(monkeypatch, tmp_path)
-    after_deadline = datetime(2026, 12, 28, 8, 5, tzinfo=UTC)
+    after_deadline = datetime(2027, 1, 4, 1, 6, tzinfo=UTC)
     before_deadline = subquadratic.SALE_ENDS_AT - timedelta(seconds=1)
     kept_ep = endpoints[f"{missing_mid}@subquadratic/prepaid"]
     assert kept_ep.catalog_valid_until == subquadratic.SALE_ENDS_AT
@@ -1015,7 +1015,7 @@ def test_subquadratic_first_miss_preserves_sale_deadline_and_list_rows_stay_live
 @pytest.mark.parametrize(
     ("refresh_at", "markdown"),
     [
-        (datetime(2026, 12, 28, 8, 5, tzinfo=UTC), _SUBQ_SALE_MD),
+        (datetime(2027, 1, 4, 1, 6, tzinfo=UTC), _SUBQ_SALE_MD),
         (datetime(2026, 12, 26, 12, 0, tzinfo=UTC), _SUBQ_LIST_MD),
     ],
     ids=["after_deadline", "early_list_switch"],
