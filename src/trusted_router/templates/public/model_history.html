@@ -2,6 +2,9 @@
 {% block hero_free_note %}{% endblock %}
 {% block body %}
 {% include "public/_history_comparison_links.html" %}
+{% if histories|length == 2 %}
+{% with left_id = (histories|list)[0], right_id = (histories|list)[1] %}{% include "public/_kimi_flash_pointer.html" %}{% endwith %}
+{% endif %}
 {% if featured %}
 <section class="panel">
   <div class="panel-head"><h2>Which model can I call today?</h2></div>

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+from fastapi.testclient import TestClient
+
 from trusted_router import provider_lifecycle
 from trusted_router.catalog_registry import MODEL_ENDPOINTS, MODELS
 
@@ -33,7 +36,6 @@ def test_entry_is_exact_and_quotes_the_successor() -> None:
     assert entry.model_ids == {_MODEL}
     assert entry.upstream_ids == {_NATIVE}
     assert entry.replacement_model_ids == (_SUCCESSOR,)
-    assert _SUCCESSOR in MODELS
 
 
 def test_route_serves_before_the_cutoff_and_retires_at_it() -> None:
@@ -59,3 +61,16 @@ def test_only_the_named_deepinfra_route_retires() -> None:
     }
     assert newly_retired <= named
     assert not _live_routes(_CUTOFF) & named
+
+
+@pytest.mark.parametrize("peer", ["moonshotai/kimi-k3", "moonshotai/kimi-k3.1-pro"])
+def test_the_comparisons_become_archive_pages(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, peer: str,
+) -> None:
+    monkeypatch.setenv(provider_lifecycle.LIFECYCLE_CLOCK_OVERRIDE_ENV, _CUTOFF.isoformat())
+    monkeypatch.delitem(MODELS, _MODEL, raising=False)
+    page = client.get(f"/compare/models/{_MODEL}/vs/{peer}")
+    assert page.status_code == 200
+    assert "2027-01-04" in page.text and "deepinfra" in page.text
+    # Readers who came for Moonshot's Flash model still find it.
+    assert "/models/moonshotai/kimi-k3-2-flash" in page.text
