@@ -1,12 +1,12 @@
 # The indexes that are ordered by time
 
-Status: the first index is under way. Steps 1 to 3 of section 4 are in the code:
-`scripts/deploy/migrate_generation_records.sh` makes `tr_generation_by_end` and waits
-for it, `clickhouse/verify_spanner_delivery.py` reads it, and no script makes
-`tr_generation_by_terminal_at` any more. Step 4 is not done, so production still has
-that one and writes it. The others are not built, and today's load needs none of them. Each change below is one to production's schema
-and is asked for by itself. The limit is described in `fast-admission-load-20000.md`,
-section 2.
+Status: the first index is changed. `scripts/deploy/migrate_generation_records.sh` makes
+`tr_generation_by_end`, `clickhouse/verify_spanner_delivery.py` reads it, and
+`scripts/deploy/retire_generation_time_index.sh` drops `tr_generation_by_terminal_at` at
+the end of a deploy, once Spanner's counts show no read of it for some hours. Sections 1
+and 3 say how it was before. The others are not built, and today's load needs none of
+them. Each change below is one to production's schema and is asked for by itself. The
+limit is described in `fast-admission-load-20000.md`, section 2.
 
 ## 1. The limit
 

@@ -66,8 +66,8 @@ first minutes and then almost never.
    before, and those that a node of an older release still writes. A script sets their time
    to now, in small batches by primary key, once no such node runs.
 
-The payload in `tr_generation_by_terminal_at` is a third thing held twice. It is not part of
-this step: that index goes with the change that is under way
+The payload in `tr_generation_by_terminal_at` was a third thing held twice. It is not part of
+this step: that index goes by itself
 ([`fast-admission-time-ordered-indexes.md`](fast-admission-time-ordered-indexes.md)).
 
 - *Order:* the column and the policy first, by `migrate_fastpath.sh`; then the node release

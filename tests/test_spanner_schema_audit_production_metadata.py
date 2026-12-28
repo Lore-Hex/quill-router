@@ -93,15 +93,10 @@ def test_column_order_does_not_hide_real_column_changes(attribute, value):
 
 def test_verified_baseline_contains_only_the_reviewed_exact_differences():
     entries = json.loads(audit.DEFAULT_ALLOWLIST.read_text())
-    # Ten historical rolling-upgrade differences, the emulator's STRING(0) for the
-    # seven columns of the workspace directory view and the twenty of the welcome
-    # mailer's four, and the index that no script makes and production still has.
-    assert len(entries) == 38
-    (index,) = (entry for entry in entries if entry["object"].startswith("index/") and entry["fixture"] is None)
-    assert (index["object"], index["attribute"]) == ("index/tr_generation/tr_generation_by_terminal_at", "object")
-    assert index["production"]["INDEX_STATE"] == "READ_WRITE" and not index["production"]["IS_UNIQUE"]
-    assert [(one["COLUMN_NAME"], one["COLUMN_ORDERING"]) for one in index["production"]["columns"]] == [
-        ("terminal_at", "DESC"), ("payload", None)]
+    # Ten historical rolling-upgrade differences, and the emulator's STRING(0)
+    # for the seven columns of the workspace directory view and the twenty of
+    # the welcome mailer's four.
+    assert len(entries) == 37
     view_entries = [e for e in entries if e["object"].startswith(("column/tr_workspace_directory_source/", "column/tr_welcome_"))]
     assert Counter(e["object"].split("/")[1] for e in view_entries) == {
         "tr_workspace_directory_source": 7, "tr_welcome_acquisition_attribution": 6, "tr_welcome_queue": 3, "tr_welcome_user": 7, "tr_welcome_workspace": 4}
