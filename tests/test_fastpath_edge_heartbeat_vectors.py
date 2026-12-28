@@ -250,6 +250,7 @@ REQUIRED_STREAM_CASES: frozenset[str] = frozenset({
     *(f"stream_{conv}_{scenario}" for conv in STREAM_CONVENTIONS for scenario in STREAM_SCENARIOS),
     "stream_first_heartbeat_gap_seq_2",
     "stream_usage_regression",
+    "stream_claude_late_cache_count",
 })
 
 
@@ -822,6 +823,10 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
     for sc in stream_cases:
         assert sc["row"]["settled"] is False, sc["name"]
         assert sc["row"]["lease_mark"] == "settle,hb", sc["name"]
+
+    # 100 uncached and 10 output; then 20 uncached, 80 cached at half the rate and 15 output.
+    late = [step["expect"] for step in by_name["stream_claude_late_cache_count"]["steps"]]
+    assert [(exp["accepted"], exp["running_micro"]) for exp in late] == [(True, 120), (True, 90), (True, 90)]
 
     for conv_name, endpoint_id in STREAM_CONVENTIONS.items():
         for scenario in STREAM_SCENARIOS:

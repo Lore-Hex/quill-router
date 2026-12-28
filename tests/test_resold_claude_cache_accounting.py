@@ -660,10 +660,12 @@ def _seed_stream(db: FakeSpannerDatabase, authorization: GatewayAuthorization) -
     }
 
 
-def _stream_heartbeat(db: FakeSpannerDatabase, route: ModelEndpoint) -> HeartbeatResult:
+def _stream_heartbeat(
+    db: FakeSpannerDatabase, route: ModelEndpoint, *, seq: int = 1, usage: dict[str, int] = STREAM_USAGE,
+) -> HeartbeatResult:
     return heartbeat_gateway_atomic(
-        db, _ParamTypes, authorization_id="gwa-resold-claude-stream", seq=1, started_at=STREAM_NOW,
-        selected_endpoint_id=route.id, usage=dict(STREAM_USAGE), heartbeat_hash="a" * 64, stream=True,
+        db, _ParamTypes, authorization_id="gwa-resold-claude-stream", seq=seq, started_at=STREAM_NOW,
+        selected_endpoint_id=route.id, usage=dict(usage), heartbeat_hash=f"{seq:064x}", stream=True,
         grace_seconds=300, now=STREAM_NOW,
     )
 
@@ -705,6 +707,25 @@ def test_the_reaper_books_a_streams_snapshot_with_its_cached_tokens_once(
     assert reread is not None
     rebuilt = snapshot_generation(reread, snapshot=ReapSnapshot(counts=STREAM_USAGE, endpoint=route.id, charge=STREAM_CHARGE))
     assert rebuilt.tokens_prompt == 102_000
+
+
+def test_the_reaper_books_the_charge_that_a_late_cache_count_lowered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first heartbeat has the prompt without its cache count, the second
+    with it: no count falls and the charge does. The booking is the second's."""
+    route = _stream_route(monkeypatch, *STREAMS[1])
+    authorization = _stream_authorization(route)
+    authorization.estimated_microdollars = 250_000  # The whole prompt at the input rate, and the output.
+    db = FakeSpannerDatabase(now=STREAM_NOW)
+    _seed_stream(db, authorization)
+    first = _stream_heartbeat(db, route, usage={**STREAM_USAGE, "output_tokens": 0, "cache_read_input_tokens": 0})
+    assert first.accepted and first.running_micro == 236_742  # 102,000 at 2.321
+    second = _stream_heartbeat(db, route, seq=2)
+    assert second.accepted and second.running_micro == STREAM_CHARGE
+    result = reap_expired_reservations_result(
+        db, _ParamTypes, now=STREAM_NOW + timedelta(seconds=301), snapshot_booking_enabled=True)
+    assert result.snapshot_bookings == 1
+    assert db.reservations["reservation"]["actual_micro"] == STREAM_CHARGE
+    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["total_usage"] == STREAM_CHARGE
 
 
 @pytest.mark.parametrize(("model_id", "provider", "upstream_id"), STREAMS)

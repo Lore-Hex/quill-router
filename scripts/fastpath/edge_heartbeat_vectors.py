@@ -2527,6 +2527,27 @@ def _build_stream_cases() -> list[dict[str, Any]]:
             ("seq2_usage_regression_owner_refusal", _hb_body(a_reg.id, seq=2, elapsed_ms=400, usage={"input_tokens": 40, "output_tokens": 10})),
         ],
     ))
+    # A cache count that comes after the prompt: no count falls and the charge does, since those
+    # tokens move to the cheaper cached rate. The owner takes the lower charge.
+    a_late = _auth(
+        "gwa-s-late-cache-count", endpoints=[TIERED_CLAUDE_EP], estimated_microdollars=1_000, prompt_tokens=100,
+        max_output_tokens=50,
+    )
+    late = _hb_body(a_late.id, endpoint_id=ANTHROPIC_ENDPOINT, seq=2, elapsed_ms=400, usage={
+        "input_tokens": 100, "output_tokens": 15, "cache_read_input_tokens": 80,
+    })
+    cases.append(_run_stream_case(
+        name="stream_claude_late_cache_count",
+        catalog_endpoints=[TIERED_CLAUDE_EP],
+        auth=a_late,
+        step_specs=[
+            ("seq1_uncached", _hb_body(a_late.id, endpoint_id=ANTHROPIC_ENDPOINT, seq=1, elapsed_ms=200, usage={
+                "input_tokens": 100, "output_tokens": 10,
+            })),
+            ("seq2_lower_charge", late),
+            ("seq2_lower_charge_replay", late),
+        ],
+    ))
     return cases
 
 
