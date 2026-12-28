@@ -15,14 +15,20 @@ ROUTES = ('/v1/chat/completions', '/v1/responses', '/v1/messages',
           '/v1/embeddings', '/v1/images/generations', '/v1/audio/speech')
 MAX_AUDITS = 20_000
 RETENTION_DAYS = 3
-OVERLAP = dt.timedelta(minutes=10)
+# Each window near the present reaches this far back for late deliveries. A window
+# ends a minute before its run, so an audit is missed when it comes more than three
+# minutes late; the latest of the 58 days to 2026-12-28 came after 78 seconds. What
+# is read again counts against a run's budget: with ten minutes, a burst let a run
+# read one window, or none, and the cursor fell an hour behind.
+OVERLAP = dt.timedelta(minutes=2)
 MAX_MILESTONES = 50_000
 RECOVERY_STEP = dt.timedelta(minutes=5)
-# Late deliveries land within minutes. History read when it was this old is
-# final, and replay never reaches back into it (gateway_settled_through): at
-# 2026-09-28 density the overlap alone was ~14,500 audits, so no historical
-# window fit the source budget and the cursor never moved.
-SETTLED = dt.timedelta(hours=1)
+# History read when it was this old is final, and replay never reaches back into
+# it (gateway_settled_through): at 2026-09-28 density an overlap of ten minutes
+# alone was ~14,500 audits, so no historical window fit the source budget and the
+# cursor never moved. A window too dense to be read with its overlap waits until
+# it is this old, so this stays well under the hour of the lag's alert.
+SETTLED = dt.timedelta(minutes=20)
 # The Confidential Space launcher wrote the line as MESSAGE until the image
 # that VMs picked up on 2026-10-06; it now writes message. History needs both.
 MESSAGE_FIELDS = ('message', 'MESSAGE')

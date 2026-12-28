@@ -1,4 +1,5 @@
 """Bounded historical recovery must preserve evidence and fail closed on gaps."""
+import bisect
 import copy
 import datetime as dt
 import json
@@ -74,14 +75,14 @@ def test_recovery_can_reach_present_and_status_is_then_current():
 
 def test_dense_settled_history_fits_the_audit_cap_and_advances():
     # Production stall from 2026-09-28: the checkpoint held ~14,500 completed
-    # audits from the ten minutes before the cursor, and re-reading that overlap
+    # audits from the overlap before the cursor (ten minutes then), and re-reading it
     # with the next window exceeded the 20,000-audit cap on every run.
     previous = NOW-dt.timedelta(days=30)
     def pair(i, at):
         return [projected(stage, at+dt.timedelta(seconds=s), instance=f'vm-{i}')
                 for stage, s in (('start', 0), ('end', 1))]
     buffered = [r for i in range(7_000)
-                for r in pair(i, previous-ga.OVERLAP+dt.timedelta(milliseconds=80*i))]
+                for r in pair(i, previous-ga.OVERLAP+i*(ga.OVERLAP-dt.timedelta(seconds=2))/7_000)]
     window = [r for i in range(7_000, 14_000)
               for r in pair(i, previous+dt.timedelta(milliseconds=40*(i-7_000)))]
     io = GatewayIO(buffered+window)
@@ -122,8 +123,8 @@ def test_late_start_in_a_near_present_tail_is_recovered_after_a_gap():
     # A run checkpoints near the present; a start for its tail is delivered
     # late; the next run comes more than an hour later. The tail is re-read.
     previous = NOW-dt.timedelta(minutes=70)
-    start = projected('start', previous-dt.timedelta(minutes=4))
-    end = projected('end', previous-dt.timedelta(minutes=3))
+    start = projected('start', previous-ga.OVERLAP/2)
+    end = projected('end', previous-ga.OVERLAP/3)
     checkpoint = {'gateway_watermark': previous.isoformat(),
                   'gateway_settled_through': (previous-dt.timedelta(hours=1)).isoformat(),
                   'gateway_audits': [end]}
@@ -138,40 +139,103 @@ def test_pair_survives_the_switch_from_settled_to_near_present_windows():
     # The first window is settled; the second ends near the present. Settled
     # history left no late tail, so the second reads no overlap and cannot
     # re-read an end whose start was compacted.
-    start = projected('start', NOW-dt.timedelta(minutes=71))
-    end = projected('end', NOW-dt.timedelta(minutes=69))
-    checkpoint = {'gateway_watermark': (NOW-dt.timedelta(minutes=65)).isoformat(),
-                  'gateway_settled_through': (NOW-dt.timedelta(minutes=65)).isoformat(),
+    edge, minute = NOW-ga.SETTLED, dt.timedelta(minutes=1)
+    start = projected('start', edge-ga.RECOVERY_STEP-ga.OVERLAP/2)
+    end = projected('end', edge-ga.RECOVERY_STEP-ga.OVERLAP/3)
+    checkpoint = {'gateway_watermark': (edge-ga.RECOVERY_STEP).isoformat(),
+                  'gateway_settled_through': (edge-ga.RECOVERY_STEP).isoformat(),
                   'gateway_audits': [start, end]}
     io = GatewayIO([start, end])
-    attempts, status = collect_gateway(checkpoint, io, NOW, NOW-dt.timedelta(minutes=55),
+    attempts, status = collect_gateway(checkpoint, io, NOW, edge+5*minute,
                                       [journey(NOW-dt.timedelta(hours=2))], [], None)
     assert status == 'current'
     assert io.gateway_windows == [
-        (NOW-dt.timedelta(minutes=65), NOW-dt.timedelta(minutes=60)),
-        (NOW-dt.timedelta(minutes=60), NOW-dt.timedelta(minutes=55))]
-    assert checkpoint['gateway_settled_through'] == (NOW-dt.timedelta(minutes=60)).isoformat()
+        (edge-ga.RECOVERY_STEP, edge), (edge, edge+5*minute)]
+    assert checkpoint['gateway_settled_through'] == edge.isoformat()
 
 
 def test_resumed_overlap_never_reaches_into_compacted_settled_history():
     # A settled window pairs and compacts an attempt; later near-present
     # windows re-read their overlap only back to the settled boundary, so the
     # end is never read again without its start.
-    previous = NOW-dt.timedelta(minutes=65)
-    start = projected('start', NOW-dt.timedelta(minutes=66))
-    end = projected('end', NOW-dt.timedelta(minutes=62))
+    edge, minute = NOW-ga.SETTLED, dt.timedelta(minutes=1)
+    previous = edge-ga.RECOVERY_STEP
+    start = projected('start', previous-minute)
+    end = projected('end', edge-ga.OVERLAP/2)
     checkpoint = {'gateway_watermark': previous.isoformat(),
                   'gateway_settled_through': previous.isoformat(), 'gateway_audits': [start]}
     io = GatewayIO([start, end])
-    attempts, status = collect_gateway(checkpoint, io, NOW, NOW-dt.timedelta(minutes=50),
+    attempts, status = collect_gateway(checkpoint, io, NOW, edge+2*ga.RECOVERY_STEP,
                                       [journey(NOW-dt.timedelta(hours=2))], [], None)
     assert status == 'current'
     assert io.gateway_windows == [
-        (NOW-dt.timedelta(minutes=65), NOW-dt.timedelta(minutes=60)),
-        (NOW-dt.timedelta(minutes=60), NOW-dt.timedelta(minutes=55)),
-        (NOW-dt.timedelta(minutes=60), NOW-dt.timedelta(minutes=50))]
+        (previous, edge),
+        (edge, edge+ga.RECOVERY_STEP),
+        (edge+ga.RECOVERY_STEP-ga.OVERLAP, edge+2*ga.RECOVERY_STEP)]
     assert attempts and all(a['paired'] for a in attempts)
     assert attempts and all(a['paired'] for a in attempts)
+
+
+class BudgetedIO(GatewayIO):
+    """The source as a run meets it: so many records to a page, so many pages to a run."""
+    def __init__(self, records):
+        super().__init__(records)
+        self.times = [m.date(r['_time']) for r in records]
+        self.pages = 0
+
+    def gateway_audits(self, start, end):
+        found = self.records[bisect.bisect_left(self.times, start):bisect.bisect_left(self.times, end)]
+        self.pages += max(1, -(-len(found) // 1000))
+        if self.pages > MAX_GATEWAY_PAGES:
+            raise ga.AuditBudgetExceeded('Gateway audit pagination budget exceeded')
+        self.gateway_windows.append((start, end))
+        return found
+
+
+def pairs(first, last, audits):
+    """`audits` of them from `first` to `last`, each start with its end a millisecond on."""
+    each = (last-first) / (audits // 2)
+    one = [projected('start', NOW), projected('end', NOW)]
+    return [{**row, 'attempt_id': str(i), 'event_id': f'{i} {row["stage"]}',
+             '_time': (first+i*each+n*dt.timedelta(milliseconds=1)).isoformat()}
+            for i in range(audits // 2) for n, row in enumerate(one)]
+
+
+def lags(records, first, last):
+    """The collector's lag after each run, a run every five minutes with what the last one saved."""
+    state = {'gateway_watermark': first.isoformat(), 'gateway_settled_through': first.isoformat()}
+    now, found = first+ga.RECOVERY_STEP, []
+    while now <= last:
+        state = json.loads(json.dumps(state))
+        collect_gateway(state, BudgetedIO(records), now, now, [], [], None)
+        found.append(now-m.date(state['gateway_watermark']))
+        now += ga.RECOVERY_STEP
+    return found
+
+
+def test_a_burst_that_fills_the_budget_leaves_no_lag():
+    """A run can read a window and its overlap: as many audits as that holds, for four such spans."""
+    window = ga.RECOVERY_STEP+ga.OVERLAP
+    burst = pairs(NOW, NOW+4*window, 4*(MAX_GATEWAY_PAGES*1000-1000))
+    assert lags(burst, NOW, NOW+4*window) == [dt.timedelta(0)]*5
+
+
+def test_a_burst_too_dense_to_read_is_caught_up_well_before_the_alert():
+    """Half as many again: read without the overlap once it has settled, in smaller windows if need be."""
+    burst = pairs(NOW, NOW+3*ga.RECOVERY_STEP, 3*MAX_GATEWAY_PAGES*1000*15//14)
+    found = lags(burst, NOW, NOW+dt.timedelta(minutes=70))
+    assert dt.timedelta(0) < max(found) <= dt.timedelta(minutes=45)
+    assert found[-1] == dt.timedelta(0)
+
+
+@pytest.mark.parametrize('late,seen', [(dt.timedelta(0), True), (dt.timedelta(microseconds=1), False)])
+def test_the_next_run_finds_what_came_late_within_the_overlap(late, seen):
+    """An audit that Logging had not yet given when its window was read."""
+    state = {'gateway_watermark': NOW.isoformat()}
+    records = [projected('end', NOW-ga.OVERLAP-late)]
+    attempts, status = collect_gateway(state, GatewayIO(records), NOW, NOW+ga.RECOVERY_STEP,
+                                       [journey(NOW-dt.timedelta(hours=1))], [], None)
+    assert status == 'current' and len(attempts) == seen
 
 
 def test_retention_expired_history_is_not_silently_skipped():

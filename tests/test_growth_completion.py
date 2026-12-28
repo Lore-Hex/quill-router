@@ -100,7 +100,8 @@ def test_gateway_failed_delivery_keeps_watermark_and_replay_ids(monkeypatch):
     io = IO()
     updated, _ = cycle(original, io, NOW)
     assert len(updated['gateway_audits']) == 2
-    again, changed = cycle(updated, IO(), NOW+dt.timedelta(minutes=5))
+    # The next run comes while the pair is still inside the overlap: it is read again.
+    again, changed = cycle(updated, IO(), NOW+dt.timedelta(seconds=30))
     assert changed == 0 and len(again['gateway_audits']) == 2
 
 

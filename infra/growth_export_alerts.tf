@@ -144,11 +144,14 @@ resource "google_monitoring_alert_policy" "growth_export_gateway_stalled" {
     }
   }
 
+  # Each late run, every five minutes, keeps the incident open. It closes an hour
+  # after the last of them: with a day, as before,
+  # it stood open on 2026-12-28 long after the lag had gone.
   alert_strategy {
     notification_rate_limit {
       period = "86400s"
     }
-    auto_close = "86400s"
+    auto_close = "3600s"
   }
 
   documentation {

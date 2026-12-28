@@ -230,11 +230,17 @@ older than 89 days fails closed for explicit operator recovery, never jumps to
 the present, and never fabricates missing starts.
 
 Each scheduled run can replay up to twelve five-minute windows. A window also
-re-reads the ten minutes before it for late deliveries, but never before
-`gateway_settled_through`, the end of the last window read more than an hour
-after its end. That history is final and already compacted, and at peak density
-the overlap alone held about 14,500 audits, so no window fit the budget (the
-cursor stalled at 2026-09-28 06:15Z for a month). When a tail read near the
+re-reads the two minutes before it for late deliveries, but never before
+`gateway_settled_through`, the end of the last window read more than twenty
+minutes after its end. That history is final and already compacted, and at peak
+density an overlap of ten minutes alone held about 14,500 audits, so no window fit
+the budget (the cursor stalled at 2026-09-28 06:15Z for a month). Until December 28
+the overlap was ten minutes and history was final after an hour: in a burst a run
+then read one window or none, and the cursor fell an hour behind. A window ends a
+minute before its run, so near the present an audit is missed when it comes more
+than three minutes late. The latest of the 58 days before came after 78 seconds. A
+window too dense to be read with its overlap is read without it once it is twenty
+minutes old, and in halves if it still does not fit. When a tail read near the
 present has since settled, it is re-read once, alone, before settled replay
 continues; a run that completes only that re-read reports `catching_up` without
 moving the cursor. All windows share the existing twenty-page / 20,000-source-record
