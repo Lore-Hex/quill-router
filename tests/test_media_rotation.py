@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
+from PIL import Image
 
 from trusted_router.catalog import MODEL_ENDPOINTS, endpoints_for_model
 from trusted_router.config import Settings
@@ -581,3 +582,14 @@ def test_text_checks_leave_image_models_to_the_image_check() -> None:
     makers = {m.id for m in MODELS.values() if m.supports_chat and "image" in m.output_modalities}
     assert makers, "no chat model makes images any more: drop the rule in probed_routes"
     assert makers <= IMAGE_MODEL_ID_SET
+
+
+def test_the_reference_picture_is_a_blue_square_on_white() -> None:
+    head, _, data = media_probes.source_frame().partition(",")
+    assert head == "data:image/png;base64"
+    drawn = Image.open(BytesIO(base64.b64decode(data, validate=True)))
+    drawn.load()
+    expected = Image.new("RGB", (960, 540), "white")
+    expected.paste("blue", (320, 110, 640, 430))
+    assert (drawn.format, drawn.mode, drawn.size) == ("PNG", "RGB", (960, 540))
+    assert drawn.tobytes() == expected.tobytes()
