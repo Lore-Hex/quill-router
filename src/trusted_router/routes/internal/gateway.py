@@ -2245,12 +2245,13 @@ def _authorize_gateway_sync_impl(
         )
         key_usage_shards = key_usage_shard_count(api_key)
         # A signed offer can authorize delivery, never spending. Only the
-        # measured local Peanut worker may consume this reply. A second,
+        # matching measured local worker may consume this reply. A second,
         # ordinary authorize with the same invocation pays for the stream;
         # without a committed hold TrustedRouter absorbs the cost.
+        local_route = _provider_contracts.LOCAL_GATEWAY_MODELS.get(body.model)
         peanut_delivery_eligible = (
-            body.peanut_open_ms is not None and body.model == _provider_contracts.PEANUT_ID
-            and stage_d_reason == "ok" and boot_context["heartbeat_declared"]
+            body.peanut_open_ms is not None and local_route is not None
+            and stage_d_reason == "ok" and boot_context["boot_verified"] and boot_context["heartbeat_declared"]
             and boot_context["raw_body"] and body.api_key_lookup_hash
             and abs(time.time_ns() // 1_000_000 - body.peanut_open_ms) <= 5000
             and re.fullmatch("[0-9a-f]{32}", body.invocation_nonce or "")
@@ -2258,13 +2259,12 @@ def _authorize_gateway_sync_impl(
                 body, presented_idempotency_key, boot_verified=bool(boot_context["boot_verified"]),
                 capability_declared=bool(boot_context["idempotency_key_source_declared"]),
             ) == "gateway"
-            and body.model == requested_model_id == model.id == _provider_contracts.PEANUT_ID
+            and body.model == requested_model_id == model.id
             and not body.models and body.route_type == "chat.completions" and body.stream is True
             and body.region in _provider_contracts.EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL[
-                "trustedrouter", _provider_contracts.PEANUT_ID]
+                "trustedrouter", body.model]
             and endpoint_candidates == [(model, endpoint)] and endpoint.provider == "trustedrouter"
-            and endpoint.id == _provider_contracts.PEANUT_ENDPOINT
-            and endpoint.upstream_id == _provider_contracts.PEANUT_NATIVE
+            and (endpoint.upstream_id, endpoint.id) == local_route
             and model_usage_type == UsageType.CREDITS and standard_endpoint_pricing
             and 0 < input_tokens <= 2048 and 0 < output_tokens <= 1024 and 0 < estimate <= 32
             and not receipt_fee_basis_points and not app_markup_basis_points

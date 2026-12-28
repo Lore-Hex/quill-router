@@ -35,8 +35,9 @@ The hourly refresh reads `/v1/models` and per-version pricing from
 exact reviewed 50%-off launch sale tariff (Savant `$0.05/$0.005/$0.25`, Snap
 `$0.02/$0`) or list tariff (Savant `$0.10/$0.01/$0.50`, Snap `$0.04/$0`) and
 fails closed on anything else. While sale rates are active, each row at a sale
-tariff carries its own `pricing_valid_until` set to `2026-12-28T07:59:00+00:00`
-(2026-12-27 23:59 PST), rows at list price carry none, and kept rows retain
+tariff carries its own `pricing_valid_until` set to `2027-01-04T01:00:00+00:00`
+(2027-01-03 17:00 PST, the end that <https://subq.ai/pricing> gives; the docs page
+still showed the first end, December 27, when SubQ extended the sale), rows at list price carry none, and kept rows retain
 their own deadline. At or after that deadline the adapter switches
 automatically to list rates even if the docs page still displays the sale.
 Rolling `-latest` aliases and retired IDs (`subq-snap-1.1`, `subq-snap-1.2`,

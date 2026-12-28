@@ -82,8 +82,8 @@ _ENGY_FLASH_0731_TRANSITIONS = {
     _ENGY_FLASH_0731_ROUTE + " cached-input": ((9_000, 0), (18_000, 0)),
 }
 
-# Subquadratic's 50% off launch sale runs until 2026-12-27 23:59 PST
-# (2026-12-28 07:59 UTC), when all three routes double to list price.
+# Subquadratic's 50% off launch sale runs until 2027-01-03 17:00 PST
+# (2027-01-04 01:00 UTC), when all three routes double to list price.
 # Approve from launch day onward so an early switch on models.md or the
 # scheduled deadline switch both publish without being held at half cost.
 # https://docs.subq.ai/markdown/using-the-api/models.md
