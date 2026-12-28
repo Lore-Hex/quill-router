@@ -28,6 +28,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from tests.patience import HOLD
+from tests.test_fastpath_lists import env_vars_of
 from trusted_router.config import Settings
 from trusted_router.detached_jws import JWSError, TrustedKey, b64encode
 from trusted_router.edge_policy import (
@@ -1271,9 +1272,8 @@ def test_rollout_renders_soft_caps_as_a_literal_enforce() -> None:
     """Enforce, a literal, since the gate was met
     (docs/design/fast-admission-e2-soft-caps.md section 6,
     docs/runbooks/fastpath-edge-decide.md section 8)."""
-    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
-    assert re.findall(r'"TR_FASTPATH_PILOT_SOFT_CAPS=[^"]*"', rollout) == [
-        '"TR_FASTPATH_PILOT_SOFT_CAPS=enforce"']
+    given = env_vars_of((ROOT / "scripts" / "deploy" / "rollout.sh").read_text())
+    assert [value for name, value in given if name == "TR_FASTPATH_PILOT_SOFT_CAPS"] == ["enforce"]
 
 
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])

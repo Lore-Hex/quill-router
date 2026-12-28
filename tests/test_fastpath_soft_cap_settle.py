@@ -26,6 +26,7 @@ handling of the two to be the same, column by column.
 from __future__ import annotations
 
 import copy
+import itertools
 from typing import Any
 
 import pytest
@@ -225,6 +226,34 @@ def test_a_shard_past_its_share_of_the_cap_still_books(caplog: pytest.LogCapture
     rows = _rows(db, key)
     assert rows[target]["usage"] == 1_600 > rows[target]["limit_micro"] == 1_000
     assert [row["limit_micro"] for row in rows] == shares and all(row["reserved"] == 0 for row in rows)
+    _no_booking_fault(caplog)
+
+
+def test_a_key_of_several_rows_is_refused_once_none_has_room(caplog: pytest.LogCaptureFixture) -> None:
+    """Python reserves row by row, so a row that edge charges took past its
+    share does not stop the other: the key goes on past its cap until no row
+    has room, and ends past it by what those charges took beyond their row's
+    share, no more (section 4.5)."""
+    store, db = _store()
+    workspace, key = _capped_key(store, limit=4_000, shards=2)
+    # Two requests the edge answered, both booked on the first row.
+    names = (f"auth-edge-{n}" for n in itertools.count())
+    edge = [_leased(store, workspace, key, name)
+            for name in itertools.islice((name for name in names if leased_key_usage_shard(name, 2) == 0), 2)]
+    # What Python's own requests settled meanwhile: that row full, the other half full.
+    db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["usage"] = 2_000
+    db.typed[KEY_LIMIT_TABLE][(key.hash, 1)]["usage"] = 1_000
+    for authorization in edge:
+        _settle_leased(store, authorization, actual=ESTIMATE)
+    assert [row["usage"] for row in _rows(db, key)] == [4_000, 1_000]  # 5,000 of 4,000 spent
+
+    outcome, taken = _authorize(store, workspace, key, "auth-on-the-other-row", envelope=None)
+    assert outcome == AuthorizeOutcome.ACCEPTED and taken is not None
+    assert [row["reserved"] for row in _rows(db, key)] == [0, ESTIMATE]
+    outcome, refused = _authorize(store, workspace, key, "auth-with-no-room-left", envelope=None)
+    assert outcome == AuthorizeOutcome.KEY_LIMIT_EXCEEDED and refused is None
+    # Past the cap by the two edge charges.
+    assert sum(row["usage"] + row["reserved"] for row in _rows(db, key)) == 4_000 + 2 * ESTIMATE
     _no_booking_fault(caplog)
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 from html.parser import HTMLParser
 
 import pytest
+from bs4 import BeautifulSoup
 from defusedxml import ElementTree
 from fastapi.testclient import TestClient
 
@@ -72,14 +73,17 @@ def test_feature_pages_are_in_sitemap_and_linked_for_people_and_agents(client: T
 
 def test_feature_docs_keep_guarantees_scoped(client: TestClient) -> None:
     budgets = client.get("/docs/spend-controls").text
+    for page in ("/docs/spend-controls", "/docs"):
+        soup = BeautifulSoup(client.get(page).text, "html.parser")
+        # A key without strict mode can pass its total limit, and what then refuses it.
+        [told] = [p.get_text() for p in soup.find_all("p") if "total limit" in p.get_text()]
+        assert "at the same time" in told and "402" in told
     assert "off by default" in budgets
     assert "much slower" in budgets
     assert "estimated" in budgets
     assert "management key" in budgets
     assert '"https://trustedrouter.com/v1/keys"' in budgets
     assert "429" in budgets and "503" in budgets
-    # What a total limit answers, and that requests that run at once can pass it.
-    assert "402" in budgets
     precision = client.get("/docs/model-precision").text
     assert "published_serving_config" in precision
     assert "not per-request proof" in precision
