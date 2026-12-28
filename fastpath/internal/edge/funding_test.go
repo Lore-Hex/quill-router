@@ -629,7 +629,7 @@ func TestACoveredCreditRefusalIsSettledByPythonsRead(t *testing.T) {
 				t.Errorf("%s: a race paged: %q", x.name, paged)
 			}
 			if x.class == fundingCandidate && (len(paged) != 1 || !strings.HasPrefix(paged[0], "digest: ") ||
-				!strings.Contains(paged[0], fundingCandidate) || !says(paged[0], why)) {
+				!slices.Contains(strings.Fields(paged[0]), fundingCandidate) || !says(paged[0], why)) {
 				t.Errorf("%s: alerts %q, want one with %v", x.name, paged, why)
 			}
 			for name, value := range map[string]string{"class": x.class, "hold": "1000", "rows": "2", "sum": "1500",
