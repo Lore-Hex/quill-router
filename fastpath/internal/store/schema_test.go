@@ -459,7 +459,7 @@ func TestARecordIsDatedWhoeverWroteIt(t *testing.T) {
 	}
 	var without, added []string
 	for _, stmt := range all {
-		if strings.HasPrefix(stmt, "ALTER TABLE tr_lease_record ") {
+		if at := strings.Fields(stmt); len(at) > 3 && strings.EqualFold(strings.Join(at[:3], " "), "ALTER TABLE tr_lease_record") {
 			added = append(added, stmt)
 		} else {
 			without = append(without, stmt)
