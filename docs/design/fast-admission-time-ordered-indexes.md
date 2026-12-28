@@ -157,7 +157,8 @@ comparison. That needs the models to be read again and a full review.
    new statement to the same rows in the same order, with equal times, empty times
    and more rows than the limit in one shard. The emulator reads a null filtered
    index on such columns only with a hint of its own, so the plan of each statement is
-   looked at in production too, before the readers move.
+   looked at in production too, before the readers move. A reader that asks for ranges of
+   keys, as the first index's does, has no plan. It is tried once in production instead.
 3. The script of step 1 stops making the old index, and waiting for it. Every deploy
    runs those scripts, and each makes what it does not find: an index that was
    dropped first would be made and filled again by the next deploy. The expected

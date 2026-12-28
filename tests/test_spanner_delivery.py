@@ -3,12 +3,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
-import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
+from google.cloud.spanner_v1 import KeyRange, KeySet
 
 from clickhouse.verify_spanner_delivery import (
     END_SHARDS,
@@ -16,7 +17,6 @@ from clickhouse.verify_spanner_delivery import (
     verify_delivery,
 )
 from tests.conformance.spanner_ddl import DDL
-from tests.conformance.spanner_emulator import sql_code
 from tests.test_migrate_generation_records import EXPECTED_TABLE_DDL, _words
 from trusted_router.storage_gcp_generation_records import generation_record_body
 from trusted_router.storage_gcp_operational_analytics_outbox import activity_payload
@@ -343,74 +343,59 @@ END = START + dt.timedelta(hours=1)
 
 
 class _Database:
-    """Answers the reader's one statement with SQLite, and counts the work.
+    """tr_generation and its index by the end, read as Spanner reads them: by keys and by ranges of keys.
 
-    A read of tr_generation by an index sees that index's own columns and no others, in a table that is
-    ordered as the index is. A read without one is by the whole rows, and each that it touches is written
-    down. A join that Spanner is told to keep in its order stays in it here too.
-
-    unasked: the order that a query gives none for is the other way round. ties: how the index has the rows
-    of one shard that ended at one time. A right answer is the same with either of either.
+    A read by the index sees that index's own columns and no others, in its order: the newest first, and
+    rows that ended at one time by their ID. What each read gives is written down.
     """
 
-    def __init__(self, rows: list[tuple[str, int, dt.datetime]], *, unasked: bool = False, ties: str = "ASC") -> None:
-        self.touched: list[str] = []
-        self.steps = 0
-        self.db = sqlite3.connect(":memory:")
-        self.db.create_function("touch", 1, self._touch)
-        self.db.execute(f"PRAGMA reverse_unordered_selects = {int(unasked)}")
-        self.db.execute(
-            "CREATE TABLE whole_rows (generation_id TEXT PRIMARY KEY, end_shard INT, terminal_at TEXT, payload TEXT)"
-            " WITHOUT ROWID")
-        self.db.execute("CREATE VIEW tr_generation AS SELECT * FROM whole_rows WHERE touch(generation_id)")
-        self.db.execute(
-            "CREATE TABLE tr_generation_by_end (end_shard INT, terminal_at TEXT, generation_id TEXT,"
-            f" PRIMARY KEY (end_shard, terminal_at DESC, generation_id {ties})) WITHOUT ROWID")
-        for name, shard, ended in rows:
-            self.db.execute("INSERT INTO whole_rows VALUES (?, ?, ?, ?)", (name, shard, ended.isoformat(), generation_record_body(_generation(name))))
-            self.db.execute("INSERT INTO tr_generation_by_end VALUES (?, ?, ?)", (shard, ended.isoformat(), name))
-        self.sent: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
-
-    def _touch(self, name: str) -> bool:
-        self.touched.append(name)
-        return True
-
-    def _step(self) -> None:
-        self.steps += 1
+    def __init__(self, rows: list[tuple[str, int, dt.datetime]]) -> None:
+        self.whole = {name: {"generation_id": name, "end_shard": shard, "terminal_at": ended,
+                             "payload": generation_record_body(_generation(name))} for name, shard, ended in rows}
+        self.by_index: list[list[str]] = []
+        self.by_key: list[list[str]] = []
 
     @contextmanager
-    def snapshot(self) -> Any:
-        yield self
-
-    @staticmethod
-    def _in_sqlite(sql: str) -> str:
-        sql = " ".join(sql_code(sql).split())  # A hint in a comment is none.
-        read = re.compile(r"\btr_generation\s*@\s*\{([^}]*)\}", re.I)
-        sql = read.sub(lambda hint: {"_BASE_TABLE": "tr_generation"}.get(name := _hints(hint[1])["FORCE_INDEX"], name), sql)
-        # From the few names to their rows, one at a time. Else the optimizer may take the other way round.
-        kept = {"JOIN_METHOD": "APPLY_JOIN", "FORCE_JOIN_ORDER": "TRUE"}
-        for hint in re.findall(r"\bJOIN\b\s*(?:@\s*\{([^}]*)\})?", sql, re.I):
-            assert _hints(hint) == kept, "a join whose way is left to the optimizer"
-        sql = re.sub(r"\bJOIN\s*@\s*\{[^}]*\}", "CROSS JOIN", sql, flags=re.I)
-        # A join promises no order, so the names come to it in one that the answer may not have.
-        sql = re.sub(r"\bFROM (\w+) CROSS JOIN\b", r"FROM (SELECT * FROM \1 ORDER BY generation_id DESC LIMIT -1) AS \1 CROSS JOIN", sql, flags=re.I)
-        # SQLite takes an arm with an order and a limit of its own only as a table of its own. The limit of
-        # none around it keeps SQLite from carrying the limit that follows into an arm that has none.
-        return re.sub(r"\(\s*SELECT\b((?:[^()]|\([^()]*\))*?)\)(?=\s*(?:UNION ALL|\)))", r"SELECT * FROM (SELECT * FROM (SELECT\1) LIMIT -1)", sql, flags=re.I)
-
-    def execute_sql(self, sql: str, *, params: dict[str, Any], param_types: dict[str, Any]) -> list[tuple[str]]:
-        self.sent.append((sql, params, param_types))
-        values = {name: value.isoformat() if isinstance(value, dt.datetime) else value for name, value in params.items()}
-        self.db.set_progress_handler(self._step, 1)
-        try:
-            return list(self.db.execute(self._in_sqlite(sql), values))
-        finally:
-            self.db.set_progress_handler(None, 1)
+    def snapshot(self, *, multi_use: bool = False) -> Iterator[Any]:
+        yield _Snapshot(self, multi_use)
 
 
-def _hints(text: str) -> dict[str, str]:
-    """Neither a hint's name nor its value minds the letter case."""
-    return dict(re.findall(r"(\w+)\s*=\s*(\w+)", text.upper()))
+class _Snapshot:
+    def __init__(self, database: _Database, multi_use: bool) -> None:
+        self.database, self.reads_left = database, 1000 if multi_use else 1
+
+    def read(self, table: str, columns: Any, keyset: KeySet, index: str = "", limit: int = 0) -> list[tuple[Any, ...]]:
+        self.reads_left -= 1
+        assert self.reads_left >= 0, "a snapshot of one read was asked twice"
+        assert table == "tr_generation" and not keyset.all_
+        rows, key, seen = {
+            "": (self.database.whole.values(), ("generation_id",), self.database.by_key),
+            "tr_generation_by_end": (
+                [{name: row[name] for name in ("end_shard", "terminal_at", "generation_id")} for row in self.database.whole.values()],
+                ("end_shard", "terminal_at", "generation_id"), self.database.by_index),
+        }[index]
+        found = [row for row in rows if any(_within(row, key, one) for one in keyset.ranges)
+                 or [row[name] for name in key] in [list(one) for one in keyset.keys]]
+        found.sort(key=lambda row: [_place(name, row[name]) for name in key])
+        found = found[:limit or None]
+        seen.append([row["generation_id"] for row in found])
+        return [tuple(row[name] for name in columns) for row in found]
+
+
+def _place(name: str, value: Any) -> Any:
+    """Where a value stands in its key: the index has a later end first."""
+    return END - value if name == "terminal_at" else value
+
+
+def _within(row: dict[str, Any], key: tuple[str, ...], one: KeyRange) -> bool:
+    """A bound of fewer columns than the key is of all the rows that begin with it."""
+    def beside(bound: Any) -> tuple[list[Any], list[Any]]:
+        names = key[: len(bound)]
+        return [_place(name, row[name]) for name in names], [_place(name, value) for name, value in zip(names, bound, strict=True)]
+
+    first, last = beside(one.start_open or one.start_closed or []), beside(one.end_open or one.end_closed or [])
+    return (first[0] > first[1] if one.start_open else first[0] >= first[1]) and (
+        last[0] < last[1] if one.end_open else last[0] <= last[1])
 
 
 def _ended(*rows: tuple[str, int, float]) -> list[tuple[str, int, dt.datetime]]:
@@ -428,43 +413,30 @@ ROWS = _ended(
 )
 
 
-@pytest.mark.parametrize("ties", ["ASC", "DESC"])
-@pytest.mark.parametrize("unasked", [False, True])
 @pytest.mark.parametrize("limit", [1, 3, 4, 5, 9, 14, 23, 24, 25, 1000])
-def test_the_reader_takes_the_newest_of_the_hour_from_every_shard(limit: int, unasked: bool, ties: str) -> None:
-    database = _Database(ROWS, unasked=unasked, ties=ties)
-    source = SpannerGenerationSource.from_database(database)
-
-    got = source.fetch(start=START, end=END, limit=limit)
+def test_the_reader_takes_the_newest_of_the_hour_from_every_shard(limit: int) -> None:
+    got = SpannerGenerationSource.from_database(_Database(ROWS)).fetch(start=START, end=END, limit=limit)
 
     hour = sorted((row for row in ROWS if START <= row[2] < END), key=lambda row: (END - row[2], row[0]))
     assert len(hour) == 24
     assert [item.id for item in got] == [name for name, _, _ in hour][:limit]
-    [(_, params, types)] = database.sent
-    assert params == {"start": START, "end": END, "limit": limit}
-    assert types == {"start": source._pt.TIMESTAMP, "end": source._pt.TIMESTAMP, "limit": source._pt.INT64}
 
 
 def test_only_the_rows_that_it_returns_are_read_whole() -> None:
     for limit in (1, 5, 24, 1000):
         database = _Database(ROWS)
         got = SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=limit)
-        assert sorted(database.touched) == sorted(item.id for item in got)
+        assert sorted(name for read in database.by_key for name in read) == sorted(item.id for item in got)
 
 
-@pytest.mark.parametrize(("limit", "where", "minutes"), [
-    # Each shard has more than the limit, so none of them comes to its end.
-    (5, "older ones of the hour", 20), (5, "before the hour", -20), (5, "after it", 80),
-    # Each shard comes to the end of the hour.
-    (1000, "before the hour", -20), (1000, "after it", 80),
-])
-def test_the_work_does_not_grow_with_the_rows_that_it_leaves_out(limit: int, where: str, minutes: int) -> None:
-    steps = []
-    for left_out in (1, 50):
-        taken = [(f"new-{shard:02d}-{at}", shard, 50 - at) for shard in range(END_SHARDS) for at in range(6)]
-        others = [(f"other-{shard:02d}-{at}", shard, minutes) for shard in range(END_SHARDS) for at in range(left_out)]
-        database = _Database(_ended(*taken, *others))
-        got = SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=limit)
-        assert len(got) == min(limit, len(taken)) and all(item.id.startswith("new-") for item in got)
-        steps.append(database.steps)
-    assert steps[0] == steps[1] > 0, where
+@pytest.mark.parametrize("limit", [1, 3, 5, 1000])
+def test_a_shard_gives_no_more_than_the_limit_and_none_from_outside_the_hour(limit: int) -> None:
+    database = _Database(ROWS)
+    SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=limit)
+    of_the_hour = [[row for row in ROWS if row[1] == shard and START <= row[2] < END] for shard in range(END_SHARDS)]
+    assert sorted(map(len, database.by_index)) == sorted(min(limit, len(rows)) for rows in of_the_hour)
+
+
+def test_an_hour_without_a_row_gives_none() -> None:
+    database = _Database(_ended(("before", 3, -1), ("after", 9, 61)))
+    assert SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=10) == []

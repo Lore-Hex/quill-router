@@ -33,31 +33,6 @@ END_SHARDS = 16
 _END_INDEX = "tr_generation_by_end"
 
 
-def _fetch_sql() -> str:
-    arms = " UNION ALL ".join(
-        "(SELECT generation_id, terminal_at "  # noqa: S608 - constant index and shard literal
-        f"FROM tr_generation@{{FORCE_INDEX={_END_INDEX}}} "
-        f"WHERE end_shard = {shard} AND terminal_at >= @start AND terminal_at < @end "
-        "ORDER BY terminal_at DESC, generation_id LIMIT @limit)"
-        for shard in range(END_SHARDS)
-    )
-    return (
-        f"WITH shards AS ({arms}), "  # noqa: S608 - built from fixed shard range
-        "recent AS ("
-        "SELECT generation_id, terminal_at FROM shards "
-        "ORDER BY terminal_at DESC, generation_id LIMIT @limit"
-        ") "
-        "SELECT g.payload "
-        "FROM recent "
-        "JOIN@{JOIN_METHOD=APPLY_JOIN, FORCE_JOIN_ORDER=TRUE} tr_generation AS g "
-        "ON g.generation_id = recent.generation_id "
-        "ORDER BY recent.terminal_at DESC, recent.generation_id"
-    )
-
-
-_FETCH_SQL = _fetch_sql()
-
-
 class GenerationSource(Protocol):
     def fetch(
         self,
@@ -78,22 +53,17 @@ class SpannerGenerationSource:
         database_role: str | None = None,
     ) -> None:
         from google.cloud import spanner
-        from google.cloud.spanner_v1 import param_types
 
         self._database = open_database(
             spanner.Client(project=project, disable_builtin_metrics=True).instance(instance),
             database,
             database_role,
         )
-        self._pt = param_types
 
     @classmethod
     def from_database(cls, database: Any) -> SpannerGenerationSource:
-        from google.cloud.spanner_v1 import param_types
-
         source = cls.__new__(cls)
         source._database = database
-        source._pt = param_types
         return source
 
     def fetch(
@@ -103,17 +73,42 @@ class SpannerGenerationSource:
         end: dt.datetime,
         limit: int,
     ) -> list[Generation]:
-        with self._database.snapshot() as snapshot:
-            rows = snapshot.execute_sql(
-                _FETCH_SQL,
-                params={"start": start, "end": end, "limit": limit},
-                param_types={
-                    "start": self._pt.TIMESTAMP,
-                    "end": self._pt.TIMESTAMP,
-                    "limit": self._pt.INT64,
-                },
+        """The newest of [start, end), newest first and then by ID.
+
+        Read by key ranges and not by a query, so nothing is left to a plan: the
+        index gives the newest of each shard, and only those that are returned are
+        read whole, by the primary key. All in one snapshot, so each is there.
+        """
+        from google.cloud.spanner_v1 import KeyRange, KeySet
+
+        with self._database.snapshot(multi_use=True) as snapshot:
+            ended: list[tuple[str, dt.datetime]] = []
+            for shard in range(END_SHARDS):
+                # The index has the newest first, so a range of it begins at the end.
+                hour = KeyRange(start_open=[shard, end], end_closed=[shard, start])
+                ended += [
+                    (str(generation_id), terminal_at)
+                    for generation_id, terminal_at in snapshot.read(
+                        table="tr_generation",
+                        index=_END_INDEX,
+                        columns=("generation_id", "terminal_at"),
+                        keyset=KeySet(ranges=[hour]),
+                        limit=limit,
+                    )
+                ]
+            ended.sort(key=lambda row: row[0])
+            ended.sort(key=lambda row: row[1], reverse=True)
+            newest = [generation_id for generation_id, _ in ended[:limit]]
+            if not newest:
+                return []
+            bodies = dict(
+                snapshot.read(
+                    table="tr_generation",
+                    columns=("generation_id", "payload"),
+                    keyset=KeySet(keys=[[generation_id] for generation_id in newest]),
+                )
             )
-            return [_generation(str(row[0])) for row in rows]
+        return [_generation(str(bodies[generation_id])) for generation_id in newest]
 
 
 def _generation(payload: str) -> Generation:

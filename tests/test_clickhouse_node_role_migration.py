@@ -161,6 +161,8 @@ def test_the_role_reaches_exactly_the_objects_the_node_programs_use(tmp_path: Pa
         used |= set(re.findall(r"(?:FROM|INTO|JOIN)\s+(tr_\w+)", source))
         # A statement split across string literals: "... FROM " "tr_x@{FORCE_INDEX=...}".
         used |= set(re.findall(r'"(tr_\w+)@\{FORCE_INDEX', source))
+        # A read by keys names its table as an argument.
+        used |= set(re.findall(r'\btable="(tr_\w+)"', source))
         used |= set(re.findall(r'^[A-Z_]*TABLE = "(tr_\w+)"', source, re.M))
         used |= set(re.findall(r'^SOURCE_VIEW = "(tr_\w+)"', source, re.M))
     used.discard("tr_entities")

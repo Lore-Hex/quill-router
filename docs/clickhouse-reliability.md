@@ -497,9 +497,9 @@ node, waits for 3/3 health, and synchronizes the replica.
 ### Generation delivery verifiers
 
 `clickhouse.verify_spanner_delivery` compares typed Spanner generations with
-`activity_generations FINAL` on GCP. It reads `tr_generation` through
-`tr_generation_by_end` (a union over the 16 `end_shard` shards, then payloads
-from `tr_generation` by key). Its scheduled unit is
+`activity_generations FINAL` on GCP. It finds the newest generations by a range
+of keys in each of the 16 shards of `tr_generation_by_end`, and reads those by
+the primary key. Its scheduled unit is
 `tr-clickhouse-spanner-delivery.service`; its JSON history is
 `/var/lib/tr-clickhouse-ingest/spanner-delivery.jsonl`.
 
