@@ -366,7 +366,7 @@
       ]
     },
     "fixture": null,
-    "reason": "Read in production 2026-12-28: nothing makes or reads this index any more, and it stays until a script of its own drops it (docs/design/fast-admission-time-ordered-indexes.md, section 4, step 4). That change takes this entry away.",
+    "reason": "Read in production 2026-12-28: no script makes this index any more. The delivery check installed on the ClickHouse node reads it until the installer has run with the one that reads tr_generation_by_end. It stays until a script of its own drops it (docs/design/fast-admission-time-ordered-indexes.md, section 4, step 4), and that change takes this entry away.",
     "verified_against_production": true
   }
 ]

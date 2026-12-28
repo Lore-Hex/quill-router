@@ -522,3 +522,5 @@ def test_dry_run_prints_the_statements_and_changes_nothing(
     told = _words(run.stdout + run.stderr)
     every = [EXPECTED_TABLE_DDL, EXPECTED_COLUMN_DDL, EXPECTED_END_INDEX_DDL]
     assert [statement for statement in every if statement in told] == planned
+    # And no other: each has one word of its own that begins it.
+    assert len(re.findall(r"\b(?:CREATE|ALTER|DROP|GRANT|REVOKE)\b", told)) == len(planned)

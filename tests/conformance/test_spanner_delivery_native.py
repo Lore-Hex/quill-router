@@ -241,6 +241,13 @@ def test_delivery_reader_matches_the_plain_statement_across_shards_ties_and_limi
             assert got == expected_all[:limit], f"limit={limit}"
             assert got == plain, f"limit={limit}"
 
+        # A window of another length than the hour, inside it.
+        inner_start, inner_end = start + 14 * minute, start + 26 * minute
+        inner = source.fetch(start=inner_start, end=inner_end, limit=10)
+        assert inner == [gen for gen, terminal_at in in_span if inner_start <= terminal_at < inner_end]
+        assert len(inner) == 2
+        assert inner == _by_time(database, start=inner_start, end=inner_end, limit=10)
+
         # Empty window returns no rows from either statement.
         empty_start = start - dt.timedelta(hours=5)
         empty_end = start - dt.timedelta(hours=4)
