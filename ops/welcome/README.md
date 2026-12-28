@@ -88,3 +88,26 @@ immediately. An uncertain result stops further sending. Do not blindly retry,
 delete a pending record or restore an older snapshot. Pause scheduling, let
 in-flight work finish and reconcile the exact version against SES records.
 Roll back code only against the current ledger.
+
+Ledger writes are spaced about a second apart and a `429` from Cloud Storage is
+retried a few times; a `429` stores nothing, and the generation check still
+guards the retry. Any other write failure stops the run as before.
+
+An alert policy, "Welcome worker is failing or stopped", emails the
+"TrustedRouter security alerts" channel after three failed runs in 30 minutes,
+or 30 minutes without a successful run. One failed run that recovers on the
+next tick raises nothing.
+
+### Reconciling a pending send
+
+Done once, on 2026-12-28, for a send of 2026-12-25 whose second ledger write
+was refused with `429`:
+
+1. Pause the scheduler and wait for the running execution to end.
+2. Read the pending `delivery` row from a copy of `live.sqlite`.
+3. Create an SES message-insights export for the minutes around its `ts`. The
+   message whose ID is not in the ledger, with the matching step's subject, is
+   the pending send. No such message means SES never accepted it.
+4. If it was accepted, set that row to `accepted` with the message ID and
+   upload with `ifGenerationMatch` set to the generation you read.
+5. Resume the scheduler and check the next run's log line.

@@ -205,3 +205,58 @@ resource "google_cloud_scheduler_job" "tick" {
   }
   depends_on = [google_cloud_run_v2_job_iam_member.trigger]
 }
+
+# A single failed run recovers on the next tick and needs nobody. A run that keeps
+# failing does not: the worker stops on purpose when a send is unresolved, and
+# then stays stopped until someone reconciles the ledger. Alert on that, and on
+# the job not completing at all while it is meant to be live.
+data "google_monitoring_notification_channel" "ops" {
+  display_name = "TrustedRouter security alerts"
+}
+resource "google_monitoring_alert_policy" "stuck" {
+  count        = local.live ? 1 : 0
+  display_name = "Welcome worker is failing or stopped"
+  combiner     = "OR"
+  conditions {
+    display_name = "3 or more failed runs in 30 minutes"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_job\" AND resource.labels.job_name = \"${local.name}\" AND metric.type = \"run.googleapis.com/job/completed_execution_count\" AND metric.labels.result = \"failed\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 2
+      duration        = "0s"
+      aggregations {
+        alignment_period     = "1800s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger { count = 1 }
+    }
+  }
+  conditions {
+    display_name = "No successful run for 30 minutes"
+    condition_absent {
+      filter   = "resource.type = \"cloud_run_job\" AND resource.labels.job_name = \"${local.name}\" AND metric.type = \"run.googleapis.com/job/completed_execution_count\" AND metric.labels.result = \"succeeded\""
+      duration = "1800s"
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+    }
+  }
+  notification_channels = [data.google_monitoring_notification_channel.ops.name]
+  alert_strategy { auto_close = "86400s" }
+  documentation {
+    mime_type = "text/markdown"
+    content   = <<-EOT
+      The welcome worker (`${local.name}`) has failed repeatedly or has not completed.
+      No welcome email is going out.
+
+      1. Read the last run's log line. `unresolved send or cohort mismatch` means one
+         send has no recorded result; `ledger commit 429` means a ledger write was refused.
+      2. Follow "Delivery safety" in `ops/welcome/README.md`: pause the scheduler,
+         reconcile the pending record against SES, then resume. Do not retry blindly
+         or delete the pending record.
+    EOT
+  }
+}
