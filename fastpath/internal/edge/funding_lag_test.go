@@ -341,9 +341,9 @@ func TestAMarkGoneBeforeTheShadowsReadIsHeldToTheFactsToo(t *testing.T) {
 				t.Errorf("%s: alerts %q, want %d", x.name, paged, pages)
 			}
 			for _, page := range paged {
-				if why := map[string]string{"funding": "covered", "race": "reread_marked", "lag": x.lag}; !strings.Contains(page,
-					fundingCandidate) || !says(page, why) {
-					t.Errorf("%s: the page %q, not its class and %v", x.name, page, why)
+				why := map[string]string{"funding": "covered", "race": "reread_marked", "lag": x.lag}
+				if !strings.HasPrefix(page, "digest: ") || !strings.Contains(page, fundingCandidate) || !says(page, why) {
+					t.Errorf("%s: the page %q, not its subject, its class and %v", x.name, page, why)
 				}
 			}
 			if lines := logs.with("fastpath edge decide shadow funding: "); len(lines) != 1 || !says(lines[0], want) {
@@ -380,19 +380,22 @@ func says(line string, want map[string]string) bool {
 // TestAMarkGoneBeforeTheReadSharesNoOthersFacts: two refusals wait at once for
 // the rows at their facts. One whose mark had gone by the shadow's read is
 // held to its own facts, whatever the other's were, and shares a re-read only
-// with another decided on the very same. Nor does it lend its facts to one
-// whose mark stands. So a mark that either one's own facts had pages. Facts a
-// tenth of a second apart are not the same, and they are the rows at the
-// database's timestamp of their read, however far off the node's clock is.
+// with another decided on the very same, wherever Python read. It shares none
+// with one whose mark stands, though that was decided on the same. So a mark
+// that either one's own facts had pages. Facts a nanosecond apart are not the
+// same, and they are the rows at the database's timestamp of their read,
+// however far off the node's clock is. The first to wait is the first read
+// for.
 func TestAMarkGoneBeforeTheReadSharesNoOthersFacts(t *testing.T) {
 	const (
-		ws, ms, s = "ws-made-up-moment", time.Millisecond, time.Second
+		ws, ms = "ws-made-up-moment", time.Millisecond
 		// From the first refusal, by the database's clock: the mark, Python's
-		// read, the mark gone, and, where it comes again, that. Then the
-		// instants of two facts, one just before the mark and one just after
-		// it, in one second, and that both were decided at.
+		// read for it (a millisecond later for the second), the mark gone,
+		// and, where it comes again, that. Then the instants of two facts, one
+		// the last before the mark and one as it comes, and that both were
+		// decided at.
 		mark, read, gone, again   = -3700 * ms, -100 * ms, -50 * ms, 3 * ms
-		unmarked, marked, decided = mark - 50*ms, mark + 50*ms, -200 * ms
+		unmarked, marked, decided = mark - 1, mark, -200 * ms
 	)
 	covers := store.CreditStanding{Headroom: []int64{1510}}
 	type refusal struct {
@@ -405,20 +408,28 @@ func TestAMarkGoneBeforeTheReadSharesNoOthersFacts(t *testing.T) {
 		name     string
 		again    bool
 		refusals []refusal
-		rereads  int
+		// dry is a bucket with one more token in the time that both may wait.
+		dry     bool
+		rereads int
 	}{
 		{"both gone, the first's facts marked", false,
-			[]refusal{{0, marked, lagRereadMarked}, {ms, unmarked, lagConfirmed}}, 2},
+			[]refusal{{0, marked, lagRereadMarked}, {ms, unmarked, lagConfirmed}}, false, 2},
 		{"both gone, the second's facts marked", false,
-			[]refusal{{0, unmarked, lagConfirmed}, {ms, marked, lagRereadMarked}}, 2},
+			[]refusal{{0, unmarked, lagConfirmed}, {ms, marked, lagRereadMarked}}, false, 2},
 		{"both gone, on the same facts", false,
-			[]refusal{{0, unmarked, lagConfirmed}, {ms, unmarked, lagConfirmed}}, 1},
+			[]refusal{{0, unmarked, lagConfirmed}, {ms, unmarked, lagConfirmed}}, false, 1},
 		{"both gone, on the same facts, marked", false,
-			[]refusal{{0, marked, lagRereadMarked}, {ms, marked, lagRereadMarked}}, 1},
+			[]refusal{{0, marked, lagRereadMarked}, {ms, marked, lagRereadMarked}}, false, 1},
 		{"one gone, and one that stands, whose facts were marked", true,
-			[]refusal{{0, unmarked, lagConfirmed}, {5 * ms, marked, lagRereadMarked}}, 2},
+			[]refusal{{0, unmarked, lagConfirmed}, {5 * ms, marked, lagRereadMarked}}, false, 2},
 		{"one gone, whose facts were marked, and one that stands", true,
-			[]refusal{{0, marked, lagRereadMarked}, {5 * ms, unmarked, lagConfirmed}}, 2},
+			[]refusal{{0, marked, lagRereadMarked}, {5 * ms, unmarked, lagConfirmed}}, false, 2},
+		{"one gone, and one that stands, on the same facts", true,
+			[]refusal{{0, unmarked, lagConfirmed}, {5 * ms, unmarked, lagConfirmed}}, false, 2},
+		{"one gone, and one that stands, on the same facts, marked", true,
+			[]refusal{{0, marked, lagRereadMarked}, {5 * ms, marked, lagRereadMarked}}, false, 2},
+		{"both gone, and a token for one", false,
+			[]refusal{{0, unmarked, lagConfirmed}, {ms, marked, lagLimiter}}, true, 1},
 	} {
 		// How far the node's clock is behind the database's.
 		for _, slow := range []time.Duration{0, 100 * ms, -100 * ms} {
@@ -437,11 +448,19 @@ func TestAMarkGoneBeforeTheReadSharesNoOthersFacts(t *testing.T) {
 				b := newBurst(t, sh)
 				b.slow = slow
 				b.tokens(first)
-				python := began.Add(read)
-				for _, r := range x.refusals {
+				var python []time.Time
+				for i, r := range x.refusals {
 					time.Sleep(time.Until(began.Add(r.asked)))
-					b.refuseOn(ws, 1000, "read=remembered read_at="+python.UTC().Format(readAtLayout)+
+					python = append(python, began.Add(read+time.Duration(i)*ms))
+					b.refuseOn(ws, 1000, "read=remembered read_at="+python[i].UTC().Format(readAtLayout)+
 						" hold=1000 rows=1 sum=-44 most=-44", began.Add(decided-slow), began.Add(r.facts-slow))
+				}
+				if x.dry {
+					// Both wait for their facts. At five a second the next token
+					// comes 1.9 s after the first refusal, and one more after 2.1 s.
+					time.Sleep(time.Until(began.Add(25 * ms)))
+					synctest.Wait()
+					b.tokens(1 - 5*1.875)
 				}
 				pages := 0
 				for i, r := range b.wait(ws) {
@@ -459,7 +478,9 @@ func TestAMarkGoneBeforeTheReadSharesNoOthersFacts(t *testing.T) {
 							x.refusals[i].lag)
 					}
 				}
-				facts := slices.DeleteFunc(credit.rereads(), python.Equal)
+				facts := slices.DeleteFunc(credit.rereads(), func(at time.Time) bool {
+					return slices.ContainsFunc(python, at.Equal)
+				})
 				if len(facts) != x.rereads {
 					t.Errorf("%s, a clock %v slow: re-read at the facts %v, want %d time(s)", x.name, slow, facts, x.rereads)
 				}
