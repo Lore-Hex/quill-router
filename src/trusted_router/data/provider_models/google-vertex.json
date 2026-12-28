@@ -3,7 +3,7 @@
   "provider": "google-vertex",
   "source": "https://aiplatform.googleapis.com/v1beta1/publishers/google/models",
   "pricing_source": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
-  "generated_at": "2026-12-28T23:15:29Z",
+  "generated_at": "2026-12-28T23:46:22Z",
   "model_count": 55,
   "models": [
     {
@@ -1386,7 +1386,7 @@
   ],
   "price_scale": "microdollars_per_million",
   "retirement_page": {
-    "read_at": "2026-12-28T23:12:11+00:00",
+    "read_at": "2026-12-28T23:42:29+00:00",
     "models": {
       "chat-bison": {
         "on": "2025-04-21",
