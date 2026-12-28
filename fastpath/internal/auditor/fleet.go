@@ -32,9 +32,10 @@ const (
 	// the checks holds them to; the subject is the workspace, the message
 	// the check and its problems.
 	KindFleetAuditFault = "fleet_audit_fault"
-	// KindFleetAuditStale is a workspace with a lease open or draining that
-	// the audit has not audited within FleetConfig.Stale. The other way the
-	// audit goes stale, no summary line at all, is seen by Cloud
+	// KindFleetAuditStale is a workspace that the audit has not audited
+	// within FleetConfig.Stale: one with a lease open or draining, or one,
+	// leased or not, whose checks failed at every try for as long. The other
+	// way the audit goes stale, no summary line at all, is seen by Cloud
 	// Monitoring, not by a node (infra/fastpath_alerts.tf).
 	KindFleetAuditStale = "fleet_audit_stale"
 )
@@ -68,7 +69,8 @@ const FleetSummaryLine = "fastpath fleet audit: due=%d audited=%d leased_due=%d 
 type FleetStore interface {
 	FleetDue(ctx context.Context, since time.Time) ([]store.FleetWorkspace, error)
 	CheckIdentity(ctx context.Context, workspace string) ([]string, error)
-	CheckWinners(ctx context.Context, workspace string) ([]string, error)
+	LeaseBookings(ctx context.Context, workspace string) ([]store.LeaseBooking, error)
+	CheckLeaseWinners(ctx context.Context, workspace string, leases []string) ([]string, error)
 	CheckBookedUsage(ctx context.Context, workspace string) ([]string, error)
 	AuditSums(ctx context.Context, workspace string) (store.Sums, error)
 }
@@ -102,13 +104,16 @@ type FleetConfig struct {
 	// though it is off, and to come second in a pass.
 	Within time.Duration
 	// Rate is how many workspaces a second a pass audits at most, and
-	// Deadline bounds each workspace's checks together. A workspace whose
+	// Deadline bounds each workspace's checks together, but for the winners
+	// check, each of whose reads it bounds by itself. A workspace whose
 	// checks fail is not tried again within the pass.
 	Rate     int
 	Deadline time.Duration
-	// Stale is how long a workspace with a lease may go unaudited before
-	// it is told (KindFleetAuditStale), counted from the later of its last
-	// audit and when this node first saw it leased while owning the key.
+	// Stale is how long a workspace may go unaudited before it is told
+	// (KindFleetAuditStale): one with a lease, counted from the later of its
+	// last audit and when this node first saw it leased while owning the
+	// key; one whose checks failed at every try since its last audit, from
+	// the first of those tries.
 	Stale time.Duration
 	Clock func() time.Time
 
@@ -123,7 +128,7 @@ type FleetConfig struct {
 // the node that owns FleetKey, a pass every Every over every workspace the
 // switch names enabled or changed within Within, read from the switch's
 // table and never from the leases, each workspace's rows held to
-// fastpathctl audit's checks, each check one read-only transaction by the
+// fastpathctl audit's checks, each check read-only transactions by the
 // workspace's keys at low priority. Workspaces with a lease open or draining
 // go first, then those whose switch changed, then the rest, each group the
 // least recently tried first, so a pass that cannot reach them all
@@ -132,7 +137,8 @@ type FleetConfig struct {
 // line as it begins, as it goes and as it ends.
 //
 // What it remembers, the passes' times, each workspace's last try and last
-// audit and when each was first seen leased, is the tenure's: it is forgotten when
+// audit, when each was first seen leased, since when its checks fail, and
+// which of its closed leases' winners it has checked, is the tenure's: it is forgotten when
 // the node finds it no longer owns the key, so a node that owns it again
 // starts afresh, as the node that took it over did. Only Run's goroutine
 // reads and writes it.
@@ -144,11 +150,15 @@ type Fleet struct {
 	// began is when the tenure's last pass began; zero before its first.
 	// tried is when each workspace's checks last began, which orders a
 	// pass; audited when they last all ran, which the stale workspaces are
-	// told from.
-	began       time.Time
-	tried       map[string]time.Time
-	audited     map[string]time.Time
-	leasedSince map[string]time.Time
+	// told from; failingSince when the first of its tries since then failed.
+	began        time.Time
+	tried        map[string]time.Time
+	audited      map[string]time.Time
+	leasedSince  map[string]time.Time
+	failingSince map[string]time.Time
+	// checked holds, by workspace and lease, the row of each closed lease
+	// still there whose packs were read and agreed with it.
+	checked map[string]map[string]store.LeaseBooking
 }
 
 // NewFleet is the fleet audit with its configuration.
@@ -167,7 +177,8 @@ func NewFleet(cfg FleetConfig) (*Fleet, error) {
 	}
 	j := newJournal(cfg.logf)
 	return &Fleet{cfg: cfg, j: j, logf: j.logf, tried: map[string]time.Time{},
-		audited: map[string]time.Time{}, leasedSince: map[string]time.Time{}}, nil
+		audited: map[string]time.Time{}, leasedSince: map[string]time.Time{}, failingSince: map[string]time.Time{},
+		checked: map[string]map[string]store.LeaseBooking{}}, nil
 }
 
 // Run asks every Check whether the node owns FleetKey, and while it does
@@ -193,6 +204,8 @@ func (f *Fleet) round(ctx context.Context) {
 		clear(f.tried)
 		clear(f.audited)
 		clear(f.leasedSince)
+		clear(f.failingSince)
+		clear(f.checked)
 		return
 	}
 	if now := f.cfg.Clock(); f.began.IsZero() || now.Sub(f.began) >= f.cfg.Every {
@@ -253,8 +266,9 @@ func (f *Fleet) pass(ctx context.Context, began time.Time) {
 		return
 	}
 	f.began = began
-	leased := map[string]bool{}
+	leased, named := map[string]bool{}, map[string]bool{}
 	for _, w := range due {
+		named[w.Workspace] = true
 		if !w.Leased {
 			continue
 		}
@@ -263,11 +277,9 @@ func (f *Fleet) pass(ctx context.Context, began time.Time) {
 			f.leasedSince[w.Workspace] = began
 		}
 	}
-	for w := range f.leasedSince {
-		if !leased[w] {
-			delete(f.leasedSince, w)
-		}
-	}
+	maps.DeleteFunc(f.leasedSince, func(w string, _ time.Time) bool { return !leased[w] })
+	maps.DeleteFunc(f.failingSince, func(w string, _ time.Time) bool { return !named[w] })
+	maps.DeleteFunc(f.checked, func(w string, _ map[string]store.LeaseBooking) bool { return !named[w] })
 	var audited, leasedAudited, faults, failed, stale int
 	line := func(ended bool) time.Time {
 		now := f.cfg.Clock()
@@ -297,12 +309,16 @@ func (f *Fleet) pass(ctx context.Context, began time.Time) {
 		}
 		last = f.cfg.Clock()
 		f.tried[w.Workspace] = last
-		found, ok := f.audit(ctx, w.Workspace)
+		found, ok := f.audit(ctx, w.Workspace, began)
 		faults += found
 		if !ok {
 			failed++
+			if _, failing := f.failingSince[w.Workspace]; !failing {
+				f.failingSince[w.Workspace] = last
+			}
 			continue
 		}
+		delete(f.failingSince, w.Workspace)
 		f.audited[w.Workspace] = f.cfg.Clock()
 		audited++
 		if w.Leased {
@@ -311,15 +327,18 @@ func (f *Fleet) pass(ctx context.Context, began time.Time) {
 	}
 	if !moved && ctx.Err() == nil {
 		now := f.cfg.Clock()
-		for _, w := range slices.Sorted(maps.Keys(leased)) {
-			from := f.leasedSince[w]
+		for _, w := range slices.Sorted(maps.Keys(named)) {
+			what := "the fleet audit has not audited the workspace, which has a lease open or draining, for %v"
+			from, ok := f.leasedSince[w]
 			if at := f.audited[w]; at.After(from) {
 				from = at
 			}
-			if d := now.Sub(from); d >= f.cfg.Stale {
-				f.cfg.Alert(KindFleetAuditStale, w, fmt.Sprintf(
-					"the fleet audit has not audited the workspace, which has a lease open or draining, for %v",
-					d.Round(time.Minute)))
+			if !ok || now.Sub(from) < f.cfg.Stale {
+				what = "the fleet audit's checks of the workspace have not all run at any try for %v"
+				from, ok = f.failingSince[w]
+			}
+			if d := now.Sub(from); ok && d >= f.cfg.Stale {
+				f.cfg.Alert(KindFleetAuditStale, w, fmt.Sprintf(what, d.Round(time.Minute)))
 				stale++
 			}
 		}
@@ -327,13 +346,83 @@ func (f *Fleet) pass(ctx context.Context, began time.Time) {
 	line(true)
 }
 
-// audit runs a workspace's checks under one Deadline, each one read-only
-// transaction, and tells of each check whose rows break it. It returns the
-// faults told and whether every check ran: a check that fails is logged by
-// its class alone, as the auditor's other lines are, and not run again
-// within the pass. A check the store refuses on what the rows hold (credit
-// rows that are not shards 0 to n-1, sums past int64) is a fault.
-func (f *Fleet) audit(ctx context.Context, workspace string) (faults int, ok bool) {
+// winnersLeases is how many leases the winners check reads the packs of at a
+// time. A lease lives an hour, so its packs are an hour's of its share of the
+// workspace's commits at most.
+const winnersLeases = 20
+
+// winners is the winners check of a workspace: every lease still there held
+// to its packs, winnersLeases at a time, those not closed first. The packs of
+// a closed lease are read once, since nothing is booked on it again, and it
+// is read again only when its row is not the one checked, or when the read it
+// was part of found a problem, so a fault is told at every pass while it
+// lasts. So a pass reads what the workspace booked since the last one, and
+// not the seven days that its leases are kept. Each read has a Deadline of
+// its own, and the pass's hour, from began, ends them all: a workspace whose
+// leases a pass did not get through is not audited, and the next pass goes on
+// from there. The problems found before a read that failed are returned with
+// its error.
+func (f *Fleet) winners(ctx context.Context, workspace string, began time.Time) ([]string, error) {
+	within := func(read func(context.Context) error) error {
+		ctx, cancel := context.WithTimeout(ctx, f.cfg.Deadline)
+		defer cancel()
+		return read(ctx)
+	}
+	var leases []store.LeaseBooking
+	if err := within(func(ctx context.Context) (err error) {
+		leases, err = f.cfg.Store.LeaseBookings(ctx, workspace)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	before, checked := f.checked[workspace], map[string]store.LeaseBooking{}
+	f.checked[workspace] = checked
+	var live, closed []store.LeaseBooking
+	for _, l := range leases {
+		switch {
+		case !l.Closed:
+			live = append(live, l)
+		case before[l.LeaseID] == l:
+			checked[l.LeaseID] = l
+		default:
+			closed = append(closed, l)
+		}
+	}
+	var problems []string
+	for batch := range slices.Chunk(append(live, closed...), winnersLeases) {
+		if f.cfg.Clock().Sub(began) >= f.cfg.Every {
+			return problems, fmt.Errorf("auditor: the pass's %v is up: %w", f.cfg.Every, context.DeadlineExceeded)
+		}
+		ids := make([]string, len(batch))
+		for i, l := range batch {
+			ids[i] = l.LeaseID
+		}
+		var found []string
+		if err := within(func(ctx context.Context) (err error) {
+			found, err = f.cfg.Store.CheckLeaseWinners(ctx, workspace, ids)
+			return err
+		}); err != nil {
+			return problems, err
+		}
+		problems = append(problems, found...)
+		for _, l := range batch {
+			if l.Closed && len(found) == 0 {
+				checked[l.LeaseID] = l
+			}
+		}
+	}
+	return problems, nil
+}
+
+// audit runs a workspace's checks, the winners check by winners and the
+// others under one Deadline, each one read-only transaction, and tells of
+// each check whose rows break it. It returns the faults told and whether
+// every check ran: a check that fails is logged by its class alone, as the
+// auditor's other lines are, and not run again within the pass. A check the
+// store refuses on what the rows hold (credit rows that are not shards 0 to
+// n-1, sums past int64) is a fault.
+func (f *Fleet) audit(ctx context.Context, workspace string, began time.Time) (faults int, ok bool) {
+	pass := ctx
 	ctx, cancel := context.WithTimeout(ctx, f.cfg.Deadline)
 	defer cancel()
 	ok = true
@@ -342,12 +431,14 @@ func (f *Fleet) audit(ctx context.Context, workspace string) (faults int, ok boo
 		run  func(context.Context, string) ([]string, error)
 	}{
 		{CheckIdentity, f.cfg.Store.CheckIdentity},
-		{CheckWinners, f.cfg.Store.CheckWinners},
 		{CheckBookedUsage, f.cfg.Store.CheckBookedUsage},
 		{CheckSums, func(ctx context.Context, w string) ([]string, error) {
 			_, err := f.cfg.Store.AuditSums(ctx, w)
 			return nil, err
 		}},
+		// The last, since it may take many Deadlines: the others have theirs
+		// whatever it needs.
+		{CheckWinners, func(_ context.Context, w string) ([]string, error) { return f.winners(pass, w, began) }},
 	}
 	for _, c := range checks {
 		problems, err := c.run(ctx, workspace)
@@ -356,11 +447,10 @@ func (f *Fleet) audit(ctx context.Context, workspace string) (faults int, ok boo
 		}
 		if err != nil {
 			ok = false
-			if ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if pass.Err() == nil {
 				f.j.printf("fleet "+c.name, "auditor: fleet audit: the %s check of a workspace failed: %s", c.name,
 					errorClass(err))
 			}
-			continue
 		}
 		if len(problems) > 0 {
 			f.cfg.Alert(KindFleetAuditFault, workspace, faultMessage(c.name, problems))
