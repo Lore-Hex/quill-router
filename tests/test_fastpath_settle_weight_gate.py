@@ -37,7 +37,7 @@ HOUR2_END_MS = gate.parse_utc_ms(HOUR2_END_ISO)
 MINUTE = 60_000
 HOUR = 60 * MINUTE
 # The pair the runbook's commands name when NODES is not set.
-NODES = ("tr-fastpath-21", "tr-fastpath-22")
+NODES = ("tr-fastpath-23", "tr-fastpath-24")
 SETTLE_URL = "https://trustedrouter.com/internal/gateway/settle"
 EXPECTED_GATES = frozenset({"hard", "comparison", "added", "count"})
 DEFAULT_NOW_NS = gate.parse_utc_ns("2099-01-01T00:00:00Z")

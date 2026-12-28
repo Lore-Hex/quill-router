@@ -22,10 +22,9 @@ health reports it; until then the balancer sends the enclave's calls to
 the other node only.
 
 While the new node and the old ones serve together, the hourly gates of a route
-weight, the settles' and the heartbeats', are given all of them:
-`NODES=tr-fastpath-21,tr-fastpath-22,tr-fastpath-23`, for example. The hour in
-which the new node starts cannot be read, with it or without it, nor can a pool
-that has that hour in it. So the new node's start is a prescribed restart, and
+weight, the settles' and the heartbeats', are given all of them, in `NODES`, their
+names with a comma between. The hour in which the new node starts cannot be
+read, with it or without it, nor can a pool that has that hour in it. So the new node's start is a prescribed restart, and
 both reads begin afresh at the first hour boundary at least five minutes after its
 systemd start line: the pool with `--start` at that hour, the first hourly read
 too without `--previous-end`, and both with the `--restart-journal` that has that
@@ -1224,7 +1223,7 @@ the pair that serves now:
     --start "$hour" --end "$hour_end" \
     --previous-end "$prev_end" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope hour --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --scope hour --nodes "${NODES:-tr-fastpath-23,tr-fastpath-24}" \
     --edge-lb "${hour}=$HOME/.tr-settle-weight/edge_lb_${tag}.json" \
     --other-lb "${hour}=$HOME/.tr-settle-weight/other_lb_${tag}.json" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" \
@@ -1280,7 +1279,7 @@ on exit `0`):
     --handoff "$handoff" \
     --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --scope pool --nodes "${NODES:-tr-fastpath-23,tr-fastpath-24}" \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" > "$work/report.json" || rc=$?
@@ -1362,7 +1361,7 @@ commit that pinned the release the roll took) in place of `--applied`):
     --handoff "$handoff" \
     --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --scope pool --nodes "${NODES:-tr-fastpath-23,tr-fastpath-24}" \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" || exit $?
@@ -2607,7 +2606,7 @@ which no rule here is about, so that a job whose network is not up yet does not
 look like a closed port:
 
 ```bash
-NODE="$(gcloud compute instances describe tr-fastpath-21 --project=quill-cloud-proxy --zone=us-central1-a --format='value(networkInterfaces[0].networkIP)')"
+NODE="$(gcloud compute instances describe tr-fastpath-23 --project=quill-cloud-proxy --zone=us-central1-c --format='value(networkInterfaces[0].networkIP)')"
 IMAGE="$(gcloud run services describe trusted-router --region=us-central1 --project=quill-cloud-proxy --format='value(spec.template.spec.containers[0].image)')"
 PROBE='import time, urllib.error, urllib.request
 def ask(url, tries):
