@@ -83,6 +83,13 @@ def test_leaderboard_page_renders_measurements() -> None:
     # Seed after app creation: the route reads STORE at request time, and app
     # construction may reset the in-memory store.
     _seed("cerebras", "meta/llama-3.3-70b", ttft=120, ttfb=80)
+    STORE.record_provider_benchmark(
+        ProviderBenchmarkSample(
+            id="short-reply", model="meta/llama-3.3-70b", provider="cerebras",
+            provider_name="Cerebras", status="success", usage_type="Credits",
+            streamed=True, source="synthetic_throughput", output_tokens=16, elapsed_milliseconds=243,
+        )
+    )
     resp = client.get("/leaderboard")
     assert resp.status_code == 200
     body = resp.text
@@ -93,6 +100,9 @@ def test_leaderboard_page_renders_measurements() -> None:
     assert "p50 TTFT" in body  # table header
     assert "Effective throughput" in body
     assert "200 tok/s" in body
+    assert "3 timed responses with at least 128 output tokens each" in body
+    assert "1 below 128 tokens, excluded from throughput" in body
+    assert "1 sample, limited evidence" in body
     assert "n=1" not in body
     assert "Ranked by p50 time-to-first-token" in body
     assert "Capacity accepted" in body

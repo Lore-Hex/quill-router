@@ -64,6 +64,44 @@ def test_peanut_cutover_applies_to_both_windows_and_picker_without_changing_raw_
     assert len(rows) == 8
 
 
+@pytest.mark.parametrize("provider,model", [("hixtube", PEANUT_ID), ("other", "other/chat")])
+def test_public_throughput_separates_short_replies_in_all_windows(provider, model):
+    route = dict(provider=provider, model=model, created_at="2026-12-28T15:28:00Z")
+    # A fast first token and an early stop do not measure sustained output.
+    observations = [(58, 385), (58, 1206), (16, 243), (134, 438), (52, 339), (368, 657)]
+    probes = [sample(**route, source="synthetic_throughput", elapsed_milliseconds=ms, output_tokens=n)
+              for n, ms in observations]
+    rows = [sample(**route, first_token_milliseconds=77), *probes]
+    snapshots = worker.build_snapshots(
+        [], generated_at=route["created_at"], leaderboard_bands={1: rows, 7: [], 30: []},
+    )
+    for board in (public._leaderboard_payload(rows), snapshots["leaderboard"],
+                  snapshots["leaderboard_evidence"], snapshots["leaderboard_month"]):
+        assert board["sample_window_count"] == 7
+        assert board["total_throughput_samples"] == 2
+        for item in (board["models"][0], board["providers"][0]):
+            assert item["throughput_sample_count"] == 2
+            assert item["short_throughput_sample_count"] == 4
+            assert item["p50_tokens_per_second"] == 433.03
+            assert item["sample_count"] == 1 and item["p50_ttft_ms"] == 77
+        assert board["models"][0]["p50_completion_ms"] == 547.5
+
+
+def test_sustained_measurements_require_timing_and_actual_output_not_the_request_cap():
+    def probe(n, ms):
+        return sample(source="synthetic_throughput", output_tokens=n, elapsed_milliseconds=ms,
+                      speed_tokens_per_second=9999.0)
+
+    short = probe(127, 100)
+    only_short = public._leaderboard_payload([short])["models"][0]
+    assert only_short["throughput_sample_count"] == 0
+    assert only_short["short_throughput_sample_count"] == 1
+    assert only_short["p50_tokens_per_second"] is None and only_short["uptime"] is None
+    mixed = public._leaderboard_payload([short, probe(128, 500), probe(512, None), probe(512, 0)])
+    assert mixed["total_throughput_samples"] == 1
+    assert mixed["models"][0]["p50_tokens_per_second"] == 256
+
+
 def test_config_only_routes_remain_visible_without_fake_availability() -> None:
     row = sample(
         status="unsupported", error_type="probe_config_error", first_token_milliseconds=None

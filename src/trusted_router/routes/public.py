@@ -220,7 +220,11 @@ from trusted_router.storage_models import (
     utcnow,
 )
 from trusted_router.synthetic.fleet import fleet_peers, fleet_snapshot
-from trusted_router.synthetic.leaderboard import aggregate_leaderboard, current_leaderboard_samples
+from trusted_router.synthetic.leaderboard import (
+    PUBLIC_THROUGHPUT_MIN_TOKENS,
+    aggregate_leaderboard,
+    current_leaderboard_samples,
+)
 from trusted_router.synthetic.status import history_payload, status_snapshot
 from trusted_router.synthetic.video_leaderboard import aggregate_video_leaderboard
 from trusted_router.token_exchange import PROFILES as EXCHANGE_PROFILES
@@ -3631,7 +3635,9 @@ def _leaderboard_payload(samples: list[ProviderBenchmarkSample]) -> dict[str, An
         model_rank_min_samples=LEADERBOARD_MODEL_RANK_MIN_SAMPLES,
         provider_rank_min_samples=LEADERBOARD_PROVIDER_RANK_MIN_SAMPLES,
         rank_min_ttft_samples=LEADERBOARD_RANK_MIN_TTFT_SAMPLES,
+        min_throughput_tokens=PUBLIC_THROUGHPUT_MIN_TOKENS,
     )
+    payload["min_throughput_tokens"] = PUBLIC_THROUGHPUT_MIN_TOKENS
     payload["rank_minimums"] = {
         "model_availability_samples": LEADERBOARD_MODEL_RANK_MIN_SAMPLES,
         "provider_availability_samples": LEADERBOARD_PROVIDER_RANK_MIN_SAMPLES,

@@ -27,6 +27,7 @@ from trusted_router.storage_models import (
 )
 from trusted_router.synthetic.leaderboard import (
     PEANUT_CUTOVER,
+    PUBLIC_THROUGHPUT_MIN_TOKENS,
     SuccessfulStarts,
     aggregate_leaderboard,
     current_leaderboard_samples,
@@ -474,8 +475,10 @@ def _board(samples: list[Observation], generated_at: str, window: str) -> dict[s
     board = aggregate_leaderboard(
         samples, min_samples=1, model_rank_min_samples=10,
         provider_rank_min_samples=30, rank_min_ttft_samples=3,
+        min_throughput_tokens=PUBLIC_THROUGHPUT_MIN_TOKENS,
     )
     board.update(
+        min_throughput_tokens=PUBLIC_THROUGHPUT_MIN_TOKENS,
         generated_at=generated_at,
         sample_window_count=sum(s.ordinary_successes if isinstance(s, SuccessfulStarts) else 1 for s in samples),
         window=window,
@@ -494,7 +497,7 @@ def _board(samples: list[Observation], generated_at: str, window: str) -> dict[s
         first = sample.first_token_milliseconds
         if (
             sample.source == "synthetic_throughput" and sample.status == "success"
-            and sample.usage_type == "Credits" and sample.output_tokens >= 128
+            and sample.usage_type == "Credits" and sample.output_tokens >= PUBLIC_THROUGHPUT_MIN_TOKENS
             and first and 0 < first <= (sample.elapsed_milliseconds or 0)
         ):
             starts.setdefault((sample.provider, sample.model), []).append(first)
