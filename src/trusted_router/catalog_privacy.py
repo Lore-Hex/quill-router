@@ -108,6 +108,7 @@ def _model_provider_privacy_override(
         if model_id != MAPLE_MODEL_ID and not maple_gateway_regions(model_id):
             return _unqualified_maple_privacy()
         if model_id in TRUSTED_MAPLE_MODELS:
+            maple = PROVIDERS["maple"]
             worker, review = {
                 DEEPSEEK_FLASH_1214: ("i03", 1210),
                 MAPLE_UNCENSORED_1214_MODEL_ID: ("i04", 1236),
@@ -115,7 +116,9 @@ def _model_provider_privacy_override(
             }[model_id]
             return ModelProviderPrivacyOverride(
                 privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
-                stores_content=False, provider_zero_data_retention=PROVIDERS["maple"].prepaid_zero_data_retention,
+                stores_content=False, provider_zero_data_retention=maple.prepaid_zero_data_retention,
+                provider_confidential_compute=maple.provider_confidential_compute,
+                provider_e2ee=maple.provider_e2ee,
                 provider_policy="The measured gateway uses Maple Transport V2 and accepts only a front "
                 "release Maple has signed for production or TrustedRouter has reproduced. "
                 "The reviewed front routes this checkpoint only to its dedicated "
