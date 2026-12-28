@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import os
 import re
@@ -10,7 +9,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
+
+from tests.test_spanner_delivery import END, ROWS, START, _Database, delivery_source
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/deploy/migrate_clickhouse_node_role.sh"
@@ -147,49 +149,31 @@ def test_a_run_that_stopped_partway_is_completed_by_the_next(tmp_path: Path) -> 
     ]
 
 
-def _tables_read_by_keys(source: str) -> set[str]:
-    """The tables of each `read(table, columns, keyset)`, however the call is written."""
-    tree = ast.parse(source)
-    named = {
-        name.id: node.value for node in tree.body if isinstance(node, ast.Assign)
-        for name in node.targets if isinstance(name, ast.Name)
-    }
-    found = set()
-    for call in ast.walk(tree):
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "read":
-            table = next((word.value for word in call.keywords if word.arg == "table"), call.args[0] if call.args else None)
-            if isinstance(table, ast.Name):
-                table = named.get(table.id)
-            if isinstance(table, ast.Constant) and isinstance(table.value, str):
-                found.add(table.value)
-    return found
-
-
-def test_a_read_by_keys_is_found_however_it_is_written() -> None:
-    for call in ('one.read("tr_x", columns, keys)', "one.read(\n    columns=columns, table='tr_x', keyset=keys)", "one.read(_TABLE, columns, keys)"):
-        assert _tables_read_by_keys(f'_TABLE = "tr_x"\n\ndef go(one):\n    return {call}\n') == {"tr_x"}, call
-    assert _tables_read_by_keys("body = response.read()\nmore = stream.read(1024)\n") == set()
-
-
-def test_the_role_reaches_exactly_the_objects_the_node_programs_use(tmp_path: Path) -> None:
+def test_the_role_reaches_exactly_the_objects_the_node_programs_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert _migrate(tmp_path).returncode == 0
     granted = {table for table, _ in _state(tmp_path)["grants"]}
     assert "tr_entities" not in granted
     # Every Spanner object the five node programs name, besides the legacy
     # heartbeat row they skip under a role, must be granted, and nothing else.
-    used: set[str] = set()
+    # One of them reads by keys and has no statement: what it asks for is written down.
+    database = _Database(ROWS)
+    delivery_source(monkeypatch, database).fetch(start=START, end=END, limit=9)
+    used = set(database.tables)
     for program in (
         "ingest_outbox", "ingest_operational_outbox", "refresh_workspace_directory",
-        "verify_spanner_delivery", "rollup_reservation_overruns",
+        "rollup_reservation_overruns",
     ):
         source = (ROOT / f"clickhouse/{program}.py").read_text()
         used |= set(re.findall(r"(?:FROM|INTO|JOIN)\s+(tr_\w+)", source))
         # A statement split across string literals: "... FROM " "tr_x@{FORCE_INDEX=...}".
         used |= set(re.findall(r'"(tr_\w+)@\{FORCE_INDEX', source))
-        used |= _tables_read_by_keys(source)
-        used |= set(re.findall(r'^[A-Z_]*TABLE = "(tr_\w+)"', source, re.M))
+        used |= {
+            table for name, table in re.findall(r'^([A-Z_]*TABLE) = "(tr_\w+)"', source, re.M)
+            if (program, name) != ("ingest_operational_outbox", "HEARTBEAT_TABLE")
+        }
         used |= set(re.findall(r'^SOURCE_VIEW = "(tr_\w+)"', source, re.M))
-    used.discard("tr_entities")
     assert used == granted
 
 

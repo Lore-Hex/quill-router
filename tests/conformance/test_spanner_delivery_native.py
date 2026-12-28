@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from google.cloud.spanner_v1 import KeySet, param_types
 
+from clickhouse import verify_spanner_delivery
 from clickhouse.verify_spanner_delivery import END_SHARDS, SpannerGenerationSource, _generation
 from trusted_router.storage_gcp_generation_records import generation_record_body
 from trusted_router.storage_models import Generation
@@ -84,6 +85,7 @@ def test_delivery_reader_matches_old_index_across_shards_ties_and_limits(
     native_emulator_resources: tuple[Any, str],
     backend: str,
     unique: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     database, _ = native_emulator_resources
 
@@ -157,6 +159,10 @@ def test_delivery_reader_matches_old_index_across_shards_ties_and_limits(
     add(13, start + 25 * minute)
     add(14, start + 15 * minute)
     add(15, start)
+    # Two ends an instant apart in two shards, whose IDs run against them.
+    sooner, later = sorted((2, 3), key=lambda shard: by_shard[shard][0])
+    add(sooner, start + 40 * minute)
+    add(later, start + 40 * minute + us)
 
     # Rows outside the half-open [start, end) span across several shards.
     add(2, start - us)
@@ -228,9 +234,12 @@ def test_delivery_reader_matches_old_index_across_shards_ties_and_limits(
             key=lambda item: (-(item[1] - start), item[0].id),
         )
         expected_all = [gen for gen, _ in in_span]
-        assert len(expected_all) == 22
+        assert len(expected_all) == 24
 
-        source = SpannerGenerationSource.from_database(database)
+        # Made as the program makes it, with the emulator's database behind the client.
+        with monkeypatch.context() as patched:
+            patched.setattr(verify_spanner_delivery, "open_database", lambda *_: database)
+            source = SpannerGenerationSource(project="a-project", instance="an-instance", database="a-database")
 
         # Limits cutting inside the intra-shard tie (3), across the cross-shard
         # tie (7), below busy_shard's 8 rows (1, 3, 7), above them (15), at the

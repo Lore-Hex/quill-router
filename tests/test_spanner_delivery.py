@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import json
 import re
 from collections import Counter
@@ -11,6 +12,7 @@ from typing import Any
 
 import pytest
 from google.cloud.spanner_v1 import KeyRange, KeySet
+from google.cloud.spanner_v1.snapshot import Snapshot
 
 from clickhouse.verify_spanner_delivery import (
     END_SHARDS,
@@ -356,6 +358,7 @@ class _Database:
                              "payload": generation_record_body(_generation(name))} for name, shard, ended in rows}
         self.by_index: list[list[str]] = []
         self.by_key: list[list[str]] = []
+        self.tables: set[str] = set()
         self.snapshots = 0
 
     @contextmanager
@@ -369,10 +372,15 @@ class _Snapshot:
     def __init__(self, database: _Database, multi_use: bool) -> None:
         self.database, self.reads_left = database, 1000 if multi_use else 1
 
-    def read(self, table: str, columns: Any, keyset: KeySet, index: str = "", limit: int = 0) -> list[tuple[Any, ...]]:
+    def read(self, table: str, columns: Any, keyset: KeySet, index: str = "", limit: int = 0, **how: Any) -> list[tuple[Any, ...]]:
+        """`how` is what the client takes besides, which changes no row: a priority, a time limit."""
         self.reads_left -= 1
         assert self.reads_left >= 0, "a snapshot of one read was asked twice"
-        assert table == "tr_generation" and not keyset.all_
+        assert set(how) <= set(inspect.signature(Snapshot.read).parameters) - {"partition"}
+        self.database.tables.add(table)
+        if table != "tr_generation":
+            return []
+        assert not keyset.all_
         rows, key, seen = {
             "": (self.database.whole.values(), ("generation_id",), self.database.by_key),
             "tr_generation_by_end": (
@@ -385,6 +393,22 @@ class _Snapshot:
         found = found[:limit or None]
         seen.append([row["generation_id"] for row in found])
         return [tuple(row[name] for name in columns) for row in found]
+
+
+def delivery_source(monkeypatch: pytest.MonkeyPatch, database: Any) -> SpannerGenerationSource:
+    """The reader as the program makes it, with this database behind the client."""
+    class Client:
+        def __init__(self, **_: Any) -> None: ...
+
+        def instance(self, _: str) -> Client:
+            return self
+
+        def database(self, _: str, **__: Any) -> Any:
+            return database
+
+    with monkeypatch.context() as patched:
+        patched.setattr("google.cloud.spanner.Client", Client)
+        return SpannerGenerationSource(project="a-project", instance="an-instance", database="a-database")
 
 
 def _place(name: str, value: Any) -> Any:
@@ -411,41 +435,41 @@ def _ended(*rows: tuple[str, int, float]) -> list[tuple[str, int, dt.datetime]]:
 # A microsecond, in minutes.
 INSTANT = 1 / 60_000_000
 # More rows in one shard than most limits (it alone has the newest five), equal ends within a shard and across shards (there the later
-# shard has the earlier name), a shard for each number, the first and the last instant of the hour, and rows
-# just before it, at its end and after it.
+# shard has the earlier name), a shard for each number, two ends an instant apart whose names run against
+# them, the first and the last instant of the hour, and rows just before it, at its end and after it.
 ROWS = _ended(
     *((f"busy-{at}", 0, 55 if at < 4 else 50) for at in range(8)),
     *((f"other-{END_SHARDS - shard:02d}", shard, 50 if shard < 7 else 60 - shard * 3) for shard in range(1, END_SHARDS)),
-    ("first", 5, 0), ("last", 0, 60 - INSTANT), ("before", 3, -INSTANT), ("at-the-end", 0, 60), ("after", 9, 61),
+    ("a-sooner", 2, 53), ("b-later", 3, 53 + INSTANT), ("first", 5, 0), ("last", 0, 60 - INSTANT), ("before", 3, -INSTANT), ("at-the-end", 0, 60), ("after", 9, 61),
 )
 
 
-@pytest.mark.parametrize("limit", [1, 3, 4, 5, 10, 15, 24, 25, 26, 1000])
-def test_the_reader_takes_the_newest_of_the_hour_from_every_shard(limit: int) -> None:
-    got = SpannerGenerationSource.from_database(_Database(ROWS)).fetch(start=START, end=END, limit=limit)
+@pytest.mark.parametrize("limit", [1, 3, 4, 5, 6, 12, 17, 26, 27, 28, 1000])
+def test_the_reader_takes_the_newest_of_the_hour_from_every_shard(monkeypatch: pytest.MonkeyPatch, limit: int) -> None:
+    got = delivery_source(monkeypatch, _Database(ROWS)).fetch(start=START, end=END, limit=limit)
 
     hour = sorted((row for row in ROWS if START <= row[2] < END), key=lambda row: (END - row[2], row[0]))
-    assert len(hour) == 25
+    assert len(hour) == 27
     assert [item.id for item in got] == [name for name, _, _ in hour][:limit]
 
 
-def test_only_the_rows_that_it_returns_are_read_whole() -> None:
-    for limit in (1, 5, 9, 25, 1000):
+def test_only_the_rows_that_it_returns_are_read_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    for limit in (1, 5, 9, 27, 1000):
         database = _Database(ROWS)
-        got = SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=limit)
+        got = delivery_source(monkeypatch, database).fetch(start=START, end=END, limit=limit)
         assert sorted(name for read in database.by_key for name in read) == sorted(item.id for item in got)
 
 
 @pytest.mark.parametrize("limit", [1, 3, 5, 1000])
-def test_a_shard_gives_no_more_than_the_limit_and_none_from_outside_the_hour(limit: int) -> None:
+def test_a_shard_gives_no_more_than_the_limit_and_none_from_outside_the_hour(monkeypatch: pytest.MonkeyPatch, limit: int) -> None:
     database = _Database(ROWS)
-    SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=limit)
+    delivery_source(monkeypatch, database).fetch(start=START, end=END, limit=limit)
     shard_of = {name: shard for name, shard, ended in ROWS if START <= ended < END}
     read = [name for names in database.by_index for name in names]
     assert set(read) <= set(shard_of)
     assert max(Counter(shard_of[name] for name in read).values()) <= limit
 
 
-def test_an_hour_without_a_row_gives_none() -> None:
+def test_an_hour_without_a_row_gives_none(monkeypatch: pytest.MonkeyPatch) -> None:
     database = _Database(_ended(("before", 3, -1), ("after", 9, 61)))
-    assert SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=10) == []
+    assert delivery_source(monkeypatch, database).fetch(start=START, end=END, limit=10) == []

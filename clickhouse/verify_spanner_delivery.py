@@ -60,12 +60,6 @@ class SpannerGenerationSource:
             database_role,
         )
 
-    @classmethod
-    def from_database(cls, database: Any) -> SpannerGenerationSource:
-        source = cls.__new__(cls)
-        source._database = database
-        return source
-
     def fetch(
         self,
         *,
