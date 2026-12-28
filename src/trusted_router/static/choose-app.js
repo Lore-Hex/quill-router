@@ -477,15 +477,29 @@
     return place(quality, target);
   }
 
+  function calloutSpot(x, y, fits) {
+    // Search outward for a nearby opening. The upper shoulders are outside the plot.
+    for (let radius = 44; radius <= 300; radius += 8) {
+      for (let i = 0; i < 16; i++) {
+        const angle = i * Math.PI / 8;
+        const spot = [x + radius * Math.cos(angle), y + radius * Math.sin(angle)];
+        if (fits(spot)) return spot;
+      }
+    }
+    return [x < 500 ? 150 : 850, 95];
+  }
+
   function labelPoints(positions, handle) {
     const occupied = [{ x: 500, y: 42, w: 290, h: 48 }, { ...handle, w: 68, h: 90 }, ...positions.map(({ x, y }) => ({ x, y, w: 52, h: 52 }))];
     // Try each side of a marker. Leave dense labels to the tooltip.
     const boxes = positions.map(({ caption }) => caption.getBBox());
-    for (const [index, { x, y, caption }] of positions.entries()) {
+    for (const [index, { x, y, caption, keepLabel }] of positions.entries()) {
       const box = boxes[index];
       const w = box.width + 16;
       const h = box.height + 10;
-      const spot = [
+      const fits = ([cx, cy]) => cx - w / 2 >= 4 && cx + w / 2 <= 996 && cy - h / 2 >= 4 && cy + h / 2 < 848
+        && occupied.every((p) => Math.abs(p.x - cx) >= (p.w + w) / 2 || Math.abs(p.y - cy) >= (p.h + h) / 2);
+      let spot = [
         [x, y - 26 - h / 2], [x, y + 26 + h / 2],
         [x - 26 - w / 2, y], [x + 26 + w / 2, y],
         [x - w / 3, y - 26 - h / 2], [x + w / 3, y - 26 - h / 2],
@@ -494,8 +508,18 @@
         [x - w / 2, y + 32 + h / 2], [x + w / 2, y + 32 + h / 2],
         [x - 30 - w / 2, y - 42], [x + 30 + w / 2, y - 42],
         [x - 30 - w / 2, y + 42], [x + 30 + w / 2, y + 42],
-      ].find(([cx, cy]) => cx - w / 2 >= 4 && cx + w / 2 <= 996 && cy + h / 2 < 848
-        && occupied.every((p) => Math.abs(p.x - cx) >= (p.w + w) / 2 || Math.abs(p.y - cy) >= (p.h + h) / 2));
+      ].find(fits);
+      if (!spot && keepLabel) {
+        spot = calloutSpot(x, y, fits);
+        const dx = spot[0] - x;
+        const dy = spot[1] - y;
+        // End at the edge of the padded caption, not through the letters.
+        const inset = 0.5 / Math.max(Math.abs(dx) / w, Math.abs(dy) / h);
+        dom.linksLayer.appendChild(svgElement("line", {
+          x1: x, y1: y, x2: spot[0] - dx * inset, y2: spot[1] - dy * inset,
+          stroke: "var(--text)", "stroke-width": 2, "pointer-events": "none",
+        }));
+      }
       if (!spot) {
         caption.remove();
         continue;
@@ -655,7 +679,8 @@
         markerTooltip(item, event.clientX, event.clientY);
       });
       dom.pointsLayer.appendChild(group);
-      positions.push({ x, y, caption, priority: item.leader ? 8 : item.fusion ? 4 : item.indexed ? 3 : 0 });
+      const keepLabel = item.id === "typesafe-ai/jev";
+      positions.push({ x, y, caption, keepLabel, priority: keepLabel ? 10 : item.leader ? 8 : item.fusion ? 4 : item.indexed ? 3 : 0 });
     }
   }
 
