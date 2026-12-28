@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingTCPServer
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -138,14 +139,22 @@ def parse_exec_argv(exec_start: str) -> tuple[str, dict[str, str | bool], list[s
 
 class _Metadata(BaseHTTPRequestHandler):
     """The metadata server, by each of its names. It answers only a request that has
-    its header, and keeps each path that is asked for before the service serves."""
+    its header, and keeps each path that is asked for before the service serves, by
+    whichever method and with whatever query."""
 
     server: _MetadataServer
 
+    def parse_request(self) -> bool:
+        read = super().parse_request()
+        if read and not (self.server.log / "serving").exists():
+            self.server.asked.add(self._asked().removeprefix("attributes/"))
+        return read
+
+    def _asked(self) -> str:
+        return urlsplit(self.path).path.removeprefix("/computeMetadata/v1/instance/")
+
     def do_GET(self) -> None:
-        asked = self.path.removeprefix("/computeMetadata/v1/instance/")
-        if not (self.server.log / "serving").exists():
-            self.server.asked.add(asked.removeprefix("attributes/"))
+        asked = self._asked()
         code, body = 404, "an error page"
         if self.headers["Host"].removesuffix(":80") not in ("metadata.google.internal", "metadata", "169.254.169.254"):
             code = 421
@@ -232,7 +241,15 @@ class FakeNodeHost:
             # No wait takes time. curl is the machine's own, and reaches the metadata
             # server above whatever it is asked for, for as long as a hang may take.
             "sleep() { :; }\n"
-            'curl() { command curl --connect-to "::127.0.0.1:$PORT" "$@" --max-time "$HANG"; }\n'
+            "curl() {\n"
+            "  local one given=() ended=no\n"
+            '  for one in "$@"; do\n'
+            '    if [ "$one" = -- ] && [ "$ended" = no ]; then given+=(--max-time "$HANG"); ended=yes; fi\n'
+            '    given+=("$one")\n'
+            "  done\n"
+            '  if [ "$ended" = no ]; then given+=(--max-time "$HANG"); fi\n'
+            '  command curl --connect-to "::127.0.0.1:$PORT" "${given[@]}"\n'
+            "}\n"
             "systemd-cat() {\n"
             '  local text; text="$(cat)"\n'
             '  if [ -e "$LOG/serving" ] && [[ "$text" == *[![:space:]]* ]]; then printf "%s\\n" "$*" >> "$LOG/said"; fi\n'
@@ -284,7 +301,7 @@ class FakeNodeHost:
         assert bash
         answers = {f"attributes/{name}": value for name, value in metadata.items()}
         with _MetadataServer({**answers, "network-interfaces/0/ip": address}, log, failing) as server:
-            serves = threading.Thread(target=server.serve_forever)
+            serves = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
             serves.start()
             try:
                 ran = subprocess.run(  # noqa: S603 - bash on the repository's own script
@@ -830,7 +847,7 @@ def _arguments(words: list[str], flags: str = "", options: str = "") -> argparse
 # What the runbooks' queries print of an entry, compared whole: only gcloud reads its
 # own formats, and it is not on every machine that runs this. Another one is tried
 # with gcloud before it is put here; without any, gcloud shows whole entries.
-SHOWN = 'table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+SHOWN: tuple[list[str], ...] = ([], ["json"], ["yaml"], ['table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'])
 
 
 @pytest.mark.parametrize("runbook, good", [("fastpath-alerts.md", False), ("fastpath-deploy.md", True)])
@@ -839,7 +856,7 @@ def test_the_runbooks_query_finds_the_second_regions_lines(tmp_path: Path, runbo
     asked = _arguments(words, options="--project --freshness --limit --format --order")
     logging, read, query = asked.rest
     assert (command, logging, read, asked.project) == ("gcloud", "logging", "read", ["quill-cloud-proxy"])
-    assert asked.format in ([], [SHOWN])
+    assert [re.sub(r",\s+", ",", form) for form in asked.format] in SHOWN
     lines = {True: "fastpath cell check: ok=true took_ms=9", False: "fastpath cell check: ok=false took_ms=9 what={}"}
     for zone in ("us-east4-b", "us-east4-c"):
         assert matches(query, _journal_entry(lines[good], zone=zone))
