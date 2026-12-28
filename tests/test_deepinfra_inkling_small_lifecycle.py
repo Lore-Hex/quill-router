@@ -13,7 +13,7 @@ _BEFORE = _CUTOFF - timedelta(seconds=1)
 _MODEL = "thinkingmachines/inkling-small"
 _NATIVE = "thinkingmachines/Inkling-Small"
 _SUCCESSOR = "thinkingmachines/inkling-2-small"
-_FIRST_PARTY_NATIVE = "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4"
+_FIRST_PARTY_NATIVE = "thinkingmachines/Inkling-Small:peft:262144"
 
 
 def _live_routes(at: datetime) -> set[tuple[str, str]]:

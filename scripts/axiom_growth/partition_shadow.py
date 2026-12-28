@@ -18,12 +18,25 @@ from scripts.axiom_growth import model as m
 from scripts.axiom_growth import partition_store as ps
 from scripts.axiom_growth.runtime import (
     MAX_COMPRESSED_BYTES,
+    MAX_DAILY,
+    MAX_EVENTS,
+    MAX_STATE_BYTES,
     content_hash,
     failed_at,
     unpack_checkpoint,
 )
 
 PREFIX = 'partition-shadow-v1/'
+# One connected component in a committed legacy checkpoint can hold at most all
+# retained events and daily usage rows. Derive the verifier's bounds from the
+# saved-state limits so a valid checkpoint verifies in one transaction.
+MAX_COMPONENT = MAX_EVENTS + MAX_DAILY
+MAX_WORKING_SET = 4 * MAX_STATE_BYTES
+# What reconcile may move for a window that holds every row there can be, all of
+# them new since the last time. A row is its ID and its hash in JSON, and the ID
+# of one that went: 134 and 72 bytes. Each is read in every layer of its slot
+# before that is compacted, written once and read back once.
+RECONCILE_IO_BYTES = (ps.MAX_DEPTH + 2) * (134 + 72) * MAX_COMPONENT
 
 
 class ShadowObjects:
@@ -158,7 +171,7 @@ def component_receipt(snapshot):
         if key in selected:
             continue
         selected.add(key)
-        if len(selected) > incremental.MAX_COMPONENT:
+        if len(selected) > MAX_COMPONENT:
             raise ValueError('oracle component exceeds qualification budget')
         kind, row = rows[key]
         relevant = raw_edges(kind, row)
@@ -184,19 +197,30 @@ def component_receipt(snapshot):
         def get(self, ref):
             return self.objects[ref]
 
-    changes = [(kind, key, {k: v for k, v in row.items() if k not in _BILLING_FIELDS}
+    # The shadow already holds the checkpoint in memory and verifies results
+    # against a private store, so give it saved-state bounds in one transaction.
+    # The writer trial is what runs under the writer's own transaction limits.
+    changes = ((kind, key, {k: v for k, v in row.items() if k not in _BILLING_FIELDS}
                 if kind == 'usage' and owners is not None else row)
-               for key, (kind, row) in rows.items() if key in selected]
-    delta = incremental.project(ps.Transaction(Scratch()), changes, end,
-                                milestones=snapshot.get('gateway_milestones', {}))
-    usage = [delta[key] for kind, key, _ in changes if kind == 'usage']
+               for key, (kind, row) in rows.items() if key in selected)
+    tx = ps.Transaction(Scratch(), max_io_bytes=MAX_WORKING_SET, page_bytes=MAX_WORKING_SET)
+    try:
+        delta = incremental.project(
+            tx, changes, end, milestones=snapshot.get('gateway_milestones', {}),
+            max_component=MAX_COMPONENT, max_cache_bytes=MAX_WORKING_SET,
+        )
+    finally:
+        tx.close()
+    expected = set(selected)
+    expected.update(m.digest('journey:' + rows[key][1]['anonymous_fingerprint']) for key in selected
+                    if rows[key][0] == 'fact' and rows[key][1]['event'].startswith('acquisition.')
+                    and m.HASH.fullmatch(rows[key][1].get('anonymous_fingerprint') or ''))
+    if expected != delta.keys():
+        raise ValueError('incremental projection differs from committed legacy oracle')
+    usage = [delta[key] for key in selected if rows[key][0] == 'usage']
     if owners is not None:
         m.link_billing_accounts(usage, owners, [r for r in delta.values() if r['event'] == 'growth.journey'])
-    expected = set(selected)
-    expected.update(m.digest('journey:' + row['anonymous_fingerprint']) for kind, _, row in changes
-                    if kind == 'fact' and row['event'].startswith('acquisition.')
-                    and m.HASH.fullmatch(row.get('anonymous_fingerprint') or ''))
-    if expected != delta.keys() or any(content_hash(delta[k]) != snapshot['hashes'].get(k) for k in expected):
+    if any(content_hash(delta[k]) != snapshot['hashes'].get(k) for k in expected):
         raise ValueError('incremental projection differs from committed legacy oracle')
     return {'component_projections_checked': len(expected), 'billing_directory_status': status,
             'billing_usage_checked': len(usage) if owners is not None else 0,
@@ -205,7 +229,7 @@ def component_receipt(snapshot):
 
 
 def reconcile(store, snapshot, *, days=2):
-    tx = ps.Transaction(store)
+    tx = ps.Transaction(store, max_io_bytes=RECONCILE_IO_BYTES)
     watermark = snapshot['watermark']
     cutoff = (dt.datetime.fromisoformat(watermark).date() - dt.timedelta(days=days - 1)).isoformat()
     groups = sample(snapshot, cutoff)

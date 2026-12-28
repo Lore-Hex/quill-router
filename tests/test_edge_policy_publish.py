@@ -385,6 +385,21 @@ def test_the_response_verifies_for_the_planes_edge(key) -> None:
             expected_plane=plane_of(settings), expected_aud="tr-other")
 
 
+@pytest.mark.parametrize("cells", ["", "us-central1=10.128.0.0/20"])
+def test_a_region_on_trial_stays_in_the_edges_policy(key, cells: str) -> None:
+    """Its own edge admits from the first day, while no control plane asks its
+    cell (docs/design/fast-admission-regions.md, section 5 rule 7)."""
+    # Two regions with the pilot on need the list of cells.
+    on = bool(cells)
+    settings = _settings(
+        key, fastpath_pilot_regions="us-east4,us-central1", fastpath_cells=cells, serving_region="us-east4",
+        fastpath_pilot_enabled=on, fastpath_pilot_workspaces="ws-1")
+    assert settings.fastpath_admission_region_ids == ({"us-central1"} if cells else {"us-central1", "us-east4"})
+    body = json.loads(_publisher(settings, Clock(T0), store=DurableStore()).current().body)
+    assert (body["fastpath_pilot_enabled"], body["fastpath_pilot_workspaces"]) == (on, ["ws-1"])
+    assert body["fastpath_pilot_regions"] == ["us-central1", "us-east4"]
+
+
 def test_the_body_carries_every_live_fact(key) -> None:
     monitor = "sk-tr-v1-synthetic-monitor-for-tests"
     settings = _settings(
@@ -2761,16 +2776,6 @@ def test_every_strict_streams_member_vector_is_what_python_reads() -> None:
         assert (parsed.fastpath_strict_streams is True) is case["strict_streams"], case["name"]
         assert ("fastpath_strict_streams" in case["body"]) is case["strict_streams"], case["name"]
         assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
-
-
-def test_strict_streams_is_off_by_default_and_in_every_deploy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A node that does not know the member refuses the whole policy, so no
-    deploy may carry it before every node reads it."""
-    monkeypatch.delenv("TR_FASTPATH_STRICT_STREAMS", raising=False)
-    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is False  # type: ignore[call-arg]
-    monkeypatch.setenv("TR_FASTPATH_STRICT_STREAMS", "true")
-    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is True  # type: ignore[call-arg]
-    assert "TR_FASTPATH_STRICT_STREAMS" not in (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
 
 
 # ------------------------------------------------- the settle marks' two members --

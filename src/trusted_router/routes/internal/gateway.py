@@ -35,7 +35,13 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from trusted_router import design_billing, design_jobs, featherless_on_demand, provider_choice
+from trusted_router import (
+    design_billing,
+    design_jobs,
+    featherless_on_demand,
+    provider_choice,
+    tencent_media,
+)
 from trusted_router import provider_contracts as _provider_contracts
 from trusted_router import routing as _routing
 from trusted_router.acquisition import (
@@ -1410,10 +1416,11 @@ def _authorize_gateway_sync_impl(
     a thin wrapper; behavior is byte-identical to the prior inline handler."""
     require_internal_gateway(request, settings)
     video_allowed_providers = _video_allowed_providers_header(request, body.route_type, validate_catalog=False)
-    if body.video_resolution is not None and (
-        body.route_type != "videos" or body.video_resolution not in {"480p", "720p", "1080p"}
-    ):
-        raise api_error(400, "video_resolution requires route_type videos and 480p, 720p, or 1080p", ErrorType.BAD_REQUEST)
+    if body.video_resolution is not None:
+        hub_video = tencent_media.VIDEO.get(body.model) if body.route_type == "videos" else None
+        allowed = {hub_video.resolution} if hub_video else {"480p", "720p", "1080p"}
+        if body.route_type != "videos" or body.video_resolution not in allowed:
+            raise api_error(400, "video_resolution requires a supported video profile", ErrorType.BAD_REQUEST)
     # key_lookup_ms covers the single folded auth snapshot: key, workspace, the
     # workspace's BYOK range and the boot row (#1428).
     gateway_timing_phase("key_lookup_ms")
@@ -2237,6 +2244,45 @@ def _authorize_gateway_sync_impl(
             else enforced_window_limits(api_key)  # {} in alert mode → never blocks
         )
         key_usage_shards = key_usage_shard_count(api_key)
+        # A signed offer can authorize delivery, never spending. Only the
+        # measured local Peanut worker may consume this reply. A second,
+        # ordinary authorize with the same invocation pays for the stream;
+        # without a committed hold TrustedRouter absorbs the cost.
+        peanut_delivery_eligible = (
+            body.peanut_open_ms is not None and body.model == _provider_contracts.PEANUT_ID
+            and stage_d_reason == "ok" and boot_context["heartbeat_declared"]
+            and boot_context["raw_body"] and body.api_key_lookup_hash
+            and abs(time.time_ns() // 1_000_000 - body.peanut_open_ms) <= 5000
+            and re.fullmatch("[0-9a-f]{32}", body.invocation_nonce or "")
+            and idempotency_key_source(
+                body, presented_idempotency_key, boot_verified=bool(boot_context["boot_verified"]),
+                capability_declared=bool(boot_context["idempotency_key_source_declared"]),
+            ) == "gateway"
+            and body.model == requested_model_id == model.id == _provider_contracts.PEANUT_ID
+            and not body.models and body.route_type == "chat.completions" and body.stream is True
+            and body.region in _provider_contracts.EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL[
+                "trustedrouter", _provider_contracts.PEANUT_ID]
+            and endpoint_candidates == [(model, endpoint)] and endpoint.provider == "trustedrouter"
+            and endpoint.id == _provider_contracts.PEANUT_ENDPOINT
+            and endpoint.upstream_id == _provider_contracts.PEANUT_NATIVE
+            and model_usage_type == UsageType.CREDITS and standard_endpoint_pricing
+            and 0 < input_tokens <= 2048 and 0 < output_tokens <= 1024 and 0 < estimate <= 32
+            and not receipt_fee_basis_points and not app_markup_basis_points
+            and not broadcast_destinations and not body.tags
+            and not api_key.budget_strict and not has_spend_limit(api_key) and not window_limits
+            and not workspace.federated_home and not api_key.federated_home
+            and starter_gate == starter_session_gate.EXEMPT
+        )
+        if body.peanut_delivery_v1 and peanut_delivery_eligible:
+            logger.info("peanut.delivery path=before_reserve")
+            return {"data": {}, "peanut_delivery_v1": {
+                "request_sha256": hashlib.sha256(boot_context["raw_body"]).hexdigest(),
+                "invocation_nonce": body.invocation_nonce, "region": body.region,
+                "workspace_id": workspace.id, "api_key_hash": api_key.hash,
+                "model": model.id, "endpoint_id": endpoint.id, "provider": endpoint.provider,
+                "upstream_model": endpoint.upstream_id, "usage_type": model_usage_type.value,
+                "estimate_micro": estimate,
+            }}
         # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
         # section 12.4, PR 4): with fastpath_stream_ceiling, a stream whose
         # reservation is below its estimate is admitted with the estimate as
@@ -2258,9 +2304,12 @@ def _authorize_gateway_sync_impl(
             and pricing_snapshot is None
             and standard_endpoint_pricing
             and endpoint_candidates
+            # One with an estimated count of tokens beside others leaves the
+            # list to Python, as the edge does (EstimatedUsageModels in decide.go).
             and all(
                 UsageType.for_endpoint(candidate_endpoint) == UsageType.CREDITS
-                for _candidate_model, candidate_endpoint in endpoint_candidates
+                and candidate_model.id not in ESTIMATED_USAGE_SNAPSHOT_MODELS
+                for candidate_model, candidate_endpoint in endpoint_candidates
             )
             and receipt_fee_basis_points == 0
             and app_markup_basis_points == 0
@@ -2357,11 +2406,12 @@ def _authorize_gateway_sync_impl(
             if (body.peanut_open_ms is not None and admitted is None and stage_d_reason == "ok"
                     and boot_context["boot_verified"] and boot_context["heartbeat_declared"]
                     and boot_auth is not None and boot_context["raw_body"]
-                    and body.model == _provider_contracts.PEANUT_ID and not body.models
+                    and body.model in _provider_contracts.LOCAL_GATEWAY_MODELS and not body.models
                     and body.route_type == "chat.completions" and body.stream is True
                     and body.region in _provider_contracts.EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL[
-                        "trustedrouter", _provider_contracts.PEANUT_ID]
-                    and len(endpoint_candidates) == 1 and endpoint.id == _provider_contracts.PEANUT_ENDPOINT
+                        "trustedrouter", body.model]
+                    and len(endpoint_candidates) == 1
+                    and endpoint.id == _provider_contracts.LOCAL_GATEWAY_MODELS[body.model][1]
                     and settings.heartbeat_grace_seconds + 60 < reservation_ttl_seconds):
                 opening_ms = body.peanut_open_ms
             with gateway_phase("store_ms", after="post_commit_ms"):
@@ -2702,6 +2752,17 @@ def _authorize_gateway_sync_impl(
             from trusted_router.peanut_open import acknowledge_opening
 
             peanut_ack = acknowledge_opening(authorization, opening_ms, expires_at, boot_context["raw_body"])
+            # Delegate delivery only for the immediately following matching
+            # stream on this connection. Never extend a replay or a lease.
+            # The enclave measures from the original request, not receipt.
+            if (peanut_delivery_eligible and not idempotent_replay
+                    and not api_key.expires_at and not api_key.python_admission_only
+                    and not api_key.management and not api_key.app_id and not api_key.scopes
+                    and not api_key.batch_restriction and not api_key.tags
+                    and api_key.limit_microdollars is None and api_key.limit_daily_microdollars is None
+                    and api_key.limit_weekly_microdollars is None and api_key.limit_monthly_microdollars is None
+                    and not body.session_id and not body.inference_receipt and not body.rampart_applied):
+                peanut_ack["repeat_window_ms"] = 1000
     else:
         from trusted_router.spend_windows import (
             KeyLimitExceeded,
@@ -3023,13 +3084,13 @@ def _authorize_gateway_sync_impl(
     if peanut_ack is not None:
         reply["data"]["invocation_nonce"] = authorization.invocation_nonce
         reply["peanut_open_v1"] = peanut_ack
-    if body.model == _provider_contracts.PEANUT_ID and body.peanut_open_ms is not None:
+    if body.model in _provider_contracts.LOCAL_GATEWAY_MODELS and body.peanut_open_ms is not None:
         # Distinguish an accepted opening from a gateway merely offering it.
         # No request, credential, workspace or authorization identifiers.
         path = "combined" if peanut_ack is not None else "separate"
         if authorization.fastpath_envelope is not None:
             path = "leased"
-        logger.info("peanut.opening path=%s", path)
+        logger.info("%s.opening path=%s", body.model.partition("/")[2], path)
     return reply
 
 
@@ -3207,7 +3268,7 @@ def register(router: APIRouter) -> None:
         settings: SettingsDep,
     ) -> dict[str, Any]:
         reply = await authorize_gateway(request, body, settings)
-        if settings.managed_key_generations:
+        if settings.managed_key_generations and "peanut_delivery_v1" not in reply:
             cutovers = await run_in_threadpool(managed_key_cutovers.decisions, settings, STORE, reply["data"])
             if cutovers:
                 reply = {**reply, "data": {**reply["data"], "managed_key_cutovers": cutovers}}
@@ -3456,7 +3517,7 @@ def idempotency_key_source(
     enclave says the caller sent the key. Anything else (absent, a value this
     router does not know, or a ``gateway`` claim that fails a check) is
     ``legacy``: today's treatment. Only ``gateway`` may ever be treated as
-    unkeyed, and nothing consumes the result yet. The field is outside the
+    unkeyed for Peanut delivery. The field is outside the
     idempotency fingerprint, so this never changes a replay.
     """
     raw = body.idempotency_key_source
@@ -3672,7 +3733,7 @@ def _video_cross_region_replay_matches(
         resolution = frozen.get("video_tariff_resolution")
     except (TypeError, ValueError, AttributeError):
         return False
-    if type(limit) is not int or limit < 1 or resolution not in {None, "480p", "720p", "1080p"}:
+    if type(limit) is not int or limit < 1 or resolution not in {None, "360p", "480p", "540p", "720p", "1080p"}:
         return False
     token_fields = ("max_tokens", "max_output_tokens", "max_completion_tokens")
     # Old enclaves used one or multiple aliases with the same effective limit.
@@ -6409,6 +6470,7 @@ def _new_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None:
         _fastpath.SpannerFrontDoors(database),
         timeout_seconds=settings.fastpath_front_door_timeout_seconds,
         names_every_row=settings.fastpath_marked_settles,
+        cells=settings.fastpath_cells_to_ask,
     )
 
 
@@ -6421,11 +6483,11 @@ def _fastpath_switch_copy(settings: Settings) -> _fastpath.EnabledWorkspaceCopy 
     (docs/design/fast-admission-widening.md section 11, PR 5), built and
     started on first use, over the store's Spanner database. None, and
     nothing read, unless the pilot is on in all mode and this process's
-    serving region is a pilot region; None without a database, which then
+    serving region may admit; None without a database, which then
     enables nobody."""
     global _fastpath_switch  # noqa: PLW0603 - one copy per process, as the front door client
     if not (settings.fastpath_pilot_enabled and settings.fastpath_pilot_all
-            and settings.effective_serving_region in settings.fastpath_pilot_region_ids):
+            and settings.effective_serving_region in settings.fastpath_admission_region_ids):
         return None
     if _fastpath_switch is not None:
         return _fastpath_switch
@@ -6489,7 +6551,7 @@ def _fastpath_admission(
         workspace_id=workspace_id,
         pilot_workspace_ids=settings.fastpath_pilot_workspace_ids,
         region=settings.effective_serving_region,
-        pilot_region_ids=settings.fastpath_pilot_region_ids,
+        pilot_region_ids=settings.fastpath_admission_region_ids,
         federated=federated,
         # The workspaces the edge policy publishes as
         # async_settle_shadow_workspaces, whatever the shadow's own gates say.
@@ -7533,7 +7595,8 @@ def _held_settlement_endpoint(
     the endpoint that served it, since the primary route the authorization
     implies may not be the one. A heartbeat must have recorded that endpoint,
     unless it is the only one authorized: the first heartbeat can commit after
-    this read, and the endpoint it records never changes. A settlement also
+    this read, and the endpoint it records never changes. A request that does not
+    stream has no heartbeat to wait for. A settlement also
     needs prices frozen at authorization: the refresh can reprice a held row,
     so its own tariff is not evidence of what was authorized. Priority is priced from
     the catalog even with a snapshot. Without frozen prices the settlement
@@ -7548,7 +7611,11 @@ def _held_settlement_endpoint(
     endpoint, recorded = held[1], authorization.selected_endpoint_id
     if success and (
         body.selected_endpoint_id != endpoint.id
-        or (recorded is None and _authorized_endpoint_ids(authorization) != {endpoint.id})
+        or (
+            recorded is None
+            and authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
+            and _authorized_endpoint_ids(authorization) != {endpoint.id}
+        )
         or recorded not in {None, endpoint.id}
         or billing_pricing_snapshot(authorization) is None
         or openai_priority_applies(

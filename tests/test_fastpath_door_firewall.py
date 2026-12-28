@@ -5,6 +5,8 @@ one's deploy gives it the tag that the rule names."""
 import re
 from pathlib import Path
 
+from tests.gcp_network import subnet_of
+from tests.terraform_eval import Infra
 from tests.test_fastpath_p1 import _active_terraform
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +25,7 @@ def _opened(rule: str, verb: str) -> str:
     return (f'project = local.gcp_project_id name = "tr-fastpath-door-{rule}" network = "default" direction = "EGRESS" '
             + ("priority = 900 " if verb == "allow" else "priority = 1000 disabled = !local.fastpath_door_closed ")
             + verb + ' { protocol = "tcp" ports = [tostring(local.fastpath_door_port)] }'
-            " destination_ranges = [local.fastpath_door_range]")
+            " destination_ranges = local.fastpath_door_ranges")
 
 
 def test_the_callers_come_before_the_rule_that_refuses_everyone_else() -> None:
@@ -40,22 +42,26 @@ def test_the_callers_come_before_the_rule_that_refuses_everyone_else() -> None:
 
 
 def test_the_rules_cover_every_node_before_it_starts() -> None:
-    """A subnet and not the nodes' addresses, which are known once they run."""
-    assert re.search(rf"^  fastpath_door_port +(= {PORT})$", TF, re.M)
-    assert re.search(rf'^  fastpath_door_client_tag += "{TAG}"$', TF, re.M)
-    assert re.search(r'^  fastpath_door_range += "10\.128\.0\.0/20"$', TF, re.M)
-    nodes = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
-    zones = re.findall(r'^    "tr-fastpath-\d+" += \{ zone = "([a-z0-9-]+)"', nodes, re.M)
-    assert zones and {zone[:-2] for zone in zones} == {"us-central1"}
-    node = nodes[nodes.index('resource "google_compute_instance" "fastpath_node" {'):]
-    assert re.search(r'^  network_interface \{\n    network    = "default"\n    subnetwork = "default"\n', node[:node.index("\n}\n")], re.M)
+    """The subnets and not the nodes' addresses, which are known once they run:
+    us-central1's, and us-east4's before the second region's first node."""
+    assert re.search(rf"^  fastpath_door_port +(= {PORT}) *$", TF, re.M)
+    assert re.search(rf'^  fastpath_door_client_tag += "{TAG}" *$', TF, re.M)
+    infra = Infra()
+    assert infra.local("fastpath_door_ranges") == ["10.128.0.0/20", "10.150.0.0/20"]
+    regions = {infra.local("fastpath_zones")[node.get("zone")]["region"]
+               for node in infra.of("google_compute_instance.fastpath_node").values()}
+    assert "us-central1" in regions
+    assert {infra.local("flow_log_subnets")[region] for region in regions} <= set(infra.local("fastpath_door_ranges"))
+    for node in infra.of("google_compute_instance.fastpath_node").values():
+        region = infra.local("fastpath_zones")[node.get("zone")]["region"]
+        assert subnet_of(infra, node) == (infra.local("gcp_project_id"), region, "default")
     script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
     (address,) = re.findall(r'^address=.*$', script, re.M)
     assert address.endswith(f'/network-interfaces/0/ip\'):{PORT}"')
 
 
 def test_the_port_is_closed_to_everyone_else() -> None:
-    assert re.search(r"^  fastpath_door_closed += true$", TF, re.M)
+    assert re.search(r"^  fastpath_door_closed += true *$", TF, re.M)
 
 
 def test_only_the_services_that_call_a_node_are_deployed_with_the_tag() -> None:

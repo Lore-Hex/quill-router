@@ -1332,7 +1332,9 @@ def _run_audit(
         hard_fail_warnings.append(warning)
 
     if check_model_discovery:
-        video_prices = audit_video_price_sources(fetch_text)
+        video_prices = audit_video_price_sources(
+            fetch_text, on_sale={endpoint.provider for endpoint in MODEL_ENDPOINTS.values()},
+        )
         warnings.extend(video_prices.warnings)
         info.extend(video_prices.info)
         hard_fail_warnings.extend(video_prices.hard_failures)

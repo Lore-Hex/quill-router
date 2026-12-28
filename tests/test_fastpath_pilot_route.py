@@ -9,6 +9,7 @@ import base64
 import dataclasses
 import datetime as dt
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -35,12 +36,13 @@ def _pilot(**overrides: Any) -> Settings:
     options: dict[str, Any] = {
         "environment": "test",
         "service_surface": "internal",
+        "serving_region": "us-central1",
         "fastpath_pilot_enabled": True,
         "fastpath_pilot_workspaces": WORKSPACE,
         "settle_outbox_enabled": True,
     }
     options.update(overrides)
-    return Settings(**options)
+    return Settings(_env_file=None, **options)
 
 
 def _seed() -> tuple[Any, Any, Any]:
@@ -120,9 +122,15 @@ def _settle_body(authorized: dict[str, Any], *, success: bool = True) -> Gateway
     )
 
 
-def test_a_request_in_the_cohort_is_held_under_a_lease_and_reserves_nothing(door: _Door) -> None:
+@pytest.mark.parametrize("cells", [
+    {}, {"fastpath_cells": "us-central1=10.128.0.0/20"},
+    {"fastpath_cells": "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20", "fastpath_pilot_regions": "us-central1,us-east4"},
+    {"fastpath_cells": "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20", "fastpath_pilot_regions": "us-central1,us-east4",
+     "serving_region": "us-east4", "primary_region": "us-central1"},
+], ids=["no list", "its own", "of two", "of two, not the primary one"])
+def test_a_request_in_the_cohort_is_held_under_a_lease_and_reserves_nothing(door: _Door, cells: dict[str, str]) -> None:
     store, database, key = _seed()
-    data = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    data = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot(**cells))["data"]
     authorization = store.get_gateway_authorization(data["authorization_id"])
     assert authorization is not None
     assert authorization.fastpath_envelope == "sealed-pilot"
@@ -218,10 +226,18 @@ def test_turning_the_pilot_off_keeps_replay_protection_for_leased_keys(door: _Do
         (_pilot(fastpath_pilot_enabled=False), {}, True),
         (_pilot(fastpath_pilot_workspaces="ws-other"), {}, True),
         (_pilot(fastpath_pilot_regions="europe-west4"), {}, True),
+        # Its edge admits, and its own cell is on trial.
+        (_pilot(fastpath_pilot_regions="us-central1,us-east4", fastpath_cells="us-east4=10.150.0.0/20"), {}, True),
+        # No region has both.
+        (_pilot(fastpath_pilot_regions="us-central1", fastpath_cells="us-east4=10.150.0.0/20"), {}, True),
+        # The primary region is on trial, and this control plane is another's.
+        (_pilot(serving_region="us-east4", primary_region="us-central1"), {}, True),
+        (_pilot(serving_region="us-east4", primary_region="us-central1",
+                fastpath_cells="us-central1=10.128.0.0/20,us-east4=10.150.0.0/20"), {}, True),
         (_pilot(), {"stream": True}, True),
         (_pilot(), {}, False),
     ],
-    ids=["disabled", "workspace", "region", "stream", "no_boot"],
+    ids=["disabled", "workspace", "region", "no_cell", "no_region", "not_primary", "not_primary_with_cells", "stream", "no_boot"],
 )
 def test_a_request_outside_the_cohort_reserves_as_today(
     door: _Door, settings: Settings, body_overrides: dict[str, Any], request_boot: bool,
@@ -1534,6 +1550,70 @@ def test_not_streaming_held_back_at_step17_freezes_row_without_mark(
     assert row.lease_mark is None
 
 
+@pytest.mark.parametrize("percent", [100, 0])
+def test_a_leased_request_that_does_not_stream_settles_on_a_fallback_held_since(
+    door: _Door, monkeypatch: pytest.MonkeyPatch, percent: int,
+) -> None:
+    """No heartbeat says which route served it, so its settle's own name does,
+    at the price of its admission. Without the frozen prices it is asked again."""
+    from tests.fixture_routes import serve_on_fixture_route
+    from trusted_router import catalog, catalog_registry
+
+    monkeypatch.setattr(catalog_registry, "DELISTED_CHAT_SETTLEMENT_ROUTES", {})
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
+    first = serve_on_fixture_route(monkeypatch, "fixture/first", "mistral", author="mistral")
+    fallback = serve_on_fixture_route(
+        monkeypatch, "fixture/second", "lyceum", author="mistral",
+        prompt_price_microdollars_per_million_tokens=50_000_000,
+        completion_price_microdollars_per_million_tokens=70_000_000,
+    )
+    store, database, key = _seed_with_lease()
+    door.answers["/v1/authorize"] = ADMIT_WITH_LEASE
+    settings = _not_streaming_pilot(fastpath_not_streaming_percent=percent)
+    ids = iter(_auth_id_for(held_back_step17=True, skip=skip) for skip in range(3))
+    monkeypatch.setattr(gateway, "_new_gateway_authorization_id", lambda: next(ids))
+    authorized = [
+        gateway._authorize_gateway_sync(
+            _request(), _body(key.hash, model=first.model_id, models=[first.model_id, fallback.model_id]), settings,
+        )["data"] for _ in range(3)
+    ]
+
+    def settle(which: int, endpoint: Any, charge: int) -> None:
+        body = _settle_body(authorized[which]).model_copy(update={
+            "selected_endpoint": endpoint.id, "selected_model": endpoint.model_id})
+        assert body.streamed is False
+        door.answers["/v1/settle"] = {**WON, "Charge": charge}
+        data = gateway._settle_gateway_authorization(body, success=True, settings=settings)["data"]
+        path, sent = door.seen[-1]
+        row = store.get_gateway_authorization(authorized[which]["authorization_id"])
+        assert path == "/v1/settle" and row.settled
+        assert (data["model"], data["provider"]) == (endpoint.model_id, endpoint.provider)
+        assert sent["Charge"] == data["cost_microdollars"] == row.finalized_cost_microdollars == charge
+        assert json.loads(json.loads(base64.b64decode(sent["Full"]))["generation"]["payload"])["streamed"] is False
+
+    held = store.get_gateway_authorization(authorized[2]["authorization_id"])
+    assert held.endpoint_id == first.id and held.candidate_endpoint_ids == [first.id, fallback.id]
+    assert held.fastpath_envelope and held.lease_mark is None and held.selected_endpoint_id is None
+    assert (held.pricing_snapshot is not None) is (percent == 100)
+    # What each route charges while the catalog has it.
+    settle(0, fallback, 90 * 50 + 40 * 70)
+    settle(1, first, 90 * 1 + 40 * 3)
+
+    monkeypatch.setitem(catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES, fallback.id, (
+        catalog.MODELS[fallback.model_id],
+        dataclasses.replace(fallback, prompt_price_microdollars_per_million_tokens=90_000_000),
+    ))
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, fallback.id)
+    if percent == 100:
+        settle(2, fallback, 90 * 50 + 40 * 70)
+        return
+    asked = len(door.seen)
+    with pytest.raises(HTTPException) as refused:
+        settle(2, fallback, 90 * 50 + 40 * 70)
+    assert refused.value.status_code == 503 and len(door.seen) == asked
+    assert store.get_gateway_authorization(held.id).settled is False
+
+
 def test_not_streaming_unleased_request_stays_unfrozen(door: _Door) -> None:
     """When the front door does not lease the request, or a strict key is not
     leased by Python, the row stays unfrozen."""
@@ -1564,11 +1644,12 @@ def test_not_streaming_unleased_request_stays_unfrozen(door: _Door) -> None:
 
 
 def test_not_streaming_exclusions_stay_unfrozen_or_keep_own_snapshot(
-    door: _Door, monkeypatch: pytest.MonkeyPatch,
+    door: _Door, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """Requests excluded by section 2 stay unfrozen (uncovered workspace,
-    messages route, receipt fee) or keep their own frozen snapshot and
-    reason (Abliterate estimated usage)."""
+    messages route, receipt fee, Abliterate's estimated usage beside another
+    model) or keep their own frozen snapshot and reason (Abliterate alone)."""
+    from tests.pinned_manifests import serve_committed_route
     from trusted_router.services.fastpath_shares import STEP_NOT_STREAMING, share
     from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_REASON
 
@@ -1601,9 +1682,20 @@ def test_not_streaming_exclusions_stay_unfrozen_or_keep_own_snapshot(
     assert row is not None and row.fastpath_envelope == "sealed-pilot"
     assert row.pricing_snapshot is None and row.stage_d_reason == "not_streaming" and row.lease_mark is None
 
-    # Abliterate estimated usage keeps its own frozen prices and reason.
+    # Abliterate's committed route, whether or not the hourly refresh has it down this hour.
+    estimated = "abliterate/abliterate-0.3-fast"
+    serve_committed_route(monkeypatch, tmp_path, f"{estimated}@abliterate/prepaid")
+    # Its estimated usage beside another model's counted one, in either order.
+    for models in ([estimated, MODEL], [MODEL, estimated]):
+        row = store.get_gateway_authorization(gateway._authorize_gateway_sync(
+            _request(), _body(key.hash, model=models[0], models=models), covered)["data"]["authorization_id"])
+        assert row is not None and row.fastpath_envelope == "sealed-pilot"
+        assert row.model_id == models[0] and set(row.candidate_model_ids) == set(models)
+        assert row.pricing_snapshot is None and row.stage_d_reason == "not_streaming" and row.lease_mark is None
+
+    # Abliterate estimated usage alone keeps its own frozen prices and reason.
     abliterate_data = gateway._authorize_gateway_sync(
-        _request(), _body(key.hash, model="abliterate/abliterate-0.3-fast"), covered,
+        _request(), _body(key.hash, model=estimated), covered,
     )["data"]
     abliterate_row = store.get_gateway_authorization(abliterate_data["authorization_id"])
     assert abliterate_row is not None and abliterate_row.fastpath_envelope == "sealed-pilot"

@@ -228,7 +228,9 @@ and param.
 resolver. These include meta models, privacy aliases, private proxies,
 the US-only and green models, and refused orchestration models. Sponsored
 models expand to themselves with no overrides: the edge passes these to
-Python for the zero-tariff stream decision before authorization. `expands_to`
+Python for the zero-tariff stream decision before authorization. So do the
+Gemini models sold by the one 1K image, which Python's authorize refuses to any
+other request. `expands_to`
 (the model ids, in order), `refused_status` (non-null: the request fails with
 that status and Go passes it to Python), `private_proxy` (the response's
 `response_model` is the requested id), `overrides` (`usage`,

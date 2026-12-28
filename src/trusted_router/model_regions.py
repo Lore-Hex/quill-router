@@ -43,7 +43,7 @@ from trusted_router.catalog import (
     model_open_weights,
     model_us_provider_available,
 )
-from trusted_router.catalog_aliases import is_listing_alias
+from trusted_router.catalog_aliases import is_listing_alias, model_display_name
 from trusted_router.catalog_data import (
     LIBERTY_1_0_1M_MODEL_ID,
     LIBERTY_1_0_MODEL_ID,
@@ -344,7 +344,7 @@ def _model_row(model: Model, *, region: ModelRegion) -> dict[str, object]:
     ]
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_display_name(model),
         "detail_href": f"/models/{model.id}",
         "context_length": f"{model.context_length:,}",
         "route_count": len(endpoints),
@@ -425,7 +425,7 @@ def _liberty_component_row(component: Model) -> dict[str, object]:
     origin = model_origin_for_model_id(component.id)
     return {
         "id": component.id,
-        "name": component.name,
+        "name": model_display_name(component),
         "detail_href": f"/models/{component.id}",
         "lab_name": origin.lab_name if origin is not None else None,
         "country_label": country_label(origin.country if origin is not None else None),
@@ -445,7 +445,7 @@ def _liberty_rows() -> list[dict[str, object]]:
         rows.append(
             {
                 "id": model_id,
-                "name": model.name,
+                "name": model_display_name(model),
                 "detail_href": f"/models/{model_id}",
                 "context_length": f"{model.context_length:,}",
                 "component_count": component_count,

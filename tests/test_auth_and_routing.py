@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from itertools import groupby
 
 import pytest
 from fastapi.testclient import TestClient
@@ -529,16 +530,14 @@ def test_gateway_authorize_expands_fast_router_pool(monkeypatch: pytest.MonkeyPa
     expected_models = list(FAST_MODEL_ORDER)
     assert data["model"] == expected_models[0]
     assert data["provider"] == route_candidates[0]["provider"]
-    assert [item["model"] for item in route_candidates] == expected_models
-    assert {item["provider"] for item in route_candidates} == {
-        MODELS[model_id].provider for model_id in expected_models
-    }
+    # Each model's hosts together, in the pool's order.
+    assert [model for model, _ in groupby(item["model"] for item in route_candidates)] == expected_models
 
 
 @pytest.mark.provider_health
 def test_fast_router_pool_has_a_model_to_route_to() -> None:
-    """Live provider state: Cerebras serves the pool. provider-catalog-health.yml
-    reports it hourly, and the price refresh does not wait on it."""
+    """Live provider state: provider-catalog-health.yml reports it hourly, and
+    the price refresh does not wait on it."""
     assert [model_id for model_id in FAST_MODEL_ORDER if model_id in MODELS]
 
 

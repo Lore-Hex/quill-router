@@ -25,25 +25,27 @@ KINDS = {'fact', 'usage', 'projection', 'dependency'}
 ID = re.compile('[0-9a-f]{64}')
 
 
-def encode(value):
+def encode(value, *, max_bytes=None):
+    limit = PAGE_BYTES if max_bytes is None else max_bytes
     raw = json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii')
-    if len(raw) > PAGE_BYTES:
+    if len(raw) > limit:
         raise ValueError('partition page exceeds raw budget')
     return gzip.compress(raw, compresslevel=1, mtime=0)
 
 
-def decode_sized(blob):
-    if len(blob) > PAGE_BYTES + 65536:
+def decode_sized(blob, *, max_bytes=None):
+    limit = PAGE_BYTES if max_bytes is None else max_bytes
+    if len(blob) > limit + 65536:
         raise ValueError('partition page exceeds wire budget')
     with gzip.GzipFile(fileobj=io.BytesIO(blob)) as stream:
-        raw = stream.read(PAGE_BYTES + 1)
-    if len(raw) > PAGE_BYTES:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
         raise ValueError('partition page exceeds raw budget')
     return json.loads(raw), len(raw)
 
 
-def decode(blob):
-    return decode_sized(blob)[0]
+def decode(blob, *, max_bytes=None):
+    return decode_sized(blob, max_bytes=max_bytes)[0]
 
 
 def digest(blob):
@@ -92,10 +94,12 @@ class Transaction:
     swap(expected_generation, bytes). A transaction that raised must be discarded.
     """
 
-    def __init__(self, backend, *, resume=False):
+    def __init__(self, backend, *, resume=False, max_io_bytes=None, page_bytes=None):
         self.backend = backend
+        self.max_io_bytes = MAX_IO_BYTES if max_io_bytes is None else max_io_bytes
+        self.page_bytes = PAGE_BYTES if page_bytes is None else page_bytes
         self.version, blob = backend.head()
-        self.head = decode(blob) if blob is not None else empty()
+        self.head = decode(blob, max_bytes=self.page_bytes) if blob is not None else empty()
         pending = self.head.get('schema') == 'pending-reattribution-v1'
         if pending and not resume:
             raise ValueError('resume pending reattribution before advancing or delivering')
@@ -125,7 +129,7 @@ class Transaction:
     def charge(self, size=0, ops=1):
         self.ops += ops
         self.transferred += size
-        if self.ops > MAX_OPS or self.transferred > MAX_IO_BYTES:
+        if self.ops > MAX_OPS or self.transferred > self.max_io_bytes:
             raise ValueError('partition transaction exceeds IO budget')
 
     def blob(self, ref):
@@ -169,7 +173,7 @@ class Transaction:
             piece = data[start:start+length]
             if digest(piece) != checksum:
                 raise ValueError('packed page digest mismatch')
-        return decode_sized(piece)
+        return decode_sized(piece, max_bytes=self.page_bytes)
 
     def read(self, ref):
         return self.read_sized(ref)[0]
@@ -188,7 +192,7 @@ class Transaction:
         self.pending.clear()
 
     def put(self, value):
-        blob = encode(value)
+        blob = encode(value, max_bytes=self.page_bytes)
         if len(self.pending) + len(blob) > PACK_BYTES:
             self.flush_pack()
         ref = [None, len(self.pending), len(blob), digest(blob)]
@@ -301,7 +305,7 @@ class Transaction:
         for ref in batch:
             send(self.read(ref))
         self.head['outbox'] = rest
-        body = encode(self.head)
+        body = encode(self.head, max_bytes=self.page_bytes)
         self.charge(len(body))
         version = self.backend.swap(self.version, body)
         return len(batch), bool(rest), version
@@ -335,10 +339,10 @@ class Transaction:
             candidate = self.put(self.head)
             self.flush_pack()
             body = encode({'schema': 'pending-reattribution-v1', 'base': base, 'candidate': candidate,
-                           'watermarks': self.original.get('watermarks', {})})
+                           'watermarks': self.original.get('watermarks', {})}, max_bytes=self.page_bytes)
             self.charge(len(body))
             return self.backend.swap(self.version, body)
-        body = encode(self.head)
+        body = encode(self.head, max_bytes=self.page_bytes)
         self.charge(len(body))
         return self.backend.swap(self.version, body)
 

@@ -31,6 +31,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.fakes.spanner import make_fake_store
+from tests.test_fastpath_lists import env_vars_of
 from tests.test_fastpath_p1 import _source_at
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -354,8 +355,7 @@ def test_every_key_creator_stores_the_field() -> None:
 
 def _soft_caps_in(rollout: str) -> str:
     # The ENV_VARS array's own entry line; a comment or note that names the setting is not it.
-    [env_vars] = re.findall(r"(?ms)^ENV_VARS=\($(.*?)^\)$", rollout)
-    [mode] = re.findall(r'(?m)^\s*"TR_FASTPATH_PILOT_SOFT_CAPS=([^"]*)"\s*$', env_vars)
+    [mode] = [value for name, value in env_vars_of(rollout) if name == "TR_FASTPATH_PILOT_SOFT_CAPS"]
     return mode
 
 

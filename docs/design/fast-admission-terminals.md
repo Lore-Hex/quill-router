@@ -1647,7 +1647,9 @@ the workspace by the key, turns it off at a later run and may hold that back.
 
 ## 6. Stage C: no row
 
-A separate design, with its own spec, reviewed before any of it is built. It
+A separate design, with its own spec, reviewed before any of it is built.
+[`fast-admission-records.md`](fast-admission-records.md) says what the rows
+guard today (section 2) and what such a design has to settle (section 6). It
 has to answer:
 
 - one authorization id, and how a terminal finds its lease, bound to the
@@ -1708,8 +1710,8 @@ it (step 5).
 
 Steps 1 to 4 and 7a can be built at once. The rest are turned on in order,
 and each one's code is written, reviewed and merged ahead of its turn, off
-behind its switch, while the step before it is held. Steps 8, 11, 12 and 14
-each have two sizes, a tenth and then all, with a half between them when the
+behind its switch, while the step before it is held. Steps 8, 11, 12, 14
+and 17 each have two sizes, a tenth and then all, with a half between them when the
 tenth has too few requests (§8.1), and with a hundredth of their
 authorizations left on the path before them as the reference (§8.1). None has
 a size of one workspace, whose id would stand in a public file: step 8 by the
@@ -1718,7 +1720,9 @@ each. Each of the others' has a window of the standing comparison (§8.1). The
 gates of steps 11 and 14 are read while the last size of the step before runs:
 step 10's comparison on step 8's, and step 13's on step 12's
 (`docs/runbooks/fastpath-deploy.md`, "Marking settles", "Answering settles",
-"Marking heartbeats" and "Answering heartbeats").
+"Marking heartbeats" and "Answering heartbeats"). Step 17's sizes are of the
+marks; once it has the last of them, the edge answers at every workspace at once
+("Requests that do not stream" there).
 
 **Match** means the synthetic match (§8.1) passes on the releases being
 gated, and then a day that counts (§8.1), in production, with no unexplained
@@ -2009,7 +2013,10 @@ before the hold is dropped: the owner when it takes the stream's settle,
 and the auditor for a settle that wins from the drain log, which no
 owner sees (a killed owner's, below). The edge counts both the same way
 from the step in which it first reads them (10 and 13), so the counts go
-on once Python no longer answers. A signature names no endpoint, model,
+on once Python no longer answers; when it answers heartbeats (step 14),
+an accepted heartbeat the owner had taken before is counted as
+`answered.replay` beside `answered.accepted`, as Python separates
+`leased.replay` from `leased.accepted`. A signature names no endpoint, model,
 key, workspace or request, no count as a number, and nothing that ties
 one request's lines together: what no handler sees (a retry that never
 arrived) is not in it. A signature or a verdict production counts that no
@@ -2196,7 +2203,7 @@ its own:
 A release that changes nothing on the path compared, or a node replaced, starts
 nothing again. What a window gives up is the hours of the day that are not in
 it: a fault that only those show is not seen before the step.
-`scripts/fastpath/comparison_day.py` reads a gate, and a size of step 11, 12 or 14, over
+`scripts/fastpath/comparison_day.py` reads a gate, and a size of step 11, 12, 14 or 17, over
 four hours or more, and refuses a shorter one. A size of step 12 is a day at
 most, since a process says its hundredth for the last 28 hours of admission
 alone.
@@ -2227,7 +2234,7 @@ day is twenty-four hours in a row, and it counts when:
   the lease says won, by its id. Which of them are step 8's hundredth the
   routers count as they write them, under the hour in which each one's
   request was admitted (`step=8 admitted=<hour>` in the totals of
-  `metric=settle_held_back`, `services/leased_wire.py`), and not one whose
+  `metric=settle_held_back`, `services/leased_wire.py`; step 17's as `step=17`), and not one whose
   answer was the authorization's disposition and no win of its own
   (`settle_already_decided`), so the count is of no more than were written
   and can be of fewer: the comparer keeps

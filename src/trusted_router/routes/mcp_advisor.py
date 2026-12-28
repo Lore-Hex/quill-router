@@ -198,7 +198,9 @@ def _call_tool(name: str, raw: Any, settings: Settings) -> dict[str, Any]:
         query = args.query.casefold()
         matches = []
         for model_id, shape in shapes.items():
-            if query not in f"{model_id} {shape.get('name', '')}".casefold():
+            # Also match raw Model.name so host-prefixed IDs like @cf/meta/... still match.
+            raw_name = MODELS[model_id].name if model_id in MODELS else ""
+            if query not in f"{model_id} {shape.get('name', '')} {raw_name}".casefold():
                 continue
             if int(shape.get("context_length") or 0) < args.min_context:
                 continue

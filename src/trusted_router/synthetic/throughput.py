@@ -61,6 +61,8 @@ THROUGHPUT_ANCHOR_ROUTES = (
     ("fireworks", DEEPSEEK_FLASH_1214 + "-ultrafast"),
     ("fireworks", "moonshotai/kimi-k3.1-pro-ultrafast"),
     ("fireworks", "z-ai/glm-5.3-flash-ultrafast"),
+    # One fixed slot per local route, not an additional long-output probe.
+    *sorted(peanut.ROUTES),
 )
 # All callable hosts matter for comparisons of the same weights.
 THROUGHPUT_ALL_HOSTS_MODELS = (
@@ -430,13 +432,13 @@ def _model_importance(routes: list[tuple[str, str]]) -> dict[str, int]:
 
 def credits_endpoint_prices(provider: str, model: str) -> tuple[int, int] | None:
     from trusted_router.catalog import MODEL_ENDPOINTS, effective_endpoint
-    from trusted_router.gateway_confidential_routes import local_peanut_endpoint
+    from trusted_router.gateway_confidential_routes import local_gateway_endpoint
 
     endpoints = [
         effective_endpoint(endpoint)
         for endpoint in MODEL_ENDPOINTS.values()
         if endpoint.catalog_is_current()
-        and (local_peanut_endpoint(endpoint) if (provider, model) == peanut.ROUTE else endpoint.provider == provider)
+        and (local_gateway_endpoint(endpoint) if (provider, model) in peanut.ROUTES else endpoint.provider == provider)
         and endpoint.model_id == model
         and endpoint.usage_type == "Credits"
     ]

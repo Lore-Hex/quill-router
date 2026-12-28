@@ -67,7 +67,8 @@ from trusted_router.pricing import (
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
     CREDENTIAL_GATEWAY_REGIONS,
-    PEANUT_ID,
+    GEMINI_1K_IMAGES,
+    LOCAL_GATEWAY_MODELS,
     SPONSORED_PROVIDER_MODELS,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     bedrock_gateway_regions,
@@ -603,7 +604,10 @@ def live_requested_models(settings: Settings) -> tuple[RequestedModel, ...]:
         # paid estimate rounded to zero, including on older edge releases.
         | {model_id for _, model_id in SPONSORED_PROVIDER_MODELS if model_id in MODELS}
         # Only Python can enforce the local worker's exact single-ID request.
-        | ({PEANUT_ID} & set(MODELS))
+        | (LOCAL_GATEWAY_MODELS.keys() & set(MODELS))
+        # Only Python's authorize refuses these to a request that is not for
+        # one image.
+        | (set(GEMINI_1K_IMAGES) & set(MODELS))
         # An alias key is a canonical id of its own only when it is a model.
         | (set(ROUTING_MODEL_ALIAS_TARGETS) & set(MODELS))
     )

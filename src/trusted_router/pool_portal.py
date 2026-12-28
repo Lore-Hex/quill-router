@@ -19,6 +19,7 @@ import psycopg
 import psycopg_pool
 from fastapi import HTTPException
 
+from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_registry import MODELS
 from trusted_router.config import Settings
 from trusted_router.storage_models import AuthSession
@@ -138,7 +139,7 @@ def offer_choices(provider: str, grades: Sequence[str]) -> tuple[OfferChoice, ..
     choices: list[OfferChoice] = []
     for pair in pairs:
         model_info = MODELS.get(pair.model)
-        display_name = model_info.name if model_info is not None else pair.model
+        display_name = model_display_name(model_info) if model_info is not None else pair.model
         choices.append(
             OfferChoice(
                 grade=pair.grade,

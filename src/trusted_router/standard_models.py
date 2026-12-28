@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 
 from trusted_router.catalog_registry import Model, ModelEndpoint
+from trusted_router.model_names import REFUSALS_REMOVED
 
 # Reviewed 2026-12-26: labs that publish their own instruction-tuned models.
 # "trustedrouter" holds routing pools and orchestrators; each model they pick
@@ -37,10 +38,6 @@ STANDARD_AUTHORS = frozenset(
 # Prefixes that name a host, not a maker, are reviewed one model at a time.
 STANDARD_MODEL_IDS = frozenset({"cerebras/gpt-oss-120b", "cerebras/qwen-3.8-27b"})
 
-_REFUSALS_REMOVED = re.compile(
-    r"uncensor|decensor|unfilter|ablit|oblit|heretic|derestrict|unrestrict|amoral|jailb(?:reak|roken)|nsfw",
-    re.IGNORECASE,
-)
 # Pretrained or half-trained checkpoints. Qwen's say so in the name since
 # Qwen3; before that, the plain name is the base model and the trained one
 # ends in -chat or -instruct.
@@ -52,7 +49,7 @@ _BEFORE_SAFETY_TRAINING = re.compile(
 
 
 def _says_not_standard(*names: str) -> bool:
-    return any(_REFUSALS_REMOVED.search(name) or _BEFORE_SAFETY_TRAINING.search(name) for name in names)
+    return any(REFUSALS_REMOVED.search(name) or _BEFORE_SAFETY_TRAINING.search(name) for name in names)
 
 
 def is_standard_model(model: Model) -> bool:

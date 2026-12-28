@@ -2,7 +2,7 @@
   "provider": "nvidia-nim",
   "source": "https://integrate.api.nvidia.com/v1/models",
   "pricing_source": "https://docs.api.nvidia.com/nim/docs/run-anywhere",
-  "generated_at": "2026-12-27T01:47:08Z",
+  "generated_at": "2026-12-28T02:46:56Z",
   "model_count": 137,
   "models": [
     {
@@ -2290,9 +2290,9 @@
       "status": 1,
       "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
       "upstream_id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-      "routable": true,
       "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000
+      "output_token_price_per_m": 10000000,
+      "routable": true
     },
     {
       "display_name": "minimaxai/minimax-m3.1-flash",

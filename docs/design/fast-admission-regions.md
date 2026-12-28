@@ -1,7 +1,7 @@
 # The fast path when a region is lost
 
-Status: the nodes, the settle log and the archives are in us-central1 alone, and
-nothing of part two runs. Section 9 lists the steps; the code of its step 5 comes
+Status: the nodes are in us-central1 alone, and nothing of part two runs. An empty
+settle log and empty archives for us-east4 are in `infra/fastpath_second_region.tf`. Section 9 lists the steps; the code of its step 5 comes
 in pieces that change nothing for one region.
 
 This builds on section 4 of
@@ -166,8 +166,8 @@ has it.
    us-central1 keeps its names, any other region's end in the region
    (`settlelog.Names`, and `settlelog.Endpoint` for the endpoint). The refill
    command goes by its lease's region for the archive that it reads
-   (`settlelog.Archive`). The unit
-   stops naming them once every node's release has the rule. A node whose
+   (`settlelog.Archive`). The unit still names the topics and the subscriptions,
+   as those that Terraform made for the node's region. A node whose
    address is not in its region's subnet range (`-region-range`) does not start.
 2. **A node sees its own cell's members.** The member table has no region, so a
    node is told its own cell's address range (`-region-range`) and drops the rows
@@ -183,11 +183,13 @@ has it.
    A node with `-region-range` opens its own region's topics and subscriptions
    and no others, or does not start. A subscription that was made on the other
    cell's topic has its name right, and would leave its own cell's records
-   unread. So such a node also asks Pub/Sub which topic each of its two
-   subscriptions reads, and does not start unless they are the two that it
-   publishes to (`settlelog.Reads`). Its account has to be allowed to ask. A
-   subscription keeps its topic for good; one that is made again under its name
-   while the node runs is not asked about until the next start.
+   unread. So such a node that runs the auditor also asks Pub/Sub which topic
+   each of its two subscriptions reads, and does not start unless they are the
+   two that it publishes to, and unless the settle log's has message ordering
+   (`settlelog.Reads`): an auditor books a lease's records in their order. Its
+   account has to be allowed to ask. A subscription keeps its topic and its
+   ordering for good; one that is made again under its name while the node runs
+   is not asked about until the next start.
 
    **A subscription is not made again by hand while its cell has leases.** The
    new one has only what is published from then on. An auditor that reads it
@@ -216,9 +218,12 @@ has it.
    health check fails as well, for either reason. That covers the settle log and
    the record topic, each by its own calls: a topic is lost once the calls of two
    leases, or of two requests, have failed that both began after the last call
-   that was answered. A record that is refused for itself counts for neither. While a topic is lost the
-   node publishes a marked message to it every two seconds, which both
-   subscriptions acknowledge and hand to no one, and an answer brings it back.
+   that was answered. A record too large for a request is not sent, and counts for
+   neither, nor is one whose time was over before its call. While a topic is lost
+   the node publishes a marked message to it every two seconds, one at a time:
+   one that is not answered may take five seconds to fail, and the next follows
+   at once. Both
+   subscriptions acknowledge it and hand it to no one, and an answer brings it back.
    So the balancer and Python both leave the node, and the others give its
    shards to owners that can publish. Until they have, its own owner answers
    what they send it that it has no room, and the node revokes no lease. Only a node with `-region-range` does so:
@@ -227,30 +232,40 @@ has it.
    a release with this rule: an older auditor or stager takes a marked message
    for a record that it cannot place, and pages. Python also takes an answer that says a
    publish failed for a failure of that front door, and asks the next. It keeps
-   its list of front doors for up to 30 seconds. When a whole cell withdraws, a
-   call in that time can spend both its tries there, and is then answered as
-   when two nodes die today.
+   its list of front doors for up to 30 seconds, and for longer while it cannot
+   read the member table. When a whole cell withdraws, a call in that time can
+   spend both its tries there. A node that has withdrawn still takes a settle,
+   and answers it once its publish goes through. With neither of the two so,
+   the answer is that the settle failed, which the deploy's gate tells apart
+   from two nodes that do not answer at all.
 7. **Two settings, and not one.** *Which edge admits* is in the policy of each
    region, and us-east4's allows its own edge from the first day. That lets
    nobody in by itself: until step 10 no balancer leads to that edge, and the
    firewall lets in the test program of section 6 and no one else. *Which cells
-   Python asks* is a list, its own region's first. A Python whose region is in
-   the first setting, but has no cell in the list, takes its ordinary way. A
-   cell on trial is not in the list, and taking it out is how its nodes stop
-   getting work from Python.
+   Python asks* is a list, its own region's first: `TR_FASTPATH_CELLS`, each
+   cell a region and the range of its nodes' addresses, on every region's
+   routers and on the settle drain. A Python whose region is in the first
+   setting, but has no cell in the list, takes its ordinary way for a new
+   request, and still asks the listed cells what a lease decides. A cell on
+   trial is not in the list, and taking it out is how its nodes stop getting
+   work from Python. With an empty list, as today, there is one cell, and every
+   serving member is of it.
 
 ### In Terraform
 
 - The nodes of both cells are entries of the one resource, with one startup
   script and one set of money settings, flags and release. What differs by
-  region is computed from the zone.
-- us-east4 gets its topics, subscriptions, archives, grants and a NAT gateway,
-  as new resources. The live ones keep their names: an apply refuses to delete.
+  region is computed from the zone (`local.fastpath_cells`,
+  `infra/fastpath_second_region.tf`).
+- us-east4 gets its topics, subscriptions, archives and grants
+  (`infra/fastpath_second_region.tf`) and a NAT gateway
+  (`infra/fastpath_second_region_nat.tf`), as new resources. The live ones keep
+  their names: an apply refuses to delete.
 - The edge of us-east4's nodes has us-east4's Python as its upstream, with the
   snapshot and the policy of `gcp/us-east4`.
 - The billing port's firewall rules name us-central1's range. They get both.
 - The release bucket is in us-central1. The release job writes a second one in
-  us-east4, and a node reads the one of its region.
+  us-east4, after the first, and a node reads the one of its region.
 
 ### Settings while a cell is out of reach
 
@@ -357,22 +372,28 @@ front door published there may be the one that the other cell's work waits for.
 | 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both |
 | 11 | The first planned day | a week of 10 | turn it round |
 
+Step 7 may come before 5 and 6 are on every node: nothing reads or writes what it
+makes until a node there starts, and that is step 8.
+
 **Before a node of the second cell is made**, since it finishes the other
 cell's packs from its first minute: every node of the first cell answers with
 the release and the settings that the script renders now, and a test shows that
-what the script renders for the two cells differs in the region's facts alone.
+what the script renders for the two cells differs in the region's facts alone
+(`tests/test_fastpath_region_nodes.py` runs the script for a node of each).
 The new node's own answer is read as well, but that comes too late to be the
 only check.
 
 **Two policies page when nothing is compared**, `TR Fast path: no settle
 compared` and `TR Fast path: no heartbeat compared`, and each sums the points of
-all nodes. The program of section 6 has the second cell compare something now and
-then: a hundredth of what it sends, once the edge answers settles and heartbeats.
-That alone could keep both from saying that the first cell has stopped. So before
-the second cell's first node each counts the nodes of the region that the balancer
-sends to, by their zone. From step 10 on it can send to either. One policy for each
-region would then page where no customer is, since that hundredth can be silent for
-hours with nothing wrong. How the two follow the traffic is settled before step 10.
+all nodes. Each pages only while the edge has all of its route, so the
+heartbeats' is off until step 13 is there. The program of section 6 has the
+second cell compare something now and then: a hundredth of what it sends, once
+the edge answers settles and heartbeats. That alone could keep both from saying
+that the first cell has stopped. So before the second cell's first node each
+counts the nodes of the region that the balancer sends to, by their zone. From
+step 10 on it can send to either. One policy for each region would then page
+where no customer is, since that hundredth can be silent for hours with nothing
+wrong. How the two follow the traffic is settled before step 10.
 
 The hourly gates, a counted day and the edge's report (`fastpathwatch edge`)
 read the lines of us-central1's nodes alone, by their zone. The hourly gate also
@@ -382,8 +403,11 @@ zone in the read is all that keeps the other cell's out. From step 10 on the
 balancer can send to both cells. The reads then take both, and the gate's list
 names the nodes of both.
 
-Steps 1 to 4 are worth doing whatever becomes of the rest. Part two starts when
-the first cell's own rollout is done, so that two things do not change at once.
+Steps 1 to 4 are worth doing whatever becomes of the rest. Steps 5 to 8 go on
+beside the first cell's own rollout, since none of them gives the second cell a
+customer's request. Two things still do not change at once: no node of the first cell
+is replaced while a size of that rollout is being counted, and step 10 waits until
+the rollout is done.
 
 ## 10. Not decided here
 

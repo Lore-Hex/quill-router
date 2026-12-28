@@ -3,7 +3,7 @@
   "provider": "google-vertex",
   "source": "https://aiplatform.googleapis.com/v1beta1/publishers/google/models",
   "pricing_source": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
-  "generated_at": "2026-12-27T01:47:08Z",
+  "generated_at": "2026-12-28T02:46:56Z",
   "model_count": 55,
   "models": [
     {
@@ -1384,5 +1384,353 @@
       ]
     }
   ],
-  "price_scale": "microdollars_per_million"
+  "price_scale": "microdollars_per_million",
+  "retirement_page": {
+    "read_at": "2026-12-28T02:43:03+00:00",
+    "models": {
+      "chat-bison": {
+        "on": "2025-04-21",
+        "replacements": [
+          "gemini-2.5-flash-lite"
+        ]
+      },
+      "code-gecko": {
+        "on": "2025-04-21",
+        "replacements": [
+          "gemini-2.5-flash-lite"
+        ]
+      },
+      "gemini-1.0-pro-001": {
+        "on": "2025-04-21",
+        "replacements": [
+          "gemini-2.5-flash"
+        ]
+      },
+      "gemini-1.0-pro-002": {
+        "on": "2025-04-21",
+        "replacements": [
+          "gemini-2.5-flash"
+        ]
+      },
+      "gemini-1.0-pro-vision-001": {
+        "on": "2025-04-21",
+        "replacements": [
+          "gemini-2.5-flash"
+        ]
+      },
+      "gemini-1.5-flash-001": {
+        "on": "2025-05-24",
+        "replacements": [
+          "gemini-2.5-flash-lite"
+        ]
+      },
+      "gemini-1.5-flash-002": {
+        "on": "2025-09-24",
+        "replacements": [
+          "gemini-2.5-flash-lite"
+        ]
+      },
+      "gemini-1.5-pro-001": {
+        "on": "2025-05-24",
+        "replacements": [
+          "gemini-2.5-flash"
+        ]
+      },
+      "gemini-1.5-pro-002": {
+        "on": "2025-09-24",
+        "replacements": [
+          "gemini-2.5-flash"
+        ]
+      },
+      "gemini-2.0-flash": {
+        "on": "2026-06-01",
+        "replacements": [
+          "gemini-3.5-flash-lite"
+        ]
+      },
+      "gemini-2.0-flash-lite": {
+        "on": "2026-06-01",
+        "replacements": [
+          "gemini-3.5-flash-lite"
+        ]
+      },
+      "gemini-2.5-flash": {
+        "on": "2026-10-20",
+        "replacements": [
+          "gemini-3.8-flash",
+          "gemini-3.5-flash-lite"
+        ]
+      },
+      "gemini-2.5-flash-image": {
+        "on": "2027-03-15",
+        "replacements": [
+          "gemini-3.1-flash-lite-image"
+        ]
+      },
+      "gemini-2.5-flash-lite": {
+        "on": "2026-10-20",
+        "replacements": [
+          "gemini-3.8-flash",
+          "gemini-3.5-flash-lite"
+        ]
+      },
+      "gemini-2.5-pro": {
+        "on": "2026-10-20",
+        "replacements": [
+          "gemini-3.8-flash",
+          "gemini-3.5-flash"
+        ]
+      },
+      "gemini-3-pro-image": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-3.1-flash-image": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-3.1-flash-lite": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-3.1-flash-lite-image": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-3.5-flash": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-3.5-flash-lite": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-3.6-flash": {
+        "on": "2027-01-28",
+        "replacements": [
+          "gemini-4-hydrogen"
+        ]
+      },
+      "gemini-3.7-flash": {
+        "on": "2027-01-28",
+        "replacements": [
+          "gemini-4-hydrogen"
+        ]
+      },
+      "gemini-3.8-flash": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-3.8-flash-cyber": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-3.8-live": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-4-argon": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-4-argon-cyber-permissive": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-4-carbon": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-4-carbon-cyber-permissive": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-4-hydrogen": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-4-live-translate": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-4-neon": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-4-neon-cyber-permissive": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-embedding-001": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-embedding-2": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-helium": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-helium-cyber-permissive": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-live-2.5-flash-native-audio": {
+        "on": "2027-03-31",
+        "replacements": [
+          "gemini-3.8-live"
+        ]
+      },
+      "gemini-nano-banana-2.1": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-nano-banana-3": {
+        "on": null,
+        "replacements": []
+      },
+      "gemini-omni-1.2-flash": {
+        "on": null,
+        "replacements": []
+      },
+      "imagegeneration@002": {
+        "on": "2026-06-30",
+        "replacements": [
+          "gemini-2.5-flash-image"
+        ]
+      },
+      "imagegeneration@003": {
+        "on": "2026-06-30",
+        "replacements": [
+          "gemini-2.5-flash-image"
+        ]
+      },
+      "imagegeneration@004": {
+        "on": "2026-06-30",
+        "replacements": [
+          "gemini-2.5-flash-image"
+        ]
+      },
+      "imagegeneration@005": {
+        "on": "2026-06-30",
+        "replacements": [
+          "gemini-2.5-flash-image"
+        ]
+      },
+      "imagegeneration@006": {
+        "on": "2026-06-30",
+        "replacements": [
+          "gemini-2.5-flash-image"
+        ]
+      },
+      "imagen-3.0-generate-001": {
+        "on": "2026-06-30",
+        "replacements": [
+          "gemini-2.5-flash-image"
+        ]
+      },
+      "imagen-3.0-generate-002": {
+        "on": "2026-06-30",
+        "replacements": [
+          "gemini-2.5-flash-image"
+        ]
+      },
+      "imagen-4.0-generate-001": {
+        "on": "2026-06-30",
+        "replacements": [
+          "gemini-2.5-flash-image"
+        ]
+      },
+      "imagen-4.0-ultra-generate-001": {
+        "on": "2026-06-30",
+        "replacements": [
+          "gemini-2.5-flash-image"
+        ]
+      },
+      "imagetext": {
+        "on": "2025-09-24",
+        "replacements": [
+          "gemini-2.5-flash-image"
+        ]
+      },
+      "multimodalembedding@001": {
+        "on": "2027-04-01",
+        "replacements": []
+      },
+      "text-bison": {
+        "on": "2025-04-21",
+        "replacements": [
+          "gemini-2.5-flash-lite"
+        ]
+      },
+      "text-embedding-004": {
+        "on": "2027-04-01",
+        "replacements": []
+      },
+      "text-embedding-005": {
+        "on": "2027-04-01",
+        "replacements": []
+      },
+      "text-multilingual-embedding-002": {
+        "on": "2027-04-01",
+        "replacements": []
+      },
+      "textembedding-gecko-multilingual@001": {
+        "on": "2025-05-24",
+        "replacements": [
+          "gemini-embedding-001"
+        ]
+      },
+      "textembedding-gecko@001": {
+        "on": "2025-04-21",
+        "replacements": [
+          "gemini-embedding-001"
+        ]
+      },
+      "textembedding-gecko@002": {
+        "on": "2025-04-21",
+        "replacements": [
+          "gemini-embedding-001"
+        ]
+      },
+      "textembedding-gecko@003": {
+        "on": "2025-05-24",
+        "replacements": [
+          "gemini-embedding-001"
+        ]
+      },
+      "veo-2.0-generate-001": {
+        "on": "2026-06-30",
+        "replacements": [
+          "veo-3.1-generate-001"
+        ]
+      },
+      "veo-3.0-fast-generate-001": {
+        "on": "2026-06-30",
+        "replacements": [
+          "veo-3.1-fast-generate-001"
+        ]
+      },
+      "veo-3.0-generate-001": {
+        "on": "2026-06-30",
+        "replacements": [
+          "veo-3.1-generate-001"
+        ]
+      },
+      "veo-3.1-fast-generate-001": {
+        "on": null,
+        "replacements": [
+          "gemini-omni-1.2-flash"
+        ]
+      },
+      "veo-3.1-generate-001": {
+        "on": null,
+        "replacements": [
+          "gemini-omni-1.2-flash"
+        ]
+      }
+    }
+  }
 }

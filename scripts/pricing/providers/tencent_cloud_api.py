@@ -10,7 +10,9 @@ the documentation site's bot challenge. It needs a CAM SecretId/SecretKey
 Every response is parsed fail-closed: a non-USD or non-per-million-token unit
 rejects the whole response, and a model whose charging shape the runtime
 cannot bill (separate thinking, image or search charges, unknown tiers, a
-peak price that no one has reviewed) is left unpriced.
+peak price that no one has reviewed) is left unpriced. So is a model that TR
+does not sell yet with a rate of zero or a cache rate above its input rate; at
+a model on sale such a rate rejects the response. The log names unpriced models.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -25,6 +28,13 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from scripts.pricing.base import PROVIDER_FETCH_UA, ModelPrice, PriceTier, _provider_client
+from trusted_router.provider_contracts import (
+    TENCENT_KIMI_CACHE_MODELS,
+    TENCENT_KINFRA_DIMENSIONS,
+    TENCENT_KINFRA_VL,
+)
+
+log = logging.getLogger("pricing")
 
 HOST = "tokenhub.intl.tencentcloudapi.com"
 ENDPOINT = f"https://{HOST}/"
@@ -53,6 +63,11 @@ _BILLED_PRICE_NAMES = ("Input", "Output", "Cache")
 # Batch prices apply only to Tencent's batch API, which TR does not use.
 _IGNORED_PRICE_NAMES = frozenset({"BatchInput", "BatchOutput", "BatchCache"})
 _EMPTY_PRICES = frozenset({"", "-", "0", "0.0", "0.00"})
+
+
+class UnusablePrice(ValueError):
+    """A rate of zero, or a cache rate above the input rate."""
+
 
 Post = Callable[[dict[str, str], bytes], Any]
 
@@ -207,7 +222,7 @@ def _tier(
         return None  # The runtime bills a schedule only for reviewed models.
     prompt, completion, cached = off_peak["Input"], off_peak["Output"], off_peak.get("Cache")
     if min(prompt, completion) <= 0 or cached is not None and not 0 <= cached <= prompt:
-        raise ValueError("tencent: invalid token price")
+        raise UnusablePrice("tencent: invalid token price")
     return PriceTier(max_prompt_tokens, prompt, completion, cached)
 
 
@@ -218,10 +233,118 @@ def _tier_bounds(name: object) -> list[int]:
     ]
 
 
+def _kimi_price(info: Mapping[str, Any]) -> ModelPrice | None:
+    """Require exactly the cache-write multipliers the frozen billing snapshot uses."""
+    items = info.get("ChargingItems")
+    if not isinstance(items, list) or len(items) != 5 or not all(isinstance(i, dict) for i in items):
+        return None
+    by_name = {i.get("PriceName"): i for i in items}
+    if set(by_name) != {"Input", "Output", "Cache", "WriteCache5Min", "WriteCache1Hour"}:
+        return None
+    if any(_charged(i, "PeakPrice") for i in items):
+        return None
+    base = {**info, "ChargingItems": [by_name[name] for name in _BILLED_PRICE_NAMES]}
+    tier = _tier(base, scheduled=False, max_prompt_tokens=None)
+    if tier is None:
+        return None
+    for name, factor in (("WriteCache5Min", 1), ("WriteCache1Hour", 2)):
+        item = by_name[name]
+        if _micro(item.get("Price"), unit=item.get("PriceUnit")) != tier.prompt_micro_per_m * factor:
+            return None
+    return ModelPrice(tiers=[tier])
+
+
+def qualified_media_tariff(model: Mapping[str, Any]) -> bool:
+    """The vendor meter, not a per-second or per-image estimate, is authoritative."""
+    from trusted_router import tencent_media
+
+    mid = f"tencent/{model.get('ModelId')}"
+    music = mid == tencent_media.MUREKA
+    if (not music and mid not in tencent_media.METERED) or not _international(model):
+        return False
+    if model.get("Status") != "online" or model.get("ModelType") != ("Speech" if music else "Vision"):
+        return False
+    infos = model.get("ModelChargingInfo")
+    if not isinstance(infos, list) or len(infos) != 1 or not isinstance(infos[0], dict):
+        return False
+    info = infos[0]
+    items = info.get("ChargingItems")
+    if (info.get("ChargeUnit") != "TOKEN" or info.get("Type") != "Uniform" or info.get("Scenario")
+            or not isinstance(items, list) or not items or not all(isinstance(i, dict) for i in items)):
+        return False
+    if items[0].get("PriceName") != "Token" or any(i.get("PriceName") != "" for i in items[1:]):
+        return False
+    if any(_charged(i, "PeakPrice") or _micro(i.get("Price"), unit=i.get("PriceUnit")) != tencent_media.RATE for i in items):
+        return False
+    if music:
+        return [i.get("Usage") for i in items if i.get("Specification") == "bgm generation"] == ["93750 tokens/song"]
+    return True
+
+
+def qualified_image_tariff(model: Mapping[str, Any]) -> bool:
+    """Only the exact signed USD schedules for the tested single 1K PNG contracts."""
+    native = model.get("ModelId")
+    if (native not in ("hy-image-v3.5", "seedream-image-v5.0-flash", "seedream-image-v5.5") or model.get("Status") != "online"
+            or model.get("ModelType") != "Vision" or not _international(model)):
+        return False
+    infos = model.get("ModelChargingInfo")
+    if not isinstance(infos, list) or len(infos) != 1 or not isinstance(infos[0], dict):
+        return False
+    info = infos[0]
+    items = info.get("ChargingItems")
+    if (info.get("ChargeUnit") != "TOKEN" or info.get("Type") != "Uniform" or info.get("Scenario")
+            or not isinstance(items, list) or not items or not all(isinstance(i, dict) for i in items)):
+        return False
+    if any(_charged(i, "PeakPrice") or _micro(i.get("Price"), unit=i.get("PriceUnit")) != 1_600_000 for i in items):
+        return False
+    if items[0].get("PriceName") != "Token" or any(i.get("PriceName") != "" for i in items[1:]):
+        return False
+    if native == "hy-image-v3.5":
+        return len(items) == 1
+    # Normalize full-width punctuation from the signed Singapore pricing rows.
+    schedule = [(i.get("Specification", ""), str(i.get("Usage", "")).replace("\uff1a", ":").replace("\uff1b", ";"))
+                for i in items[1:]]
+    if native == "seedream-image-v5.0-flash":
+        return schedule == [("", "11250 tokens/ image")]
+    return schedule == [
+        ("92.1w\u2264 Output image resolution \u2264 261w", "Input image:5000 tokens/image; Output image:12500 tokens/image"),
+        ("261w\uff1cOutput image resolution \u2264 463w", "Input image:5000 tokens/image; Output image:21875 tokens/image"),
+    ]
+
+
+def text_embedding_price(model: Mapping[str, Any]) -> ModelPrice | None:
+    """Only the text meter: the gateway sends no media and rejects non-text usage."""
+    native = model.get("ModelId")
+    if native not in TENCENT_KINFRA_DIMENSIONS:
+        return None
+    infos = model.get("ModelChargingInfo")
+    if not isinstance(infos, list) or len(infos) != 1 or not isinstance(infos[0], dict):
+        return None
+    info = infos[0]
+    items = info.get("ChargingItems")
+    if (info.get("ChargeUnit") != "TOKEN" or info.get("Type") != "Uniform" or info.get("Scenario")
+            or not isinstance(items, list) or not all(isinstance(i, dict) for i in items)):
+        return None
+    expected = {"TextInput", "ImageInput", "VideoInput"} if native in TENCENT_KINFRA_VL else {"TextInput"}
+    by_name = {i.get("PriceName"): i for i in items}
+    if len(items) != len(expected) or set(by_name) != expected or any(_charged(i, "PeakPrice") for i in items):
+        return None
+    item = by_name["TextInput"]
+    price = _micro(item.get("Price"), unit=item.get("PriceUnit"))
+    if price <= 0:
+        raise UnusablePrice("tencent: invalid token price")
+    return ModelPrice(price, 0)
+
+
 def model_price(model: Mapping[str, Any], *, scheduled: bool) -> ModelPrice | None:
     infos = [info for info in model.get("ModelChargingInfo") or [] if isinstance(info, dict)]
     if not infos or len({info.get("Scenario") or "" for info in infos}) != 1:
         return None
+    if model.get("ModelId") in TENCENT_KIMI_CACHE_MODELS:
+        if (scheduled or len(infos) != 1 or infos != model.get("ModelChargingInfo")
+                or infos[0].get("Type") != "Uniform" or infos[0].get("Scenario")):
+            return None
+        return _kimi_price(infos[0])
     if len(infos) == 1 and infos[0].get("Type") == "Uniform":
         tier = _tier(infos[0], scheduled=scheduled, max_prompt_tokens=None)
         return None if tier is None else ModelPrice(tiers=[tier])
@@ -239,9 +362,13 @@ def model_price(model: Mapping[str, Any], *, scheduled: bool) -> ModelPrice | No
 
 def parse_model_list(
     models: list[dict[str, Any]], *, scheduled_ids: frozenset[str], excluded_ids: frozenset[str] = frozenset(),
-    pre_offline_ids: frozenset[str] = frozenset(),
+    pre_offline_ids: frozenset[str] = frozenset(), sold_ids: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, dict[str, Any]], dict[str, ModelPrice]]:
-    """Map native IDs (and their aliases) to model specs and USD prices."""
+    """Map native IDs (and their aliases) to model specs and USD prices.
+
+    SOLD_IDS are the native IDs on sale. Left unpriced, one of them would stay on
+    sale at its old price until the next refresh, so its unusable price is an error.
+    """
     specs: dict[str, dict[str, Any]] = {}
     prices: dict[str, ModelPrice] = {}
     for model in models:
@@ -256,7 +383,15 @@ def parse_model_list(
         # Tencent hosting. Do not collapse them into one canonical route.
         if "vendor direct" in names:
             continue
+        if model.get("ModelType") not in {"Text", "Embedding"}:
+            continue
         native_ids = [model_id, *(alias for alias in model.get("ExtraModelIds") or [] if isinstance(alias, str))]
+        if model_id in TENCENT_KIMI_CACHE_MODELS and model.get("ModelType") != "Text":
+            continue
+        if model_id in TENCENT_KIMI_CACHE_MODELS or model.get("ModelType") == "Embedding":
+            native_ids = [model_id]
+        else:
+            native_ids = [native for native in native_ids if native not in TENCENT_KIMI_CACHE_MODELS]
         if any(native_id in excluded_ids for native_id in native_ids):
             continue
         spec_source = model.get("ModelSpec")
@@ -267,7 +402,13 @@ def parse_model_list(
             "model_type": model.get("ModelType"),
         }
         scheduled = model_id in scheduled_ids
-        price = model_price(model, scheduled=scheduled)
+        try:
+            price = (text_embedding_price(model) if model.get("ModelType") == "Embedding"
+                     else model_price(model, scheduled=scheduled))
+        except UnusablePrice as exc:
+            if scheduled or not sold_ids.isdisjoint(native_ids):
+                raise ValueError(f"{exc} for {model_id}") from exc
+            price = None
         for native_id in native_ids:
             # Neither a price schedule nor a retirement exception transfers to aliases.
             if (scheduled and native_id not in scheduled_ids) or (status == "pre-offline" and native_id != model_id):
@@ -277,4 +418,7 @@ def parse_model_list(
                 prices[native_id] = price
     if not prices:
         raise ValueError("tencent: TokenHub API returned no international USD token prices")
+    unpriced = sorted(specs.keys() - prices.keys())
+    if unpriced:
+        log.info("pricing.unpriced slug=tencent models=%s", ",".join(unpriced))
     return specs, prices

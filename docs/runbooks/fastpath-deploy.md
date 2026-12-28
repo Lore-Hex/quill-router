@@ -1800,7 +1800,8 @@ To stop routing settles through the edge at any point:
 1. If step 11 has already enabled Go settle answers, clear
    `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and set
    `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and in
-   `tests/test_fastpath_lists.py`, both in one change, and deploy through
+   `tests/test_fastpath_lists.py`, both in one change, with whatever else "To stop"
+   in "Answering settles" has in it, and deploy through
    `.github/workflows/deploy-production.yml`. If its billing gate
    (`scripts/deploy/assert_no_billing_5xx.sh`) rolls it back for a 5xx of the
    edge's own, do 2 to 4 first and then this: at weight `0` no new settle reaches
@@ -1905,7 +1906,11 @@ That is all that is done in a hurry, and it leaves two things as they were:
   `TR_FASTPATH_EDGE_SETTLES=false` deploy across all four regions, and every
   node's journal has
   `fastpath edge policy: poll status=200 outcome=installed` with an
-  `issued_at` later than the end of the last region's deploy. Only then pin
+  `issued_at` later than the end of the last region's deploy. A later step may have
+  written rows that such a release cannot read, and then it is not pinned at all:
+  the floors are in 6 of "Stopping heartbeat marks, and going back" and in "The
+  releases do not go back" of "Requests that do not stream", which may ask for a stop
+  of its own first. Only then, and above every floor, pin
   the older release ("Pinning a release"). The first node that takes it must
   then log `outcome=installed` or `outcome=unchanged`; `outcome=refused`
   means that the member is still published: stop there, with the other node
@@ -2287,6 +2292,10 @@ the binary published is the one its `SHA256SUMS` names. The entry:
 }
 ```
 
+The same files are in `gs://tr-fp-releases-us-east4-quill-cloud-proxy`, for the
+second region's nodes. The workflow writes that bucket after this one, so before
+a pin that a node there is to take, the three commands print the same of it.
+
 An entry stays while a rollback may return to its release. A pin whose
 release has no entry, or a digest that is not 64 lowercase hex characters,
 fails the plan (the precondition on the nodes and the load generator) and
@@ -2374,6 +2383,14 @@ mark's writers on the router before rolling back any Go release, roll back the
 router's heartbeat senders before their Go writers, and keep Go readers that
 accept the newer records rather than pinning back to `6cca24c2e` (see
 "Writing `lease_id` on leased rows: the release order" below).
+
+**A release that answers `Unpublished` comes after the routers.** A front door
+that has the field (`TerminalAnswer.Unpublished`) sends it with a settle that
+`failed` since its full record was not acknowledged. A router or a settle drain
+from before it takes no key that it does not know: it reads the answer as
+broken, not as `failed`. So pin such a release only once every region's routers
+and the settle drain (`trusted-router-settle-drain`) run a deploy that reads it.
+Going back, the nodes go first.
 
 For each node, one at a time, the other serving:
 
@@ -2942,6 +2959,15 @@ to 4 are read from that.
    more: E is chosen again, later, and everything that is read of E is read
    again.
 
+   The command also checks that every process reporting in the window reported
+   at least once every ten minutes until it ended cleanly with `last=1` or the
+   window ended, and that the window has no ten-minute span with no process
+   reporting. A reporting gap fault (`says nothing from` or `no process reports
+   from`) means the window does not count: inspect the service's Cloud Run logs
+   to see whether an instance crashed without draining, the flusher stalled, or
+   log lines were dropped, fix the cause if needed, and start a new window with
+   S after the gap and a later E, reading all of the size's gates again.
+
 ### Closing off a day, or a size
 
 A window holds the packs whose work was done in it. A settle that the auditor
@@ -3124,9 +3150,18 @@ is not a day that counts:
 
 To stop, set `TR_FASTPATH_SETTLE_MARK_WORKSPACES` and
 `TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES` to `""`, and
-`TR_FASTPATH_SETTLE_MARK_PERCENT` and `TR_FASTPATH_HEARTBEAT_MARK_PERCENT` to
-`"0"`, in `scripts/deploy/fastpath_lists.sh` and deploy every region: a router
-does not start with a heartbeat's mark where settles have none. New requests are
+`TR_FASTPATH_SETTLE_MARK_PERCENT`, `TR_FASTPATH_HEARTBEAT_MARK_PERCENT` and
+`TR_FASTPATH_NOT_STREAMING_PERCENT` to `"0"`, in
+`scripts/deploy/fastpath_lists.sh`. In the same change
+`TR_ASYNC_SETTLE_IMAGE_INPUT` goes to `false`, and
+`TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` goes to `false`, in
+`scripts/deploy/rollout.sh` (the second where `tests/test_fastpath_lists.py` has it
+too), whichever of the two is `true` there. Then deploy every region: a router does
+not start with a heartbeat's mark, or with step 17's ("Requests that do not
+stream"), where settles have none, but it does start with step 17's answers and image
+tickets on. The answers are for marked requests alone. The tickets are not: a
+request with an image could go on getting one, and without a mark its settle costs
+Python more commits than it does without a ticket. New requests are
 Python's again two minutes after the last of them. Nothing else moves: what is
 marked stays marked, and its auditor writes it. This is enough for a fault in the
 new path, and it is all that is done in a hurry.
@@ -3181,7 +3216,8 @@ and in this order:
    `TR_FASTPATH_MARKED_SETTLES` off, so each of the three goes off first, by the
    way back of its own section. Nor does it start with `TR_FASTPATH_EDGE_SETTLES`
    off and `TR_FASTPATH_EDGE_SETTLE_PERCENT` other than `0`, or a workspace in
-   `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`: step 11 is stopped before that ("To stop"
+   `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`, or with
+   `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` on: step 11 is stopped before that ("To stop"
    in "Answering settles"), as step 14 is before the third goes off
    (`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT`, `TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES`;
    "To stop" in "Answering heartbeats"). Then set `TR_FASTPATH_MARKED_SETTLES` to false
@@ -3518,11 +3554,20 @@ weight"). Then, with the deploy lock still held by the run that ended:
    was for is over ("Holding regional traffic during an incident" of
    `docs/runbook.md`), and deploy again, this size or the stop.
 
-**To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0`, in
-`scripts/deploy/rollout.sh` and where `tests/test_fastpath_lists.py` has the size,
-both in one change, since CI refuses the one without the other, and deploy every
-region, until the look at the routers above prints `[[], ['true'], [], ['0']]`
-of each: a list of workspaces, the third, would go on being answered. A deploy
+**To stop**, one change gives `ENV_VARS` in `scripts/deploy/rollout.sh` these two
+values, and `tests/test_fastpath_lists.py` the same, since CI refuses the one without
+the other:
+
+```text
+  "TR_FASTPATH_EDGE_SETTLE_PERCENT=0"
+  "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=false"
+```
+
+The second has that value already unless step 17's answers are on ("Requests that do
+not stream"). A router does not start with it on and the percent below `100`, so the
+two are never two deploys. Deploy every region, until the look at the routers
+above prints `[[], ['true'], [], ['0']]` of each: a list of workspaces, the third,
+would go on being answered. A deploy
 whose billing gate rolls it back, since the edge itself answers with a 5xx, is no
 stop: then the route goes to weight `0` first ("The way back" of "Raising the
 settle route weight", step 1). A stop is
@@ -3536,7 +3581,9 @@ that is done in a hurry. The route goes back to weight `0` only for a fault
 that passing a settle on would have too, and a node goes back to an older
 release only after this stop, by "The way back" of "Raising the settle route
 weight" and, while `TR_FASTPATH_EDGE_HEARTBEATS` is on, step 5 of "Raising the
-heartbeat route weight", which have what must hold before it.
+heartbeat route weight", which have what must hold before it. Step 17 has release
+floors of its own, for routers, nodes and the settle drain: "The releases do not go
+back" in "Requests that do not stream", which may ask for a stop of its own first.
 
 ## Turning the fleet audit on
 
@@ -3715,6 +3762,50 @@ A node keeps the script it was created with (`ignore_changes =
 `fastpath-starved-leases` never passes the flag and runs the release's
 default, `log`: it takes `close` only once replaced ("For each node
 replaced").
+
+## The range of a region's nodes
+
+The member table says nothing of a node's region
+(`docs/design/fast-admission-regions.md`, section 5). A node that is given
+`-region-range`, its region's subnet, counts another as its own cell's only if
+its address is in it. Without the flag it counts them all, which is right while
+one region has nodes.
+
+So `fastpath_first_region_range` (`infra/fastpath_second_region.tf`) is true,
+and every node of us-central1 runs with it, before a node of us-east4 is made.
+The unit passes it only on a node made from the script that reads
+`fastpath-region-range`, and the pinned release has to take the flag. A node with
+the flag also publishes a marked message to a topic that it has lost (the
+design's section 5, point 6), which an auditor or a stager of an older release
+cannot read, and pages for. So the release comes first, everywhere, and the flag
+after it:
+
+1. A release that takes `-region-range` and knows the marked message (one that
+   has `fastpath/internal/settlelog/reach.go`) is pinned ("Pinning a release"),
+   with `fastpath_first_region_range` still `false`, and every node runs it.
+   **Gate:** steps 3 and 4 of "Taking a pinned release" on each node, and no
+   process of an older release is left: each node that went is off.
+2. Only then `fastpath_first_region_range` is set to `true`, in a change of its
+   own. Nothing that runs changes.
+3. New nodes take the places of those that run ("A flag the unit passes", with
+   its order). One node with the flag beside one without it is harmless: both
+   addresses are in the range, and both run the release of step 1.
+4. **Gate:** on every node this prints `10.128.0.0/20`:
+
+   ```bash
+   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | grep -x -A1 -e -region-range | tail -1
+   ```
+
+The way back is `false` and new nodes again, and only while us-east4 has no
+node.
+
+A node of us-east4 is given its range from the first, with what else its region
+decides (`local.fastpath_cells`): the topics and subscriptions, the bucket that
+it installs from, the control plane behind its edge, and `false` for the two
+audits that look at the whole database (`-fleet-audit`, `-compare-records`),
+which us-central1's nodes run. It is behind no balancer until
+`fastpath_edge_regions` (`infra/fastpath_edge_backend.tf`) names its region.
+What else has to be true before the first is made is in the design's section 9.
 
 ## The decide cache's wait
 
@@ -4737,7 +4828,10 @@ before `f2d71bb2e` refuses both the second-mark policy members and
 6. Only after steps 1 to 5 may either reader go back: router code before step
    12, or a Go node pin below `f2d71bb2e` (following step 10's settle route and
    `TR_FASTPATH_EDGE_SETTLES` rollback order too, and never pinning any Go node
-   below `6cca24c2e` once `lease_id` has been written).
+   below `6cca24c2e` once `lease_id` has been written). Any newer permanent
+   release floor still holds: step 17's, for routers, nodes and the settle drain,
+   are in "The releases do not go back" of "Requests that do not stream", which
+   may ask for a stop of its own first.
 
 ## Answering heartbeats
 
@@ -4832,7 +4926,8 @@ these is so:
    `asked.stale`, `asked.rejected`, `asked.invalid`); the edge answered a thousand
    or more by their owner's verdict (`served`), which leaves out what it refused
    by itself; and ten or more of the hundredth were compared
-   (`held_back_compared`). A process whose totals stop without `last=1` is
+   (`held_back_compared`). With `--tenth` a hundred answered are enough, and of
+   the hundredth none has to be compared. A process whose totals stop without `last=1` is
    explained as in step 13.
 3. In what it printed, the `asked.<reason>` ends and `unwritten` together are no
    more than one in a hundred of the `answered.<reason>` ends. More is no wrong
@@ -4840,8 +4935,33 @@ these is so:
    edge is not doing what the step is for: find out why before the next size.
 4. All of the list "While any stream is second-marked" held in the window, with
    its latencies read by step 4 of "Closing off a heartbeat gate day, or a size"
-   for this S and E. Its `comparison_day.py --of heartbeat --size` is of step 12's
-   sizes, and is not read again.
+   for this S and E, and Python's heartbeat counts (`hb_rules_size.txt` and
+   `hb_served_size.txt`, taken by step 1 of that section for this S and E) read
+   without step 12's traffic minimums:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of heartbeat --size --no-least \
+     --start 2026-12-30T14:00:00Z --end 2026-12-30T18:00:00Z \
+     --served hb_served_size.txt hb_rules_size.txt
+   ```
+
+   with S and E in place of the times. It exits 0 only when every router process
+   reported whole and nothing failed or differed, even when most routers saw no
+   heartbeat in the window. It reads a day at most. With an E later than that
+   (a tenth with too few), run it over parts of the window, with the same two
+   files: the first begins at S, each other where the one before it ended or
+   earlier, the last ends at E, and each is from four hours to a day long. Each
+   has to exit 0. Of the 25 hours from `2026-12-30T14:00:00Z` to
+   `2026-12-31T15:00:00Z`, they are:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of heartbeat --size --no-least \
+     --start 2026-12-30T14:00:00Z --end 2026-12-31T14:00:00Z \
+     --served hb_served_size.txt hb_rules_size.txt &&
+   python3 scripts/fastpath/comparison_day.py --of heartbeat --size --no-least \
+     --start 2026-12-31T11:00:00Z --end 2026-12-31T15:00:00Z \
+     --served hb_served_size.txt hb_rules_size.txt
+   ```
 
 **A deploy that ended on the way** is undone as in "Answering settles", with the
 heartbeat route in the place of the settle route.
@@ -4860,6 +4980,259 @@ the last region's deploy, or, for a node that does not say so, two minutes after
 that deploy. Nothing else moves: a stream keeps its marks, and its next heartbeat
 goes through Python to the same owner. The marks stay on: they stop only for a
 fault of theirs ("Stopping heartbeat marks, and going back").
+
+## Requests that do not stream
+
+Step 17 (`docs/design/fast-admission-not-streaming.md`): a leased
+`chat.completions` or `responses` request that does not stream has its
+candidates' prices frozen on its row and is marked, so its settle is recorded as a
+marked stream's is ("Marking settles"), and later the edge answers it too
+("Answering settles"). Three settings do it, one after the other (section 5 of the
+design):
+
+1. `TR_FASTPATH_NOT_STREAMING_PERCENT`, in `scripts/deploy/fastpath_lists.sh`: the
+   share of the workspaces whose requests that do not stream are marked so. The
+   edge leaves each of their settles to Python and compares it.
+2. `TR_ASYNC_SETTLE_IMAGE_INPUT`, added to `ENV_VARS` in
+   `scripts/deploy/rollout.sh` once every workspace is marked so (it is absent
+   there today and defaults to `false`): a chat or responses request with an image
+   can get a ticket, marked or not, as one without an image can. What keeps a ticket
+   from that one, a replay, say, keeps it from this one too. A ticket that
+   says the request is eligible lets its settle come as `async-v1`, and most then do;
+   one that says it is not (the settle drain's health was unknown at admission, say)
+   does not. A settle that comes so goes the way of any other of its
+   kind: a marked stream's is answered by the edge at once, as step 11 has it, that of a
+   marked request that does not stream is compared, and that of an unmarked one (its
+   workspace has no lease, say) is Python's to write, in more commits than on the older
+   wire. One that comes on the older wire is Python's as before.
+3. `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING`, in `scripts/deploy/rollout.sh`: the
+   edge answers them.
+
+**Before the first size**, all of these hold:
+
+1. Step 11's last size, every workspace, is closed off ("Answering settles"), and
+   no size of another step is under way: a difference is to have one cause.
+2. The corpus, the calendar and the faults have passed on the releases that run,
+   and each shape signature that production counted has its case, by 1 of
+   "Answering settles".
+3. Every node runs a release that reads all three members from the edge policy
+   (`fastpath_not_streaming_percent`, `fastpath_edge_settle_not_streaming` and
+   `image_input`), by steps 3 and 4 of "Taking a pinned release", and the pin is
+   one. With the pin in place of `HEAD`, this names `edgepolicy.go` and exits 0:
+
+   ```bash
+   git grep -l --all-match -e 'json:"fastpath_not_streaming_percent[,"]' -e 'json:"fastpath_edge_settle_not_streaming[,"]' -e 'json:"image_input[,"]' HEAD -- fastpath/internal/routingsnapshot/edgepolicy.go
+   ```
+
+   A node of an older release refuses a policy with a member that it does not know,
+   and answers nobody once the policy that it holds has expired.
+4. Every router has the settings, all off, and the marks of step 8 and the answers
+   of step 11 at every workspace. No router is read-only. The settle drain, whose
+   deploy comes last, is of a release with the settings too: it settles some of
+   these rows, and counts their hundredth.
+
+   ```bash
+   (set -o pipefail
+   for at in trusted-router/us-central1 trusted-router/us-east4 trusted-router/europe-west4 \
+     trusted-router/southamerica-east1 trusted-router-settle-drain/us-central1; do
+     rev=$(gcloud run services describe "${at%/*}" --region="${at#*/}" --project=quill-cloud-proxy \
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
+     said=$(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; env=json.load(sys.stdin)["spec"]["containers"][0]["env"]; print([[v.get("value", v.get("valueFrom")) for v in env if v["name"].upper() == n] for n in ("TR_READ_ONLY", "TR_FASTPATH_SETTLE_MARK_PERCENT", "TR_FASTPATH_EDGE_SETTLE_PERCENT", "TR_FASTPATH_NOT_STREAMING_PERCENT", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING", "TR_ASYNC_SETTLE_IMAGE_INPUT")])') || exit 1
+     echo "$at $rev $said"
+   done) || exit 1
+   ```
+
+   It exits 0. Each of the four regions prints
+   `[[], ['100'], ['100'], ['0'], ['false'], []]`, or
+   `[[], ['100'], ['100'], ['0'], ['false'], ['false']]` where images were on before
+   and were turned off again. The settle drain, which has neither of the edge's two and
+   gives no ticket, prints `[[], ['100'], [], ['0'], [], []]`. A revision that names the
+   percent is of a release that has the settings. After a size's deploy the size stands
+   in the percent's place, in all five lines. The drain's deploy does nothing
+   while its region is held, so its own line says whether it came. The revisions
+   before these have drained away, the drain's above all, which works without
+   requests: save this five-service loop's output to `serving.txt`, note `DEPLOYED`
+   as when the last deploy ended, and run the Cloud Monitoring `instance_count`
+   query and `instances_left.py` check from step 6 of "Stopping, and going back" of
+   "Marking settles" with `serving.txt` and `$DEPLOYED` until it exits 0 with
+   nothing `left`. Then, in place of the older loop at the end of step 6, run this
+   section's five-service loop once more into `serving-after.txt`, and verify that
+   `cmp serving.txt serving-after.txt` prints nothing and that each line is one of
+   those above (if a deploy ran in between, run the gate again from the new lines).
+   One of an older release cannot read such a row.
+5. `tr_lease_quarantine` is read whole and its entries are written down, by step 5
+   of "Marking settles".
+
+**Then the sizes**: a tenth (`10`), and then all (`100`), with a half (`50`)
+between them when the tenth has too few, each by a change of
+`TR_FASTPATH_NOT_STREAMING_PERCENT` in `scripts/deploy/fastpath_lists.sh` and its
+deploy to every region. Each has a window of its own, four hours or more of the
+standing comparison, and none begins before the window of the one before it is
+closed off. When a size starts and may end, S and E, and when to stop at once are
+as "Answering settles" has them, with the list "While any row is marked" of
+"Marking settles" beside them. A tenth with too few follows section 8.1 of
+`docs/design/fast-admission-terminals.md` ("The standing comparison"): after a
+whole day (24 hours or more), `--tenth` accepts a hundred or more non-streaming
+settles compared (`served`) and asks nothing of the hundredth, and the next size is
+then a half (`50`) rather than all (`100`), read without `--tenth`.
+
+**A size is closed off** a quarter of an hour or more after E:
+
+1. Take `settles.log`, `passes.log`, `nodes.txt` and `served.txt` by the reads of
+   "Raising the settle route weight", step 5, with this window's times, and hold
+   each to its limit as there.
+2. Read them as a size of the settles that do not stream:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of settle --size --not-streaming compared \
+     --start 2026-12-28T14:00:00Z --end 2026-12-28T18:00:00Z \
+     --served served.txt --passes passes.log --apart apart.txt settles.log
+   ```
+
+   with S and E in place of the times, and with `--tenth` for a tenth with too few
+   alone (after a day or more). It holds every settle, streams too, to what
+   "Answering settles" asks of a size, and of those that do not stream it asks that
+   a thousand or more were compared (`served`), or a hundred or more after a day or
+   more with `--tenth` (section 8.1 of `docs/design/fast-admission-terminals.md`,
+   "The standing comparison"), and that the edge answered none and asked no owner
+   of one: a `not_streaming.answered` or `not_streaming.asked.<reason>` in `wrong`
+   is an edge that does what its setting is still to allow, and stops the size.
+   What the command does not hold is held here by hand, as in 3 of "Answering
+   settles": in what it printed, the `asked.<reason>` of `ends` together are no more
+   than one in a hundred of its `answered`, streams and all.
+3. The window's records are closed off by all four numbered steps of "Closing off a
+   day, or a size", with this S and E and, in the third, `--size-end` with E in place
+   of `--day-end`, as "Answering settles" has it. No count of the marked rows is
+   taken: 2 has shown the required number of marked settles that do not stream (a
+   thousand, or a hundred after a day with `--tenth`).
+4. The hundredth had ten, compared. It is step 17's own, so it is read as the fourth
+   number of "A size has its numbers" is, in "Marking settles", from `held.txt`
+   taken by that read, with `--not-streaming`:
+
+   ```bash
+   python3 scripts/fastpath/close_off.py held-back --not-streaming --from 2026-12-28T14:00:00Z \
+     --to 2026-12-28T18:00:00Z --short 0 held.txt
+   ```
+
+   with S and E in place of the times, and the `python_short` that 3 printed in place
+   of the 0. A reporting gap fault (`says nothing from` or `no process reports from`)
+   fails the size and is handled as there: inspect the service's Cloud Run logs for
+   the cause and choose a new window after the gap. Of a tenth with too few nothing
+   is asked here, and this read is left out.
+5. `tr_lease_quarantine` is read whole again, and has no entry but those whose cause
+   is mended and written down.
+
+**Then images**, once every workspace is marked (`TR_FASTPATH_NOT_STREAMING_PERCENT="100"`)
+and that size is closed off, and before the answers (section 5 of the design: a
+settle with a ticket that is not marked costs Python more commits than one on the
+older wire, and a marked one costs none either way). `TR_ASYNC_SETTLE_IMAGE_INPUT`
+defaults to `false`, and has no line in `scripts/deploy/rollout.sh` until now, unless
+images were on before and that line says `false`. Give `ENV_VARS` in
+`scripts/deploy/rollout.sh` this exact line, in place of the one that it has, or else
+beside `"TR_ASYNC_SETTLE_DECIDE_ROUTE=true"`, and deploy every region. There may be
+one such line, not two. CI takes it only with
+the percent at `100` and a pinned release that reads `image_input`
+(`tests/test_edge_policy_new_members.py`):
+
+```text
+  "TR_ASYNC_SETTLE_IMAGE_INPUT=true"
+```
+
+Check that it is live by the five-service look above: each of the four routers prints
+`[[], ['100'], ['100'], ['100'], ['false'], ['true']]`, and the settle drain, which
+does not admit requests and does not copy it,
+`[[], ['100'], [], ['100'], [], []]`. Then verify that every
+node has logged `fastpath edge policy: poll status=200 outcome=installed` with an
+`issued_at` later than the end of the last region's deploy, so the edge carries
+`async_settle.image_input` too. From then on the settles of requests with an image go as
+2 at the top of this section has them. Watch the alerts of
+"Answering settles" and "While any row is marked" before moving on to the answers.
+
+To turn images back off on their own, make the images stop ("To stop", below). Tickets
+already issued keep settling; new requests with an image settle on the older wire.
+
+**Then the answers**, once every workspace is marked so, that size is closed off,
+and images are live above: `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` goes to `true`,
+in `scripts/deploy/rollout.sh` and where `tests/test_fastpath_lists.py` has it, both
+in one change, and its deploy to every region. It has one size, every workspace, so
+nothing here is of a tenth, and is closed off as the sizes above are, with two
+differences. The logs are read with `--not-streaming answered`, which asks for a
+thousand that the edge answered (`served`) and ten of the hundredth that it only
+compared (`held_back_compared`):
+
+```bash
+python3 scripts/fastpath/comparison_day.py --of settle --size --not-streaming answered \
+  --start 2026-12-30T14:00:00Z --end 2026-12-30T18:00:00Z \
+  --served served.txt --passes passes.log --apart apart.txt settles.log
+```
+
+A `compared_beside_the_hundredth` in `wrong` is of settles that the edge compared
+though they are not of the hundredth: some router or node still has the setting off,
+and the window begins again, with a new S, once none has. And in what it printed, the
+`asked.<reason>` of `not_streaming_ends` together are no more than one in a hundred of
+its `answered`.
+
+**To stop**, choose the stop for the fault. Each is one change and its deploy to every
+region. The five-service look above then shows, of each of the four routers, what this
+table has:
+
+| Stop | For a fault in | Made by | `TR_FASTPATH_EDGE_SETTLE_PERCENT` | `TR_FASTPATH_NOT_STREAMING_PERCENT` | `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` | `TR_ASYNC_SETTLE_IMAGE_INPUT` |
+|---|---|---|---|---|---|---|
+| images | the tickets of requests with an image | this section | as it was | as it was | as it was | `['false']`, or `[]` with its line out |
+| answers | the edge's answers to requests that do not stream | this section | as it was | as it was | `['false']` | as it was |
+| full | the marks, or what reads them | this section | as it was | `['0']` | `['false']` | `['false']`, or `[]` with its line out |
+| step 11's | the edge's answers to streams, with an image or without | "To stop" in "Answering settles" | `['0']` | as it was | `['false']` | as it was |
+
+The other places of a line are as they were before the stop too, whatever was stopped
+earlier. The settle drain's line has the routers' `TR_FASTPATH_NOT_STREAMING_PERCENT`,
+and is otherwise as it was.
+
+In a stop of this section each setting goes to its value in the file that 1 to 3 at the
+top name for it, the answers' also where `tests/test_fastpath_lists.py` has it. With its
+line out: taken out of `ENV_VARS`. No deploy may have images on with the marks off
+(section 5 of the design), and CI refuses one: if a full stop has to be more than one
+deploy, images go off first.
+
+A deploy whose billing gate rolls it back, since the edge itself answers with a 5xx,
+is no stop: then the settle route goes to weight `0` first ("The way back" of
+"Raising the settle route weight", step 1). A stop is never the size before.
+
+A stop has come once every node has installed a policy from after the last region's
+deploy, as for S, or, for a node that does not say so, two minutes after that deploy,
+when the policy that it holds has expired. After the images stop no new request with an
+image gets a ticket. After each of the other three Python answers every settle of a
+request that does not stream; after the full one no new one of these is marked either,
+and after step 11's Python answers every settle of a stream as well. Nothing else moves: a row keeps the mark and the prices that it was admitted
+with, and its auditor writes it.
+
+**The releases do not go back.** There are two floors:
+
+| Floor | Of | From | To | Before an older release is deployed or pinned, this exits 0 with that release in place of `HEAD` |
+|---|---|---|---|---|
+| 1. The rows | every router, every node and the settle drain | the first deploy with `TR_FASTPATH_NOT_STREAMING_PERCENT` above `0` | no end | the command of 1 below |
+| 2. The policy | every node | the first deploy with any one of this step's three settings on | the full stop with its look, and then in the log of every node `outcome=installed` with an `issued_at` later than the end of that stop's last deploy | the command of 3 of "Before the first size" |
+
+A release for which it does not is neither deployed, nor pinned for a node ("Pinning a
+release"), between a floor's From and its To.
+
+1. The release reads this step's rows, whose prices have the reason
+   `leased_not_streaming`. One that does not cannot settle such a row. Most rows go some
+   thirty days after they ended, but one that waits for a dead intent or a quarantined
+   settle has no such end (section 7 of the design), so no day comes by itself on
+   which a release from before them could. This exits 0 for a release that reads them:
+
+   ```bash
+   git grep -qw leased_not_streaming HEAD -- src/trusted_router/stage_d.py \
+     && git grep -qw leased_not_streaming HEAD -- fastpath/internal/gwauth/stage_d.go
+   ```
+
+2. The release reads the members of the policy that these settings publish. The first
+   change of the design's section 5 reads the rows and not yet all of the members, so a
+   node of it refuses the whole policy, and answers nobody. A stop of the settles'
+   answers, or of the heartbeats', leaves this step's percent on, and so this floor.
+
+A fault in what reads the rows is mended by a newer release.
 
 ## Holds: the backfill, the arm, the pause and rolling back below them
 

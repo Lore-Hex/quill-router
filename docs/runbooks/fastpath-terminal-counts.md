@@ -456,9 +456,15 @@ says that the server had drained:
 INFO trusted_router.services.shape_counts metric=settle_held_back process=<hex> last=<0|1> at_ms=<epoch> totals={"step=8 admitted=2026-12-21T14":<n>,"step=8 admitted=2026-12-21T15":<n>}
 ```
 
-A process keeps its last 72 names, by the hour that they say, and drops the ones
-before: the line stays under its limit however long the process lives. They are 72
-hours of one step's, and 36 or more of each step's when two are counted. A size that
+Step 17's hundredth ("Requests that do not stream" in `fastpath-deploy.md`) is
+counted in the same line under names of its own, `step=17 admitted=2026-12-28T14`:
+the rows of requests that do not stream, which had their prices frozen and would
+have been marked but for their id.
+
+A process keeps its last 48 names, by the hour that they say, and drops the ones
+before: the line stays under its limit however long the process lives. While
+requests that do not stream have a share too (`TR_FASTPATH_NOT_STREAMING_PERCENT`),
+it keeps 72, which are 36 hours or more of each step's. A size that
 lasts longer than that counts too few of its first hours, and never too many. A row
 that says no time of admission is counted under no hour.
 
@@ -471,7 +477,8 @@ size's deploy of the routers and of the worker it counts by the list before,
 which leaves some out and adds none.
 
 A size of step 8 needs ten of them compared (`fastpath-deploy.md`, "A size has
-its numbers"). The comparer's windows are by when a lease's pack was done, and
+its numbers"), and one of step 17 ten of its own, by the same command with
+`--not-streaming`: each reads its step's names alone. The comparer's windows are by when a lease's pack was done, and
 a settle's row may be written long after that, so the time at which a settle
 was counted says nothing of the window that it is in. Its admission does:
 a lease lets a settle win only after it admitted the request, so one admitted
@@ -515,7 +522,7 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go`,
 ended):
 
 ```text
-fastpath edge heartbeats: arrived=<n> ends={...} diffs={...} reasons={...}
+fastpath edge heartbeats: arrived=<n> answered=<n> ends={...} diffs={...} reasons={...}
 fastpath edge heartbeats total: metric=edge_heartbeats process=<hex> last=<0|1> at_ms=<epoch> totals={"arrived":<n>,"<word>":<n>,...} held_back={"<word>":<n>,...}
 ```
 
@@ -533,10 +540,11 @@ each is counted once more as it ends:
 | `owner_retry`, `retry` | Python returned the owner-retry 503 (with or without `X-TR-Heartbeat-Refusal-By: owner`); counted apart |
 | `row_changed` | the initial verdict differed, a re-read showed the authorization row changed, and evaluating the fresh row matched Python; counted apart |
 | `unanswered` | Python's response did not arrive, was truncated, could not be decoded, or was a non-retry 5xx; counted apart |
-| `passed.<reason>` | passed through without comparison (`not_marked`, `body`, `content_type`, `row_canceled`, `row_unread`, `row_unreadable`, `no_snapshot`, `boot_unread`, `boot_unchecked`, `usage_overflow`, `other`, or `no_rules`; `passed.no_rules` fails a comparison day). From step 14 on also `boot_missing`, a boot that the edge does not know yet, and `cached_refusal`, one that it would refuse by a row that it has kept |
+| `passed.<reason>` | passed through without comparison (`not_marked`, `body`, `content_type`, `row_canceled`, `row_unread`, `row_unreadable`, `no_snapshot`, `boot_unread`, `boot_unchecked`, `usage_overflow`, or `no_rules`; `passed.no_rules` fails a comparison day). From step 14 on also `boot_missing`, a boot that the edge does not know yet, and `cached_refusal`, one that it would refuse by a row that it has kept |
 | `gap.body` | Go rejected the request body while Python accepted with 200; fails a comparison day |
 | `failed.<reason>` | comparison failed before an end was known (`panic`, `body`, `busy`); fails a comparison day |
-| `answered.<reason>`, `asked.<reason>`, `unwritten`, `same.would_pass` | of an edge that answers heartbeats (step 14): it answered, it asked the owner and passed the heartbeat on, its answer could not be written, or the same as Python's where it would have passed the heartbeat on. No edge answers in step 13, so each fails its comparison day. At a size of step 14 each is right but `asked.accepted`, `asked.stale`, `asked.rejected` and `asked.invalid`: a verdict of the owner's that is not as the rules have it, which also has a line of `fastpath.heartbeat_differs` |
+| `unlisted` | an end that the edge's code gave no word, which is a fault of the edge; fails a comparison day, and a size |
+| `answered.<reason>`, `asked.<reason>`, `unwritten`, `same.would_pass` | of an edge that answers heartbeats (step 14): it answered (`answered.accepted` for an owner's fresh accept, `answered.replay` when the owner had taken that sequence before, `answered.owner_<rule>` for an owner's refusal, or `answered.<reason>` for a pre-owner refusal), it asked the owner and passed the heartbeat on, its answer could not be written, or the same as Python's where it would have passed the heartbeat on. No edge answers in step 13, so each fails its comparison day. At a size of step 14 each is right but `asked.accepted`, `asked.stale`, `asked.rejected` and `asked.invalid`: a verdict of the owner's that is not as the rules have it, which also has a line of `fastpath.heartbeat_differs` and a class in the minute's `diffs` (`owner_accepted`, `owner_stale`, `owner_rejected`, `owner_invalid`) |
 
 Unlike `heartbeat_rules` and `edge_settles`, `edge_heartbeats` writes no
 per-heartbeat apart lines: only differences have a per-request line

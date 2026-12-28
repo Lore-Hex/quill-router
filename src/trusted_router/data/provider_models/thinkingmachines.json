@@ -1,6 +1,6 @@
 {
   "source": "https://tinker-docs.thinkingmachines.ai/tinker/models/",
-  "generated_at": "2026-12-27T01:47:08Z",
+  "generated_at": "2026-12-28T02:46:56Z",
   "provider": "thinkingmachines",
   "currency": "USD",
   "price_unit": "microdollars_per_million_tokens",
@@ -28,7 +28,7 @@
     },
     {
       "id": "thinkingmachines/inkling-small",
-      "upstream_id": "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4",
+      "upstream_id": "thinkingmachines/Inkling-Small:peft:262144",
       "display_name": "Thinking Machines Inkling Small 256K",
       "model_type": "chat",
       "context_length": 262144,
@@ -42,9 +42,9 @@
       "endpoints": [
         "chat/completions"
       ],
-      "input_token_price_per_m": 300000,
-      "output_token_price_per_m": 1200000,
-      "cached_input_token_price_per_m": 60000
+      "input_token_price_per_m": 580000,
+      "output_token_price_per_m": 1440000,
+      "cached_input_token_price_per_m": 116000
     },
     {
       "id": "thinkingmachines/inkling-2-mini",

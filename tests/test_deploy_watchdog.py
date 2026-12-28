@@ -1593,6 +1593,18 @@ def _replace_changed(text: str, old: str, new: str) -> str:
     return updated
 
 
+def _with_fleet(source: str, zones: dict[str, str]) -> str:
+    """infra/fastpath.tf with nodes in these zones and no other, whichever it has today."""
+    start = re.compile(r'^resource\s+"google_compute_instance"\s+"fastpath_node"\s*\{(?:\s*#.*)*\s*for_each\s*=\s*\{', re.M).search(source)
+    assert start
+    end, deep = start.end(), 1
+    while deep:
+        deep += {"{": 1, "}": -1}.get(source[end], 0)
+        end += 1
+    nodes = "".join(f'\n    "{name}" = {{ zone = "{zone}", machine_type = "e2-standard-4" }}' for name, zone in zones.items())
+    return f"{source[:start.end()]}{nodes}\n  }}{source[end:]}"
+
+
 def _replace_settle_weight(source: str, target: int) -> str:
     uncommented = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
     weights = re.findall(r"^\s*fastpath_edge_settle_weight\s*=\s*(-?\d+)\s*$", uncommented, re.MULTILINE)
@@ -1894,7 +1906,9 @@ def test_terraform_split_settle_route_is_conclusive_at_any_weight(tmp_path: Path
 @pytest.mark.parametrize("bad_case", [
     "weight-over-100",
     "weight-negative",
-    "node-in-other-region",
+    "another-regions-nodes-are-backends",
+    "no-list-of-the-backends-regions",
+    "no-node-in-the-backends-region",
     "multi-region-control-in-split",
     "missing-settle-rule",
     "missing-fastpath-file",
@@ -1913,9 +1927,13 @@ def test_terraform_unreadable_split_keeps_versioned_usable_and_marks_unversioned
         edge_tf.write_text(_replace_settle_weight(edge_tf.read_text(encoding="utf-8"), 101), encoding="utf-8")
     elif bad_case == "weight-negative":
         edge_tf.write_text(_replace_settle_weight(edge_tf.read_text(encoding="utf-8"), -1), encoding="utf-8")
-    elif bad_case == "node-in-other-region":
+    elif bad_case in ("another-regions-nodes-are-backends", "no-list-of-the-backends-regions"):
+        named = "fastpath_edge_regions = [local.fastpath_region]"
+        instead = 'fastpath_edge_regions = [local.fastpath_region, "us-east4"]' if bad_case.startswith("another") else ""
+        edge_tf.write_text(_replace_changed(edge_tf.read_text(encoding="utf-8"), named, instead), encoding="utf-8")
+    elif bad_case == "no-node-in-the-backends-region":
         fastpath_tf.write_text(
-            _replace_changed(fastpath_tf.read_text(encoding="utf-8"), 'zone = "us-central1-b"', 'zone = "europe-west4-a"'),
+            _with_fleet(fastpath_tf.read_text(encoding="utf-8"), {"one": "us-east4-a", "two": "europe-west4-b"}),
             encoding="utf-8",
         )
     elif bad_case == "multi-region-control-in-split":
@@ -1940,6 +1958,23 @@ def test_terraform_unreadable_split_keeps_versioned_usable_and_marks_unversioned
     assert watchdog.unversioned_settle_route_region(
         url_map_path=url_map, edge_backend_path=edge_tf, fastpath_path=fastpath_tf,
     ) == watchdog.UNREADABLE
+
+
+@pytest.mark.parametrize("zones", [
+    {"one": "us-central1-a"},
+    {"one": "us-central1-f", "two": "us-central1-b"},
+    {"east": "us-east4-a", "one": "us-central1-a"},
+    {"one": "us-central1-a", "east": "us-east4-a", "east-two": "us-east4-c"},
+])
+def test_a_node_of_another_region_does_not_hide_whose_nodes_are_backends(tmp_path: Path, zones: dict[str, str]) -> None:
+    """fastpath_edge_regions keeps the second region's nodes out of the backend,
+    so one more node there leaves the settle route in the first."""
+    watchdog = _load_watchdog()
+    fastpath_tf = tmp_path / "fastpath.tf"
+    fastpath_tf.write_text(
+        _with_fleet((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"), zones), encoding="utf-8")
+    assert watchdog.unversioned_settle_route_region(fastpath_path=fastpath_tf) == "us-central1"
+    assert watchdog.terminal_route_region(fastpath_path=fastpath_tf) == "us-central1"
 
 
 def test_edge_describe_timeout_preserves_live_v1_disagreement(monkeypatch, capsys) -> None:

@@ -51,13 +51,11 @@ from trusted_router.catalog import (
     PRIVACY_TIER_TRUSTED,
     PRIVACY_TIER_ZERO_RETENTION,
     PROVIDERS,
-    TRUSTED_MODEL_ID,
     TRUSTED_PROVIDER_SLUGS,
     VARIABLE_PRICE_META_MODEL_IDS,
     Model,
     ModelEndpoint,
     Provider,
-    billed_member_models,
     canonical_orchestration_model_id,
     decide_url,
     endpoint_confidential_compute,
@@ -71,6 +69,8 @@ from trusted_router.catalog import (
     endpoints_for_model,
     is_publicly_listed,
     meta_candidate_models,
+    meta_price_offers,
+    meta_price_range,
     model_eu_focused_provider_available,
     model_open_weights,
     model_us_provider_available,
@@ -81,9 +81,11 @@ from trusted_router.catalog import (
     provider_is_routable,
     providers_for_display,
     published_context_length,
+    routing_pool_endpoints,
     serves_bare_chat,
 )
 from trusted_router.catalog_aliases import (
+    canonical_listing_id,
     is_listing_alias,
     model_display_name,
     model_search_aliases,
@@ -136,12 +138,16 @@ from trusted_router.fortanix_launch import (
     fortanix_launch_offer,
     launch_offer_facts,
 )
-from trusted_router.gateway_confidential_routes import listing_provider, local_peanut_endpoint
+from trusted_router.gateway_confidential_routes import listing_provider, local_gateway_endpoint
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
 from trusted_router.gift_catalog import gift_products
 from trusted_router.image_generation import IMAGE_JOB_COUNTS
+from trusted_router.listed_retirements import PROVIDER as LISTED_RETIREMENT_PROVIDER
+from trusted_router.listed_retirements import listed_retirements
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
 from trusted_router.measured import (
+    SPEED_MODEL_LABELS,
+    SPEED_VARIANTS,
     measured_for_model,
     measured_for_provider,
     performance_snapshot,
@@ -166,6 +172,7 @@ from trusted_router.page_headers import (
     page_header_short_title,
     page_header_title_size,
 )
+from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
 from trusted_router.provider_branding import (
     PROVIDER_BRANDS,
     provider_homepage_url,
@@ -181,11 +188,13 @@ from trusted_router.provider_contracts import (
     CONFIDENTIAL_AI_MODEL,
     DEEPSEEK_FLASH_1214,
     INPUT_ONLY_PROVIDER_MODELS,
+    LOCAL_GATEWAY_MODELS,
     MAPLE_UNCENSORED_1214_MODEL_ID,
     PEANUT_ID,
     PHALA_QWEN_EMBED,
     SPONSORED_PROVIDER_MODELS,
     TINFOIL_DECISIONS,
+    WALNUT_ID,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
 from trusted_router.provider_locations import (
@@ -245,33 +254,11 @@ MODEL_SEO_SECTION_LABELS: dict[str, str] = {
 }
 MODEL_PERFORMANCE_INDEX_MIN_SAMPLES = 20
 PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES = 20
-# Exact catalog relationships, not prefix matches: different releases and
-# models with "fast" in their names must not silently join a comparison.
-_SPEED_TIERS = {
-    DEEPSEEK_FLASH_1214: ("fast", "ultrafast", "ultra", "ultra-chat", "us"),
-    "deepseek/deepseek-v4.1-flash": ("fast",),
-    "deepseek/deepseek-v4.1-flash-1017": ("fast",),
-    "deepseek/deepseek-v4-flash-0731": ("fast",),
-    "google/gemma-4-31b-it": ("turbo", "ultra"),
-    "meta-llama/llama-3.3-70b-instruct": ("turbo", "fp8-fast"),
-    "moonshotai/kimi-k3": ("fast",),
-    "moonshotai/kimi-k3.1-pro": ("ultra", "ultrafast", "us"),
-    "openai/gpt-oss-120b": ("ultra",),
-    "z-ai/glm-5.2": ("fast",),
-    "z-ai/glm-5.3": ("fast", "ultra-chat"),
-    "z-ai/glm-5.3-flash": ("ultra", "ultra-chat"),
-}
-_TIER_NAMES = {"us": "US", "fp8-fast": "FP8 Fast", "ultra-chat": "Ultra Chat"}
-_SPEED_VARIANTS = {
-    f"{base}-{tier}": (base, _TIER_NAMES.get(tier, tier.title()))
-    for base, tiers in _SPEED_TIERS.items() for tier in tiers
-}
-_SPEED_VARIANTS["deepseek/deepseek-v4-1-flash-1017-ultrafast"] = ("deepseek/deepseek-v4.1-flash-1017", "Ultrafast")
 _RELATED_TUNES = {
     MAPLE_UNCENSORED_1214_MODEL_ID: (DEEPSEEK_FLASH_1214, "Uncensored"),
     "lyber/deepseek-v4.1-flash-1214-abliterated": (DEEPSEEK_FLASH_1214, "Abliterated"),
 }
-_COMPARISON_PARENT = {key: parent for key, (parent, _) in (_SPEED_VARIANTS | _RELATED_TUNES).items()}
+_COMPARISON_PARENT = {key: parent for key, (parent, _) in (SPEED_VARIANTS | _RELATED_TUNES).items()}
 # Keep these search-visible comparisons linked as the catalog's route counts
 # change. Only include pairs whose two public listings still exist.
 SEARCH_COMPARISONS = (
@@ -1024,10 +1011,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "abliterated-deepseek": PublicPage(
         template="public/seo_abliterated_deepseek.html",
-        title="Abliterated DeepSeek | Uncensored V4.1 Flash API & Prices",
+        title="DeepSeek Abliterated: V4.1 Flash API, Versions & Prices",
         description=(
-            "Compare abliterated DeepSeek V4.1 Flash model IDs, providers and token prices. "
-            "Choose the 1017 or undated release and copy a Python or JavaScript API request."
+            "Compare uncensored DeepSeek V4.1 Flash 1214, 1017 and undated model IDs. "
+            "Check live token prices and copy a Python or JavaScript request for Maple."
         ),
         faq_items=(
             ("Are abliterated DeepSeek and uncensored DeepSeek the same model?",
@@ -1220,7 +1207,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Is TrustedRouter as fast as Groq?",
-                "For a single request on a model Groq serves, Groq's LPU hardware is very fast. TrustedRouter's claim is about production: the trustedrouter/fast meta-route sends each request to the fastest measured provider for that model, gpt-oss-120b runs on a Cerebras-served fast route, and the latency numbers are published from real routed requests. When a provider goes down, requests roll over automatically.",
+                "For a single request on a model Groq serves, Groq's LPU hardware is very fast. TrustedRouter's claim is about production: the trustedrouter/fast meta-route tries a short list of models in order of measured output speed, starting on Cerebras hardware, and the latency numbers are published from real routed requests. When a provider goes down, requests roll over automatically.",
             ),
             (
                 "How do I migrate from Groq to TrustedRouter?",
@@ -2011,7 +1998,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Are batches end-to-end encrypted?",
-                "Sealed batches are. The Python, JavaScript, or Go SDK encrypts each request on your machine, a confidential provider runs it by default, and each answer comes back encrypted to your key. The Providers card on this page says how to allow other providers, and what they can see. A batch that you send as plain JSON is unsealed: it travels over TLS, and the attested gateway encrypts it before storing it.",
+                "Sealed batches are. The Python, JavaScript, Go, Java, Rust, or Swift SDK encrypts each request on your machine, a confidential provider runs it by default, and each answer comes back encrypted to your key. The Providers card on this page says how to allow other providers, and what they can see. A batch that you send as plain JSON is unsealed: it travels over TLS, and the attested gateway encrypts it before storing it.",
             ),
             (
                 "Which endpoints can I use in a batch?",
@@ -2044,7 +2031,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         template="public/video.html",
         title="Video Generation API",
         description=(
-            "Generate Seedance, Veo, Sora, Runway, Kling, Wan, Vidu, PixVerse, "
+            "Generate Seedance, Veo, Runway, Kling, Wan, Vidu, PixVerse, "
             "LTX, Gemini Omni, and Hailuo 3 video through the attested "
             "TrustedRouter API with exact quoted billing."
         ),
@@ -3383,6 +3370,9 @@ def _model_page(
         if model.id == PEANUT_ID:
             first = "Low latency and high throughput for testing streaming clients."
             reach = "Peanut runs inside the TrustedRouter gateway, with no extra network hop."
+        elif model.id == WALNUT_ID:
+            first = "TinyBrainBot 53M in pure 4-bit Q4_0, for testing text chat and streaming."
+            reach = "Walnut runs inside the TrustedRouter gateway without a remote provider."
         if model.id in {"stepfun-ai/step-5-preview", "stepfun/step-5-preview"}:
             reach = (
                 f"{route['provider']} serves Step 5 Preview through TrustedRouter "
@@ -3485,9 +3475,9 @@ def _provider_hero(provider: Provider, credits_model_count: int) -> tuple[str, s
             f"{_HERO_STARTER}reaches every model in the catalog."
         )
     name = provider.name
-    if credits_model_count and _has_trusted_peanut(provider):
+    if credits_model_count and _trusted_local_models(provider):
         return HERO_FREE_TO_START, (
-            "Test streaming with Hixtube Peanut, a low-latency, high-throughput text model "
+            "Test streaming with Hixtube Peanut and Walnut, small text models "
             "running inside TrustedRouter's GCP gateway."
         )
     if credits_model_count >= 2:
@@ -3563,8 +3553,9 @@ def _comparison_model_name(model: Model) -> str:
     if model.id == "tencent/hy4-preview" and model.name == "Tencent: Hy4 preview":
         return "Tencent Hy4 Preview"
     publisher, separator, name = model.name.partition(": ")
-    if not separator:
-        return model.name
+    # "Proxy" is a host's placeholder, not a publisher.
+    if not separator or publisher == "Proxy":
+        return model_display_name(model)
     if name.casefold().startswith(publisher.casefold()):
         return name
     if publisher.casefold() == "z.ai":
@@ -3781,6 +3772,7 @@ def _env() -> Environment:
     env.filters["provider_link_rel"] = provider_link_rel
     env.filters["seo_meta_description"] = lambda value: seo_meta_description(fill_catalog_claim(value))
     env.globals["provider_logo_url"] = provider_logo_url
+    env.globals["model_display_name"] = model_display_name
     env.globals["epoch_eci"] = epoch_eci
     env.globals["provider_page_slug"] = provider_page_slug
     env.globals["page_header_icon"] = page_header_icon
@@ -3842,6 +3834,7 @@ def dashboard_html(
     brand_name: str = "TrustedRouter",
     site_url: str | None = None,
     show_newest_models: bool = True,
+    show_skyline: bool = False,
 ) -> str:
     domain = settings.trusted_domain
     resolved_api_base_url = api_base_url or settings.api_base_url
@@ -3864,7 +3857,9 @@ def dashboard_html(
         _env()
         .get_template("homepage/index.html")
         .render(
-            **homepage_context(resolved_api_base_url, show_newest_models=show_newest_models),
+            **homepage_context(
+                resolved_api_base_url, show_newest_models=show_newest_models, show_skyline=show_skyline,
+            ),
             # Local previews (tunnels) stay out of search; test renders like production.
             homepage_noindex=environment == "local",
             organization_json_ld=_json_ld_graph(settings),
@@ -4348,7 +4343,10 @@ def public_page_html(
             else {"quote": _digitalocean_chat_quote()} if page_key == "digitalocean-vs-openrouter"
             else _latency_ranking(settings) if page_key == "ultra-low-latency-llm-api"
             else {"performance_hrefs": _performance_hrefs(settings)}
-            if page_key in {"uncensored-ai-models", "llm-provider-latency-benchmarks", "kimi-k2-api", "gemini-flash-alternative"}
+            if page_key in {
+                "choose", "uncensored-ai-models", "llm-provider-latency-benchmarks",
+                "kimi-k2-api", "gemini-flash-alternative",
+            }
             else token_index_context() if page_key == "index"
             else company_signin_context(page_key) if page_key in COMPANY_SIGNIN_PAGES
             else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test"),
@@ -4468,7 +4466,7 @@ def _green_tokens_context() -> dict[str, Any]:
     from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slugs
 
     return {"green_models": [
-        {"id": candidate.id, "name": candidate.name, "provider": endpoint.provider}
+        {"id": candidate.id, "name": model_display_name(candidate), "provider": endpoint.provider}
         for candidate in meta_candidate_models(GREEN_MODEL_ID)
         for endpoint in endpoints_for_model(candidate.id)
         if endpoint.usage_type == "Credits" and endpoint.provider in renewable_provider_slugs()
@@ -5905,20 +5903,10 @@ def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> 
                 trial = pair not in ROUTES and len(row["samples"]) < fast_routes.TRIAL_SAMPLES
                 row["inactive"] = "Trial in progress" if trial else "Outside rotation"
                 row["stream_median"] = None
-    # Some historical catalog labels omit the size or revision being compared.
-    labels = {
-        "cerebras/gpt-oss-120b": "GPT-OSS 120B",
-        "openai/gpt-oss-120b-ultra": "GPT-OSS 120B Ultra",
-        "google/gemma-4-31b-it-ultra": "Gemma 4 31B IT Ultra",
-        "deepseek/deepseek-v4.1-flash-1214-ultra-chat": "DeepSeek V4.1 Flash 1214 Ultra Chat",
-        "deepseek/deepseek-v4.1-flash-1214-ultra": "DeepSeek V4.1 Flash 1214 Ultra",
-        "deepseek/deepseek-v4.1-flash-1214-ultrafast": "DeepSeek V4.1 Flash 1214 Ultra-fast",
-        "nvidia/nemotron-3.5-super-vl-120b-a12b": "Nemotron 3.5 Super VL 120B A12B",
-    }
     for row in rows:
         model = MODELS.get(row["model"])
         name = _hero_model_name(model).removesuffix(" on Fireworks") if model else row["model"]
-        row["display_name"] = labels.get(row["model"], name)
+        row["display_name"] = SPEED_MODEL_LABELS.get(row["model"], name)
         # Historical measurements can outlive the exact Credits endpoint.
         if model and row["href"]:
             endpoint = next((
@@ -6214,7 +6202,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             api_base_url=settings.api_base_url,
             site_url=f"https://{settings.trusted_domain}/providers/{provider_page_slug(provider.slug)}",
             title=(
-                "BytePlus ModelArk Pricing | API Rates by Model and Unit"
+                "BytePlus ModelArk API Pricing: Token, Image & Video Rates"
                 if provider_slug == "byteplus" else f"{provider.name} Models, Pricing & Privacy | TrustedRouter"
             ),
             heading=provider.name,
@@ -6403,6 +6391,26 @@ LAUNCH_OFFER_CARD = "glm-5.3-flash-fortanix.png"
 LAUNCH_OFFER_CARD_PRICE = "1\u00a2"
 
 
+def _passed_retirement(model: Model, now: datetime | None = None) -> dict[str, object] | None:
+    """The provider's own retirement date, once it has passed for a model still on sale."""
+    listed = next((
+        found for endpoint in endpoints_for_model(model.id)
+        if endpoint.provider == LISTED_RETIREMENT_PROVIDER
+        and (found := listed_retirements().get(endpoint.upstream_id or "")) is not None
+    ), None)
+    if listed is None or listed.on is None or listed.on >= (now or datetime.now(UTC)).date():
+        return None
+    return {
+        "date": f"{listed.on:%B} {listed.on.day}, {listed.on.year}",
+        "replacements": [
+            {"href": f"/models/{replacement}", "name": _hero_model_name(other)}
+            for replacement in (f"google/{native}" for native in listed.replacements)
+            if (other := MODELS.get(replacement)) is not None and is_publicly_listed(other)
+            and endpoints_for_model(replacement)
+        ],
+    }
+
+
 def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
     """Render the per-model detail page for `/models/{author}/{slug}`.
     Returns None when the model id isn't in the catalog (route handler
@@ -6433,6 +6441,11 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
         description = (
             "Test streaming with Hixtube Peanut, a low-latency, high-throughput 15M text model "
             "running inside TrustedRouter's GCP gateway."
+        )
+    if model.id == WALNUT_ID:
+        description = (
+            "Test chat and streaming with Hixtube Walnut, the 4-bit TinyBrainBot 53M text model "
+            "running inside TrustedRouter's attested GCP gateway."
         )
     if model.id == FETCH_MODEL_ID:
         title = "DeepSeek Fetch API for Web Pages | Pricing and Examples"
@@ -6507,7 +6520,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             site_url=site_url,
             title=title,
             **social_card,
-            heading=model.name,
+            heading=model_display_name(model),
             hero_label=hero_label,
             hero_pitch=hero_pitch,
             description=description,
@@ -6518,6 +6531,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             related_comparisons=related_comparisons,
             compare_chips=compare_chips,
             history_links=history_links,
+            passed_retirement=_passed_retirement(model),
             # Service/Offer JSON-LD. The page sells API access to a hosted
             # routing service, not a retail product with customer ratings.
             # Avoid Product schema so Search Console doesn't expect review
@@ -6670,7 +6684,7 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
                     (
                         ("Home", "/"),
                         ("Models", "/models"),
-                        (f"{left.name} vs {right.name}", site_path),
+                        (f"{model_display_name(left)} vs {model_display_name(right)}", site_path),
                     ),
                 ),
                 _faq_node(faq_items),
@@ -6694,7 +6708,7 @@ def public_model_compare_index_html(settings: Settings, *, page: int = 1) -> str
     rows = [
         {
             "href": f"/compare/models/{left.id}/vs/{right.id}",
-            "label": f"{left.name} vs {right.name}",
+            "label": f"{model_display_name(left)} vs {model_display_name(right)}",
             "left_id": left.id,
             "right_id": right.id,
             "left_routes": len(endpoints_for_model(left.id)),
@@ -6857,7 +6871,7 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             if child in _RELATED_TUNES:
                 tunes.extend(dict(row, tier=_RELATED_TUNES[child][1]) for row in rows)
             else:
-                measured.extend(dict(row, tier=_SPEED_VARIANTS[child][1]) for row in rows)
+                measured.extend(dict(row, tier=SPEED_VARIANTS[child][1]) for row in rows)
         measured_hosts = len({
             row["provider"] for row in measured
             if _sample_count(row) > 0 or int(row.get("throughput_sample_count") or 0) > 0
@@ -6901,7 +6915,8 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             ),
             heading=(
                 f"{_hero_model_name(model)} speed by provider"
-                if section_indexable and len(speed_rows) >= 2 else f"{model.name} {label}"
+                if section_indexable and len(speed_rows) >= 2
+                else f"{model_display_name(model)} {label}"
             ),
             hero_label=hero_label,
             hero_pitch=hero_pitch,
@@ -7541,7 +7556,10 @@ LLMS_CHECK_A_KEY = (
     "key is missing or invalid. Do not validate a key with GET /v1/models: the catalog "
     "is public and returns 200 whatever key is sent. On api.trustedrouter.com, GET /v1/models/{id}, "
     "/v1/models/count, /v1/endpoints and /v1/providers need a key and answer 401 "
-    '"Invalid API key" when none is sent.'
+    '"Invalid API key" when none is sent.\n'
+    "- Disable an exposed key: POST https://trustedrouter.com/v1/keys/self/disable with that "
+    "key as the bearer token, no body or query parameters. Only that key is disabled. "
+    "Never use this operation to check whether a key works."
 )
 
 # Same boundary as /who-can-see-your-data: the gateway sees plaintext inside the
@@ -8013,7 +8031,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "",
         "## Model Aliases",
         "- trustedrouter/auto: broad provider fallback.",
-        "- trustedrouter/zdr: zero-retention providers first.",
+        "- trustedrouter/zdr: zero-retention providers only; no fallback outside them.",
         "- trustedrouter/e2e: confidential and provider E2EE routes.",
         "- trustedrouter/confidential: alias for trustedrouter/e2e.",
         "- trustedrouter/verified: preferred name for trustedrouter/e2e (Verified).",
@@ -8129,7 +8147,7 @@ def _sells_only_decisions(model: Model | None) -> bool:
 
 
 def _model_publisher(model: Model) -> _ModelPublisher:
-    if model.id == PEANUT_ID:
+    if model.id in LOCAL_GATEWAY_MODELS:
         return _ModelPublisher(PROVIDERS["hixtube"].name, PROVIDERS["hixtube"])
     if model.id in TINFOIL_DECISIONS:
         # Tinfoil's alias for somebody else's published checkpoint.
@@ -8152,6 +8170,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
     context_length = published_context_length(model) if is_meta else model.context_length
     endpoints = _credits_endpoints(endpoints_for_model(model.id)) if not is_meta else []
     route_endpoints = _credits_endpoints(_model_route_endpoints(model))
+    alias_offers = _alias_offers(model)
     if (
         is_meta
         and model.prompt_price_microdollars_per_million_tokens == 0
@@ -8159,11 +8178,9 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
     ):
         # Same members the /v1/models range is computed from, so the page and
         # the API cannot disagree about an orchestration's price.
-        candidates = billed_member_models(model.id)
-        prompt = _price_range(candidates, "prompt_price_microdollars_per_million_tokens")
-        completion = _price_range(candidates, "completion_price_microdollars_per_million_tokens")
+        prompt, completion = _alias_price_texts(alias_offers)
         if model.id in VARIABLE_PRICE_META_MODEL_IDS:
-            prompt = completion = "varies by panel"
+            prompt = completion = "depends on your models"
     elif endpoints:
         prompt = _endpoint_price_range(endpoints, "prompt_price_microdollars_per_million_tokens")
         completion = _endpoint_price_range(
@@ -8223,14 +8240,24 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
         endpoints=route_endpoints,
         attr="completion_price_microdollars_per_million_tokens",
     )
+    if alias_offers:
+        # The table shows these; they are the low ends of the ranges above.
+        prompt_price_sort, completion_price_sort = (
+            meta_price_range(alias_offers, attr)[0] or None
+            for attr in (
+                "prompt_price_microdollars_per_million_tokens",
+                "completion_price_microdollars_per_million_tokens",
+            )
+        )
     provider_search_terms = [
         term
         for provider_view in providers
         for term in (provider_view["slug"], provider_view["name"])
     ]
+    display_name = model_display_name(model)
     return {
         "id": model.id,
-        "name": model_display_name(model),
+        "name": display_name,
         "provider": publisher.name,
         "publisher_slug": publisher.slug,
         "context_length": f"{context_length:,}",
@@ -8288,6 +8315,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
             (
                 model.id,
                 model.name,
+                *([] if display_name == model.name else [display_name]),
                 publisher.name or "",
                 model.provider,
                 provider.name,
@@ -8296,7 +8324,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
             )
         ).casefold(),
         "endpoints_url": None if is_meta else f"/v1/models/{model.id}/endpoints",
-        "detail_href": f"/models/{model.id}",
+        "detail_href": f"/models/{canonical_listing_id(model.id, MODELS)}",
         **model_kind_view(model, endpoints),
         "benchmarks_href": (
             f"/models/{model.id}/benchmarks"
@@ -8326,15 +8354,15 @@ def _model_route_endpoints(
         return []
     if model.id not in META_MODEL_IDS:
         return endpoints_for_model(model.id)
-    if model.hidden_public_metadata:
+    if model.hidden_public_metadata or model.id in VARIABLE_PRICE_META_MODEL_IDS:
         return []
+    if orchestration_role(model.id) == "routing_pool":
+        return routing_pool_endpoints(model.id)
     next_seen = frozenset((*_seen, model.id))
     return [
         endpoint
         for candidate in meta_candidate_models(model.id)
         for endpoint in _model_route_endpoints(candidate, _seen=next_seen)
-        if model.id != TRUSTED_MODEL_ID
-        or endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_TRUSTED)
     ]
 
 
@@ -8441,11 +8469,15 @@ def _endpoint_provider_views(
     )
 
 
-def _has_trusted_peanut(provider: Provider) -> bool:
+def _trusted_local_models(provider: Provider) -> tuple[str, ...]:
     # Local execution is not evidence about the remote provider's security.
-    return provider.slug == "hixtube" and any(
-        local_peanut_endpoint(ep) and endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_TRUSTED)
-        for ep in endpoints_for_model(PEANUT_ID)
+    if provider.slug != "hixtube":
+        return ()
+    return tuple(
+        model_id for model_id in LOCAL_GATEWAY_MODELS if any(
+            local_gateway_endpoint(ep) and endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_TRUSTED)
+            for ep in endpoints_for_model(model_id)
+        )
     )
 
 
@@ -8538,7 +8570,7 @@ def _provider_detail_view(
     served_models: list[dict[str, object]],
 ) -> dict[str, object]:
     view = _provider_view(provider)
-    view["trusted_peanut"] = _has_trusted_peanut(provider)
+    view["trusted_local_models"] = _trusted_local_models(provider)
     view["served_model_count"] = len(served_models)
     view["credits_model_count"] = len(served_models)
     view["profile"] = PROVIDER_BRANDS.get(provider.slug)
@@ -8599,10 +8631,10 @@ def _provider_faq_items(
             "provider. Check the selected provider's verified confidential inference status "
             "and require provider.min_privacy=confidential for the full provider path."
         )
-    elif _has_trusted_peanut(provider):
+    elif _trusted_local_models(provider):
         e2ee_answer = (
-            "For Hixtube Peanut, TLS terminates in the same attested GCP gateway that runs the model. "
-            "No remote Hixtube server receives the text. This applies only to hixtube/peanut."
+            "For gateway-local Hixtube models, TLS terminates in the same attested GCP gateway that runs the model. "
+            "No remote Hixtube server receives the text."
         )
     elif verified_route_model == PHALA_QWEN_EMBED:
         e2ee_answer = (
@@ -9003,7 +9035,7 @@ def _model_speed_summary(
     if len(speed_rows) >= 2:
         fastest = speed_rows[0]
         summary = (
-            f"Fastest measured host for {model.name}: {host(fastest)} "
+            f"Fastest measured host for {model_display_name(model)}: {host(fastest)} "
             f"at {float(fastest['p50_tokens_per_second']):.0f} tok/s"
         )
         ttft = [row for row in measured if row.get("p50_ttft_ms") is not None and int(row.get("ttft_sample_count") or 0) >= 2]
@@ -9139,13 +9171,14 @@ def _model_section_json_ld(
     base_model_url: str,
     measured: Sequence[dict[str, object]],
 ) -> str:
+    display_name = model_display_name(model)
     nodes: list[dict[str, object] | None] = [
         _breadcrumb_node(
             settings,
             (
                 ("Home", "/"),
                 ("Models", "/models"),
-                (model.name, f"/models/{model.id}"),
+                (display_name, f"/models/{model.id}"),
                 (MODEL_SEO_SECTION_LABELS[section], f"/models/{model.id}/{section}"),
             ),
         ),
@@ -9156,14 +9189,14 @@ def _model_section_json_ld(
         speed_count = sum(_sample_count(row, "throughput_sample_count") for row in measured)
         nodes.append(
             _dataset_node(
-                name=f"{model.name} TrustedRouter performance measurements",
+                name=f"{display_name} TrustedRouter performance measurements",
                 description=(
-                    f"Measured TTFT, throughput, and uptime for {model.name} "
+                    f"Measured TTFT, throughput, and uptime for {display_name} "
                     f"across TrustedRouter provider routes. {speed_count} throughput samples "
                     f"and {sample_count} availability samples."
                 ),
                 url=section_url,
-                keywords=("LLM latency", model.name, "provider performance"),
+                keywords=("LLM latency", display_name, "provider performance"),
             )
         )
     return _json_ld_graph(settings, *nodes)
@@ -9459,14 +9492,22 @@ def _model_faq_items(
     publisher_name = _model_publisher(model).name
     if provider_names and model.id in META_MODEL_IDS and publisher_name is not None:
         provider_names = [publisher_name]
-    if not provider_names:
+    alias_offers = _alias_offers(model)
+    if not provider_names and (alias_offers or model.id in VARIABLE_PRICE_META_MODEL_IDS):
+        provider_answer = "the providers of its current models"
+    elif not provider_names:
         provider_answer = "no Credits provider route"
     elif len(provider_names) == 1:
         provider_answer = str(provider_names[0])
     else:
         provider_answer = ", ".join(str(name) for name in provider_names[:-1])
         provider_answer = f"{provider_answer}, and {provider_names[-1]}"
-    if route_evidence["route_count"]:
+    if route_evidence["route_count"] and model.id == POLYPHEMUS_MODEL_ID:
+        price_answer = (
+            f"Choosing the model costs {route_evidence['lowest_prompt_price']} of prompt tokens. The model "
+            "it chooses is billed separately, at the price of that model."
+        )
+    elif route_evidence["route_count"]:
         speech = SPEECH_MODELS.get(model.id)
         transcription = TRANSCRIPTION_MODELS.get(model.id)
         non_token_audio = (transcription is not None and not transcription.token_billed) or (speech is not None and not speech.token_billed)
@@ -9493,6 +9534,19 @@ def _model_faq_items(
             f"{route_evidence['lowest_prompt_price']} and the lowest Credits output price is "
             f"{route_evidence['lowest_completion_price']}. Prices are per one million tokens "
             "and come from the current route catalog."
+        )
+    elif model.id in VARIABLE_PRICE_META_MODEL_IDS:
+        price_answer = (
+            f"{name} has no price of its own. Each model call it makes is billed at the price of "
+            "that model, so the cost depends on the models you choose."
+        )
+    elif alias_offers:
+        input_price, output_price = _alias_price_texts(alias_offers)
+        price_answer = (
+            f"The current Credits price is {input_price} for input and {output_price} for output."
+            if model.prompt_price_microdollars_per_million_tokens else
+            f"{name} has no price of its own. Each model call it makes is billed at the price of "
+            f"that model: currently {input_price} for input and {output_price} for output."
         )
     else:
         price_answer = (
@@ -9549,7 +9603,7 @@ def _model_comparison_index() -> dict[
         path = f"/compare/models/{left.id}/vs/{right.id}"
         row = (
             path,
-            f"{left.name} vs {right.name}",
+            f"{model_display_name(left)} vs {model_display_name(right)}",
             left.id,
             right.id,
             len(_credits_endpoints(endpoints_for_model(left.id)))
@@ -9611,7 +9665,7 @@ def _model_comparison_neighbor_index() -> dict[
     rows = [
         (
             f"/compare/models/{left.id}/vs/{right.id}",
-            f"{left.name} vs {right.name}",
+            f"{model_display_name(left)} vs {model_display_name(right)}",
             f"{_hero_model_name(left)} vs {_hero_model_name(right)}",
         )
         for left, right in pairs
@@ -9803,6 +9857,12 @@ def _join_phrases(phrases: Sequence[str]) -> str:
     return ", ".join(phrases[:-1]) + " and " + phrases[-1]
 
 
+def _summary_batch_price(endpoint: ModelEndpoint) -> str:
+    """1,000 summaries with 2,000 uncached input and 500 output tokens each."""
+    total = 2 * endpoint.prompt_price_microdollars_per_million_tokens
+    return _compare_dollars(total + round(Decimal(endpoint.completion_price_microdollars_per_million_tokens) / 2))
+
+
 def _comparison_board(
     left: Model,
     right: Model,
@@ -9870,6 +9930,12 @@ def _comparison_board(
                 )
                 for route in routes
             ),
+        )
+    if (left.id, right.id) == ("deepseek/deepseek-v4.1-flash-1214", "z-ai/glm-5.4") and both_routed:
+        add(
+            "summaries",
+            "1,000 summaries",
+            tuple(cell(_summary_batch_price(cast(ModelEndpoint, route))) for route in routes),
         )
     cached = tuple(_compare_cached_price(view) for view in views)
     if any(cached):
@@ -10084,7 +10150,7 @@ def _same_api_answer(left: Model, right: Model) -> str:
             "TrustedRouter base URL and API key, so a side-by-side eval changes only the "
             f"model id between {left.id} and {right.id}."
         )
-        without_chat = [model.name for model in (left, right) if not offers_chat(model)]
+        without_chat = [model_display_name(model) for model in (left, right) if not offers_chat(model)]
         if len(without_chat) == 1:
             answer += f" {without_chat[0]} does not take chat requests."
         return answer
@@ -10241,6 +10307,11 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
                     "prompt_price_microdollars_per_million_tokens",
                 ),
                 "cached_prompt_price": "Not applicable" if media or speech or transcription or model.id == FETCH_MODEL_ID else _cached_prompt_price_range(endpoints),
+                "summary_batch_price": (
+                    _summary_batch_price(endpoints[0])
+                    if provider_slug == "byteplus" and len(endpoints) == 1 and model.supports_chat and not media
+                    else None
+                ),
                 # Token-priced chat rows only: the provider hero's "from" price.
                 "min_prompt_microdollars": (
                     None
@@ -10326,11 +10397,36 @@ def _model_json_ld(
         settings,
         _breadcrumb_node(
             settings,
-            (("Home", "/"), ("Models", "/models"), (model.name, f"/models/{model.id}")),
+            (("Home", "/"), ("Models", "/models"), (model_display_name(model), f"/models/{model.id}")),
         ),
         _model_service_node(settings, model, site_url),
         _faq_node(faq_items),
     )
+
+
+def _alias_offers(model: Model) -> list[Model | ModelEndpoint]:
+    """What a request naming this alias can be billed at.
+
+    Empty for every other model, and when the prices depend on the request.
+    Polyphemus is a model of its own: without its route it is not on sale."""
+    if model.id not in META_MODEL_IDS or model.id in VARIABLE_PRICE_META_MODEL_IDS | {POLYPHEMUS_MODEL_ID}:
+        return []
+    if model.prompt_price_microdollars_per_million_tokens:
+        return [model]
+    offers = meta_price_offers(model.id)
+    # A free pool has routes, but nothing to bill.
+    return offers if any(offer.prompt_price_microdollars_per_million_tokens for offer in offers) else []
+
+
+def _alias_price_texts(offers: Sequence[Model | ModelEndpoint]) -> tuple[str, str]:
+    prompt, completion = (
+        _price_values_range(meta_price_range(offers, attr))
+        for attr in (
+            "prompt_price_microdollars_per_million_tokens",
+            "completion_price_microdollars_per_million_tokens",
+        )
+    )
+    return prompt, completion
 
 
 def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict[str, object]:
@@ -10341,7 +10437,11 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
         for ep in endpoints
         if ep.prompt_price_microdollars_per_million_tokens > 0
     ]
-    if not prompt_prices:
+    if not prompt_prices and model.id in META_MODEL_IDS:
+        cheapest_micro_per_m, _highest = meta_price_range(
+            _alias_offers(model), "prompt_price_microdollars_per_million_tokens"
+        )
+    elif not prompt_prices:
         cheapest_micro_per_m = model.prompt_price_microdollars_per_million_tokens
     else:
         cheapest_micro_per_m = min(prompt_prices)
@@ -10352,14 +10452,18 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
     brand: dict[str, object] = {"@type": "Brand", "name": publisher.name}
     if publisher.slug is not None:
         brand["logo"] = _absolute_url(settings, provider_logo_url(publisher.slug))
+    display_name = model_display_name(model)
     return {
         "@type": "Service",
-        "name": model_display_name(model),
+        "name": display_name,
         "description": (
-            f"{model.name} via TrustedRouter. Prepaid reranking through POST /v1/rerank; "
+            f"{display_name} via TrustedRouter. Prepaid reranking through POST /v1/rerank; "
             "pricing shown is USD per million input tokens."
             if model.supports_rerank else
-            f"{model.name} via TrustedRouter. Pay-per-token API; pricing "
+            f"{display_name} via TrustedRouter. Pricing shown is USD per million prompt tokens for choosing "
+            "the model; the chosen model is billed separately."
+            if model.id == POLYPHEMUS_MODEL_ID else
+            f"{display_name} via TrustedRouter. Pay-per-token API; pricing "
             f"shown is USD per million prompt tokens (cheapest provider). "
             + (
                 "Output tokens are free."
@@ -10378,7 +10482,8 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
         },
         **({"brand": brand} if publisher.name is not None else {}),
         "areaServed": "Worldwide",
-        "offers": {
+        # An alias that can state no price has no offer: 0 would read as free.
+        **({} if model.id in META_MODEL_IDS and not cheapest_micro_per_m else {"offers": {
             "@type": "Offer",
             "price": f"{cheapest_usd_per_m:.6f}",
             "priceCurrency": "USD",
@@ -10391,7 +10496,7 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
                 "unitCode": "E37",  # UN/CEFACT code for "kilo" — closest
                 "unitText": "per million prompt tokens",
             },
-        },
+        }}),
     }
 
 
@@ -10434,17 +10539,6 @@ def _price_values_range(values: Sequence[int], *, include_zero: bool = False) ->
     if low == high:
         return formatted(low)
     return f"{formatted(low)} to {formatted(high)}"
-
-
-def _price_range(models: list[Model], attr: str) -> str:
-    values = [getattr(model, attr) for model in models if getattr(model, attr) > 0]
-    if not values:
-        return "selected route"
-    low = min(values)
-    high = max(values)
-    if low == high:
-        return _price(low)
-    return f"{_price(low)} to {_price(high)}"
 
 
 def _price(microdollars_per_million: int, *, include_zero: bool = False) -> str:

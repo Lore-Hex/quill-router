@@ -27,6 +27,9 @@ _IMAGE_ROUTES: dict[str, tuple[str, dict[str, Any]]] = {
     **{model: ("atlas-cloud", {"upstream_id": native}) for model, native in ATLAS_IMAGES.items()},
     "x-ai/grok-imagine-image-2.0": ("grok", {"upstream_id": "grok-imagine-image-2.0"}),
     "tencent/hy-image-v3.5-preview": ("tencent", {"upstream_id": "hy-image-v3.5-preview"}),
+    "tencent/hy-image-v3.5": ("tencent", {"upstream_id": "hy-image-v3.5"}),
+    "tencent/seedream-image-v5.0-flash": ("tencent", {"upstream_id": "seedream-image-v5.0-flash"}),
+    "tencent/seedream-image-v5.5": ("tencent", {"upstream_id": "seedream-image-v5.5"}),
     "qwen/qwen-image-3": ("alibaba", {"upstream_id": "qwen-image-3.0"}),
     "qwen/qwen-image-3-pro": ("alibaba", {"upstream_id": "qwen-image-3.0-pro"}),
     "qwen/qwen-image-2.1-pro": ("alibaba", {"upstream_id": "qwen-image-2.1-pro"}),
@@ -97,9 +100,14 @@ def test_image_catalog_is_machine_readable_and_matches_general_filter(
             "max": n,
             "default": n,
         }
+        from trusted_router import tencent_media
         assert ("output_format" in model["supported_parameters"]) == (
-            model["id"] in OPENAI_IMAGE_MODEL_IDS or model["id"] in ATLAS_IMAGES or model["id"] in FAL_JPEG_IMAGES
+            model["id"] in OPENAI_IMAGE_MODEL_IDS or model["id"] in ATLAS_IMAGES
+            or model["id"] in FAL_JPEG_IMAGES or model["id"] in tencent_media.IMAGE
         )
+        if model["id"] in tencent_media.IMAGE:
+            fmt = "jpeg" if model["id"] == "tencent/wand-vega-image-2.0-flash" else "png"
+            assert model["supported_parameters"]["output_format"]["values"] == [fmt]
         if model["id"] in FAL_JPEG_IMAGES:
             assert model["supported_parameters"]["output_format"] == {
                 "type": "enum", "values": ["jpeg"], "default": "jpeg",
@@ -333,6 +341,9 @@ def test_gateway_authorizes_and_settles_only_image_models(
     ("x-ai/grok-imagine-image-2.0", "grok", 42_200),
     ("x-ai/grok-imagine-image-2.0", "grok", 84_400),
     ("tencent/hy-image-v3.5-preview", "tencent", 25320),
+    ("tencent/hy-image-v3.5", "tencent", 25320),
+    ("tencent/seedream-image-v5.0-flash", "tencent", 18990),
+    ("tencent/seedream-image-v5.5", "tencent", 21100),
     ("qwen/qwen-image-3", "alibaba", 26116),
     ("qwen/qwen-image-3-pro", "alibaba", 36271),
     ("qwen/qwen-image-2.1-pro", "alibaba", 37277),
