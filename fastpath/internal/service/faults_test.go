@@ -284,7 +284,7 @@ func checkLeaseBooksWhole(t *testing.T, ctx context.Context, db *spanner.Client,
 		if !ok {
 			return fmt.Errorf("unexpected tr_lease_record row for %s (%s)", auth, kind)
 		}
-		if kind != "generation" && kind != "activity" {
+		if kind != "generation" {
 			return fmt.Errorf("tr_lease_record for %s has unexpected kind %q", auth, kind)
 		}
 		if leaseID != ref.LeaseID || outcome != "settled" || !cost.Valid || cost.Int64 != want.charge {
@@ -308,13 +308,12 @@ func checkLeaseBooksWhole(t *testing.T, ctx context.Context, db *spanner.Client,
 	}); err != nil {
 		t.Fatalf("verify tr_lease_record: %v", err)
 	}
-	if totalRecordRows != 2*len(wantSpecs) {
-		t.Fatalf("tr_lease_record row count = %d, want %d", totalRecordRows, 2*len(wantSpecs))
+	if totalRecordRows != len(wantSpecs) {
+		t.Fatalf("tr_lease_record row count = %d, want %d", totalRecordRows, len(wantSpecs))
 	}
 	for _, spec := range wantSpecs {
-		kinds := gotRecords[spec.auth]
-		if len(kinds) != 2 || kinds["generation"] != 1 || kinds["activity"] != 1 {
-			t.Fatalf("tr_lease_record kinds for %s = %v, want generation=1 and activity=1", spec.auth, kinds)
+		if gotRecords[spec.auth]["generation"] != 1 {
+			t.Fatalf("tr_lease_record rows for %s = %v, want one generation", spec.auth, gotRecords[spec.auth])
 		}
 	}
 
@@ -1898,15 +1897,12 @@ func TestAuditorStoppedThenStarted(t *testing.T) {
 		if writeErrs != 0 {
 			t.Fatalf("fastpath-write-records saw %d failed commits, want 0", writeErrs)
 		}
-		if len(gotWrites) != 2*len(wantSpecs) {
-			t.Fatalf("tr_lease_record distinct write keys = %d, want %d: %v", len(gotWrites), 2*len(wantSpecs), gotWrites)
+		if len(gotWrites) != len(wantSpecs) {
+			t.Fatalf("tr_lease_record distinct write keys = %d, want %d: %v", len(gotWrites), len(wantSpecs), gotWrites)
 		}
 		for _, spec := range wantSpecs {
-			for _, kind := range []string{"generation", "activity"} {
-				k := recordWriteKey{auth: spec.auth, kind: kind}
-				if gotWrites[k] != 1 {
-					t.Fatalf("tr_lease_record write count for (%s, %s) = %d, want 1", spec.auth, kind, gotWrites[k])
-				}
+			if n := gotWrites[recordWriteKey{auth: spec.auth, kind: "generation"}]; n != 1 {
+				t.Fatalf("tr_lease_record write count for %s = %d, want 1", spec.auth, n)
 			}
 		}
 
@@ -3691,40 +3687,31 @@ func verifyAbortBooks(t *testing.T, ctx context.Context, db *spanner.Client, s *
 	dShort := sha256.Sum256(exp.fullShort)
 	bootBytes := []byte("boot-vec-1")
 
-	checkStagedPair := func(auth string, ref store.LeaseRef, outcome string, cost int64, wantDigest []byte, wantBody []byte) {
+	checkStaged := func(auth string, ref store.LeaseRef, outcome string, cost int64, wantDigest []byte, wantBody []byte) {
 		t.Helper()
 		kinds := gotLeaseRecs[auth]
-		if len(kinds) != 2 {
-			t.Fatalf("%s: tr_lease_record for %s has %d kinds, want 2", exp.label, auth, len(kinds))
+		r, ok := kinds["generation"]
+		if len(kinds) != 1 || !ok {
+			t.Fatalf("%s: tr_lease_record for %s has %d rows, want its generation alone", exp.label, auth, len(kinds))
 		}
-		for _, kind := range []string{"generation", "activity"} {
-			r, ok := kinds[kind]
-			if !ok {
-				t.Fatalf("%s: tr_lease_record missing (%s, %s)", exp.label, auth, kind)
-			}
-			if r.ref != ref || r.outcome != outcome || !r.cost.Valid || r.cost.Int64 != cost ||
-				!bytes.Equal(r.digest, wantDigest) || !bytes.Equal(r.boot, bootBytes) || !bytes.Equal(r.body, wantBody) {
-				t.Fatalf("%s: tr_lease_record (%s, %s) mismatch: outcome=%s cost=%v digest=%x boot=%q",
-					exp.label, auth, kind, r.outcome, r.cost, r.digest, string(r.boot))
-			}
+		if r.ref != ref || r.outcome != outcome || !r.cost.Valid || r.cost.Int64 != cost ||
+			!bytes.Equal(r.digest, wantDigest) || !bytes.Equal(r.boot, bootBytes) || !bytes.Equal(r.body, wantBody) {
+			t.Fatalf("%s: tr_lease_record of %s mismatch: outcome=%s cost=%v digest=%x boot=%q",
+				exp.label, auth, r.outcome, r.cost, r.digest, string(r.boot))
 		}
 	}
-	checkStagedPair(exp.envLive.Auth, exp.refMain, "settled", 200, dLive[:], exp.fullLive)
-	checkStagedPair(exp.envDrain.Auth, exp.refMain, "settled", 200, dDrain[:], exp.fullDrain)
-	checkStagedPair(exp.envShortfall.Auth, exp.refMain, "settled", 300, dShort[:], exp.fullShort)
+	checkStaged(exp.envLive.Auth, exp.refMain, "settled", 200, dLive[:], exp.fullLive)
+	checkStaged(exp.envDrain.Auth, exp.refMain, "settled", 200, dDrain[:], exp.fullDrain)
+	checkStaged(exp.envShortfall.Auth, exp.refMain, "settled", 300, dShort[:], exp.fullShort)
 
-	// Verify stream reap generation and activity records and parse the reap JSON.
-	reapKinds := gotLeaseRecs[exp.envStream.Auth]
-	if len(reapKinds) != 2 {
-		t.Fatalf("%s: tr_lease_record for stream %s has %d kinds, want 2", exp.label, exp.envStream.Auth, len(reapKinds))
-	}
-	reapGen, ok := reapKinds["generation"]
+	// Verify the stream's reap record and parse the reap JSON.
+	reapGen, ok := gotLeaseRecs[exp.envStream.Auth]["generation"]
 	if !ok {
 		t.Fatalf("%s: missing generation record for reaped stream %s", exp.label, exp.envStream.Auth)
 	}
 	reapBody = reapGen.body
 	reapDigest = sha256.Sum256(reapBody)
-	checkStagedPair(exp.envStream.Auth, exp.refMain, "reaped_snapshot", 150, reapDigest[:], reapBody)
+	checkStaged(exp.envStream.Auth, exp.refMain, "reaped_snapshot", 150, reapDigest[:], reapBody)
 	var parsedReap struct {
 		V          int       `json:"v"`
 		Lease      string    `json:"lease"`

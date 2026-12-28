@@ -11,7 +11,7 @@ SOURCE_DIGESTS = {'ops/welcome/infra/welcome.sql': '6b359f6d2c142b4984dc8d18ced4
  'scripts/deploy/migrate_async_settle_drain_health.sh': '588828c2e795532cf485fd3c771bf524a133015d57e0bdfad0d3208fc62bfb61',
  'scripts/deploy/migrate_clickhouse_node_role.sh': 'f99add3916f65e14ba3d61fb02c027553a8ba1bbb9319ca744d9ae5894006254',
  'scripts/deploy/migrate_entity_ttl.sh': 'ad4f59b3608ff39a158244b71405ed427b5e47542665afb85370afd2cbebaa9f',
- 'scripts/deploy/migrate_fastpath.sh': 'f30ec758503202160703374d0e4f528508e439540a778407f01ecffc0825177a',
+ 'scripts/deploy/migrate_fastpath.sh': '3ad08c965f202d24748aa641d6b53a035991e2b34915a771344a464a37693628',
  'scripts/deploy/migrate_gateway_request_index.sh': '5b9a4b18007649f3108214ab2274d216b989909a5098cf38944cad7c7ad480f2',
  'scripts/deploy/migrate_generation_records.sh': '0d192b0284eb7d1e9078572d4a2caf69429acc2c58a12d27bac8db84326b065c',
  'scripts/deploy/migrate_money_primitives.sh': 'a35e4012706fa88f48be8f8d6b5abc7a3f828d36bceea59191784b58007d7e41',
@@ -295,6 +295,7 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  'ALTER TABLE tr_lease_drain ADD COLUMN origin STRING(32)',
  'ALTER TABLE tr_lease_drain ADD COLUMN publish_began TIMESTAMP',
  'ALTER TABLE tr_lease_drain ADD COLUMN publish_acked TIMESTAMP',
+ 'ALTER TABLE tr_lease_record ADD COLUMN written_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP())',
  'ALTER TABLE tr_lease_staged ADD COLUMN origins ARRAY<STRING(32)>',
  'ALTER TABLE tr_entities ADD COLUMN kid STRING(43)',
  'ALTER TABLE tr_entities ADD COLUMN att_sha256 STRING(43)',
@@ -371,6 +372,8 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  'CREATE NULL_FILTERED INDEX tr_settle_outbox_auto_refill_due ON tr_settle_outbox '
  '(queue_shard, auto_refill_next_attempt_at)',
  'ALTER TABLE tr_entities ADD ROW DELETION POLICY (OLDER_THAN(ephemeral_expires_at, INTERVAL 1 '
+ 'DAY))',
+ 'ALTER TABLE tr_lease_record ADD ROW DELETION POLICY (OLDER_THAN(written_at, INTERVAL 30 '
  'DAY))',
  'ALTER TABLE tr_gateway_authorization ADD ROW DELETION POLICY (OLDER_THAN(terminal_at, '
  'INTERVAL 30 DAY))',

@@ -534,6 +534,12 @@ CREATE TABLE tr_lease_record (
   CONSTRAINT tr_lease_record_outcome CHECK (outcome IN ('settled', 'refunded', 'reaped_snapshot', 'released')),
 ) PRIMARY KEY (authorization_id, kind);
 
+-- When a row was written, of any release, and for a row from before this
+-- column, when it was added; 30 days later the row goes, as the authorization
+-- that it is of does (docs/design/fast-admission-records.md, section 3).
+ALTER TABLE tr_lease_record ADD COLUMN written_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP());
+ALTER TABLE tr_lease_record ADD ROW DELETION POLICY (OLDER_THAN(written_at, INTERVAL 30 DAY));
+
 -- Full records, staged until their pack's work is done (design §4.9), keyed
 -- by authorization and digest: the pending work joins on both, never on the
 -- authorization alone. Its writes are tagged and counted apart.

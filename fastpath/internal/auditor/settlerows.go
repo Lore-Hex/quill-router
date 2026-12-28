@@ -208,7 +208,7 @@ func (w *settleWriter) read(ctx context.Context, ref store.LeaseRef, winners []w
 		digest, estimate, origin, err := store.SettleWork(winner.Work)
 		s.s = packSettle{lease: ref, leaseAuth: winner.AuthorizationID, charge: winner.Charge, digest: digest,
 			estimate: estimate, origin: origin, misread: err != nil}
-		s.read = readFullRecord(leaseRecordOf(ref, *winner, "generation"), true, s.s)
+		s.read = readFullRecord(leaseRecordOf(ref, *winner), true, s.s)
 		ids := s.read.ids()
 		switch {
 		case len(ids) > 0:

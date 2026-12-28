@@ -17,16 +17,20 @@ import (
 var migration = filepath.Join("..", "..", "scripts", "deploy", "migrate_fastpath.sh")
 
 // created names what a statement creates: a table, an index, a column a table
-// gains after it was first applied, or a default set on that column.
-var created = regexp.MustCompile(`^CREATE (TABLE|(?:UNIQUE )?(?:NULL_FILTERED )?INDEX) (\w+)|^ALTER TABLE (\w+) ADD COLUMN (\w+)|^ALTER TABLE (\w+) ALTER COLUMN (\w+) SET DEFAULT `)
+// gains after it was first applied, a default set on that column, or the
+// table's row deletion policy.
+var created = regexp.MustCompile(`^CREATE (TABLE|(?:UNIQUE )?(?:NULL_FILTERED )?INDEX) (\w+)|^ALTER TABLE (\w+) ADD COLUMN (\w+)|^ALTER TABLE (\w+) ALTER COLUMN (\w+) SET DEFAULT |^ALTER TABLE (\w+) ADD ROW DELETION POLICY \((.+)\)$`)
 
 // object is what a statement creates, and its kind: "table", "index", "column"
-// (table.column), or "default" (table.column.default).
+// (table.column), "default" (table.column.default), or "policy"
+// (table.policy).
 func object(s string) (kind, name string, ok bool) {
 	m := created.FindStringSubmatch(s)
 	switch {
 	case m == nil:
 		return "", "", false
+	case m[7] != "":
+		return "policy", m[7] + ".policy", true
 	case m[5] != "":
 		return "default", m[5] + "." + m[6] + ".default", true
 	case m[3] != "":
@@ -77,22 +81,22 @@ type database struct{ dir string }
 func newDatabase(t *testing.T, existing ...string) database {
 	t.Helper()
 	d := database{t.TempDir()}
-	for _, sub := range []string{"table", "index", "column", "default", "waits"} {
+	for _, sub := range []string{"table", "index", "column", "default", "policy", "waits"} {
 		if err := os.Mkdir(filepath.Join(d.dir, sub), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_, names, kinds := ownStatements(t)
+	statements, names, kinds := ownStatements(t)
 	for _, name := range existing {
 		i := slices.Index(names, name)
 		if i < 0 {
 			t.Fatalf("%s is none of the service's objects", name)
 		}
-		file := name
-		if kinds[i] == "default" {
-			file = strings.TrimSuffix(name, ".default")
+		file, content := strings.TrimSuffix(name, "."+kinds[i]), ""
+		if kinds[i] == "policy" {
+			content = created.FindStringSubmatch(statements[i])[8]
 		}
-		d.set(t, filepath.Join(kinds[i], file), "")
+		d.set(t, filepath.Join(kinds[i], file), content)
 	}
 	return d
 }
@@ -339,6 +343,12 @@ func TestATableMadeBeforeItsColumnGainsIt(t *testing.T) {
 		if def := slices.Index(names, name+".default"); def >= 0 {
 			missing = append(missing, def)
 		}
+		// A policy's column is there before it is.
+		for j, s := range want {
+			if table, column, _ := strings.Cut(name, "."); names[j] == table+".policy" && strings.Contains(s, "("+column+",") {
+				missing = append(missing, j)
+			}
+		}
 		var present []string
 		for j, n := range names {
 			if !slices.Contains(missing, j) {
@@ -363,10 +373,10 @@ func TestATableMadeBeforeItsColumnGainsIt(t *testing.T) {
 			t.Fatalf("the rerun applied %q", got[len(wantApplied):])
 		}
 	}
-	if columns != 7 {
+	if columns != 8 {
 		t.Fatalf("fastpath.sql gives its tables %d columns later, and the test expects tr_lease.admit_floor, "+
 			"tr_lease.granted_at, tr_lease_hold.ceiling, tr_lease_drain's origin, publish_began and publish_acked, "+
-			"and tr_lease_staged.origins", columns)
+			"tr_lease_staged.origins and tr_lease_record.written_at", columns)
 	}
 	defaults := 0
 	for i, name := range names {
@@ -390,6 +400,45 @@ func TestATableMadeBeforeItsColumnGainsIt(t *testing.T) {
 	}
 	if defaults != 1 {
 		t.Fatalf("fastpath.sql sets %d column defaults later, and the test expects tr_lease.granted_at.default", defaults)
+	}
+}
+
+// TestAPolicyIsSetOnceAndNeverReplaced: a table without its row deletion policy
+// is given it, one that has it is left alone however Spanner writes it, and one
+// with another policy stops the run there, so that nobody finds out from the
+// rows that are gone. The policy is read from the database also when the rest
+// of the schema was read at once.
+func TestAPolicyIsSetOnceAndNeverReplaced(t *testing.T) {
+	want, names, kinds := ownStatements(t)
+	at := slices.Index(kinds, "policy")
+	if at < 0 || slices.Index(kinds[at+1:], "policy") >= 0 || names[at] != "tr_lease_record.policy" {
+		t.Fatalf("fastpath.sql sets the policies of %v, and the test expects tr_lease_record's alone", names)
+	}
+	for _, env := range [][]string{nil, {"TR_BATCH_SCHEMA_CHECKS=true"}} {
+		for policy, c := range map[string]struct {
+			ok      bool
+			applied []string
+		}{
+			"": {true, want[at : at+1]},
+			"OLDER_THAN(written_at, INTERVAL 30 DAY)":       {true, nil},
+			"older_than( written_at ,\n interval 30  day )": {true, nil},
+			"OLDER_THAN(written_at, INTERVAL 3 DAY)":        {false, nil},
+			"OLDER_THAN(written_at, INTERVAL 300 DAY)":      {false, nil},
+			"OLDER_THAN(retire_at, INTERVAL 30 DAY)":        {false, nil},
+		} {
+			d := newDatabase(t, slices.Delete(slices.Clone(names), at, at+1)...)
+			if policy != "" {
+				d.set(t, "policy/tr_lease_record", policy)
+			}
+			ok, out := migrateWithEnv(t, d, env...)
+			if ok != c.ok || !slices.Equal(d.applied(t), c.applied) {
+				t.Errorf("%v, the policy %q: ended well %v, applied %q, want %v and %q\n%s", env, policy, ok, d.applied(t), c.ok, c.applied, out)
+			}
+			events := d.events(t)
+			if last := events[len(events)-1]; !c.ok && !strings.Contains(last, "ROW_DELETION_POLICY_EXPRESSION") {
+				t.Errorf("%v, the policy %q: the run went on to %q", env, policy, last)
+			}
+		}
 	}
 }
 

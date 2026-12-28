@@ -162,3 +162,9 @@ def test_schema_deletion_policies_match_the_design() -> None:
         assert "key_hash = '' OR due_at IS NOT NULL" in followup_ddl
         assert "TIMESTAMP_ADD(window_start, INTERVAL 40 DAY)" in followup_ddl
         assert "ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))" in followup_ddl
+
+        # A lease's record goes with the authorization that it is of, and every one is dated:
+        # the column is added with its default, so the rows that are there get a time too.
+        assert "ALTER TABLE tr_lease_record ADD COLUMN written_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP())" in schema_text
+        assert (
+            "ALTER TABLE tr_lease_record ADD ROW DELETION POLICY (OLDER_THAN(written_at, INTERVAL 30 DAY))" in schema_text)
