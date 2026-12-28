@@ -216,7 +216,8 @@ def normalized_statement(text: str) -> str:
 _SQL = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`|\w+|[^\w\s]""")
 _SQL_WORDS = frozenset(
     "ARRAY AS BOOL BYTES CASE DATE DEFAULT ELSE END FALSE FLOAT32 FLOAT64 HIDDEN INT64 INTERVAL IS JSON MAX NOT NULL NUMERIC OPTIONS "
-    "STORED STRING STRUCT THEN TIMESTAMP TRUE WHEN AND OR IN DAY HOUR MINUTE SECOND".split())
+    "STORED STRING STRUCT THEN TIMESTAMP TRUE WHEN AND OR IN DAY HOUR MINUTE SECOND "
+    "ADD ALTER COLUMN DELETION POLICY ROW TABLE".split())
 
 
 def sql_words(text: str) -> tuple[str, ...]:

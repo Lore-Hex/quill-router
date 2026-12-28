@@ -1,9 +1,10 @@
 # Per-request rows in the main database
 
-Status: **a design, for the operator to decide.** Nothing of it is built. It proposes two
-small steps, and says what the larger one, no row at all, has to settle first. That one is
-stage C of [`fast-admission-terminals.md`](fast-admission-terminals.md) section 6 and gets
-a design of its own. The main design is
+Status: **step 1 (section 3) is approved and built; the rest is a design, for the operator
+to decide.** It proposes two small steps, and says what the larger one, no row at all, has to
+settle first. That one is stage C of
+[`fast-admission-terminals.md`](fast-admission-terminals.md) section 6 and gets a design of
+its own. The main design is
 [`fast-admission-and-batched-settlement.md`](fast-admission-and-batched-settlement.md),
 which wins where this says nothing.
 
@@ -60,32 +61,42 @@ first minutes and then almost never.
 1. The auditor writes one row for a settle or a reap to `tr_lease_record`, the `generation`
    row, and no `activity` row. `store.WrittenDisposition` keeps reading an `activity` row
    that stands alone.
-2. `tr_lease_record` gets a column `written_at`, set as the row is written, and a policy that
-   deletes a row 30 days after it. That is as long as the authorization beside it answers how
-   the request ended. A row without the time is never deleted by the policy: the rows of
-   before, and those that a node of an older release still writes. A script sets their time
-   to now, in small batches by primary key, once no such node runs.
+2. `tr_lease_record` gets a column `written_at` and a policy that deletes a row 30 days after
+   it. That is as long as the authorization beside it answers how the request ended. The
+   column has the time of the write as its default, and it is added with that default. So
+   Spanner dates each new row, of whatever release the node is, and as it adds the column it
+   dates the rows that are there. No node has to know of the column, and no script goes
+   over the old rows. (`tr_lease.granted_at` was added without a default, and given one
+   after, so that the leases of before have no time. Here every row is to have one.)
+
+A pack can wait for one settle's late record while its others are done. After 30 days of that
+the others' rows are gone when it ends, and the comparer says `record_missing` of them. It
+would have nothing to compare them with either: their authorizations, reservations and
+generations go 30 days after their end too, and it says `row_missing` for those today (`short`
+for a record that is a short one, which it does not compare). No money hangs on it, and
+`pending_work_overdue` is raised in each hour of those 30 days. So nothing is built for it.
 
 The payload in `tr_generation_by_terminal_at` was a third thing held twice. It is not part of
 this step: that index goes by itself
 ([`fast-admission-time-ordered-indexes.md`](fast-admission-time-ordered-indexes.md)).
 
-- *Order:* the column and the policy first, by `migrate_fastpath.sh`; then the node release
-  that sets the column and leaves out the `activity` row; then the script.
+- *Order:* none between the two. The column and the policy come with a deploy of the
+  routers, by `migrate_fastpath.sh`; the single row comes with a node release. To date the
+  rows that are there takes Spanner a while, in the background, as an index does. So that
+  deploy is not made while a size of a step is being counted.
 - *Gate:* a full day on the new release is closed off as the runbook has it ("Closing off a
   day, or a size"), so that every pack of the day has its records. The comparer reads
   neither the new column nor whether a second row is there, and it counts reaps, refunds and
-  releases without reading their records. So three more things are looked at:
+  releases without reading their records. So two more things are looked at:
   - Fresh winners of each kind, taken from their packs and read by primary key, with the
     authorization ID that the lease has. A settle and a reap have one `generation` row and
     nothing else, a refund and a release that was asked for have one `disposition` row, and
     each has its time. A request that a closing lease released by itself is in no pack and
-    has no row, which is right.
+    has no row, which is right. A few winners of days before the column have a time too.
   - In the schema, the policy as written.
-  - From the script, that it came to the end.
-- *Way back:* the release before. It writes both rows again, without a time, and nothing has
-  missed the second. The policy stays on, and a deleted row does not come back. After
-  rolling forward again the script runs once more, for the rows without a time.
+- *Way back:* for the single row, the release before. It writes both rows again, and nothing
+  has missed the second. The column and the policy stay on, and a deleted row does not come
+  back.
 
 It takes a request from about 20 KB to about 16.5, and one write away from each settle.
 
@@ -245,8 +256,8 @@ and cost what section 5 says.
 
 ## 7. For the operator to decide
 
-1. **Step 1 now?** One table gets an age limit of 30 days, and one duplicate is no longer
-   written. No customer sees either.
+1. **Step 1** was approved on 2026-12-28. One table gets an age limit of 30 days, and one
+   duplicate is no longer written. No customer sees either.
 2. **Step 2 once the database passes 1 TiB?** The large columns of old requests go to
    slower disks of the same database. Nothing is deleted sooner.
 3. **Section 6 comes back** with its own design in late January.

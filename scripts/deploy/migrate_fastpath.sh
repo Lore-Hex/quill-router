@@ -28,17 +28,18 @@
 # Each statement is its own schema update, as in the other migrations: the
 # conformance extractor (tests/conformance/spanner_schema_source.py) reads
 # one statement per dispatch. So on a database that has none of them each
-# index is added to a table made by an earlier update: twenty-nine updates,
+# index is added to a table made by an earlier update: thirty-three updates,
 # each waited on, and eight of them index builds, which add schema versions
 # Spanner keeps and throttles on, and whose version changes can abort a
 # transaction in flight, which its client retries. On a database whose
 # tables are in use, an index added since (tr_lease_by_retirement) is built
 # over the leases that exist, and a column added since is nullable with no
-# default, which writes no row. Reruns apply nothing.
+# default, which writes no row, but tr_lease_record.written_at, whose default
+# Spanner writes to the rows that exist. Reruns apply nothing.
 #
-# A column a table gains later is nullable and has no default, so it needs
-# no backfill, and a database whose table predates it gets it from the same
-# check on its next run: tr_lease_hold.ceiling, a stream's spend ceiling
+# A database whose table predates a column gets it from the same check on
+# its next run. Such a column is nullable and has no default, so it needs no
+# backfill, but for written_at above. One of them is tr_lease_hold.ceiling, a stream's spend ceiling
 # (docs/design/fast-admission-streams.md section 12.4, PR 2), which every
 # auditor and owner of that release reads and writes, so it is applied
 # before any of them is deployed.
@@ -106,6 +107,13 @@ column_has_default() {
         --sql="SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE table_schema='' AND table_name='${table}' AND column_name='${column}' AND column_default IS NOT NULL" \
         --format='value(rows[0])') || exit $?
   [ "${n:-0}" != "0" ]
+}
+
+deletion_policy() {
+  gcloud spanner databases execute-sql "$DATABASE" \
+    --instance="$INSTANCE" "${PROJECT_ARG[@]}" \
+    --sql="SELECT COALESCE(ROW_DELETION_POLICY_EXPRESSION, 'none') FROM INFORMATION_SCHEMA.TABLES WHERE table_schema='' AND table_name='$1'" \
+    --format='value(rows[0])'
 }
 
 wait_index_read_write() {
@@ -402,6 +410,28 @@ else
     ) PRIMARY KEY (authorization_id, kind)"
   log "tr_lease_record: created"
 fi
+
+# docs/design/fast-admission-records.md, section 3: a row goes 30 days after it
+# was written. The default dates the rows of every release, and Spanner gives it
+# to the rows that are there as it adds the column, which it does in the
+# background while the table is in use.
+if column_exists tr_lease_record written_at; then
+  log "tr_lease_record.written_at: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease_record ADD COLUMN written_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP())"
+  log "tr_lease_record.written_at: added"
+fi
+policy="$(deletion_policy tr_lease_record)" || exit $?
+case "$(printf '%s' "$policy" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
+  "older_than(written_at,interval30day)")
+    log "tr_lease_record: its deletion policy is already set" ;;
+  none)
+    apply_ddl "ALTER TABLE tr_lease_record ADD ROW DELETION POLICY (OLDER_THAN(written_at, INTERVAL 30 DAY))"
+    log "tr_lease_record: deletion policy set" ;;
+  *)
+    log "refusing: tr_lease_record has another deletion policy, or none that could be read: '$policy'"
+    exit 1 ;;
+esac
 
 if table_exists tr_lease_staged; then
   log "tr_lease_staged: already present"

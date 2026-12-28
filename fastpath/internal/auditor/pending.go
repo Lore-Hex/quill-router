@@ -103,17 +103,17 @@ const takeOver = 2 * time.Minute
 
 // Pending does the winners' pending work (§4.8, §4.9): for each pack whose
 // work is not done, every winner's outcome is published to the record topic,
-// and then its records are written: a settle's or a reap's generation and
-// activity records from its staged full record, a refund's or a release's
-// disposition record. Then the pack is marked done, and its winners' staged
-// records are dropped. A pack whose work cannot be done yet, a staged record
-// not there or a write that failed, waits for the next sweep, and holds up
-// none after it. A staged record no pack drops, such as one a crash left
-// between a mark and its drop, goes once its lease retires, at a sweep at
-// most DropEvery later. Every write is idempotent on its authorization, and an outcome
-// published twice is the same message, so members that sweep at once, or a
-// sweep after a crash, do no harm; members that mark one lease's packs at
-// once queue for the lease's locks in Spanner rather than abort one another
+// and then its record is written: a settle's or a reap's generation record
+// from its staged full record, a refund's or a release's disposition record.
+// Then the pack is marked done, and its winners' staged records are dropped. A
+// pack whose work cannot be done yet, a staged record not there or a write that
+// failed, waits for the next sweep, and holds up none after it. A staged record
+// no pack drops, such as one a crash left between a mark and its drop, goes
+// once its lease retires, at a sweep at most DropEvery later. Every write is
+// idempotent on its authorization, and an outcome published twice is the same
+// message, so members that sweep at once, or a sweep after a crash, do no harm;
+// members that mark one lease's packs at once queue for the lease's locks in
+// Spanner rather than abort one another
 // (store.MarkPackDone). Packs share no winner, so a sweep works
 // several leases' packs at once (Workers); a lease's own packs it works one
 // at a time, in commit order, as one sweep did all of them.
@@ -513,9 +513,10 @@ func stagedKeys(winners []winnerWork) (keys []store.StagedKey, take func([]store
 	}
 }
 
-// leaseRecordOf is a winner's record as the work writes it to tr_lease_record.
-func leaseRecordOf(ref store.LeaseRef, w winnerWork, kind string) store.LeaseRecord {
-	return store.LeaseRecord{AuthorizationID: w.AuthorizationID, Kind: kind, Ref: ref, Outcome: w.outcome,
+// leaseRecordOf is a settle's or a reap's record as the work writes it to
+// tr_lease_record.
+func leaseRecordOf(ref store.LeaseRef, w winnerWork) store.LeaseRecord {
+	return store.LeaseRecord{AuthorizationID: w.AuthorizationID, Kind: "generation", Ref: ref, Outcome: w.outcome,
 		Cost: spanner.NullInt64{Int64: w.Charge, Valid: true}, WinnerDigest: w.work.Digest, BootBinding: w.boot, Body: w.body}
 }
 
@@ -817,17 +818,15 @@ func (p *Pending) record(ctx context.Context, ref store.LeaseRef, winners []winn
 			return err
 		}
 	}
-	var records []store.LeaseRecord
-	ends := make([]int, len(winners))
+	records := make([]store.LeaseRecord, len(winners))
 	for i, w := range winners {
 		if w.staged() {
-			records = append(records, leaseRecordOf(ref, w, "generation"), leaseRecordOf(ref, w, "activity"))
+			records[i] = leaseRecordOf(ref, w)
 		} else {
-			records = append(records, store.LeaseRecord{AuthorizationID: w.AuthorizationID, Kind: "disposition",
+			records[i] = store.LeaseRecord{AuthorizationID: w.AuthorizationID, Kind: "disposition",
 				Ref: ref, Outcome: w.outcome, Cost: spanner.NullInt64{Int64: w.Charge, Valid: true}, BootBinding: w.boot,
-				Body: encoded(DispositionRecord{V: 1, Auth: w.AuthorizationID, Outcome: w.outcome, Boot: w.boot})})
+				Body: encoded(DispositionRecord{V: 1, Auth: w.AuthorizationID, Outcome: w.outcome, Boot: w.boot})}
 		}
-		ends[i] = len(records)
 	}
 	for wrote, next := 0, 0; wrote < len(records); {
 		n, size := wrote, 0
@@ -839,7 +838,7 @@ func (p *Pending) record(ctx context.Context, ref store.LeaseRef, winners []winn
 			return err
 		}
 		// With no settle writer the pack's are all written again until every one is.
-		for wrote = n; next < len(winners) && ends[next] <= wrote && (p.settles != nil || wrote == len(records)); next++ {
+		for wrote = n; next < wrote && (p.settles != nil || wrote == len(records)); next++ {
 			p.recorded(winners[next], work)
 		}
 	}

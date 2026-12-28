@@ -70,6 +70,7 @@
   "inclusionai/ling-3.0-flash-sante": {"compare": ["minimax/minimax-m3", "openai/gpt-oss-120b"]},
   "inclusionai/ling-3.0-tiny": {"compare": []},
   "inclusionai/ling-3.1-flash": {"compare": ["z-ai/glm-5.3-flash"]},
+  "inclusionai/ling-3.2-flash": {"compare": ["moonshotai/kimi-k3", "moonshotai/kimi-k3.1-pro"]},
   "inclusionai/ring-2.6-1t": {"compare": ["deepseek/deepseek-v4-pro", "minimax/minimax-m3", "z-ai/glm-5.2"]},
   "jetbrains/mellum2-12b-a2.5b-instruct": {"compare": ["deepseek/deepseek-v4.1-flash", "google/gemma-4-31b-it", "moonshotai/kimi-k2.6", "moonshotai/kimi-k2.7-code", "z-ai/glm-5.3"]},
   "kwaipilot/kat-coder-air-v2.5": {"compare": ["deepseek/deepseek-v4-pro", "qwen/qwen3.8-27b"]},

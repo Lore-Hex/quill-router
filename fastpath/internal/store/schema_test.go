@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"maps"
 	"sort"
 	"strings"
 	"testing"
@@ -51,7 +52,7 @@ func TestSchemaIsAsWritten(t *testing.T) {
 		"tr_lease_winners":                "tr_lease | CASCADE | ",
 		"tr_lease_drain":                  "tr_lease | CASCADE | ",
 		"tr_lease_handoff":                "tr_lease | CASCADE | ",
-		"tr_lease_record":                 " |  | ",
+		"tr_lease_record":                 " |  | OLDER_THAN(written_at, INTERVAL 30 DAY)",
 		"tr_lease_staged":                 " |  | ",
 		"tr_lease_quarantine":             " |  | ",
 		"tr_settle_followup":              " |  | OLDER_THAN(expires_at, INTERVAL 0 DAY)",
@@ -344,17 +345,7 @@ func TestGrantedAtDefaultAndMigration(t *testing.T) {
 		t.Fatalf("GrantedAt on missing lease: got %v, want ErrNoLease", err)
 	}
 
-	readNow := func(client *spanner.Client) time.Time {
-		t.Helper()
-		var now time.Time
-		if err := client.Single().Query(ctx, spanner.Statement{SQL: `SELECT CURRENT_TIMESTAMP()`}).
-			Do(func(r *spanner.Row) error { return r.Column(0, &now) }); err != nil {
-			t.Fatal(err)
-		}
-		return now
-	}
-
-	before := readNow(shared)
+	before := readNow(t, shared)
 	req := grantOf(ws, 40)
 	got, err := s.Grant(ctx, req)
 	if err != nil || got.Refused != "" {
@@ -428,7 +419,7 @@ func TestGrantedAtDefaultAndMigration(t *testing.T) {
 	if preOK {
 		t.Fatalf("pre-existing row gained granted_at %v, want NULL", preGrantedAt)
 	}
-	beforePost := readNow(db)
+	beforePost := readNow(t, db)
 	postReq := grantOf(oldWS, 50)
 	postRes, err := oldStore.Grant(ctx, postReq)
 	if err != nil || postRes.Refused != "" {
@@ -440,5 +431,97 @@ func TestGrantedAtDefaultAndMigration(t *testing.T) {
 	}
 	if postGrantedAt.Before(beforePost) || postGrantedAt.After(postRes.CommitTS) {
 		t.Fatalf("post-migration granted_at %v is outside [%v, %v]", postGrantedAt, beforePost, postRes.CommitTS)
+	}
+}
+
+// readNow is the database's own time.
+func readNow(t *testing.T, client *spanner.Client) time.Time {
+	t.Helper()
+	var now time.Time
+	if err := client.Single().Query(context.Background(), spanner.Statement{SQL: `SELECT CURRENT_TIMESTAMP()`}).
+		Do(func(r *spanner.Row) error { return r.Column(0, &now) }); err != nil {
+		t.Fatal(err)
+	}
+	return now
+}
+
+// TestARecordIsDatedWhoeverWroteIt: a lease's record has the time it was
+// written, though no writer states one, and a record from before the column has
+// a time as well, since a record without one is never deleted. Written again,
+// a record keeps its time.
+func TestARecordIsDatedWhoeverWroteIt(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	all, err := schema.Statements()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var without, added []string
+	for _, stmt := range all {
+		if at := strings.Fields(stmt); len(at) > 3 && strings.EqualFold(strings.Join(at[:3], " "), "ALTER TABLE tr_lease_record") {
+			added = append(added, stmt)
+		} else {
+			without = append(without, stmt)
+		}
+	}
+	if len(added) != 2 {
+		t.Fatalf("fastpath.sql changes tr_lease_record by %q, want a column and a policy", added)
+	}
+	dbName := storetest.UniqueID("undated")[:20]
+	db, err := emulator.Database(ctx, dbName, without)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	s, err := New(db, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(ids ...string) {
+		t.Helper()
+		var records []LeaseRecord
+		for _, id := range ids {
+			records = append(records, LeaseRecord{AuthorizationID: id, Kind: "generation", Outcome: "settled",
+				Ref: LeaseRef{Workspace: "ws", LeaseID: "l"}, Cost: spanner.NullInt64{Int64: 1, Valid: true}, Body: []byte("{}")})
+		}
+		if err := s.WriteRecords(ctx, records); err != nil {
+			t.Fatal(err)
+		}
+	}
+	times := func() map[string]time.Time {
+		t.Helper()
+		out := map[string]time.Time{}
+		if err := db.Single().Query(ctx, spanner.Statement{SQL: "SELECT authorization_id, written_at FROM tr_lease_record"}).
+			Do(func(row *spanner.Row) error {
+				var id string
+				var at spanner.NullTime
+				if err := row.Columns(&id, &at); err != nil {
+					return err
+				}
+				if !at.Valid {
+					t.Errorf("%s has no time, and would never be deleted", id)
+				}
+				out[id] = at.Time
+				return nil
+			}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	write("before-1", "before-2")
+	if err := emulator.ApplySchema(ctx, dbName, added); err != nil {
+		t.Fatal(err)
+	}
+	from := readNow(t, db)
+	write("after")
+	first := times()
+	if to := readNow(t, db); len(first) != 3 || first["after"].Before(from) || first["after"].After(to) {
+		t.Errorf("the times %v, want three, and the later one's in [%v, %v]", first, from, to)
+	}
+	write("before-1", "after")
+	if again := times(); !maps.EqualFunc(again, first, time.Time.Equal) {
+		t.Errorf("written again, the times %v, want them as they were, %v", again, first)
 	}
 }

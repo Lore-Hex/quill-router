@@ -124,6 +124,23 @@
       "cached_input_token_price_per_m": 200000
     },
     {
+      "id": "moonshotai/kimi-k3.2-flash",
+      "upstream_id": "kimi-k3.2-flash",
+      "display_name": "Kimi K3.2 Flash",
+      "title": "kimi-k3.2-flash",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "context_length": 1048576,
+      "supports_image_in": true,
+      "supports_video_in": true,
+      "supports_reasoning": true,
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 6000
+    },
+    {
       "id": "moonshotai/moonshot-v1-128k",
       "upstream_id": "moonshot-v1-128k",
       "display_name": "Moonshot V1 128K",
@@ -241,6 +258,6 @@
   "_about": "Provider-native Moonshot/Kimi routes. Refreshed hourly only for models present in both the official pricing docs and authenticated /v1/models feed.",
   "source": "https://api.moonshot.ai/v1/models",
   "pricing_source": "https://platform.kimi.ai/docs/llms.txt",
-  "generated_at": "2026-12-28T05:45:58Z",
-  "model_count": 6
+  "generated_at": "2026-12-28T14:46:28Z",
+  "model_count": 7
 }

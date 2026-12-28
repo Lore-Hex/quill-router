@@ -1161,7 +1161,7 @@ synchronous holds, through `settle_atomic`.
     A pack that went alone would turn a charged winner whose record awaits
     rebuilding into a false `released`.
   - That pending work leaves every winner a written record: a charged winner
-    its generation and activity records, a refund or a release a compact
+    its generation record, a refund or a release a compact
     disposition record with its boot binding (§4.9).
   - The 7 days outlast the enclave's queue, which holds a settle for at most
     about 52 hours: 1,024 jobs on one worker, each with at most six attempts
@@ -1461,7 +1461,7 @@ when Python is unreachable: the first durable point is Python's
     records wait, disposition lookups answer from the stored winner.
   - A consumer stages the full records in ClickHouse, keyed by
     authorization.
-  - The auditor writes each authorization's generation and activity record
+  - The auditor writes each authorization's generation record
     from its stored winner and the staged record with the winner's
     authorization and digest, after the commit that stored the winner. An
     authorization can have two staged records, an original and an enclave
