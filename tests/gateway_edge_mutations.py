@@ -129,10 +129,11 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="gateway-edge-mutations-") as temporary:
         copy_root = Path(temporary) / "repo"
         copy_root.mkdir()
-        for name in ("src", "scripts", "tests", "clickhouse", "docs"):
+        for name in ("src", "scripts", "tests", "clickhouse", "docs", "infra"):
             shutil.copytree(ROOT / name, copy_root / name,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"), symlinks=True)
-        shutil.copy(ROOT / "pyproject.toml", copy_root / "pyproject.toml")
+        for name in ("pyproject.toml", ".python-version"):
+            shutil.copy(ROOT / name, copy_root / name)
         for index, (label, file, old, new, selection) in enumerate(MUTATIONS):
             path = copy_root / file
             original = path.read_text()
