@@ -236,3 +236,173 @@ def test_the_names_of_a_list_are_few_and_from_its_start(monkeypatch: pytest.Monk
              for b in ("text", "image", "audio", "video", "page", "token", "unit")]
     assert catalog_pages.price_fields(dict.fromkeys(names, 1)) == sorted(names)[:20]
 
+
+def _page_body(extra: dict[str, Any], row_id: str) -> dict[str, Any]:
+    return extra if "data" in extra else {**extra, "data": [{"id": row_id}]}
+
+
+@pytest.mark.parametrize(("headers", "first", "second", "expected_param"), [
+    # Case 1: Link header behind a parameter containing "=", any case, multi-word, unquoted, other rels beside it.
+    ({"Link": '<?plan=paid&page=2>; title="a=b"; rel="next"'}, {}, {}, ("page", "2")),
+    ({"Link": "<?plan=paid&page=2>; foo=a=b; rel=next"}, {}, {}, ("page", "2")),
+    ({"Link": '<?plan=paid&page=1>; rel="prev", <?plan=paid&page=2>; title="k=v; x=y"; rel="last  Next", '
+              '<?plan=paid&page=5>; rel="last"'}, {}, {}, ("page", "2")),
+    ({"Link": "<?plan=paid&page=1>; rel=prev, <?plan=paid&page=2>; rel=NEXT, <?plan=paid&page=5>; rel=last"},
+     {}, {}, ("page", "2")),
+    ([("Link", '<?plan=paid&page=1>; rel="prev"'), ("Link", '<?plan=paid&page=2>; rel="next"')],
+     {}, {}, ("page", "2")),
+    # Unreadable or non-next Link header without rel=next does not interfere.
+    ({"Link": 'garbage; rel="canonical"'}, {}, None, None),
+    ({"Link": '<?plan=paid&page=1>; rel="prev"; title="see rel=next"'}, {}, None, None),
+    # Case 2 agreement: same target in different param order, empty signs beside a real one, has_more beside cursor.
+    ({"Link": '<?page=2&plan=paid>; rel="next"'},
+     {"pagination": {"current_page": 1, "total_pages": 2}},
+     {"pagination": {"current_page": 2, "total_pages": 2}}, ("page", "2")),
+    ({}, {"next": "?page=2&plan=paid", "pagination": {"next": "?plan=paid&page=2"}}, {}, ("page", "2")),
+    ({}, {"next_cursor": "tok", "nextCursor": "tok"}, {}, ("cursor", "tok")),
+    ({}, {"next": None, "next_url": "", "NextPageLink": {}, "next_page_url": {"href": ""},
+          "has_more": False, "next_cursor": "tok"}, {}, ("cursor", "tok")),
+    ({}, {"has_more": True, "next_cursor": "tok"}, {"has_more": False}, ("cursor", "tok")),
+    ({}, {"hasMore": True, "data": {"endpoints": [{"id": "first"}], "next_cursor": "tok"}},
+     {"hasMore": False, "data": {"endpoints": [{"id": "later"}], "next_cursor": None}}, ("cursor", "tok")),
+    ({}, {"has_more": False, "last_id": "first"}, None, None),
+    # The last_id is only where to go on from when nothing else says where.
+    ({}, {"has_more": True, "last_id": "first", "next_cursor": "tok"}, {"has_more": False, "last_id": "later"},
+     ("cursor", "tok")),
+    ({"Link": '<?plan=paid&page=2>; rel="next"'}, {"has_more": True, "last_id": "first"}, {"has_more": False},
+     ("page", "2")),
+    # Case 3: empty total_pages beside stable last_page.
+    ({}, {"pagination": {"current_page": 1, "total_pages": "", "last_page": 2}},
+     {"pagination": {"current_page": 2, "total_pages": "", "last_page": 2}}, ("page", "2")),
+    ({}, {"pagination": {"current_page": 1, "total_pages": None, "last_page": 2}},
+     {"pagination": {"current_page": 2, "total_pages": None, "last_page": 2}}, ("page", "2")),
+    # The count and the page size are asked only when no number of pages is given.
+    ({}, {"page": 1, "total_pages": 2, "per_page": "1", "total_count": 2},
+     {"page": 2, "total_pages": 2, "per_page": "1", "total_count": 2}, ("page", "2")),
+    # Case 4: links.pages with page numbers.
+    ({}, {"links": {"pages": {"page": 1, "total_pages": 2}}},
+     {"links": {"pages": {"page": 2, "total_pages": 2}}}, ("page", "2")),
+    ({}, {"links": {"pages": {"page": 1, "per_page": 1, "total_count": 2}}},
+     {"links": {"pages": {"page": 2, "per_page": 1, "total_count": 2}}}, ("page", "2")),
+    # Case 5: total_count: null beside page and next_page.
+    ({}, {"page": 1, "total_count": None, "next_page": 2},
+     {"page": 2, "total_count": None, "next_page": None}, ("page", "2")),
+    ({}, {"pagination": {"page": 1, "total_count": None, "next_page": 2}},
+     {"pagination": {"page": 2, "total_count": None, "next_page": None}}, ("page", "2")),
+    # Case 6: every cursor in _CURSORS (and after_id) goes out under its exact parameter name.
+    ({}, {"next_cursor": "c-one"}, {}, ("cursor", "c-one")),
+    ({}, {"nextCursor": "c-two"}, {}, ("cursor", "c-two")),
+    ({}, {"nextPageToken": "c-three"}, {}, ("pageToken", "c-three")),
+    ({}, {"next_page_token": "c-four"}, {}, ("page_token", "c-four")),
+    ({}, {"has_more": True, "last_id": "c-five"}, {"has_more": False}, ("after_id", "c-five")),
+])
+def test_continuation_signs_that_agree_or_finish(
+    headers: dict[str, str] | list[tuple[str, str]], first: dict[str, Any], second: dict[str, Any] | None,
+    expected_param: tuple[str, str] | None,
+) -> None:
+    seen: list[httpx.Request] = []
+
+    def serve(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        if len(seen) == 1:
+            return httpx.Response(200, json=_page_body(first, "first"), headers=headers)
+        assert second is not None
+        return httpx.Response(200, json=_page_body(second, "later"))
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        result = catalog_get(client, URL).json()
+    rows = result["data"]["endpoints"] if isinstance(result["data"], dict) else result["data"]
+    if expected_param is None:
+        assert len(seen) == 1 and rows == [{"id": "first"}]
+    else:
+        assert len(seen) == 2 and rows == [{"id": "first"}, {"id": "later"}]
+        assert dict(seen[1].url.params) == {"plan": "paid", expected_param[0]: expected_param[1]}
+
+
+@pytest.mark.parametrize(("headers", "first", "second"), [
+    # Case 1: empty Link target, unreadable Link header with rel=next, conflicting Link headers.
+    ({"Link": '<>; rel="next"'}, {}, None),
+    ({"Link": '<   >; rel="next"'}, {}, None),
+    ({"Link": '<>; rel="next"'}, {"next_cursor": "secret-tok"}, None),
+    ({"Link": '?plan=paid&page=2&s=secret; rel="next"'}, {}, None),
+    ({"Link": '<?plan=paid&page=2&s=secret; rel="next"'}, {}, None),
+    ({"Link": '<?plan=paid&page=2>; title="secret; rel="next"'}, {}, None),
+    ({"Link": '<?plan=paid&page=2>; rel="next'}, {}, None),
+    ({"Link": "<?plan=paid&page=2>; rel=last next"}, {}, None),
+    ({"Link": "<?plan=paid&page=2>; rel='next'"}, {}, None),
+    ({"Link": '<?plan=paid&page=1>; rel="prev" <?plan=paid&page=2>; rel="next"'}, {}, None),
+    ({"Link": '<?plan=paid&page=2>; rel="next", <?plan=paid&page=3>; rel="next"'}, {}, None),
+    ([("Link", '<?plan=paid&page=2>; rel="next"'), ("Link", '<?plan=paid&page=3>; rel="next"')], {}, None),
+    # Case 2: conflicting addresses across header, body blocks, cursor names, cursor vs page, data block.
+    ({"Link": '<?plan=paid&page=2>; rel="next"'}, {"next": "?plan=paid&page=3"}, None),
+    ({}, {"next": "?plan=paid&page=2", "pagination": {"next": "?plan=paid&page=3"}}, None),
+    ({}, {"next": "?plan=paid&page=2", "next_url": "?plan=paid&page=3"}, None),
+    ({}, {"next_cursor": "secret-a", "nextCursor": "secret-b"}, None),
+    ({}, {"next_cursor": "secret-tok", "nextPageToken": "secret-tok"}, None),
+    ({}, {"next_cursor": "2", "next_page": 2}, None),
+    ({}, {"next_cursor": "secret-tok", "pagination": {"current_page": 1, "total_pages": 2}}, None),
+    ({}, {"next": "?plan=paid&page=2",
+          "data": {"next": "?plan=paid&page=3", "endpoints": [{"id": "first"}]}}, None),
+    # Signs that say there is more without a usable address.
+    ({}, {"has_more": True}, None),
+    ({}, {"has_more": False, "hasMore": True}, None),
+    ({}, {"has_more": True, "last_id": "secret-a", "data": {
+        "has_more": True, "last_id": "secret-b", "endpoints": [{"id": "first"}]}}, None),
+    ({}, {"next": {"url": "?plan=paid&page=2&s=secret"}}, None),
+    ({}, {"pagination": {"current_page": 1, "page": 2, "total_pages": 3}}, None),
+    ({}, {"page": 1, "total_pages": 1, "last_page": 2}, None),
+    ({}, {"page": 1, "total_pages": 2, "last_page": 1}, None),
+    ({}, {"page": 1, "total_pages": [1]}, None),
+    # Case 3: empty total_pages beside a last_page that changes between pages.
+    ({}, {"pagination": {"current_page": 1, "total_pages": "", "last_page": 2}},
+     {"pagination": {"current_page": 2, "total_pages": "", "last_page": 3}}),
+    ({}, {"pagination": {"current_page": 1, "total_pages": None, "last_page": 2}},
+     {"pagination": {"current_page": 2, "total_pages": None, "last_page": 3}}),
+    # Case 4: links.pages page numbers changing, dropping, or conflicting.
+    ({}, {"links": {"pages": {"page": 1, "total_pages": 2}}},
+     {"links": {"pages": {"page": 2, "total_pages": 3}}}),
+    ({}, {"links": {"pages": {"page": 1, "total_pages": 2}}}, {}),
+    ({}, {"links": {"pages": {"page": 1, "total_pages": 2, "next": "?plan=paid&page=3"}}}, None),
+    ({}, {"data": {"links": {"pages": {"page": 1, "total_pages": 2}}, "endpoints": [{"id": "first"}]}},
+     {"data": {"links": {"pages": {"page": 2, "total_pages": 3}}, "endpoints": [{"id": "later"}]}}),
+    # Loop detection across reordered query parameters.
+    ({}, {"next": "?plan=paid&page=2"}, {"next": "?page=2&plan=paid"}),
+])
+def test_continuation_signs_that_conflict_or_lack_an_address_fail(
+    headers: dict[str, str] | list[tuple[str, str]], first: dict[str, Any], second: dict[str, Any] | None,
+) -> None:
+    seen: list[httpx.Request] = []
+
+    def serve(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        if len(seen) == 1:
+            return httpx.Response(200, json=_page_body(first, "first"), headers=headers)
+        assert second is not None
+        return httpx.Response(200, json=_page_body(second, "later"))
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client, pytest.raises(ValueError) as exc:
+        catalog_get(client, URL)
+    assert "secret" not in str(exc.value).lower()
+    assert len(seen) == (1 if second is None else 2)
+
+
+@pytest.mark.parametrize(("link_header", "ok"), [
+    ('<?plan=paid&page=2>; title="a=b"; rel="next"', True),
+    ('<?plan=paid&page=2>; rel="next", <?page=2&plan=paid>; rel="next"', True),
+    ('<>; rel="next"', False),
+    ('?plan=paid&page=2; rel="next"', False),
+    ('<?plan=paid&page=2>; rel="next", <?plan=paid&page=3>; rel="next"', False),
+])
+def test_text_pages_share_link_header_parsing(link_header: str, ok: bool) -> None:
+    def serve(req: httpx.Request) -> httpx.Response:
+        if req.url.params.get("page") == "2":
+            return httpx.Response(200, text="page-two")
+        return httpx.Response(200, text="page-one", headers={"Link": link_header})
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        if ok:
+            assert collect_text_pages(URL, client.get(URL), client.get) == "page-one\npage-two"
+        else:
+            with pytest.raises(ValueError):
+                collect_text_pages(URL, client.get(URL), client.get)
+

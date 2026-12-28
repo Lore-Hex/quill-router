@@ -28,6 +28,31 @@ _PLAIN_WORDS = frozenset(
     "value video write".split()
 )
 _PAGE_PARAMS = {"page", "offset", "after", "after_id", "cursor", "pageToken", "page_token"}
+_PARAM = r"""[ \t]*;[ \t]*([!#$%&'*+\-.^_`|~0-9A-Za-z]+)(?:[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^;,"'\s]+)))?"""
+_LINK_ITEM = re.compile(rf"[ \t,]*<([^<>]*)>((?:{_PARAM})*)[ \t]*(?:,|\Z)")
+_LINK_PARAM = re.compile(_PARAM)
+_NEXT_REL = re.compile(r"""(?:^|[;,\s])rel\s*=\s*["']?(?:[^"',;]*\s)?next(?=$|[\s"',;])""", re.I)
+
+
+def _empty(value: Any) -> bool:
+    return value is None or value == "" or value == {}
+
+
+def _url_key(url: str) -> tuple[str, str, str, tuple[tuple[str, str], ...]]:
+    p = urlsplit(url)
+    return p.scheme, p.netloc, p.path, tuple(sorted(parse_qsl(p.query, keep_blank_values=True)))
+
+
+def _blocks(payload: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Every place in a reply that can speak of its pages, with a name for each."""
+    found: list[tuple[str, Any]] = []
+    for name, root in (("", payload), ("data.", payload.get("data") if isinstance(payload, dict) else None)):
+        if isinstance(root, dict):
+            links = root.get("links")
+            found.append((name, root))
+            found.extend((name + key, root.get(key)) for key in ("pagination", "result_info", "meta", "links"))
+            found.append((name + "links.pages", links.get("pages") if isinstance(links, dict) else None))
+    return [(name, block) for name, block in found if isinstance(block, dict)]
 
 
 def _replace_param(url: str, name: str, value: str) -> str:
@@ -57,60 +82,77 @@ def _link(url: str, href: str, *, numbered_document: bool = False) -> str:
     return dest.geturl()
 
 
-def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | None:
-    if http_next:
-        return _link(url, http_next)
-    if not isinstance(body, dict):
-        return None
-    links = body.get("links")
-    for obj in (body, body.get("pagination"), body.get("result_info"), body.get("meta"), links,
-                links.get("pages") if isinstance(links, dict) else None):
-        if not isinstance(obj, dict):
-            continue
+def _next_page(url: str, body: Any, http_next: list[str], page: int) -> str | None:
+    # These signs say where the next page is: the Link header, a link, a cursor,
+    # next_page and the numbers of the pages. All of them have to say the same.
+    # has_more only says that there is one. The last_id beside it is where to go
+    # on from when no other sign says where.
+    targets = [_link(url, href) for href in http_next]
+    after: list[str] = []
+    more = False
+    for _, obj in _blocks(body):
         for name in ("next", "next_page_url", "next_url", "NextPageLink"):
             link = obj.get(name)
-            if isinstance(link, dict):
-                link = link.get("href")
-            if link is not None and link != "":
+            if isinstance(link, dict) and link:
+                link = link["href"] if "href" in link else False
+            if not _empty(link):
                 if not isinstance(link, str):
                     raise ValueError("unsupported catalog next link")
-                return _link(url, link)
+                targets.append(_link(url, link))
         for name, param in _CURSORS.items():
-            token = obj.get(name)
-            if token is not None and token != "":
+            if not _empty(token := obj.get(name)):
                 if not isinstance(token, str):
                     raise ValueError("invalid catalog cursor")
-                return _replace_param(url, param, token)
-        n = obj.get("current_page", obj.get("page"))
-        total = obj.get("total_pages", obj.get("last_page"))
-        if total is None and "total_count" in obj and n is not None:
-            count, size = obj["total_count"], obj.get("per_page")
+                targets.append(_replace_param(url, param, token))
+        totals = [obj[k] for k in ("total_pages", "last_page") if not _empty(obj.get(k))]
+        cur = [obj[k] for k in ("current_page", "page") if not _empty(obj.get(k))]
+        if not totals and cur and not _empty(count := obj.get("total_count")):
+            size = obj.get("per_page")
             if type(count) is not int or type(size) is not int or size < 1 or count < 0:
                 raise ValueError("invalid catalog count or page size")
-            total = max(1, (count + size - 1) // size)
-        if total is not None:
-            if type(n) is not int or type(total) is not int or n != page or not n <= total <= _MAX_PAGES:
+            totals.append(max(1, (count + size - 1) // size))
+        if totals:
+            if (not cur or any(type(c) is not int or c != page for c in cur)
+                    or any(type(t) is not int or not page <= t <= _MAX_PAGES for t in totals)
+                    or len(set(totals)) > 1):
                 raise ValueError("inconsistent catalog page metadata")
-            return _replace_param(url, "page", str(n + 1)) if n < total else None
-        numbered = obj.get("next_page")
-        if numbered is not None:
+            if page < totals[0]:
+                targets.append(_replace_param(url, "page", str(page + 1)))
+        if not _empty(numbered := obj.get("next_page")):
             if type(numbered) is not int or numbered != page + 1:
                 raise ValueError("invalid next catalog page")
-            return _replace_param(url, "page", str(numbered))
-        more = obj.get("has_more", obj.get("hasMore"))
-        if more is True and isinstance(obj.get("last_id"), str) and obj["last_id"]:
-            return _replace_param(url, "after_id", obj["last_id"])
-        if more is not None and more is not False:
-            raise ValueError("catalog advertises more rows without a supported cursor")
-    return None
+            targets.append(_replace_param(url, "page", str(numbered)))
+        for name in ("has_more", "hasMore"):
+            if (flag := obj.get(name)) is True:
+                more = True
+                if isinstance(obj.get("last_id"), str) and obj["last_id"]:
+                    after.append(_replace_param(url, "after_id", obj["last_id"]))
+            elif flag is not False and not _empty(flag):
+                raise ValueError("catalog advertises more rows without a supported cursor")
+    targets = targets or after
+    if more and not targets:
+        raise ValueError("catalog advertises more rows without a supported cursor")
+    if len({_url_key(t) for t in targets}) > 1:
+        raise ValueError("conflicting catalog continuation signs")
+    return targets[0] if targets else None
 
 
-def _http_next(response: object) -> str | None:
-    links = getattr(response, "links", None)
-    for link in links.values() if isinstance(links, dict) else ():
-        if "next" in link.get("rel", "").lower().split():  # RFC 8288: in any case, and one of several.
-            return link.get("url")
-    return None
+def _http_next_links(response: object) -> list[str]:
+    """The targets of rel=next, read here because httpx loses a link that has "=" in another parameter."""
+    headers = dict(getattr(response, "headers", None) or {})
+    raw = ", ".join(value for name, value in headers.items() if name.lower() == "link")
+    found: list[str] = []
+    pos = 0
+    while m := _LINK_ITEM.match(raw, pos):
+        href, params, pos = m[1], m[2], m.end()
+        if any("next" in (re.sub(r"\\(.)", r"\1", p[2]) if p[2] is not None else (p[3] or "")).lower().split()
+               for p in _LINK_PARAM.finditer(params) if p[1].lower() == "rel"):
+            found.append(href)
+    if raw[pos:].strip(" \t,"):
+        if _NEXT_REL.search(re.sub(r"\\(.)", r"\1", raw)):
+            raise ValueError("invalid catalog Link header")
+        return []
+    return found
 
 
 class TextResponse(Protocol):
@@ -135,14 +177,17 @@ def collect_text_pages(
         if size > 32_000_000 or (texts and (not source.strip() or source in texts)):
             raise ValueError("catalog document pagination made no progress or exceeded size limit")
         texts.append(source)
-        link = _http_next(response)
-        if not link and re.search(r"""\brel\s*=\s*["']?next\b""", source, flags=re.I):
+        http_links = _http_next_links(response)
+        if len({_url_key(urljoin(url, href)) for href in http_links}) > 1:
+            raise ValueError("conflicting next catalog documents")
+        link = http_links[0] if http_links else None
+        if link is None and re.search(r"""\brel\s*=\s*["']?next\b""", source, flags=re.I):
             tags = BeautifulSoup(source, "html.parser").select("link[rel~=next][href], a[rel~=next][href]")
             targets = {str(tag["href"]) for tag in tags}
             if len(targets) > 1:
                 raise ValueError("conflicting next catalog documents")
-            link = next(iter(targets), None)
-        if not link:
+            link = next(iter(targets), None) or None
+        if link is None:
             return "\n".join(texts)
         dest = urlsplit(urljoin(url, link))
         # Documentation generators also mark the next article rel=next.
@@ -163,16 +208,12 @@ def collect_text_pages(
     raise AssertionError("unreachable")
 
 
-def _page_contract(payload: Any) -> tuple[str, Any, Any] | None:
+def _page_contract(payload: Any) -> tuple[tuple[str, str, Any, Any], ...]:
     """A numbered feed cannot lose or change its advertised extent mid-walk."""
-    if isinstance(payload, dict):
-        for key in ("pagination", "result_info", "meta", ""):
-            block = payload.get(key) if key else payload
-            if isinstance(block, dict) and ("page" in block or "current_page" in block):
-                for total in ("total_pages", "last_page", "total_count"):
-                    if total in block:
-                        return key, block[total], block.get("per_page")
-    return None
+    return tuple(
+        (name, total, block[total], None if _empty(block.get("per_page")) else block.get("per_page"))
+        for name, block in _blocks(payload) if any(not _empty(block.get(k)) for k in ("page", "current_page"))
+        for total in ("total_pages", "last_page", "total_count") if not _empty(block.get(total)))
 
 
 def price_fields(payload: Any) -> list[str]:
@@ -220,13 +261,13 @@ def collect_catalog(
 ) -> tuple[Any, bool]:
     """Return a complete list or raise. A partial read must never feed the manifest writer."""
     response = first
-    seen_urls = {url}
+    seen_urls = {_url_key(url)}
     seen_pages: set[bytes] = set()
     seen_ids: set[str] = set()
     combined: list[Any] = []
     row_key: tuple[str, ...] = ()
     expected_count: int | None = None
-    contract: tuple[str, Any, Any] | None = None
+    contract: tuple[tuple[str, str, Any, Any], ...] = ()
     for page in range(1, _MAX_PAGES + 1):
         response.raise_for_status()
         if getattr(response, "status_code", 200) == 206:
@@ -239,9 +280,7 @@ def collect_catalog(
         elif _page_contract(payload) != contract:
             raise ValueError("catalog pagination contract changed between pages")
         nested = payload.get("data") if isinstance(payload, dict) else None
-        target = _next_page(url, payload, _http_next(response), page)
-        if target is None and isinstance(nested, dict):
-            target = _next_page(url, nested, None, page)
+        target = _next_page(url, payload, _http_next_links(response), page)
         if isinstance(payload, dict):
             counts = []
             for block in (payload, payload.get("result_info"), payload.get("pagination"), payload.get("meta")):
@@ -289,9 +328,9 @@ def collect_catalog(
             if len(key) == 2:
                 return {**payload, "data": {**nested, key[-1]: combined}}, True
             return (combined if not key else {**payload, key[0]: combined}), True
-        if target in seen_urls or page == _MAX_PAGES:
+        if (target_key := _url_key(target)) in seen_urls or page == _MAX_PAGES:
             raise ValueError("catalog pagination loop or page limit exceeded")
-        seen_urls.add(target)
+        seen_urls.add(target_key)
         url, response = target, get_next(target)
     raise AssertionError("unreachable")
 
