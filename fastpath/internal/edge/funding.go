@@ -35,8 +35,9 @@ import (
 //   - no row marked, and neither a row's headroom nor their sum at or above
 //     the hold: the balance ran out, funding_unchecked, counted and never
 //     paged;
-//   - a row marked now, and none when Go read the facts it decided on, within
-//     factsAge of the decision: funding_lag, counted and never paged;
+//   - a row marked now, or at the read Python's refusal names (below), and
+//     none when Go read the facts it decided on, within factsAge of the
+//     decision: funding_lag, counted and never paged;
 //   - a row marked then too, a row or the sum covering the hold, or no read:
 //     it stays the would-admit and pages, with the reason beside it.
 //
@@ -83,8 +84,10 @@ import (
 // on (CreditRefusalReadHeader), and rows that cover are settled by it
 // (fundingRefusal.covered): Python's own read short of the hold and, when it
 // was a snapshot, the same rows re-read at its exact read timestamp short and
-// unmarked too, is ClassFundingRace, counted and never paged; anything else
-// still pages, the reason beside it.
+// unmarked too, is ClassFundingRace, counted and never paged. Marked at that
+// timestamp, the workspace owed for a moment, less than the shadow took to
+// read: that mark is held to the facts Go decided on as one that stands is.
+// Anything else still pages, the reason beside it.
 
 // ShadowCreditReader reads a workspace's credit rows
 // (store.Store.ReadCreditStanding) for the shadow's settling of a credit
@@ -114,8 +117,9 @@ const ClassFundingUnchecked = "funding_unchecked"
 const ClassFundingRace = "funding_race"
 
 // ClassFundingLag: Python refused the request for credit, Go would have
-// answered, and the workspace's rows read after the refusal carry a debt
-// mark they did not carry when Go read the facts it decided on (or, sharing
+// answered, and the workspace's rows carry a debt mark, read after the
+// refusal or, where they cover the hold by then, at the read it stands on,
+// which they did not carry when Go read the facts it decided on (or, sharing
 // a burst's re-read, at an instant of the factsAge before its decision): the
 // 15 s lag decision 17 allows. Neither an agreement nor a would-admit:
 // counted, never paged.
@@ -231,9 +235,10 @@ const (
 	// or late read, a timestamp past the version retention).
 	raceLimiter = "limiter"
 	raceUnread  = "unread"
-	// raceRereadMarked, raceRereadCovers: the rows re-read at Python's read
-	// timestamp carried a debt mark, or reached the hold: not the rows
-	// Python's figures say it read.
+	// raceRereadMarked: the rows re-read at Python's read timestamp carried a
+	// debt mark, gone by the shadow's own read: no race, and settled as a lag
+	// is (fundingRead.lag). raceRereadCovers: they reached the hold, and are
+	// not the rows Python's figures say it read.
 	raceRereadMarked = "reread_marked"
 	raceRereadCovers = "reread_covers"
 )
@@ -469,10 +474,15 @@ func (p *fundingRefusal) covered() bool {
 
 // reread settles a covered refusal by the workspace's rows as they stood at
 // the read timestamp Python's 402 names.
-func (p *fundingRefusal) reread(standing store.CreditStanding, err error) {
+//
+// Rows marked then, and no more when the shadow read them, are a mark that
+// came and went: Python refused on it, so the refusal is no race, and it is
+// held to the facts Go decided on as a mark that stands is (marked: false
+// when it needs those).
+func (p *fundingRefusal) reread(standing store.CreditStanding, err error) bool {
 	if err != nil {
 		p.race(raceUnread)
-		return
+		return true
 	}
 	f := p.r.funding
 	covers, sum, most := creditCovers(standing.Headroom, f.hold)
@@ -482,11 +492,13 @@ func (p *fundingRefusal) reread(standing store.CreditStanding, err error) {
 		p.race(raceRows)
 	case standing.Marked:
 		p.race(raceRereadMarked)
+		return p.marked()
 	case covers:
 		p.race(raceRereadCovers)
 	default:
 		p.race(raceConfirmed)
 	}
+	return true
 }
 
 // race is why a covered refusal is or is not a race.
@@ -497,10 +509,10 @@ func (p *fundingRefusal) race(why string) {
 	}
 }
 
-// marked settles a credit refusal whose rows, read after it, were marked:
-// not by them (false), but by the same rows as Go read the facts it decided
-// on (rereadFacts), or, when those were not read in the factsAge before it
-// decided, as the would-admit.
+// marked settles a credit refusal whose rows were marked, read after it or
+// re-read at Python's read: not by them (false), but by the same rows as Go
+// read the facts it decided on (rereadFacts), or, when those were not read in
+// the factsAge before it decided, as the would-admit.
 func (p *fundingRefusal) marked() bool {
 	if p.snapshot.IsZero() || p.facts.IsZero() || p.facts.After(p.decided) || p.decided.Sub(p.facts) > factsAge {
 		p.lag(lagFactsAged)
@@ -577,8 +589,9 @@ const fundingWait = 2 * time.Second
 // fifth of a second apart (the only workspace refused, its rows short, its
 // reads quick) it reaches its bound at some 2,500 refusals a second. Marked
 // rows, whose refusals wait for two shared reads, reach it at some 850, and
-// covered refusals, which each wait for a re-read of their own, at some 250,
-// where nearly all of them page for want of a token.
+// covered refusals, which each wait for a re-read of their own (and, where
+// that finds a mark, for one more that they share), at some 250, where nearly
+// all of them page for want of a token.
 const (
 	fundingHeld     = 4096
 	fundingHeldEach = 512
@@ -810,18 +823,20 @@ func (q *fundingQueue) read(l *fundingLane, need fundingNeed, at time.Time, ps [
 	})
 	var settled, again []*fundingRefusal
 	for _, p := range ps {
+		done := true
 		switch need {
 		case needsPython:
-			p.reread(standing, err)
+			done = p.reread(standing, err)
 		case needsFacts:
 			p.rereadFacts(at, standing, err)
 		default:
-			if !p.read(standing, err) {
-				again = append(again, p)
-				continue
-			}
+			done = p.read(standing, err)
 		}
-		settled = append(settled, p)
+		if done {
+			settled = append(settled, p)
+		} else {
+			again = append(again, p)
+		}
 	}
 	if len(again) > 0 {
 		q.mu.Lock()
