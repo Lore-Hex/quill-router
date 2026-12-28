@@ -1642,7 +1642,7 @@ resource "google_compute_instance" "fastpath_node" {
   # no -region-range from their attributes. 23 was made first and alone, and 24 by a
   # change of its own, once 23 had been verified and had served for an hour with
   # nothing paged. 21 and 22 were drained one at a time, left the edge backend in one
-  # apply, and are removed by a change each, 21 first. Each node is in a zone of its
+  # apply, and were removed by a change each. Each node is in a zone of its
   # own, 24 in us-central1-f, also while they stand beside those they replace: the
   # control plane tries two nodes a call, so with two of them in one zone the loss of
   # that zone could take both tries.
@@ -1658,7 +1658,6 @@ resource "google_compute_instance" "fastpath_node" {
   # step 2, read beside 18 for an hour (step 3). The nodes that have taken
   # their places since carry the same value.
   for_each = {
-    "tr-fastpath-22" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-23" = { zone = "us-central1-c", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-24" = { zone = "us-central1-f", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }
