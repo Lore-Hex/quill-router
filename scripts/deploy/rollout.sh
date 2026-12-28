@@ -849,6 +849,13 @@ ENV_VARS=(
   # list lives in fastpath_lists.sh, shared with the enabler job.
   "TR_FASTPATH_PILOT_ALL=true"
   "TR_FASTPATH_PILOT_EXCLUDE=${TR_FASTPATH_PILOT_EXCLUDE}"
+  # The regions whose own edge may admit, which each region's edge policy names
+  # (docs/design/fast-admission-regions.md section 5 rule 7). us-east4 is here
+  # before it has a node, and that lets nobody in by itself: no balancer leads to
+  # an edge there, and its routers admit only once it is in the list of cells
+  # below too. A literal, so no revision inherits it. The way back is
+  # us-central1 alone, with its test.
+  "TR_FASTPATH_PILOT_REGIONS=us-central1,us-east4"
   # Whose nodes every region's routers ask, and the settle drain with them
   # (docs/design/fast-admission-regions.md section 5 rule 7): each cell a region
   # and the range of its nodes' addresses. A node of a region that is not here is
