@@ -240,15 +240,18 @@ moving the cursor. All windows share the existing twenty-page / 20,000-source-re
 budget and a sixty-second source deadline. Page requests use at most ten seconds.
 This runs off the inference path, with no Spanner access or additional worker.
 Dense or slow windows retry next run; incomplete pages never advance the cursor.
-In a burst of more than about 1,300 audits a minute a window with its overlap does
-not fit into twenty pages, so the cursor stands still until the window is an hour
-old and is read without the overlap. The collector then runs about an hour late,
+Where a window and its overlap hold more audits than twenty pages (about 1,300 a
+minute for the whole fifteen minutes, or a shorter and denser burst), the cursor
+stands still until the window is an hour old and is read without the overlap. The
+collector then runs about an hour late,
 and usually comes back to the present once traffic is light again; while traffic
 stays steady it can remain most of an hour behind, which fires no alert. The lag's
 alert is therefore at two hours, not at one, where it fired just as the catching up
-began (December 28). The recovery is not guaranteed: more audits in one window, or
-in the one re-read of a settled tail, than twenty pages hold, or more than the
-checkpoint's cap, keep the cursor where it is, and then the alert is right.
+began (December 28). A settled window that is too dense for one run is narrowed
+for the next one (below, "Gateway audit replay has a separate budget"), which costs
+some runs. Two things keep the cursor where it is, and then the alert is right:
+more audits than twenty pages hold in the one re-read of a settled tail, which is
+never narrowed, and more audits than the checkpoint's cap.
 The 20,000-audit checkpoint cap still fails rather than truncating records.
 The source filter and projector read the audit line from `jsonPayload.message`
 or `jsonPayload.MESSAGE`: Confidential Space launcher images wrote `MESSAGE`
