@@ -257,8 +257,7 @@ def test_the_second_regions_nodes_have_a_way_out_and_none_in() -> None:
 
 def test_the_routers_ask_the_nodes_of_every_region_that_the_balancer_sends_to() -> None:
     """Each by the addresses that its nodes have. Without a list a cell on trial would
-    be asked too, for it serves. A region that joins is in the list first: what an edge
-    of it admits, a router may be asked about."""
+    be asked too, for it serves. A region that joins may be in the list first."""
     [cells] = [value for name, value in env_vars_of((ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8"))
                if name == "TR_FASTPATH_CELLS"]
     # A router starts with it, and reads as many.
