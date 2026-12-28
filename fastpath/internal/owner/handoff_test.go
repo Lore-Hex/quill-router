@@ -1821,13 +1821,30 @@ func TestAReleaseSkipsAHoldThatHeartbeated(t *testing.T) {
 		last = max(last, a.Auth)
 	}
 	f.clock.advance(70 * time.Second)
+	// The lease's flusher and shortfall writer take its lock too. While one is
+	// woken ahead of the heartbeat and does not run, the pass can take the lock
+	// again and again (giveWay), and release the last hold. So both are at rest
+	// until the heartbeat is in: the flusher waits for the checkpoint's
+	// acknowledgement, which comes then, and the writer for a shortfall.
+	f.log.hold()
+	f.lease.checkpoint()
+	waitFor(t, "the rest of the flusher and the shortfall writer", func() bool {
+		return blockedCount("waiter.Wait", "select") > 0 && blockedCount("(*Lease).writeShortfalls", "select") > 0
+	})
 	beat := make(chan error, 1)
 	n, beaten := 0, false // The hook's, which runs under the lease's lock.
 	var answered atomic.Bool
 	f.log.mu.Lock()
 	f.log.onPublish = func(data []byte) {
 		if !bytes.Contains(data, []byte(`"kind":"release"`)) {
-			beaten = beaten || bytes.Contains(data, []byte(`"kind":"hb"`))
+			hb := bytes.Contains(data, []byte(`"kind":"hb"`))
+			if hb && f.log.holding {
+				// The flusher goes on beside the pass, as far as this
+				// heartbeat: that is acknowledged once the pass is over.
+				close(f.log.release)
+				f.log.release = make(chan struct{})
+			}
+			beaten = beaten || hb
 			return
 		}
 		if n++; n == 1 {
@@ -1848,6 +1865,7 @@ func TestAReleaseSkipsAHoldThatHeartbeated(t *testing.T) {
 	if err := f.owner.Reap(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	f.log.letGo()
 	if err := <-beat; err != nil {
 		t.Fatalf("the heartbeat: %v", err)
 	}
@@ -1890,6 +1908,13 @@ func TestAHandOffInterruptsARepublish(t *testing.T) {
 	f.clock.advance(70 * time.Second)
 	f.log.hold()
 	reapPass(t, f)
+	// The lease's shortfall writer takes its lock too. While it is woken ahead
+	// of the hand-off and does not run, the flusher can take the lock again and
+	// again (giveWay), and republish the whole backlog. So the writer is at rest
+	// before the republish: it waits for a shortfall.
+	waitFor(t, "the rest of the shortfall writer", func() bool {
+		return blockedCount("(*Lease).writeShortfalls", "select") > 0
+	})
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	handedOff := make(chan error, 1)
@@ -1899,11 +1924,7 @@ func TestAHandOffInterruptsARepublish(t *testing.T) {
 	f.log.onRepublish = func() { // Runs under the lease's lock.
 		n := republished.Add(1)
 		if n == 1 {
-			go func() {
-				err := f.owner.Handoff(ended)
-				over.Store(true)
-				handedOff <- err
-			}()
+			go func() { handedOff <- f.owner.Handoff(ended) }()
 		}
 		if n%republishBatch == 1 {
 			giveWay(over.Load, "(*Lease).handoff", "(*Owner).release")
@@ -1911,10 +1932,12 @@ func TestAHandOffInterruptsARepublish(t *testing.T) {
 	}
 	f.log.mu.Unlock()
 	f.log.letGoFailing(errors.New("the publish failed"))
-	if err := <-handedOff; !errors.Is(err, context.Canceled) {
+	err := <-handedOff
+	afterHandoff := int(republished.Load()) // a batch begun after the lease was let go holds on until over
+	over.Store(true)
+	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("a hand-off whose time ran out: %v", err)
 	}
-	afterHandoff := int(republished.Load())
 	if _, ok := f.owner.Lease("lease-1"); ok {
 		t.Fatal("the hand-off kept the lease")
 	}
