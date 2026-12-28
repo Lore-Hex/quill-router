@@ -2465,6 +2465,18 @@ For each node, one at a time, the other serving:
    before the balancer sees the edge serving, and leaving the other node
    then would leave the balancer no edge to send to.
 
+**A node of `us-east4` while its cell is on trial** is behind no balancer, which
+says nothing of it. Leave out the waits for `UNHEALTHY`, for `HEALTHY` and of 24 s,
+do all else as above, and read a new passing line of its minute check instead ("The
+second region's check") before going on. It is marked and stopped like the others:
+its own check gives it leases.
+
+**While `us-east4` has a node, the pinned release takes the flags of that check**
+(`tests/test_fastpath_region_nodes.py` holds it). To go back to a release from
+before `-check` (`f04ded16c` is the first that is pinned with it), give up that cell
+first, in the order of section 7 of `docs/design/fast-admission-regions.md`: its
+nodes are gone before the pin changes.
+
 ## A flag the unit passes
 
 The unit starts the pinned release's command with the flags in

@@ -1,8 +1,8 @@
-# What the fast path's second region needs before its first node
+# What the fast path's second region needed before its first node
 # (docs/design/fast-admission-regions.md, section 5): topics, subscriptions,
 # archives and a release bucket of its own, each like the first region's in
 # infra/fastpath.tf, whose comments give the reasons. The release job writes the
-# bucket, and nothing else here is written or read yet. The names are the ones
+# bucket, and that region's nodes write and read the rest. The names are the ones
 # that the code gives a region (settlelog.Names and settlelog.Archive), and a
 # node of either region runs as the one account.
 locals {
