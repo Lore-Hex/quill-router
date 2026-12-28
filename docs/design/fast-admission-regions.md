@@ -1,8 +1,8 @@
 # The fast path when a region is lost
 
-Status: the nodes are in us-central1 alone, and nothing of part two runs. An empty
-settle log and empty archives for us-east4 are in `infra/fastpath_second_region.tf`. Section 9 lists the steps; the code of its step 5 comes
-in pieces that change nothing for one region.
+Status: us-central1's nodes serve, and us-east4 is on trial (section 9, step 8): it has
+a first node, which no customer's request reaches. Its settle log and archives are in
+`infra/fastpath_second_region.tf`. Section 9 lists the steps.
 
 This builds on section 4 of
 [`fast-admission-and-batched-settlement.md`](fast-admission-and-batched-settlement.md)
@@ -240,8 +240,13 @@ has it.
    from two nodes that do not answer at all.
 7. **Two settings, and not one.** *Which edge admits* is in the policy of each
    region, and us-east4's allows its own edge from the first day. That lets
-   nobody in by itself: until step 10 no balancer leads to that edge, and the
-   firewall lets in the test program of section 6 and no one else. *Which cells
+   nobody in by itself: until step 10 no balancer leads to that edge. A machine
+   or service on our own network can open its port, as it can that of
+   us-central1's edge: the firewall closes the billing port alone
+   (`infra/fastpath_door_firewall.tf`). Its own health aside, what the edge
+   answers by itself has to bring the gateways' internal token, and an authorize
+   the signature of a verified gateway too. The rest it passes on to its
+   region's Python, which asks for the same as ever. *Which cells
    Python asks* is a list, its own region's first: `TR_FASTPATH_CELLS`, each
    cell a region and the range of its nodes' addresses, on every region's
    routers and on the settle drain. A Python whose region is in the first
@@ -367,7 +372,9 @@ still have it in its memory, and its front doors have had no request, terminals
 for the other cell's leases among them; no new grant; every one of its leases
 **closed**; its records staged to the last. Only then do its auditors and stager
 stop. A record that a front door published there may be the one that the other
-cell's work waits for.
+cell's work waits for. The last node can still leave a message in each of its two
+subscriptions that nothing reads then; the same section of the runbook says how that is
+seen and cleared.
 
 ## 8. What must be shown
 

@@ -316,10 +316,10 @@
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 57,
+    "model_count": 58,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 111,
+    "route_count": 113,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },

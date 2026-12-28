@@ -226,7 +226,7 @@ def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
     # Only those of the region whose nodes the route goes to, as the policy has it.
     for what in KINDS.values():
         for its in (query.replace("edge settles:", f"edge {what}:"), last[0].replace("edge settles:", f"edge {what}:")):
-            for zone, read in (("us-central1-a", True), ("us-central1-f", True), ("us-east4-a", False), ("us-east4-b", False)):
+            for zone, read in (*((f"us-central1-{one}", True) for one in "abcf"), *((f"us-east4-{one}", False) for one in "abc")):
                 line = journal(_minute(what, {"same": 1}))
                 line["resource"]["labels"]["zone"] = zone
                 assert matches(its, line) is read, (what, zone)

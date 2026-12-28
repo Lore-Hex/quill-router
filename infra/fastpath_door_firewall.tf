@@ -18,8 +18,7 @@ locals {
   # The port in each node's address (fastpath_node_startup.sh.tftpl).
   fastpath_door_port       = 8080
   fastpath_door_client_tag = "tr-fastpath-client"
-  # The default network's subnet in us-central1, where each node is, and in
-  # us-east4, where the second region's will be.
+  # The default network's subnet in each of the two regions that have nodes.
   fastpath_door_ranges = [for region in [local.fastpath_region, local.fastpath_second_region] : local.flow_log_subnets[region]]
   # Whether the rule that refuses everyone else is on. Off, the two allow rules
   # change nothing: a network without an egress rule allows everything out.

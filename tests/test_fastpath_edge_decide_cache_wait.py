@@ -186,17 +186,18 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
     waits = _node_cache_waits(tf)
     assert [name for name, wait in waits.items() if wait and int(name.rsplit("-", 1)[1]) < FIRST_READING_NODE] == []
     # 17 was the canary, read beside 18 for an hour (the runbook's step 3).
-    # 21 and 22 carry the runbook's value. They took the places of 19 and 20,
-    # each made by a change of its own (docs/runbooks/fastpath-deploy.md, "A
-    # flag the unit passes"). 23 and 24 take theirs, each by a change of its own too.
-    assert waits == {f"tr-fastpath-{number}": "100ms" for number in (21, 22, 23, 24)}
+    # 23 and 24 carry the runbook's value. They took the places of 21 and 22, as those
+    # had taken the places of 19 and 20, each made by a change of its own
+    # (docs/runbooks/fastpath-deploy.md, "A flag the unit passes"). 25 is the second
+    # region's first.
+    assert waits == {f"tr-fastpath-{number}": "100ms" for number in (23, 24, 25)}
     # What the configuration comes to: where each is and of what size, under its
     # entry's name, which is what the runbook's commands look a machine up by.
     nodes = Infra().of("google_compute_instance.fastpath_node")
     assert {name: (node.get("name"), node.get("zone"), node.get("machine_type")) for name, node in nodes.items()} == {
         name: (name, zone, "e2-standard-4")
-        for name, zone in (("tr-fastpath-21", "us-central1-a"), ("tr-fastpath-22", "us-central1-b"),
-                           ("tr-fastpath-23", "us-central1-c"), ("tr-fastpath-24", "us-central1-f"))
+        for name, zone in (("tr-fastpath-23", "us-central1-c"), ("tr-fastpath-24", "us-central1-f"),
+                           ("tr-fastpath-25", "us-east4-a"))
     }
 
 
