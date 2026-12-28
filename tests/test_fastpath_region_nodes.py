@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from tests.gcp_network import given, is_the_network, subnet, subnet_of
 from tests.terraform_eval import Infra, Resource
 from tests.test_fastpath_p1 import _command_flags, _flag_takes_a_word, _source_at
 
@@ -188,7 +189,9 @@ def test_a_node_may_stand_in_any_zone_of_its_region(zone: str, bucket: str) -> N
 def _says(block: Resource) -> dict[str, Any]:
     """All that a block says, what is in it as well, but for what a plan does with it."""
     inner = [(names, Resource("", body, block.scope)) for names, body in block.body.blocks if names != ("lifecycle",)]
-    return {**{name: block.get(name) for name in block.body.given if name != "depends_on"},
+    # Which subnet it is in may be said in several ways: subnet_of() reads them.
+    apart = {"depends_on", "network", "subnetwork", "subnetwork_project"}
+    return {**{name: block.get(name) for name in block.body.given if name not in apart},
             **{f"{' '.join(names)} {at}": _says(of) for at, (names, of) in enumerate(inner)}}
 
 
@@ -197,6 +200,8 @@ def test_a_second_regions_node_is_made_as_one_of_the_firsts_is() -> None:
     first, second = (_says(infra.of(NODE)[name]) for name in ("one", "east"))
     assert {name for name in first.keys() | second.keys() if first.get(name) != second.get(name)} == {
         "name", "zone", "metadata", "metadata_startup_script"}
+    assert [subnet_of(infra, infra.of(NODE)[name]) for name in ("one", "east")] == [
+        (infra.local("gcp_project_id"), region, "default") for region in ("us-central1", "us-east4")]
     # What a node has of its own is had alike in both regions, its own wait or the fleet's.
     entries = [(node.get("zone").rsplit("-", 1)[0], (node.get("machine_type"), node.get("metadata").get("fastpath-edge-decide-cache-wait")))
                for node in Infra().of(NODE).values()]
@@ -215,6 +220,37 @@ def test_a_node_is_made_only_once_its_account_may_read_what_it_reads() -> None:
         ("pubsub_subscription", "second_subscriber"), ("pubsub_subscription", "second_subscription_viewer"),
         ("storage_bucket", "second_releases_reader"),
     )} <= names
+
+
+def test_the_second_regions_nodes_have_a_way_out_and_none_in() -> None:
+    """No node has an address outside the network, and what one installs and calls is
+    outside it. The first region's gateway is older than the configuration."""
+    infra = Infra()
+    project = infra.local("gcp_project_id")
+    # The nodes there are, and one of each kind.
+    for fleet in (infra, _fleet()):
+        for name, node in fleet.of(NODE).items():
+            (nic,) = node.blocks("network_interface")
+            assert not nic.blocks("access_config") and not nic.blocks("ipv6_access_config"), name
+            assert given(node, "project", project) == project, name
+            assert subnet_of(fleet, node) == (project, node.get("zone").rsplit("-", 1)[0], "default"), name
+    router, gateway = (infra.of(f"google_compute_{kind}.fastpath_second") for kind in ("router", "router_nat"))
+    assert router.get("region") == "us-east4" and is_the_network(infra, router.get("network"))
+    assert [gateway.get(key) for key in ("region", "router")] == [router.get(key) for key in ("region", "name")]
+
+    assert {given(thing, "project", project) for thing in (router, gateway)} == {project}
+    # Google finds its own addresses, and gives them to this subnet alone.
+    assert gateway.get("nat_ip_allocate_option") == "AUTO_ONLY"
+    assert gateway.get("source_subnetwork_ip_ranges_to_nat") == "LIST_OF_SUBNETWORKS"
+    (served,) = gateway.blocks("subnetwork")
+    # A node has its subnet's own addresses, and none of a range beside them.
+    assert set(served.get("source_ip_ranges_to_nat")) in ({"ALL_IP_RANGES"}, {"PRIMARY_IP_RANGE"})
+    assert not given(served, "secondary_ip_range_names", [])
+    # It serves machines, on the way to the outside.
+    assert "ENDPOINT_TYPE_VM" in given(gateway, "endpoint_types", ["ENDPOINT_TYPE_VM"])
+    assert given(gateway, "type", "PUBLIC") == "PUBLIC"
+    assert not any(given(gateway, name, []) for name in ("nat_ips", "initial_nat_ips", "drain_nat_ips"))
+    assert subnet(infra, served.get("name"), project, "us-east4") == (project, "us-east4", "default")
 
 
 def test_the_first_regions_nodes_have_their_range_before_the_second_has_a_node() -> None:

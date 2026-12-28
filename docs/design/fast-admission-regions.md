@@ -63,7 +63,7 @@ which never leads to the nodes. The rest needs these:
 | What | Today | What it gets |
 |---|---|---|
 | Retried authorizes, and all of the control plane | one backend with Python's four regions. The balancer picks the nearest, and nothing tells it that a region answers with errors. So the gateways next to us-central1 would go on asking it | below |
-| Retried settles, every refund, 99 of 100 heartbeats | one backend with us-central1's Python alone | below |
+| Retried settles, every refund, and the heartbeats that `fastpath_edge_heartbeat_weight` does not send to the nodes, retried ones among them | one backend with us-central1's Python alone | below |
 | The settle outbox | a worker, and a scheduled drain behind it, both in us-central1. Without them two things wait: an intent in the outbox that its own request did not finish, and the reservation of a request whose gateway died. Neither is lost by waiting, but what they have not booked or given back stays reserved | one command in the runbook below, which starts the same schedule in us-east4 every minute, against the router there. Nothing stands by for it on a normal day: a second worker would be on all year, and a paused schedule would keep an old token after the next rotation. An intent of a leased request is not given up because the fast path has not decided it, however long an outage lasts: such a try does not count towards the eight, unless the intent has no creation time. What else counted before still does |
 | The deploy watchdog | cannot tell what a backend of two regions served, and drops what it cannot match with Terraform | nothing for now: it watches deploys, and none runs while the runbook is in use |
 | Terraform | its state is in us-central1 | the way back in an outage is a `gcloud` command in a runbook, not an apply |
@@ -257,10 +257,10 @@ has it.
   script and one set of money settings, flags and release. What differs by
   region is computed from the zone (`local.fastpath_cells`,
   `infra/fastpath_second_region.tf`).
-- us-east4 gets its topics, subscriptions, archives, grants and a NAT gateway,
-  as new resources (`infra/fastpath_second_region.tf`, all but the gateway,
-  which costs money while it stands idle). The live ones keep their names: an
-  apply refuses to delete.
+- us-east4 gets its topics, subscriptions, archives and grants
+  (`infra/fastpath_second_region.tf`) and a NAT gateway
+  (`infra/fastpath_second_region_nat.tf`), as new resources. The live ones keep
+  their names: an apply refuses to delete.
 - The edge of us-east4's nodes has us-east4's Python as its upstream, with the
   snapshot and the policy of `gcp/us-east4`.
 - The billing port's firewall rules name us-central1's range. They get both.
