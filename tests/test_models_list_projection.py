@@ -458,6 +458,17 @@ def test_openapi_documents_the_include_and_view_parameters(client: TestClient) -
             ),
             "schema": {"type": "string", "enum": ["compact"]},
         },
+        {
+            "name": "output_modalities",
+            "in": "query",
+            "required": False,
+            "description": (
+                "Comma-separated output modalities (for example text, image, "
+                "video, speech, transcription, embeddings). Matches models "
+                "with ANY listed type; pass all to disable the filter."
+            ),
+            "schema": {"type": "string"},
+        },
     ]
     assert "?include=endpoints" in operation["description"]
     assert "?view=compact" in operation["description"]
@@ -529,3 +540,141 @@ def test_public_endpoints_route_is_gzip_encoded_on_request(client: TestClient) -
     assert "content-encoding" not in identity.headers
     assert compressed.headers["content-encoding"] == "gzip"
     assert compressed.content == identity.content
+
+
+def _model_ids(client: TestClient, query: str = "") -> set[str]:
+    path = f"/v1/models?{query}" if query else "/v1/models"
+    response = client.get(path, headers=IDENTITY)
+    assert response.status_code == 200
+    return {str(row["id"]) for row in response.json()["data"]}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "output_modalities=text,embeddings",
+        "output_modalities=text&output_modalities=embeddings",
+        "output_modalities=TEXT,EMBEDDINGS",
+        "output_modalities=text,%20embeddings",
+    ],
+)
+def test_output_modalities_filter_matches_any_requested_type(
+    client: TestClient,
+    query: str,
+) -> None:
+    text_ids = _model_ids(client, "output_modalities=text")
+    embedding_ids = _model_ids(client, "output_modalities=embeddings")
+
+    assert text_ids
+    assert embedding_ids
+    assert not (text_ids <= embedding_ids)
+    assert not (embedding_ids <= text_ids)
+    assert _model_ids(client, query) == text_ids | embedding_ids
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "output_modalities=all",
+        "output_modalities=ALL",
+        "output_modalities=text,all",
+    ],
+)
+def test_output_modalities_all_disables_the_filter(
+    client: TestClient,
+    query: str,
+) -> None:
+    all_ids = _model_ids(client)
+
+    assert all_ids
+    assert _model_ids(client, "output_modalities=text") < all_ids
+    assert _model_ids(client, query) == all_ids
+
+
+def test_output_modalities_text_and_image_keeps_all_text_and_active_image_models(
+    client: TestClient,
+) -> None:
+    text_ids = _model_ids(client, "output_modalities=text")
+    image_ids = _model_ids(client, "output_modalities=image")
+    combined_ids = _model_ids(client, "output_modalities=text,image")
+
+    assert text_ids
+    assert image_ids
+    assert text_ids <= combined_ids
+    assert combined_ids == text_ids | image_ids
+
+
+def test_image_only_model_without_endpoints_is_excluded_from_image_and_text_image(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_rows = client.get("/v1/models?output_modalities=image", headers=IDENTITY).json()["data"]
+    image_only_id = str(
+        next(
+            row["id"]
+            for row in image_rows
+            if {str(m).lower() for m in row["architecture"]["output_modalities"]} == {"image"}
+        )
+    )
+    before_image = _model_ids(client, "output_modalities=image")
+    before_text_image = _model_ids(client, "output_modalities=text,image")
+    assert image_only_id in before_image
+    assert image_only_id in before_text_image
+
+    original = catalog_routes.endpoints_for_model
+
+    def without_one(model_id: str) -> list[Any]:
+        return [] if model_id == image_only_id else original(model_id)
+
+    monkeypatch.setattr(catalog_routes, "endpoints_for_model", without_one)
+
+    after_image = _model_ids(client, "output_modalities=image")
+    after_text_image = _model_ids(client, "output_modalities=text,image")
+    assert image_only_id not in after_image
+    assert image_only_id not in after_text_image
+    assert after_image == before_image - {image_only_id}
+    assert after_text_image == before_text_image - {image_only_id}
+
+
+def test_output_modalities_unknown_and_empty_values(client: TestClient) -> None:
+    nope = client.get("/v1/models?output_modalities=nope", headers=IDENTITY)
+    assert nope.status_code == 200
+    assert nope.json() == {"object": "list", "data": []}
+
+    text_ids = _model_ids(client, "output_modalities=text")
+    assert text_ids
+    assert _model_ids(client, "output_modalities=text,nope") == text_ids
+
+    all_ids = _model_ids(client)
+    assert all_ids
+    assert _model_ids(client, "output_modalities=") == all_ids
+
+
+def test_output_modalities_filter_combines_with_other_filters(client: TestClient) -> None:
+    union_ids = _model_ids(client, "output_modalities=text,embeddings")
+    open_weight_ids = _model_ids(client, "open_weights=true")
+    combined_ids = _model_ids(client, "output_modalities=text,embeddings&open_weights=true")
+
+    assert union_ids
+    assert open_weight_ids
+    assert combined_ids
+    assert combined_ids == (union_ids & open_weight_ids)
+    assert _model_ids(client, "output_modalities=all&open_weights=true") == open_weight_ids
+
+
+@pytest.mark.parametrize("query", ["", "view=compact", "include=endpoints"])
+def test_every_model_row_has_openai_object_and_owned_by(
+    client: TestClient,
+    query: str,
+) -> None:
+    path = f"/v1/models?{query}" if query else "/v1/models"
+    response = client.get(path, headers=IDENTITY)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["object"] == "list"
+    rows = body["data"]
+    assert rows
+    for row in rows:
+        assert list(row)[:3] == ["id", "object", "owned_by"], row["id"]
+        assert row["object"] == "model", row["id"]
+        assert row["owned_by"] == row["id"].split("/")[0], row["id"]

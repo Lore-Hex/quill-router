@@ -511,24 +511,19 @@ def _public_model_matches_filters(shape: dict[str, Any], request: Request) -> bo
     }
     if not requested_parameters.issubset(supported_parameters):
         return False
-    requested_output_modalities = {
-        modality.strip().lower()
-        for raw in request.query_params.getlist("output_modalities")
-        for modality in raw.split(",")
-        if modality.strip()
-    }
-    if requested_output_modalities:
-        if "image" in requested_output_modalities and not endpoints_for_model(
-            str(shape.get("id") or "")
-        ):
-            return False
+    requested_output_modalities = _query_tokens(request, "output_modalities")
+    if requested_output_modalities and "all" not in requested_output_modalities:
         architecture = shape.get("architecture")
-        output_modalities = (
-            architecture.get("output_modalities", []) if isinstance(architecture, dict) else []
+        raw_output_modalities = (
+            architecture.get("output_modalities") or [] if isinstance(architecture, dict) else []
         )
-        if not requested_output_modalities.issubset(
-            {str(modality).lower() for modality in output_modalities}
-        ):
+        matched = requested_output_modalities & {
+            str(modality).lower() for modality in raw_output_modalities
+        }
+        # Image output counts only when the model has an active route, matching /v1/images/models.
+        if "image" in matched and not endpoints_for_model(str(shape.get("id") or "")):
+            matched.discard("image")
+        if not matched:
             return False
     return True
 
@@ -774,6 +769,17 @@ def register_catalog_routes(router: APIRouter) -> None:
                         "is also sent."
                     ),
                     "schema": {"type": "string", "enum": [_VIEW_COMPACT]},
+                },
+                {
+                    "name": "output_modalities",
+                    "in": "query",
+                    "required": False,
+                    "description": (
+                        "Comma-separated output modalities (for example text, image, "
+                        "video, speech, transcription, embeddings). Matches models "
+                        "with ANY listed type; pass all to disable the filter."
+                    ),
+                    "schema": {"type": "string"},
                 },
             ],
         },
