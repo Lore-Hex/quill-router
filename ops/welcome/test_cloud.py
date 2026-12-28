@@ -29,6 +29,62 @@ class Object:
         return SimpleNamespace(status_code=200, json=lambda: {"generation": str(self.gen)})
 
 
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    naps = []
+    monkeypatch.setattr(cloud.time, "sleep", naps.append)
+    return naps
+
+
+class Throttled(Object):
+    """Refuses the next `refusals` writes with 429, as Cloud Storage does."""
+
+    def __init__(self, refusals):
+        super().__init__()
+        self.refusals = refusals
+        self.posts = 0
+
+    def post(self, url, params, data, **kwargs):
+        self.posts += 1
+        if self.refusals:
+            self.refusals -= 1
+            return SimpleNamespace(status_code=429)
+        return super().post(url, params, data, **kwargs)
+
+
+def test_ledger_write_retries_429_then_commits(no_sleep):
+    db = worker.ledger(":memory:")
+    http = Throttled(2)
+    store = cloud.LedgerStore("live", http)
+    store.checkpoint(db)
+    assert (http.posts, http.gen, store.generation) == (3, 1, 1)
+    assert no_sleep[:1] == [1] and 2 in no_sleep
+
+
+def test_ledger_write_gives_up_after_bounded_429s():
+    db = worker.ledger(":memory:")
+    http = Throttled(99)
+    store = cloud.LedgerStore("live", http)
+    with pytest.raises(RuntimeError, match="ledger commit 429"):
+        store.checkpoint(db)
+    assert http.posts == len(cloud.RETRY_429) + 1 and http.gen == 0
+
+
+def test_ledger_writes_are_spaced_and_other_errors_stay_fatal(no_sleep, monkeypatch):
+    db = worker.ledger(":memory:")
+    clock = iter([100.0, 100.2, 101.3, 200.0, 200.0])
+    monkeypatch.setattr(cloud.time, "monotonic", lambda: next(clock))
+    http = Object()
+    store = cloud.LedgerStore("live", http)
+    store.checkpoint(db)  # first write: no wait
+    store.checkpoint(db)  # 0.2s after the first: waits the rest of the spacing
+    assert no_sleep == [pytest.approx(cloud.WRITE_SPACING - 0.2)]
+    stale = cloud.LedgerStore("live", http)  # generation 0 is now stale
+    with pytest.raises(RuntimeError, match="ledger commit 412"):
+        stale.checkpoint(db)
+    assert http.gen == 2
+
+
 def replica(http):
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
