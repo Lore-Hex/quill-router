@@ -267,6 +267,13 @@ def test_only_the_named_regions_nodes_that_stay_are_backends(
         name: (node["zone"], [f'{NODE}["{name}"].self_link']) for name, node in FLEET.items()}
 
 
+def test_the_balancer_sends_to_the_pair_that_serves() -> None:
+    """The configuration as it is: a hand-over that names the wrong node as leaving would
+    send traffic to a machine that is off."""
+    assert _backends(Infra()) == [
+        f'google_compute_instance_group.fastpath_edge["{name}"].self_link' for name in ("tr-fastpath-23", "tr-fastpath-24")]
+
+
 def test_nothing_compared_is_said_of_the_nodes_that_the_balancer_sends_to() -> None:
     policies = Infra().of("google_monitoring_alert_policy.fastpath_compared_absent")
     assert set(policies) == {"heartbeat", "settle"}
