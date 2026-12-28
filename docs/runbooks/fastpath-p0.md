@@ -19,8 +19,9 @@ then by `tr-fastpath-17` and `tr-fastpath-18` (the settle hedge, starved leases
 and decide cache wait attributes, and release verification),
 then by `tr-fastpath-19` and `tr-fastpath-20` (the settle writer's flag and a
 longer stop), then by `tr-fastpath-21` and `tr-fastpath-22` (no root), with
-`tr-fastpath-23` beside them as the first of the next two (the region's range),
-on the default network behind the project's NAT with no external address.
+`tr-fastpath-23` and `tr-fastpath-24` beside them, which take their places (the
+region's range), on the default network behind the project's NAT with no external
+address.
 
 ## What is done by hand, once
 

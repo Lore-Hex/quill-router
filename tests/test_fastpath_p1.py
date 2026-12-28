@@ -799,7 +799,7 @@ def test_a_stopping_node_has_time_to_finish_what_it_passes_on() -> None:
 
 def _goes_in_order(named: set[str]) -> bool:
     """None of a pair of nodes is gone from the map before both of the next pair are in it."""
-    return any({f"tr-fastpath-{first}", f"tr-fastpath-{first + 1}"} <= named for first in (17, 19, 21))
+    return any({f"tr-fastpath-{first}", f"tr-fastpath-{first + 1}"} <= named for first in (17, 19, 21, 23))
 
 
 def test_a_node_is_added_only_where_a_run_asks_first_whether_it_is_of_main() -> None:
@@ -827,7 +827,9 @@ def test_a_node_is_added_only_where_a_run_asks_first_whether_it_is_of_main() -> 
                             (("18", "19", "20"), True), (("19", "20"), True), (("17", "19"), False),
                             (("18", "19"), False), (("18", "20"), False), (("19",), False), (("20",), False),
                             (("20", "21", "22"), True), (("21", "22"), True), (("20", "21"), False),
-                            (("20", "22"), False), (("21",), False), (("22",), False)):
+                            (("20", "22"), False), (("21",), False), (("22",), False), (("21", "22", "23"), True),
+                            (("22", "23", "24"), True), (("23", "24"), True), (("22", "23"), False),
+                            (("22", "24"), False), (("23",), False), (("24",), False)):
         assert _goes_in_order({f"tr-fastpath-{node}" for node in nodes}) is in_order, nodes
     workflow = (ROOT / ".github" / "workflows" / "infra-apply.yml").read_text(encoding="utf-8")
     asks = 'python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"'
