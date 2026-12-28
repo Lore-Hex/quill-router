@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Venice models whose live /v1/models feed is ahead of the shared snapshot. Verified against https://api.venice.ai/api/v1/models on 2026-06-22.",
   "provider": "venice",
   "source": "https://api.venice.ai/api/v1/models?type=text",
-  "generated_at": "2026-12-28T00:58:37Z",
+  "generated_at": "2026-12-28T01:47:26Z",
   "model_count": 62,
   "models": [
     {
@@ -172,7 +172,9 @@
       "input_token_price_per_m": 1650000,
       "output_token_price_per_m": 3301000,
       "cached_input_token_price_per_m": 330000,
-      "missing_since": "2026-12-28"
+      "missing_since": "2026-12-28",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemma 4 Uncensored",
