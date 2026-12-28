@@ -203,7 +203,7 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(
             # written. Anything else ends the test: as a failure of its own kind,
             # since the coordinator of the turn around this one takes a Busy or a
             # Conflict for its own.
-            if not str(error).startswith("release journal contention") or isinstance(error, rollout.Busy):
+            if type(error) is not rollout.Refused or not str(error).startswith("release journal contention"):
                 raise AssertionError(f"the turn of {ticket} failed") from error
         finally:
             inside.pop()
