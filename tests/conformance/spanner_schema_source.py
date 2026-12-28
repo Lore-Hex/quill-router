@@ -216,7 +216,8 @@ def normalized_statement(text: str) -> str:
 _SQL = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`|\w+|[^\w\s]""")
 _SQL_WORDS = frozenset(
     "ARRAY AS BOOL BYTES CASE DATE DEFAULT ELSE END FALSE FLOAT32 FLOAT64 HIDDEN INT64 INTERVAL IS JSON MAX NOT NULL NUMERIC OPTIONS "
-    "STORED STRING STRUCT THEN TIMESTAMP TRUE WHEN AND OR IN DAY HOUR MINUTE SECOND".split())
+    "STORED STRING STRUCT THEN TIMESTAMP TRUE WHEN AND OR IN DAY HOUR MINUTE SECOND "
+    "ADD ALTER COLUMN DELETION POLICY ROW TABLE".split())
 
 
 def sql_words(text: str) -> tuple[str, ...]:
@@ -437,13 +438,16 @@ def view_file_ddl(text: str) -> list[str]:
     return [statement for statement in statements if statement.startswith("CREATE VIEW ")]
 
 
+# These drop an index whose place another took.
+RETIRING = ("retire_generation_time_index.sh", "retire_settle_outbox_hot_index.sh")
+
+
 def schema_sources(root: Path = ROOT) -> list[Path]:
     # Named inputs, tracked or not: a migration still being written must reach
     # the schema check and regeneration before it is committed. Only the broad
     # carrier sweep (repository_files) is limited to a checkout's tracked files.
     scripts = root / "scripts/deploy"
-    return [scripts / "infra.sh", *sorted(scripts.glob("migrate_*.sh")),
-            scripts / "retire_settle_outbox_hot_index.sh"]
+    return [scripts / "infra.sh", *sorted(scripts.glob("migrate_*.sh")), *(scripts / name for name in RETIRING)]
 
 
 def source_digests(root: Path = ROOT) -> dict[str, str]:
@@ -824,7 +828,7 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
                 if len(definitions) == 1 and definitions[0] in consumed:
                     used_literals.add(definitions[0])
                     continue
-            if path.name == "retire_settle_outbox_hot_index.sh" and re.fullmatch(r"DROP INDEX \w+", argument):
+            if path.name in RETIRING and re.fullmatch(r"DROP INDEX \w+", argument):
                 retired_indexes.add(argument.split()[2])
                 continue
             normalized = normalized_statement(argument)

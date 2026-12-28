@@ -324,7 +324,7 @@
       "status": 1,
       "id": "deepseek/deepseek-v4.1-flash-1214",
       "upstream_id": "deepseek-v4.1-flash-1214",
-      "context_length": 1048576,
+      "context_length": 1376256,
       "routable": true,
       "supported_features": [
         "chat",
@@ -335,7 +335,7 @@
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 240000,
       "cached_input_token_price_per_m": 3000,
-      "max_output_tokens": 65536
+      "max_output_tokens": 393216
     },
     {
       "display_name": "qwen4-35b-a3b",
@@ -398,6 +398,6 @@
       "cached_input_token_price_per_m": 130000
     }
   ],
-  "generated_at": "2026-12-27T23:47:21Z",
+  "generated_at": "2026-12-28T15:45:45Z",
   "model_count": 13
 }

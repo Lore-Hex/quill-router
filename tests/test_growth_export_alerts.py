@@ -209,17 +209,21 @@ def _save_state(
     [
         ("true", 0, False),
         ("true", 300, False),
-        ("true", 3599, False),
-        ("true", 3600, True),
+        ("true", 3600, False),
+        ("true", 7199, False),
         ("true", 7200, True),
-        ("false", 7200, False),
+        ("true", 14400, True),
+        ("false", 14400, False),
     ],
 )
-def test_gateway_stalled_alert_fires_after_an_hour_and_not_for_one_slow_cycle(
+def test_gateway_stalled_alert_fires_after_two_hours_and_not_for_a_burst(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     enabled: str, lag_seconds: int, mailed: bool,
 ) -> None:
-    assert _is_mailed_once_a_day("growth_export_gateway_stalled")
+    strategy = _only(_policy("growth_export_gateway_stalled"), "alert_strategy")
+    assert _only(strategy, "notification_rate_limit").get("period") == "86400s"
+    # Late runs come every five minutes and keep it open; an hour without one closes it.
+    assert strategy.get("auto_close") == "3600s"
     monkeypatch.setenv("GROWTH_GATEWAY_ATTEMPTS_ENABLED", enabled)
     run_at = dt.datetime(2026, 12, 24, 5, 0, 0, tzinfo=dt.UTC)
     watermark = run_at

@@ -506,8 +506,9 @@ func TestTheIncidentsRaceIsCountedNotPaged(t *testing.T) {
 // timestamp) is taken on Python's figures, with no re-read. Everything else
 // pages as before, the reason in the alert: no read named, one not in
 // Python's form, another hold, Python's own read reaching the hold, no
-// re-read (the limiter, a failure), or re-read rows that are marked or reach
-// the hold.
+// re-read (the limiter, a failure), or re-read rows that reach the hold, or
+// are marked, as they were when Go read its facts too
+// (TestAMarkGoneBeforeTheShadowsReadIsHeldToTheFactsToo).
 func TestACoveredCreditRefusalIsSettledByPythonsRead(t *testing.T) {
 	const hold = 1_000
 	pythonAt := time.Date(2026, 11, 18, 7, 42, 14, 7, time.UTC)
@@ -543,7 +544,8 @@ func TestACoveredCreditRefusalIsSettledByPythonsRead(t *testing.T) {
 			store.CreditStanding{Headroom: []int64{600, 400}}, nil, 1e9, fundingCandidate, raceRereadCovers, 1},
 		{"a snapshot short, its rows re-read marked", snapshot(hold, 2, 900, 600),
 			store.CreditStanding{Headroom: []int64{600, 300}, Marked: true}, nil, 1e9, fundingCandidate,
-			raceRereadMarked, 1},
+			// And marked at Go's facts too, by a second re-read.
+			raceRereadMarked, 2},
 		{"a snapshot short, its re-read failed", snapshot(hold, 2, 900, 600), short, failed, 1e9, fundingCandidate,
 			raceUnread, 1},
 		{"a snapshot short, no token for its re-read", snapshot(hold, 2, 900, 600), short, nil, 1e-9, fundingCandidate,
@@ -611,24 +613,31 @@ func TestACoveredCreditRefusalIsSettledByPythonsRead(t *testing.T) {
 			r := fullResult{class: fundingCandidate}
 			settle(sh, &Decision{Workspace: "ws-made-up", Reservation: hold}, x.header, &r)
 			rereads := credit.readsAt()
+			lag := ""
+			if x.race == raceRereadMarked {
+				lag = lagRereadMarked
+			}
 			if r.class != x.class || r.funding == nil || r.funding.outcome != fundingCovered || r.funding.race != x.race ||
-				len(rereads) != x.rereads || (x.rereads == 1 && !rereads[0].Equal(pythonAt)) {
+				r.funding.lag != lag || len(rereads) != x.rereads || (x.rereads >= 1 && !rereads[0].Equal(pythonAt)) {
 				t.Errorf("%s: class %s funding %+v re-reads %v; want %s race=%s and %d re-read(s)", x.name, r.class,
 					r.funding, rereads, x.class, x.race, x.rereads)
 				return
 			}
 			paged := alerts.taken()[AlertWouldAdmit]
-			want := "digest: the edge would have answered an authorize Python refused: " + fundingCandidate +
-				" funding=covered race=" + x.race
+			why := map[string]string{"funding": "covered", "race": x.race, "lag": lag}
 			if x.class == race && len(paged) != 0 {
 				t.Errorf("%s: a race paged: %q", x.name, paged)
 			}
-			if x.class == fundingCandidate && (len(paged) != 1 || paged[0] != want) {
-				t.Errorf("%s: alerts %q, want %q", x.name, paged, want)
+			if x.class == fundingCandidate && (len(paged) != 1 || !strings.HasPrefix(paged[0], "digest: ") ||
+				!slices.Contains(strings.Fields(paged[0]), fundingCandidate) || !says(paged[0], why)) {
+				t.Errorf("%s: alerts %q, want one with %v", x.name, paged, why)
 			}
-			if !logs.has("fastpath edge decide shadow funding: class=" + x.class + " funding=covered hold=1000 rows=2 " +
-				"sum=1500 most=1000 race=" + x.race) {
-				t.Errorf("%s: no funding line: %s", x.name, logs.all())
+			for name, value := range map[string]string{"class": x.class, "hold": "1000", "rows": "2", "sum": "1500",
+				"most": "1000"} {
+				why[name] = value
+			}
+			if lines := logs.with("fastpath edge decide shadow funding: "); len(lines) != 1 || !says(lines[0], why) {
+				t.Errorf("%s: funding lines %q, want one with %v", x.name, lines, why)
 			}
 			if n := sh.totals.classes[x.class]; n != 1 {
 				t.Errorf("%s: classes %v", x.name, sh.totals.classes)

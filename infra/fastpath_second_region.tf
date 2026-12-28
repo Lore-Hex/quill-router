@@ -31,6 +31,8 @@ locals {
       subscriptions  = [for reader in ["auditor", "stager"] : google_pubsub_subscription.fastpath_second[reader].name]
       # The region's own control plane, and what that publishes for its edge.
       # The two audits of the whole database are the first region's alone.
+      # fastpath-cell-check has each node check itself every minute
+      # (docs/design/fast-admission-regions.md, section 6).
       metadata = {
         fastpath-fleet-audit         = "false"
         fastpath-compare-records     = "false"
@@ -39,9 +41,13 @@ locals {
         fastpath-edge-snapshot-url   = "${local.fastpath_second_edge_upstream}/internal/fastpath/routing-snapshot"
         fastpath-edge-snapshot-plane = "gcp/${local.fastpath_second_region}"
         fastpath-edge-policy-url     = "${local.fastpath_second_edge_upstream}/internal/fastpath/edge-policy"
+        fastpath-cell-check          = local.fastpath_cell_check_workspace
       }
     }
   }
+  # P1's synthetic workspace, as TR_FASTPATH_ENABLER_INCLUDE has it in
+  # scripts/deploy/fastpath_lists.sh.
+  fastpath_cell_check_workspace = "8b682b96-d8ef-4631-b0ee-bbf41816f1f8"
   fastpath_second_edge_upstream = "https://trusted-router-vsjf6qu4la-uk.a.run.app"
   # A node's region is its zone's. These are the letters of the zones that the two
   # regions have; us-east4 has no f, and a node that named it would not be made.

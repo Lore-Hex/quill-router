@@ -1,11 +1,12 @@
 # The indexes that are ordered by time
 
-Status: the first index is under way, at step 1 of section 4:
-`scripts/deploy/migrate_generation_records.sh` makes `tr_generation_by_end` and waits
-for it. Nothing reads it yet, and `tr_generation_by_terminal_at` is still written. The
-others are not built, and today's load needs none of them. Each change below is one to
-production's schema and is asked for by itself. The limit is described in
-`fast-admission-load-20000.md`, section 2.
+Status: the first index is changed. `scripts/deploy/migrate_generation_records.sh` makes
+`tr_generation_by_end`, `clickhouse/verify_spanner_delivery.py` reads it, and
+`scripts/deploy/retire_generation_time_index.sh` drops `tr_generation_by_terminal_at` at
+the end of a deploy, once Spanner's counts show no read of it for some hours. Sections 1
+and 3 say how it was before. The others are not built, and today's load needs none of
+them. Each change below is one to production's schema and is asked for by itself. The
+limit is described in `fast-admission-load-20000.md`, section 2.
 
 ## 1. The limit
 
@@ -156,7 +157,8 @@ comparison. That needs the models to be read again and a full review.
    new statement to the same rows in the same order, with equal times, empty times
    and more rows than the limit in one shard. The emulator reads a null filtered
    index on such columns only with a hint of its own, so the plan of each statement is
-   looked at in production too, before the readers move.
+   looked at in production too, before the readers move. A reader that asks for ranges of
+   keys, as the first index's does, has no plan. It is tried once in production instead.
 3. The script of step 1 stops making the old index, and waiting for it. Every deploy
    runs those scripts, and each makes what it does not find: an index that was
    dropped first would be made and filled again by the next deploy. The expected
