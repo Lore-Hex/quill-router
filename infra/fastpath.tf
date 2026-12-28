@@ -1639,8 +1639,8 @@ resource "google_compute_instance" "fastpath_node" {
   #
   # 23 and 24 take the places of 21 and 22 the same way, to know their region's
   # range (#4105): the script 21 and 22 were made with, from before #3990, passes
-  # no -region-range from their attributes. 23 is made first and alone, and 24 by a
-  # change of its own, once 23 has been verified and has served for an hour with
+  # no -region-range from their attributes. 23 was made first and alone, and 24 by a
+  # change of its own, once 23 had been verified and had served for an hour with
   # nothing paged. Each node is in a zone of its own, 24 in us-central1-f, also while
   # they stand beside those they replace: the control plane tries two nodes a call,
   # so with two of them in one zone the loss of that zone could take both tries.
@@ -1659,6 +1659,7 @@ resource "google_compute_instance" "fastpath_node" {
     "tr-fastpath-21" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-22" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-23" = { zone = "us-central1-c", machine_type = "e2-standard-4", cache_wait = "100ms" }
+    "tr-fastpath-24" = { zone = "us-central1-f", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }
 
   project      = local.gcp_project_id
