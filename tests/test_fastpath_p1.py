@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import fcntl
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -594,21 +595,55 @@ def _every_unit_flag(script: str, takes_a_word: dict[str, bool]) -> list[str]:
 
 
 def _source_at(commit: str, path: str) -> str:
-    """The file at the commit, fetched when the checkout is shallow."""
-    show = ["git", "-C", str(ROOT), "show", f"{commit}:{path}"]
-    shown = subprocess.run(show, capture_output=True, text=True)  # noqa: S603 - git on the pinned SHA
-    if shown.returncode != 0:
+    """The file at the commit, which is fetched if the checkout, as CI's, is without
+    it. Only into a shallow checkout by depth: in a whole one that would cut off the
+    history of every worktree at the commit."""
+    git = ["git", "-C", str(ROOT)]
+
+    def missing() -> bool:
+        return subprocess.run([*git, "cat-file", "-e", f"{commit}^{{commit}}"], capture_output=True).returncode != 0  # noqa: S603 - git on the pinned SHA
+
+    if missing():
         # pytest-xdist workers share the checkout, and two fetches at once
         # collide on .git/shallow.lock (exit 128 on CI). One fetch at a
         # time; a worker that waited finds the commit already fetched.
         with (Path(tempfile.gettempdir()) / "tr-p1-fetch.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            shown = subprocess.run(show, capture_output=True, text=True)  # noqa: S603 - as above
-            if shown.returncode != 0:
-                fetch = ["git", "-C", str(ROOT), "fetch", "--depth=1", "origin", commit]
-                subprocess.run(fetch, check=True)  # noqa: S603 - git on the pinned SHA
-                shown = subprocess.run(show, capture_output=True, text=True, check=True)  # noqa: S603 - as above
-    return shown.stdout
+            if missing():
+                shallow = subprocess.run([*git, "rev-parse", "--is-shallow-repository"], capture_output=True, text=True, check=True).stdout  # noqa: S603 - as above
+                depth = ["--depth=1"] if shallow.strip() == "true" else []
+                subprocess.run([*git, "fetch", *depth, "origin", commit], check=True)  # noqa: S603 - as above
+    return subprocess.run([*git, "show", f"{commit}:{path}"], capture_output=True, text=True, check=True).stdout  # noqa: S603 - as above
+
+
+def test_an_old_file_is_read_without_cutting_off_a_whole_checkouts_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+    for name in ("AUTHOR", "COMMITTER"):
+        env |= {f"GIT_{name}_NAME": "test", f"GIT_{name}_EMAIL": "test@example.com"}
+
+    def git(where: Path, *words: str) -> str:
+        return subprocess.run(["git", "-C", str(where), *words], env=env, capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603, S607
+
+    def commit(text: str) -> str:
+        (origin / "file").write_text(text, encoding="utf-8")
+        git(origin, "add", "file")
+        git(origin, "commit", "-q", "-m", text)
+        return git(origin, "rev-parse", "HEAD")
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git(origin, "init", "-q")
+    older, newer = commit("older"), commit("newer")
+    git(tmp_path, "clone", "-q", origin.as_uri(), "whole")
+    git(tmp_path, "clone", "-q", "--depth=1", origin.as_uri(), "shallow")
+    latest = commit("latest")
+
+    for checkout, history in (("whole", 3), ("shallow", 1)):
+        monkeypatch.setitem(globals(), "ROOT", tmp_path / checkout)
+        assert [_source_at(at, "file") for at in (older, newer, latest)] == ["older", "newer", "latest"]
+        with pytest.raises(subprocess.CalledProcessError):
+            _source_at(newer, "another")
+        assert git(tmp_path / checkout, "rev-list", "--count", latest) == str(history), checkout
 
 
 def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
