@@ -9,6 +9,7 @@ import pytest
 from scripts import check_price_coverage
 from scripts.pricing.parsers import kimi as kimi_parser
 from scripts.pricing.providers import kimi
+from trusted_router import catalog_ingest, routing
 
 
 def _pricing_doc(*, include_k3: bool = True, include_ghost: bool = False) -> str:
@@ -411,3 +412,40 @@ def test_fetch_reads_prices_from_the_rendered_page(monkeypatch: Any, tmp_path: P
     }
     assert "https://platform.kimi.ai/docs/pricing/chat" in fetched
     assert all(url.startswith("https://platform.kimi.ai/docs/") for url in fetched)
+
+
+@pytest.mark.parametrize(
+    ("said", "expected"),
+    [(True, ["text", "image"]), (False, ["text"]), (None, ["text"]), ("false", ["text"])],
+)
+def test_a_model_takes_images_exactly_when_moonshot_says_so(
+    monkeypatch: Any, tmp_path: Path, said: Any, expected: list[str],
+) -> None:
+    """A row without input_modalities routes as text only, so image requests to
+    Kimi were refused while its own API read images (2026-12-28)."""
+    payload = _live_payload(include_k3=True)
+    for row in payload["data"]:
+        if row["id"] == "kimi-k3":
+            row["supports_image_in"] = said
+    manifest_path = tmp_path / "kimi.json"
+    # The saved row says the opposite, so the live answer must replace it.
+    manifest_path.write_text(json.dumps({"provider": "kimi", "models": [{
+        "id": "moonshotai/kimi-k3", "upstream_id": "kimi-k3",
+        "input_modalities": ["text"] if said is True else ["text", "image"],
+    }]}), encoding="utf-8")
+    monkeypatch.setenv("KIMI_API_KEY", "test-kimi-key")
+    monkeypatch.setattr(kimi, "fetch_html", _fake_docs)
+    monkeypatch.setattr(kimi, "fetch_json", lambda _url, **_kwargs: payload)
+    monkeypatch.setattr(kimi, "MANIFEST_PATH", manifest_path)
+
+    kimi.write_provider_manifest(kimi.fetch())
+
+    rows = {row["id"]: row for row in json.loads(manifest_path.read_text(encoding="utf-8"))["models"]}
+    assert rows["moonshotai/kimi-k3"]["input_modalities"] == expected
+
+    monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
+    _models, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints()  # noqa: SLF001
+    for kind in ("prepaid", "byok"):
+        endpoint = endpoints[f"moonshotai/kimi-k3@kimi/{kind}"]
+        asked = frozenset({"text", "image"})
+        assert routing.endpoint_supports_input_modalities(endpoint, asked) is (said is True)

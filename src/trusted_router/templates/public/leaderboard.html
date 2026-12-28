@@ -53,13 +53,15 @@
   </nav>
   {% endif %}
   <nav class="lb-windows" aria-label="Measurement window">
-    <a href="/leaderboard" data-lb-window{% if snapshot.window != '7d' %} aria-current="page"{% endif %}>Recent sample</a>
+    <a href="/leaderboard" data-lb-window{% if snapshot.window == '30d' %} aria-current="page"{% endif %}>30 days</a>
     <a href="/leaderboard?window=7d" data-lb-window{% if snapshot.window == '7d' %} aria-current="page"{% endif %}>7-day evidence</a>
+    <a href="/leaderboard?window=24h" data-lb-window{% if snapshot.window|default('24h') == '24h' %} aria-current="page"{% endif %}>24 hours</a>
   </nav>
   <details class="lb-methodology">
     <summary>Measurement details</summary>
     <p>Continuously sampled from TrustedRouter's monitor regions using a {{ snapshot.window_label or "recent live sample" }}.
-      Ranked by p50 time-to-first-token across all of a provider's models. Provider-attributed availability breaks latency ties.
+      Ranked by p50 time-to-first-token by default. Provider-attributed availability breaks latency ties.
+      Rank follows the selected metric across the full list, before filters and pagination.
       Different model mixes are not a controlled speed comparison.</p>
     <p>Uptime is the success rate excluding customer, configuration and TrustedRouter errors.
       Completion rate in Details includes TrustedRouter failures. Provider availability excludes failures owned by TrustedRouter,
@@ -67,12 +69,13 @@
       Capacity acceptance measures requests not rejected for provider overload. Effective throughput is provider-reported
       output tokens divided by complete request time, so buffered delivery cannot inflate the result.</p>
     <p>{{ speed_method(percentile_window) }}</p>
-    <p>Models need 10 availability samples and providers need 30, each with at least 3 measured first tokens, to receive a rank.
+    <p>Latency ranks require 10 availability samples per model or 30 per provider, each with at least 3 measured first tokens.
+      Throughput ranks require 3 timed responses{% if snapshot.min_throughput_tokens %} with at least {{ snapshot.min_throughput_tokens }} output tokens each{% endif %}.
       Thin availability and throughput measurements stay visible below the ranked set as limited evidence.
       This describes measurements in the selected window, not provider activation, and does not disable routing.
       Unsupported route and probe-configuration rows are reported separately and do not count as provider downtime.
       No prompt or output content is ever stored.</p>
-    {% if snapshot.window == '7d' %}<p>This balanced evidence sample covers seven days. It is not today's availability or a complete traffic census.</p>{% endif %}
+    {% if snapshot.window in ('7d','30d') %}<p>This window measures historical performance, not current availability.</p>{% endif %}
   </details>
   <div class="lb-controls" data-lb-controls hidden>
     <div class="lb-tabs" role="tablist" aria-label="Leaderboard view">
@@ -84,7 +87,7 @@
     <div class="lb-sort-control">
       <label for="lb-sort">Sort by</label>
       <select id="lb-sort" data-lb-sort>
-        <option value="rank">Rank</option><option value="name">Name</option>
+        <option value="rank">Latency rank</option><option value="name">Name</option>
         <option value="ttft">p50 TTFT</option><option value="throughput">Throughput</option>
         <option value="percentile">{{ percentile_label }}</option><option value="uptime">Uptime</option>
         <option value="samples">Samples</option>
@@ -123,17 +126,18 @@
             {% if kind == 'models' %}<span class="lb-model">{{ optional_link(performance_hrefs.get(row.model), row.model) }}</span>{{ epoch_note(row.model) }}{% endif %}
             {{ provider_identity(row.provider, row.provider, "/providers/" ~ provider_page_slug(row.provider)) }}
             {% if kind == 'providers' %}<small>{{ row.model_count }} models</small>{% endif %}
-            {% if not row.rank_eligible %}<span class="lb-badge" title="Not enough measurements in this window to assign a rank. This does not disable routing.">Limited evidence</span>{% endif %}
+            <span class="lb-badge" data-lb-limited{% if row.rank_eligible %} hidden{% endif %} title="Not enough measurements in this window to assign a rank. This does not disable routing.">Limited evidence</span>
             {% if row.excluded_count %}<span class="lb-badge lb-warning">{{ row.excluded_count }} excluded</span>{% endif %}
           </td>
           <td data-label="Uptime">{{ percent(row.uptime if row.sample_count else none) }}</td>
           <td data-label="p50 TTFT">{% if row.p50_ttft_ms is not none %}{{ row.p50_ttft_ms }} ms{% else %}Not measured{% endif %}</td>
           <td data-label="Effective throughput">{% if row.p50_tokens_per_second is number and row.throughput_sample_count %}{{ '%.0f'|format(row.p50_tokens_per_second) }} tok/s{% else %}Not measured{% endif %}
-            <small>{{ row.throughput_sample_count }} samples{% if row.throughput_sample_count|default(0) < 3 %}, limited evidence{% endif %}</small></td>
+            <small>{{ row.throughput_sample_count }} {{ 'sample' if row.throughput_sample_count == 1 else 'samples' }}{% if row.throughput_sample_count|default(0) < 3 %}, limited evidence{% endif %}</small></td>
           {% if kind == 'models' %}<td data-label="{{ percentile_label }}">{{ speed_percentile(score) }}</td>{% endif %}
           <td data-label="Availability samples">{{ row.sample_count }}<small>{{ row.ttft_sample_count }} with TTFT</small></td>
           <td class="lb-detail-cell"><details class="lb-details"><summary aria-label="Measurements for {{ row.model|default(row.provider) }}">More</summary>
             <dl>
+              {% if row.short_throughput_sample_count %}<dt>Short replies</dt><dd>{{ row.short_throughput_sample_count }} below {{ snapshot.min_throughput_tokens }} tokens, excluded from throughput</dd>{% endif %}
               <dt>Completion rate</dt><dd>{{ percent(row.completion_rate) }}</dd>
               <dt>Provider availability</dt><dd>{{ percent(row.provider_availability) }} ({{ row.provider_sample_count }} samples)</dd>
               <dt>Within deadline</dt><dd>{{ percent(row.availability_within_deadline) }}</dd>

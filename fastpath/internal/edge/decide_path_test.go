@@ -12,6 +12,7 @@ import (
 	"go/ast"
 	"go/parser"
 	gotoken "go/token"
+	"go/types"
 	"io"
 	"maps"
 	"net/http"
@@ -2849,31 +2850,92 @@ func lateIn(t *testing.T, f authorizeFile, c authorizeCase, h *decideEdge,
 	return time.Since(start), rec
 }
 
-// TestUnreadWindowChecksAreAlerted: a period whose window reads failed past
-// WindowUnreadShare, at least WindowUnreadMin of them, raises
-// AlertWindowUnread once; fewer, or none, raise nothing.
-func TestUnreadWindowChecksAreAlerted(t *testing.T) {
+// TestTheEdgesAlertKindsAreTheFiles: what the edge's Alert constants are worth is
+// fastpath/testdata/edge_alert_kinds_v1.json, by which tests/test_fastpath_alerts.py
+// holds that each has its policy and its entry in the runbook.
+func TestTheEdgesAlertKindsAreTheFiles(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_alert_kinds_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(want)
+	kinds := checkGo(t, ".", goModule{t: t, read: map[string]*types.Package{}}).strings(t, "Alert", "")
+	if got := slices.Sorted(maps.Values(kinds)); !slices.Equal(got, want) {
+		t.Fatalf("the edge raises %q, and the file has %q", got, want)
+	}
+}
+
+// TestUnreadChecksAreAlerted: a period in which more than 1% of the window
+// reads failed, at least three of them, raises their alert once, and one in
+// which the cap reads did raises theirs; fewer, or none, raise nothing, and
+// neither raises the other's. A period with both raises both, each with its own
+// counts, and the next one, with none, raises nothing.
+func TestUnreadChecksAreAlerted(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		for _, v := range []struct {
 			reads, unread int64
-			alert         bool
+			said          string // How many of how many the alert says, if it is raised.
 		}{
-			{3, 3, true},
-			{200, 3, true},
-			{400, 3, false},
-			{2, 2, false},
-			{100, 0, false},
+			{0, 3, "3 of 3"}, // No reader: no read was made, or counted, and none was answered.
+			{3, 3, "3 of 3"},
+			{299, 3, "3 of 299"},
+			{300, 3, ""},
+			{301, 3, ""},
+			{10_000, 100, ""},
+			{10_000, 101, "101 of 10000"},
+			{2, 2, ""},
+			{100, 0, ""},
 		} {
-			h, _ := baseDecide(t)
-			a := &alerts{}
-			h.edge.decider.cfg.Alert = a.raise
-			h.edge.decider.count(func(t *decideTally) {
-				t.windows["reads"], t.windows["unread"] = v.reads, v.unread
-			})
-			h.edge.decider.flush()
-			if got := len(a.taken()[AlertWindowUnread]); (got == 1) != v.alert || got > 1 {
-				t.Errorf("%d unread of %d: %d alerts", v.unread, v.reads, got)
+			for alert, counts := range map[string]func(*decideTally) map[string]int64{
+				"edge_decide_window_unread": func(t *decideTally) map[string]int64 { return t.windows },
+				"edge_decide_cap_unread":    func(t *decideTally) map[string]int64 { return t.caps },
+			} {
+				h, _ := baseDecide(t)
+				a := &alerts{}
+				h.edge.decider.cfg.Alert = a.raise
+				h.edge.decider.count(func(t *decideTally) {
+					counts(t)["unread"] = v.unread
+					if v.reads > 0 {
+						counts(t)["reads"] = v.reads
+					}
+				})
+				h.edge.decider.flush()
+				raised := a.taken()
+				told := raised[alert]
+				if v.said == "" && len(raised) != 0 || v.said != "" && (len(raised) != 1 || len(told) != 1 ||
+					!strings.HasPrefix(told[0], "edge decide: "+v.said+" ")) {
+					t.Errorf("%s, %d unread of %d: raised %q, want one of %q", alert, v.unread, v.reads, raised, v.said)
+				}
+				h.edge.decider.flush()
+				if raised := a.taken(); len(raised) != 0 {
+					t.Errorf("%s, the period after %d unread of %d: raised %v", alert, v.unread, v.reads, raised)
+				}
 			}
+		}
+		h, _ := baseDecide(t)
+		a := &alerts{}
+		h.edge.decider.cfg.Alert = a.raise
+		h.edge.decider.count(func(t *decideTally) {
+			t.windows["reads"], t.windows["unread"] = 70, 5
+			t.caps["reads"], t.caps["unread"] = 40, 4
+		})
+		h.edge.decider.flush()
+		want := map[string][]string{
+			"edge_decide_window_unread": {"edge decide: 5 of 70 window checks passed unread (key_window.unread): " +
+				`their read failed or ran past its deadline; the window counts: {"reads":70,"unread":5}`},
+			"edge_decide_cap_unread": {"edge decide: 4 of 40 cap checks passed unread (key_cap.unread): " +
+				`their read failed or ran past its deadline; the cap counts: {"reads":40,"unread":4}`},
+		}
+		if raised := a.taken(); !maps.EqualFunc(raised, want, slices.Equal) {
+			t.Errorf("a period with both raised %q, want %q", raised, want)
+		}
+		h.edge.decider.flush()
+		if raised := a.taken(); len(raised) != 0 {
+			t.Errorf("the period after one with both raised %q", raised)
 		}
 	})
 }

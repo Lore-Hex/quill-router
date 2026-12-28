@@ -455,10 +455,10 @@ def test_a_reap_at_an_endpoint_that_its_row_did_not_let_in_writes_nothing(
 def test_a_reap_of_counts_that_no_row_holds_writes_nothing(
     lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Each count fits and the prompt that they make does not, which no read would
-    take the row with. No heartbeat of such is sent to an owner."""
+    """Each count fits and their sum does not. No heartbeat of such is sent to an
+    owner."""
     endpoint = "anthropic/claude-opus-4.8@anthropic/prepaid"
-    snapshot = {"counts": {**USAGE, "input_tokens": 1, "output_tokens": 0, "cache_read_input_tokens": 2**63 - 1},
+    snapshot = {"counts": {**USAGE, "input_tokens": 2**63 - 1, "output_tokens": 0, "cache_read_input_tokens": 1},
                 "endpoint": endpoint, "charge": 77}
     won = {"Status": "won", "Kind": "reap", "Charge": 77, "SnapshotSeq": 3, "Snapshot": snapshot}
     disposed = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 77, "CostKnown": True, "SnapshotSeq": 3,
@@ -477,10 +477,10 @@ def test_a_reap_of_counts_that_no_row_holds_writes_nothing(
         told = [each.getMessage() for each in caplog.records if "no row holds" in each.getMessage()]
         assert told == [f"fastpath leased reap of counts that no row holds authorization_id={marked.id} snapshot_seq=3"]
         assert not marked.row().settled and not marked.database.generation_records
-    # One that fits is the row's end.
-    snapshot["counts"]["cache_read_input_tokens"] -= 1
+    # One that fits is the row's end, its prompt the input with the cached token in it.
+    snapshot["counts"]["input_tokens"] -= 1
     data = marked.settle()
-    assert data["finalization_outcome"] == "reaped_snapshot" and data["input_tokens"] == 2**63 - 1
+    assert data["finalization_outcome"] == "reaped_snapshot" and data["input_tokens"] == 2**63 - 2
     assert marked.row().settled
 
 

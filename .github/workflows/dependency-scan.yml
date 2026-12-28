@@ -8,7 +8,8 @@ name: Dependency scan
 #    scanning (Security tab), where each finding is a tracked, triageable alert.
 #    Does not fail: the existing backlog is worked down through those alerts.
 #  * pull_request: diff scan against the base branch; FAILS only when the PR
-#    introduces a vulnerability that main does not already have.
+#    introduces a vulnerability that main does not already have. It uploads
+#    results too, for GitHub's own osv-scanner check on the pull request.
 #
 # Inlined from google/osv-scanner-action's reusable workflows (v2.7.0) as steps.
 # Lore-Hex runs no third-party actions: the repository's osv-scanner action runs
@@ -76,21 +77,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Checkout target branch
-        run: git checkout "$GITHUB_BASE_REF"
-      - name: Run scanner on existing code
-        id: scan-old
-        uses: Lore-Hex/quill-router/.github/actions/osv-scanner@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
-        continue-on-error: true
-        with:
-          scan-args: |-
-            --format=json
-            --output=old-results.json
-            --include-git-root
-            -r
-            ./
-      - name: Checkout current branch
-        run: git checkout -f "$GITHUB_SHA"
+      # The base comes second, so that an advisory that comes out between the
+      # scans does not look like one that this pull request introduces (#3788).
+      # What this job writes goes to .git, where no file that the pull request
+      # commits can take its place.
       - name: Run scanner on new code
         id: scan-new
         uses: Lore-Hex/quill-router/.github/actions/osv-scanner@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
@@ -98,30 +88,73 @@ jobs:
         with:
           scan-args: |-
             --format=json
-            --output=new-results.json
+            --output=.git/new-results.json
             --include-git-root
             -r
             ./
-      # A failed scan writes no file, and the reporter reads a missing --new file
-      # as "no new vulnerabilities"; refuse to compare incomplete scans.
+      - name: Checkout the merge commit's base
+        run: git checkout -f HEAD^1
+      - name: Run scanner on existing code
+        id: scan-old
+        uses: Lore-Hex/quill-router/.github/actions/osv-scanner@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+        continue-on-error: true
+        with:
+          scan-args: |-
+            --format=json
+            --output=.git/old-results.json
+            --include-git-root
+            -r
+            ./
+      - name: Checkout current branch
+        run: git checkout -f "$GITHUB_SHA"
+      # A failed scan writes no file, or part of one, and the reporter reads that
+      # as "no vulnerabilities"; refuse to compare incomplete scans.
       - name: Check that both scans completed
+        id: scans
         run: |
           status=0
-          [ -s old-results.json ] || { echo "::error::scan of the target branch wrote no results"; status=1; }
-          [ -s new-results.json ] || { echo "::error::scan of this branch wrote no results"; status=1; }
+          jq -e 'has("results")' .git/old-results.json > /dev/null || { echo "::error::scan of the target branch wrote no results"; status=1; }
+          jq -e 'has("results")' .git/new-results.json > /dev/null || { echo "::error::scan of this branch wrote no results"; status=1; }
           exit "$status"
       - name: Report new vulnerabilities
+        id: introduced
         uses: Lore-Hex/quill-router/.github/actions/osv-scanner@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           tool: reporter
           scan-args: |-
-            --output=results.sarif
-            --old=old-results.json
-            --new=new-results.json
+            --output=.git/introduced.sarif
+            --old=.git/old-results.json
+            --new=.git/new-results.json
             --gh-annotations=true
             --fail-on-vuln=true
+      # The osv-scanner check compares what this uploads with what scan-full
+      # uploaded for main. It does so only within one category, and is neutral
+      # when main has a category that the pull request lacks. So this uploads
+      # the same, every vulnerability, in scan-full's category: by default the
+      # workflow's path and the job's name.
+      - name: Report every vulnerability
+        id: results
+        if: ${{ !cancelled() && steps.scans.outcome == 'success' }}
+        uses: Lore-Hex/quill-router/.github/actions/osv-scanner@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+        with:
+          tool: reporter
+          scan-args: |-
+            --output=.git/results.sarif
+            --new=.git/new-results.json
+            --fail-on-vuln=false
+      # The check counts only a vulnerability on a line of the pull request's diff.
+      # This runs only when "Report new vulnerabilities" failed, so that the check
+      # never fails alone: that step passes a pull request whose new ones are all
+      # in Go code that nothing here calls.
+      - name: Put the new ones on lines of the diff
+        id: lines
+        if: ${{ !cancelled() && steps.introduced.outcome == 'failure' && steps.results.outcome == 'success' }}
+        run: |
+          python3 scripts/ci/osv_changed_lines.py .git/results.sarif .git/introduced.sarif > .git/located.sarif
+          mv -f .git/located.sarif .git/results.sarif
       - name: Upload to code-scanning
-        if: ${{ !cancelled() && hashFiles('results.sarif') != '' }}
+        if: ${{ !cancelled() && steps.results.outcome == 'success' && steps.lines.outcome != 'failure' }}
         uses: github/codeql-action/upload-sarif@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4.39.0
         with:
-          sarif_file: results.sarif
+          sarif_file: .git/results.sarif
+          category: .github/workflows/dependency-scan.yml:scan-full

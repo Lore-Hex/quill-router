@@ -712,9 +712,7 @@ def test_heartbeat_committed_forward_failed_reaps_earlier_snapshot(
 
         finalized = store.get_gateway_authorization(aid)
         assert finalized is not None and finalized.settled
-        _uncached, expected_prompt = normalized_delivered_prompt(
-            finalized.provider, HB_COUNTS_1, model_id=MODEL,
-        )
+        _uncached, expected_prompt = normalized_delivered_prompt(HB_COUNTS_1)
         assert finalized.finalization_outcome == "reaped_snapshot"
         assert finalized.finalized_cost_microdollars == charge_1
         assert finalized.finalized_usage_type == "Credits"

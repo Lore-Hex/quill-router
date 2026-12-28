@@ -116,6 +116,7 @@ gc compute ssh "$NAME" \
     mv \"\$stage/src\" /opt/tr-clickhouse/src
     install -m 0644 \"\$stage/clickhouse/build_public_snapshots.py\" \
       \"\$builder\"
+    swap_epoch=\$(date +%s)
     if ! systemctl start tr-clickhouse-public-snapshots.service; then
       rollback
       exit 1
@@ -125,12 +126,12 @@ gc compute ssh "$NAME" \
     . /etc/tr-clickhouse-ingest.env
     set +a
     count=\$(/usr/bin/clickhouse-client --user tr --password \"\$CH_PASSWORD\" \
-      --database tr --query \"SELECT uniqExact(name) FROM public_analytics_snapshots FINAL WHERE generated_at >= now() - INTERVAL 10 MINUTE AND name IN ('\''leaderboard'\'', '\''leaderboard_evidence'\'', '\''apps'\'', '\''video_leaderboard'\'', '\''status_inputs'\'') FORMAT TSVRaw\")
-    if [ \"\$count\" != 5 ]; then
+      --database tr --query \"SELECT uniqExact(name) FROM public_analytics_snapshots FINAL WHERE generated_at >= toDateTime(\$swap_epoch) AND name IN ('\''leaderboard'\'', '\''leaderboard_month'\'', '\''leaderboard_evidence'\'', '\''apps'\'', '\''video_leaderboard'\'', '\''status_inputs'\'') FORMAT TSVRaw\")
+    if [ \"\$count\" != 6 ]; then
       rollback
       exit 1
     fi
     rm -rf \"\$previous\" \"\$previous_builder\" \"\$stage\"
   '"
 
-log "public analytics snapshot worker is current and publishing all five products"
+log "public analytics snapshot worker is current and publishing all six products"

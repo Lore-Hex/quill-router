@@ -32,18 +32,26 @@ router-core availability.
 
 ## Leaderboard windows
 
-The default recent sample keeps its existing 24-hour measurement window and
-ranking floors: 10 model samples, 30 provider samples, and 3 TTFT measurements.
-`/leaderboard?window=7d` is a separately labeled evidence view, not today's
-availability. The worker samples at most 30 observations per provider/model/source,
-500 per provider, and 10,000 overall. Selection does not filter out failures.
-Random probe scheduling and probe counts are unchanged.
+`/leaderboard` defaults to the last 30 days. Use `?window=7d` for the weekly
+view or `?window=24h` for recent performance. The rank column follows the
+selected metric before filtering and paging. Latency ranks require 10 model
+or 30 provider availability samples and 3 TTFT measurements. Throughput
+ranks require 3 successful timed samples with at least 128 output tokens
+each. Use actual output, not the request cap, divided by total elapsed
+time including startup. Short replies are counted in measurement details
+but do not affect sustained speed or completion times. A throughput observation never
+supplies uptime or latency evidence. Probe schedules and budgets are unchanged.
 
-The seven-day query is worker-only, with two threads, a 256 MiB query-memory
-ceiling and a 15-second execution limit. Failure emits
-`leaderboard_evidence_build_failed`, leaves its prior snapshot to expire, and
-does not prevent the current status or recent leaderboard from publishing.
-Public requests never scan seven days of raw telemetry.
+One worker-only query groups records into disjoint age bands (0-1, 1-7,
+7-30 days). It preserves all timings for exact medians, failures for attribution
+and individual throughput calls. Apply the serving-generation cutoff before
+grouping. Combine bands before calculating percentiles, never average medians.
+The older bounded 24-hour read is still used for apps and as a labeled fallback.
+
+The query has two threads, a 1 GiB memory ceiling, a 15-second execution limit
+and throws on result overflow. Failure emits `leaderboard_evidence_build_failed`,
+leaves prior historical snapshots to expire, and does not prevent publication
+of status or the bounded recent sample. No web request scans historical rows.
 
 Configuration-only routes are visible but unranked, with unknown availability
 when there are no eligible attempts. Explicit model-validation errors are kept
@@ -54,12 +62,13 @@ get bounded completion headroom across hosts; no automatic retry hides failures.
 ## Rollout checks
 
 1. Publish the committed public snapshot worker using the reviewed deployment
-   helper. Its rollback gate now also requires a fresh `leaderboard_evidence`.
+   helper. Its rollback gate requires fresh `leaderboard_evidence` and
+   `leaderboard_month` snapshots from the new worker.
 2. Roll out the public application and the separately scheduled probe image.
    A frontend-only rollout does not update probe request budgets.
 3. Check monthly HTML and JSON for every month actually stored, plus histogram
    percentiles. Verify the status components without adding observer credentials.
-4. Check recent and seven-day pages separately, including sample counts,
+4. Check the 24-hour, seven-day and 30-day pages separately, including sample counts,
    configuration-only rows, pagination, filters and mobile layout.
 5. Check subsequent probe results. Retired models and provider account/region
    restrictions require explicit catalog or entitlement repairs; do not relabel

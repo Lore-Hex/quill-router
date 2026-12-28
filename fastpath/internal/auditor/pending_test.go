@@ -111,8 +111,7 @@ func leaseRecords(t *testing.T, db *spanner.Client, auth string) map[string]stor
 // TestAPacksWorkIsDoneOnceItsFullRecordIsStaged: a commit's pack, a settle
 // and a refund, has its outcomes published by the first sweep, which then
 // waits for the settle's staged record; once it is staged, the next sweep
-// writes the settle's generation and activity records and the refund's
-// disposition record, marks the pack done, and drops the staged record. A
+// writes the settle's generation record and the refund's disposition record, marks the pack done, and drops the staged record. A
 // record staged again stays while its lease is open, and goes at the first
 // drop of retired leases' records once the lease has retired.
 func TestAPacksWorkIsDoneOnceItsFullRecordIsStaged(t *testing.T) {
@@ -190,12 +189,10 @@ func TestAPacksWorkIsDoneOnceItsFullRecordIsStaged(t *testing.T) {
 		t.Fatalf("the refund's outcome %+v, want %+v", refunded, want)
 	}
 	cost := spanner.NullInt64{Int64: 40, Valid: true}
-	for _, kind := range []string{"generation", "activity"} {
-		want := store.LeaseRecord{AuthorizationID: a, Kind: kind, Ref: f.ref, Outcome: "settled", Cost: cost,
-			WinnerDigest: sum(string(body)), BootBinding: boot, Body: body}
-		if got := leaseRecords(t, db, a)[kind]; !reflect.DeepEqual(got, want) {
-			t.Fatalf("the settle's %s record %+v, want %+v", kind, got, want)
-		}
+	written := store.LeaseRecord{AuthorizationID: a, Kind: "generation", Ref: f.ref, Outcome: "settled", Cost: cost,
+		WinnerDigest: sum(string(body)), BootBinding: boot, Body: body}
+	if got := leaseRecords(t, db, a); len(got) != 1 || !reflect.DeepEqual(got["generation"], written) {
+		t.Fatalf("the settle's records %+v, want %+v alone", got, written)
 	}
 	disposition, err := json.Marshal(DispositionRecord{V: 1, Auth: b, Outcome: "refunded", Boot: boot})
 	if err != nil {
@@ -443,12 +440,10 @@ func TestADrainLogRefundsWorkIsDoneFromItsHoldsBootBinding(t *testing.T) {
 		t.Fatalf("the settle's outcome %+v, want %+v", settled, want)
 	}
 	cost := spanner.NullInt64{Int64: 5, Valid: true}
-	for _, kind := range []string{"generation", "activity"} {
-		want := store.LeaseRecord{AuthorizationID: b, Kind: kind, Ref: f.ref, Outcome: "settled", Cost: cost,
-			WinnerDigest: sum(string(body)), BootBinding: []byte("boot-2"), Body: body}
-		if got := leaseRecords(t, db, b)[kind]; !reflect.DeepEqual(got, want) {
-			t.Fatalf("the settle's %s record %+v, want %+v", kind, got, want)
-		}
+	written := store.LeaseRecord{AuthorizationID: b, Kind: "generation", Ref: f.ref, Outcome: "settled", Cost: cost,
+		WinnerDigest: sum(string(body)), BootBinding: []byte("boot-2"), Body: body}
+	if got := leaseRecords(t, db, b); len(got) != 1 || !reflect.DeepEqual(got["generation"], written) {
+		t.Fatalf("the settle's records %+v, want %+v alone", got, written)
 	}
 }
 
@@ -657,7 +652,7 @@ func TestAPacksWorkIsDoneInItsOrder(t *testing.T) {
 		sizes = append(sizes, len(batch))
 		n += len(batch)
 	}
-	if !done || n != 5 || len(s.written) < 2 {
+	if !done || n != 3 || len(s.written) < 2 {
 		t.Fatalf("the batches: %v, done %v", sizes, done)
 	}
 	// Small records the byte bound would take all at once go a row bound's
@@ -669,7 +664,7 @@ func TestAPacksWorkIsDoneInItsOrder(t *testing.T) {
 	for _, batch := range s.written {
 		sizes = append(sizes, len(batch))
 	}
-	if !done || !slices.Equal(sizes, []int{2, 2, 1}) || !slices.Equal(events[len(events)-2:], []string{"drop a", "drop b"}) {
+	if !done || !slices.Equal(sizes, []int{2, 1}) || !slices.Equal(events[len(events)-2:], []string{"drop a", "drop b"}) {
 		t.Fatalf("batches of two rows: %v, done %v, then %v", sizes, done, events)
 	}
 
@@ -1311,8 +1306,8 @@ func TestAPacksStagedRecordsAreReadInFewCalls(t *testing.T) {
 			}
 		}
 	}
-	if records != 2*n+2 {
-		t.Fatalf("%d records written, want %d", records, 2*n+2)
+	if records != n+2 {
+		t.Fatalf("%d records written, want %d", records, n+2)
 	}
 
 	saved := readBatch
@@ -2012,20 +2007,19 @@ func TestPendingWorkIsolationOffline(t *testing.T) {
 				auth string
 				body []byte
 			}{{aBad, bodyBad}, {aGood, bodyGood}, {aLater, bodyLater}} {
-				for _, kind := range []string{"generation", "activity"} {
-					if got := written[pair.auth+"/"+kind]; !bytes.Equal(got, pair.body) {
-						t.Errorf("written %s/%s mismatch", pair.auth, kind)
-					}
+				if got := written[pair.auth+"/generation"]; !bytes.Equal(got, pair.body) {
+					t.Errorf("written %s mismatch", pair.auth)
 				}
+			}
+			if len(written) != 3 {
+				t.Errorf("%d rows written, want 3", len(written))
 			}
 		} else {
 			if !slices.Equal(alerts, []string{aBad + ":" + AlertUnreadableWork}) {
 				t.Fatalf("alerts = %v, want [%s:%s]", alerts, aBad, AlertUnreadableWork)
 			}
-			for _, kind := range []string{"generation", "activity"} {
-				if got := written[aLater+"/"+kind]; !bytes.Equal(got, bodyLater) {
-					t.Errorf("written %s/%s mismatch", aLater, kind)
-				}
+			if got := written[aLater+"/generation"]; !bytes.Equal(got, bodyLater) || len(written) != 1 {
+				t.Errorf("written %s mismatch, or not alone: %d rows", aLater, len(written))
 			}
 		}
 
@@ -2157,8 +2151,8 @@ func TestPendingWorkIsolationEmulator(t *testing.T) {
 				body []byte
 			}{{aBad, bodyBad}, {aGood, bodyGood}, {aLater, bodyLater}} {
 				recs := leaseRecords(t, db, pair.auth)
-				if !bytes.Equal(recs["generation"].Body, pair.body) || !bytes.Equal(recs["activity"].Body, pair.body) {
-					t.Errorf("records for %s not written verbatim", pair.auth)
+				if !bytes.Equal(recs["generation"].Body, pair.body) || len(recs) != 1 {
+					t.Errorf("the record of %s not written verbatim, or not alone: %d rows", pair.auth, len(recs))
 				}
 			}
 			// Malformed optional snapshot in v1 does not block CloseLease either.

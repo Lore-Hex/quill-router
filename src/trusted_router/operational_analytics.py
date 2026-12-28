@@ -1331,6 +1331,7 @@ FORMAT JSON
         if name not in {
             "leaderboard",
             "leaderboard_evidence",
+            "leaderboard_month",
             "apps",
             "video_leaderboard",
             "status_inputs",

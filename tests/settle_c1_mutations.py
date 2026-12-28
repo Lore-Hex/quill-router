@@ -25,13 +25,13 @@ MUTATIONS = [
      'test_http_and_all_state_differential[True-True-ordinary]'),
     ('drop reserved guard; negative reserved reachable', COUNTERS,
      [('AND shard=@shard AND reserved >= @hold "', 'AND shard=@shard "')],
-     'test_credit_guards_execute_without_fake_predicate_assertions[99-0-0]'),
+     'test_credit_guards_execute_without_fake_predicate_assertions[99-0-None-0]'),
     ('drop transactional no-debt guard', COUNTERS,
      [('        "AND (@hold <= @actual OR NOT EXISTS ("\n'
        '        "SELECT 1 FROM tr_trust_event "\n'
        '        "WHERE workspace_id=@ws AND kind=\'payment\' AND unrecovered_micro>0))",',
        '        "",')],
-     'test_credit_guards_execute_without_fake_predicate_assertions[100-50-0]'),
+     'test_credit_guards_execute_without_fake_predicate_assertions[100-50-None-0]'),
     ('book release again on terminal replay', AUTHORIZE,
      [('        fold_tail = (',
        '        if res["settled"]:\n'
@@ -42,7 +42,7 @@ MUTATIONS = [
     ('guard mismatch commits instead of falling back', AUTHORIZE,
      [('if count == 0 and reason is not None:',
        'if count == 0 and reason is not None and reason != "credit_release_zero":'),
-      ('counts.extend([(1,), (0, 1), (0, 1)])', 'counts.extend([(0, 1), (0, 1), (0, 1)])')],
+      ('counts.extend([(1,), (1,), (0, 1), (0, 1)])', 'counts.extend([(0, 1), (0, 1), (0, 1), (0, 1)])')],
      'test_main_money_differential[True-True-debt]'),
     ('neither key form matching commits', AUTHORIZE,
      [('and sum(row_counts[-2:]) != 1:', 'and sum(row_counts[-2:]) > 1:')],
@@ -61,9 +61,9 @@ MUTATIONS = [
        '        return result')],
      'test_outbox_resolution_is_in_charge_commit'),
     ('tail counts not validated', AUTHORIZE,
-     [('counts.extend([(1,), (0, 1), (0, 1)])',
-       'counts.extend([(0, 1, 2, -1), (0, 1, 2, -1), (0, 1, 2, -1)])')],
-     'test_tail_counts_require_rollback[7-2]'),
+     [('counts.extend([(1,), (1,), (0, 1), (0, 1)])',
+       'counts.extend([(0, 1, 2, -1), (0, 1, 2, -1), (0, 1, 2, -1), (0, 1, 2, -1)])')],
+     'test_tail_counts_require_rollback[8-2]'),
     ('refund accidentally folds tail', AUTHORIZE,
      [('speculate and success and not res["settled"]', 'speculate and not res["settled"]')],
      'test_refund_never_folds_tail'),
@@ -84,7 +84,8 @@ def main() -> None:
         for name in ('src', 'tests', 'scripts', 'clickhouse', 'docs'):
             shutil.copytree(ROOT / name, target / name,
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc'), symlinks=True)
-        shutil.copy(ROOT / 'pyproject.toml', target / 'pyproject.toml')
+        for name in ('pyproject.toml', '.python-version'):
+            shutil.copy(ROOT / name, target / name)
         for index, (label, relative, replacements, selection) in enumerate(MUTATIONS):
             path = target / relative
             original = path.read_text()

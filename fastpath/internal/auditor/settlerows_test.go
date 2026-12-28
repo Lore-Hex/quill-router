@@ -1596,7 +1596,7 @@ func TestWhatIsRefusedOfAGroupIsNotItsOthers(t *testing.T) {
 				t.Errorf("%s: %+v", name, tally)
 			}
 		}
-		if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-002": 2, "lease-refund": 1}) {
+		if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 1, "lease-002": 1, "lease-refund": 1}) {
 			t.Errorf("%s: wrote %v", name, got)
 		}
 	}
@@ -1933,7 +1933,7 @@ func TestAPackWaitsForEachSettlesRows(t *testing.T) {
 		!slices.Equal(b.store.sent[0][0].Rows.Origins, []string{"older", "drain"}) {
 		t.Fatalf("sent %+v, want the two that are staged, once", b.store.sent)
 	}
-	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-002": 2}) || len(b.topic.sent) != 2 {
+	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 1, "lease-002": 1}) || len(b.topic.sent) != 2 {
 		t.Fatalf("published %v, wrote %v, want the two that are staged, once", b.topic.sent, got)
 	}
 	// Those done are not read again.
@@ -1951,7 +1951,7 @@ func TestAPackWaitsForEachSettlesRows(t *testing.T) {
 	// Refused, it waits as well.
 	b.store.fail = func([]store.WonSettle) error { return status.Error(codes.InvalidArgument, "") }
 	b.do(t, false)
-	if len(b.pending.marked) != 0 || len(b.topic.sent) != 2 || len(b.pending.wrote) != 4 {
+	if len(b.pending.marked) != 0 || len(b.topic.sent) != 2 || len(b.pending.wrote) != 2 {
 		t.Fatalf("marked %v, published %v, wrote %d, with its rows refused", b.pending.marked, b.topic.sent, len(b.pending.wrote))
 	}
 	// Its rows are not written again for its records' sake.
@@ -1973,7 +1973,7 @@ func TestAPackWaitsForEachSettlesRows(t *testing.T) {
 	if last := b.store.sent[len(b.store.sent)-1]; len(b.store.sent) != sent || !slices.Equal(leaseIDs(last), []string{"lease-001"}) {
 		t.Fatalf("sent %v last, %d batches of %d after", leaseIDs(last), len(b.store.sent), sent)
 	}
-	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-001": 2, "lease-002": 2}) ||
+	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 1, "lease-001": 1, "lease-002": 1}) ||
 		!slices.Equal(b.pending.marked, []int64{9}) || len(b.alerts) != 0 ||
 		!slices.Equal(b.pending.dropped, []string{"lease-000", "lease-001", "lease-002"}) {
 		t.Fatalf("wrote %v, marked %v, told %v, dropped %v", got, b.pending.marked, b.alerts, b.pending.dropped)
@@ -2006,7 +2006,7 @@ func TestAWinnerThatCannotBeReadHoldsUpNoOther(t *testing.T) {
 			t.Errorf("%v later: told %q, want %q", later, b.alerts, told)
 		}
 	}
-	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-002": 2}) ||
+	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 1, "lease-002": 1}) ||
 		len(b.store.sent) != 1 || len(b.pending.marked) != 0 {
 		t.Errorf("wrote %v, sent %v, marked %v", got, b.sizes(), b.pending.marked)
 	}
@@ -2038,7 +2038,7 @@ func TestAWinnerWhoseWorkNamesNoOneRecordHoldsUpNoOther(t *testing.T) {
 			if done, err := b.p.Do(context.Background(), b.ref, b.pack); done || err == nil {
 				t.Errorf("%s of a %s: done %v, %v", name, kind, done, err)
 			}
-			if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-002": 2}) ||
+			if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 1, "lease-002": 1}) ||
 				!slices.Equal(b.alerts, []string{AlertUnreadableWork + ": " + clipped(bad) + " pack=" + packKey(b.ref, 9) + " winners=1"}) ||
 				slices.Contains(slices.Concat(b.pending.read...), bad) {
 				t.Errorf("%s of a %s: wrote %v, told %q, read %v", name, kind, got, b.alerts, b.pending.read)
@@ -2140,19 +2140,17 @@ func (b *packBench) ended(t *testing.T) {
 	if !maps.Equal(b.store.kept, map[string]string{"lease-002": store.QuarantineRowMissing}) {
 		t.Errorf("in quarantine: %v", b.store.kept)
 	}
-	wrote := map[string]bool{}
+	wrote, want := map[string]string{}, map[string]string{}
 	for _, r := range b.pending.wrote {
-		wrote[r.AuthorizationID+"/"+r.Kind] = true
+		wrote[r.AuthorizationID] += r.Kind + " "
 	}
 	for _, w := range b.pack.Winners {
-		kinds := []string{"generation", "activity"}
-		if w.Kind == "refund" {
-			kinds = []string{"disposition"}
+		if want[w.AuthorizationID] = "generation"; w.Kind == "refund" {
+			want[w.AuthorizationID] = "disposition"
 		}
-		for _, kind := range kinds {
-			if !wrote[w.AuthorizationID+"/"+kind] {
-				t.Errorf("no %s record of %s: wrote %v", kind, w.AuthorizationID, wrote)
-			}
+		// Of one kind, however often a member that stopped had written it.
+		if of := strings.Fields(wrote[w.AuthorizationID]); len(of) == 0 || len(slices.Compact(of)) != 1 || of[0] != want[w.AuthorizationID] {
+			t.Errorf("the records of %s: %v, want %s", w.AuthorizationID, of, want[w.AuthorizationID])
 		}
 		if !slices.Contains(b.topic.sent, w.AuthorizationID+"/outcome") {
 			t.Errorf("no outcome of %s: published %v", w.AuthorizationID, b.topic.sent)
@@ -2298,7 +2296,7 @@ func TestAPackIsWorkedInGroups(t *testing.T) {
 // batch of the group's: none is written or told of again.
 func TestAWinnerIsDoneOnceItsOwnRecordsAre(t *testing.T) {
 	defer func(was int) { recordBatch.rows = was }(recordBatch.rows)
-	recordBatch.rows = 3
+	recordBatch.rows = 1
 	b := newPackBench(t, 4)
 	for i := range b.pack.Winners {
 		id := b.pack.Winners[i].AuthorizationID
@@ -2315,7 +2313,7 @@ func TestAWinnerIsDoneOnceItsOwnRecordsAre(t *testing.T) {
 		}
 		return out
 	}
-	// Of 8 records the first 3 are a winner's two and one of the next's.
+	// The first batch is the first winner's record alone.
 	for _, c := range []struct {
 		fail error
 		read int
@@ -2327,7 +2325,7 @@ func TestAWinnerIsDoneOnceItsOwnRecordsAre(t *testing.T) {
 			t.Errorf("done %v, %v, read %v, told %q", done, err, b.pending.read, b.alerts)
 		}
 	}
-	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-001": 3, "lease-002": 2, "lease-003": 2}) {
+	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 1, "lease-001": 1, "lease-002": 1, "lease-003": 1}) {
 		t.Errorf("wrote %v", got)
 	}
 }
@@ -2421,12 +2419,12 @@ func TestAPacksOtherWinnersAreWorkedBesideItsSettles(t *testing.T) {
 		store.Winner{AuthorizationID: "lease-reap", Kind: "reap", Charge: 4, Work: encoded(Work{V: 1, Digest: reaped[:]})})
 	b.do(t, false)
 	told := []string{AlertNoBootBinding + ": lease-refund"}
-	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-refund": 1}) || !slices.Equal(b.alerts, told) {
+	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 1, "lease-refund": 1}) || !slices.Equal(b.alerts, told) {
 		t.Fatalf("wrote %v, told %v", got, b.alerts)
 	}
 	b.pending.staged["lease-reap"] = store.StagedRecord{AuthorizationID: "lease-reap", Digest: reaped[:], Body: []byte(`{"boot":"Ym9vdA=="}`)}
 	b.do(t, true)
-	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-refund": 1, "lease-reap": 2}) ||
+	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 1, "lease-refund": 1, "lease-reap": 1}) ||
 		!slices.Equal(b.alerts, told) || len(b.store.sent) != 1 {
 		t.Fatalf("wrote %v, told %v, sent %v", got, b.alerts, b.store.sent)
 	}
@@ -2502,7 +2500,7 @@ func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
 		"SELECT COUNT(*) FROM tr_analytics_outbox":                                                                 int64(written - 1),
 		"SELECT COUNT(*) FROM tr_lease_quarantine":                                                                 0,
 		"SELECT COUNT(*) FROM tr_lease_staged":                                                                     0,
-		"SELECT COUNT(*) FROM tr_lease_record WHERE outcome='settled'":                                             int64(2 * len(v.winners)),
+		"SELECT COUNT(*) FROM tr_lease_record WHERE outcome='settled'":                                             int64(len(v.winners)),
 		`SELECT COUNT(*) FROM tr_gateway_authorization WHERE ARRAY_TO_STRING(settle_origins, ',') = 'older,drain'`: int64(written - 1),
 	} {
 		if got := one(sql); got != want {

@@ -23,7 +23,11 @@ from trusted_router.public_analytics_snapshots import (
 )
 from trusted_router.storage import STORE
 from trusted_router.storage_models import utcnow
-from trusted_router.synthetic.leaderboard import aggregate_leaderboard, current_leaderboard_samples
+from trusted_router.synthetic.leaderboard import (
+    PUBLIC_THROUGHPUT_MIN_TOKENS,
+    aggregate_leaderboard,
+    current_leaderboard_samples,
+)
 
 _TTL_SECONDS = 300
 _EVIDENCE_RETRY_SECONDS = 60
@@ -117,7 +121,7 @@ class _Snapshot:
 class _SnapshotCache:
     def __init__(self, name: str) -> None:
         self.name = name
-        self.is_evidence = name == "leaderboard_evidence"
+        self.window = {"leaderboard_evidence": "7d", "leaderboard_month": "30d"}.get(name)
         self.lock = Lock()
         self.entry: _Snapshot | None = None
 
@@ -134,21 +138,21 @@ class _SnapshotCache:
 
             expires_at = now + _TTL_SECONDS
             payload = None
-            # Only read errors may reuse the weekly payload.
-            fallback = None if self.is_evidence else cached
+            # Only read errors may reuse a historical payload.
+            fallback = None if self.window else cached
             try:
                 reader = getattr(STORE, "public_analytics_snapshot", None)
                 if callable(reader):
                     payload = current_public_analytics_snapshot(self.name, reader=reader)
             except Exception as exc:
                 log_public_analytics_snapshot_read_failure(logger, self.name, exc)
-                if self.is_evidence:
+                if self.window:
                     fallback = cached
                     expires_at = time.monotonic() + _EVIDENCE_RETRY_SECONDS
 
             if payload is not None:
-                if self.is_evidence:
-                    payload = {**payload, "window": "7d"}
+                if self.window:
+                    payload = {**payload, "window": self.window}
                 self.entry = _Snapshot(expires_at, payload, True)
             elif fallback:
                 self.entry = _Snapshot(expires_at, fallback.payload, fallback.refreshed)
@@ -158,18 +162,19 @@ class _SnapshotCache:
 
     def empty(self) -> dict[str, Any]:
         payload = _empty_snapshot()
-        if self.is_evidence:
+        if self.window:
             payload.update(
-                window="7d",
-                sample_limit=PUBLIC_BENCHMARK_SAMPLE_LIMIT,
+                window=self.window,
+                data_unavailable=True,
                 sample_window_count=0,
-                window_label="7-day evidence sample, awaiting publication",
+                window_label=f"{self.window[:-1]}-day window, awaiting publication",
             )
         return payload
 
 
 _CACHE = _SnapshotCache("leaderboard")
 _EVIDENCE_CACHE = _SnapshotCache("leaderboard_evidence")
+_MONTH_CACHE = _SnapshotCache("leaderboard_month")
 
 
 def measured_snapshot(*, test_mode: bool = False) -> dict[str, Any]:
@@ -181,7 +186,9 @@ def measured_snapshot(*, test_mode: bool = False) -> dict[str, Any]:
             limit=PUBLIC_BENCHMARK_SAMPLE_LIMIT,
             recent_minutes=PUBLIC_BENCHMARK_RECENT_MINUTES,
         )
-        payload = aggregate_leaderboard(current_leaderboard_samples(samples), min_samples=1)
+        payload = aggregate_leaderboard(
+            current_leaderboard_samples(samples), min_samples=1, min_throughput_tokens=PUBLIC_THROUGHPUT_MIN_TOKENS,
+        )
     except Exception as exc:
         cached = _CACHE.entry
         logger.warning(
@@ -196,6 +203,10 @@ def measured_snapshot(*, test_mode: bool = False) -> dict[str, Any]:
 def leaderboard_evidence_snapshot(*, test_mode: bool = False) -> dict[str, Any]:
     """The weekly leaderboard can serve stale data or a warming notice."""
     return _EVIDENCE_CACHE.empty() if test_mode else _EVIDENCE_CACHE.get().payload
+
+
+def leaderboard_month_snapshot() -> dict[str, Any]:
+    return _MONTH_CACHE.get().payload
 
 
 def _valid_model_row(row: dict[str, Any]) -> bool:

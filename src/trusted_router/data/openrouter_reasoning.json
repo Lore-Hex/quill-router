@@ -216,12 +216,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "anthropic/claude-opus-4.1:batch": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "anthropic/claude-opus-4.5": {
       "mandatory": false,
       "default_enabled": false,
@@ -757,12 +751,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "google/gemini-2.5-pro-preview": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "google/gemini-3-flash-preview": {
       "mandatory": false,
       "default_enabled": false,
@@ -793,23 +781,7 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "google/gemini-3-pro-image-preview": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "google/gemini-3.1-flash-image": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "high",
-        "minimal",
-        "none"
-      ],
-      "default_effort": "minimal"
-    },
-    "google/gemini-3.1-flash-image-preview": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
@@ -846,18 +818,6 @@
       "default_enabled": true,
       "supported_efforts": [
         "high",
-        "minimal",
-        "none"
-      ],
-      "default_effort": "minimal"
-    },
-    "google/gemini-3.1-flash-lite-preview": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "low",
         "minimal",
         "none"
       ],
