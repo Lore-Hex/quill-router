@@ -15,7 +15,9 @@ import pytest
 
 from tests.gcp_network import given, is_the_network, subnet, subnet_of
 from tests.terraform_eval import Infra, Resource
+from tests.test_fastpath_lists import env_vars_of
 from tests.test_fastpath_p1 import _command_flags, _flag_takes_a_word, _source_at
+from trusted_router.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
@@ -251,6 +253,22 @@ def test_the_second_regions_nodes_have_a_way_out_and_none_in() -> None:
     assert given(gateway, "type", "PUBLIC") == "PUBLIC"
     assert not any(given(gateway, name, []) for name in ("nat_ips", "initial_nat_ips", "drain_nat_ips"))
     assert subnet(infra, served.get("name"), project, "us-east4") == (project, "us-east4", "default")
+
+
+def test_the_routers_ask_the_nodes_of_every_region_that_the_balancer_sends_to() -> None:
+    """Each by the addresses that its nodes have. Without a list a cell on trial would
+    be asked too, for it serves. A region that joins is in the list first: what an edge
+    of it admits, a router may be asked about."""
+    [cells] = [value for name, value in env_vars_of((ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8"))
+               if name == "TR_FASTPATH_CELLS"]
+    # A router starts with it, and reads as many.
+    settings = Settings(_env_file=None, environment="test", service_surface="internal", fastpath_cells=cells)
+    asked = dict(part.strip().split("=") for part in cells.split(",") if part.strip())
+    assert sorted(map(str, settings.fastpath_cells_to_ask)) == sorted(asked.values())
+    infra = Infra()
+    subnets, sent_to = infra.local("flow_log_subnets"), set(infra.local("fastpath_edge_regions"))
+    assert sent_to and sent_to <= asked.keys()
+    assert asked == {region: subnets[region] for region in asked}
 
 
 def test_the_first_regions_nodes_have_their_range_before_the_second_has_a_node() -> None:

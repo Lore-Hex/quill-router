@@ -849,6 +849,15 @@ ENV_VARS=(
   # list lives in fastpath_lists.sh, shared with the enabler job.
   "TR_FASTPATH_PILOT_ALL=true"
   "TR_FASTPATH_PILOT_EXCLUDE=${TR_FASTPATH_PILOT_EXCLUDE}"
+  # Whose nodes every region's routers ask, and the settle drain with them
+  # (docs/design/fast-admission-regions.md section 5 rule 7): each cell a region
+  # and the range of its nodes' addresses. A node of a region that is not here is
+  # asked by no router, from the day it is made. Without a list every serving node
+  # is. A region joins here first, and the balancer sends to it
+  # (local.fastpath_edge_regions, infra/fastpath_edge_backend.tf) once every
+  # router and the settle drain have it. A literal, so no revision inherits it; an
+  # empty one is the way back only while no other region has a node.
+  "TR_FASTPATH_CELLS=us-central1=10.128.0.0/20"
   # The 503 for headroom in leases (docs/design/fast-admission-widening.md
   # section 11, PR 7): a hold the balance covers but the headroom outside
   # the fast path's leases does not is answered 503 with Retry-After, not
