@@ -1049,9 +1049,9 @@ ENV_VARS=(
   # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
   # the signed edge policy, so the edge checks and prices a second-marked
   # heartbeat beside Python and compares the two. It is sent none until the
-  # heartbeat route has a weight. Every node and the load generator run the
-  # release that infra/fastpath.tf pins, whose policy reader knows the member and
-  # whose lines the gate reads; one from before 91fa09273 refuses the whole
+  # heartbeat route has a weight. Every node has to run a release whose policy
+  # reader knows the member and whose lines the gate reads, as the one that
+  # infra/fastpath.tf pins is; one from before 91fa09273 refuses the whole
   # policy. Way back, before any node goes back past that one
   # (docs/runbooks/fastpath-deploy.md, "Raising the heartbeat route weight", step
   # 5): step 14's percent below at 0 first, then the route at weight 0, then false
@@ -1066,7 +1066,7 @@ ENV_VARS=(
   # together. The way back is "0", deployed to every region; should the edge's
   # own 5xx roll that deploy back, the heartbeat route goes to weight 0 first
   # (docs/runbooks/fastpath-deploy.md, "Answering heartbeats", "To stop").
-  "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT=50"
+  "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT=100"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
   # the spend-lease pilot's removal (2026-09); Settings keeps it False so only
