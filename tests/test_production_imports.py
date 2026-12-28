@@ -10,9 +10,15 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name
+
+ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = Path(__file__).with_name("import_as_in_production.py")
 
 
@@ -35,6 +41,22 @@ def test_every_production_module_imports_without_the_dev_packages(tmp_path: Path
     result = import_as_in_production(tmp_path, "trusted_router")
     assert result["failed"] == {}, "add the package to [project] dependencies, or do without it"
     assert result["imported"] > 400
+
+
+def test_the_lock_carries_the_production_dependencies() -> None:
+    """The image installs uv.lock as it is (`--frozen`), whatever pyproject.toml says."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    wanted = {
+        (canonicalize_name(item.name), frozenset(item.extras), item.specifier)
+        for item in map(Requirement, project["dependencies"])
+    }
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    [own] = [package for package in lock["package"] if package["name"] == "trusted-router"]
+    locked = {
+        (canonicalize_name(item["name"]), frozenset(item.get("extras", [])), SpecifierSet(item.get("specifier", "")))
+        for item in own["metadata"]["requires-dist"]
+    }
+    assert locked == wanted, "run `uv lock` and commit uv.lock"
 
 
 def test_a_dev_only_import_is_found_wherever_it_stands(tmp_path: Path) -> None:

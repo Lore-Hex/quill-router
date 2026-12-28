@@ -74,8 +74,6 @@ def main(package: str, directory: str | None = None) -> None:
     imported, failed = 0, {}
     walk = pkgutil.walk_packages(importlib.import_module(package).__path__, f"{package}.", onerror=lambda _: None)
     for module_info in walk:
-        if module_info.name.endswith(".__main__"):
-            continue
         try:
             importlib.import_module(module_info.name)
             imported += 1
