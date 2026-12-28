@@ -94,7 +94,7 @@
       ],
       "input_token_price_per_m": 570000,
       "output_token_price_per_m": 3410000,
-      "cached_input_token_price_per_m": 150000
+      "cached_input_token_price_per_m": 140000
     },
     {
       "display_name": "Kimi K2.7 Code",
@@ -419,6 +419,6 @@
       "cached_input_token_price_per_m": 3000
     }
   ],
-  "generated_at": "2026-12-28T12:48:33Z",
+  "generated_at": "2026-12-28T13:45:46Z",
   "model_count": 9
 }
