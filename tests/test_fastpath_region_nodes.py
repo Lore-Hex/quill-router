@@ -243,7 +243,9 @@ def test_the_second_regions_nodes_have_a_way_out_and_none_in() -> None:
     assert gateway.get("nat_ip_allocate_option") == "AUTO_ONLY"
     assert gateway.get("source_subnetwork_ip_ranges_to_nat") == "LIST_OF_SUBNETWORKS"
     (served,) = gateway.blocks("subnetwork")
-    assert set(served.get("source_ip_ranges_to_nat")) == {"ALL_IP_RANGES"}
+    # A node has its subnet's own addresses, and none of a range beside them.
+    assert set(served.get("source_ip_ranges_to_nat")) in ({"ALL_IP_RANGES"}, {"PRIMARY_IP_RANGE"})
+    assert not given(served, "secondary_ip_range_names", [])
     # It serves machines, on the way to the outside.
     assert "ENDPOINT_TYPE_VM" in given(gateway, "endpoint_types", ["ENDPOINT_TYPE_VM"])
     assert given(gateway, "type", "PUBLIC") == "PUBLIC"

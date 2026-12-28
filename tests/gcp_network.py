@@ -49,4 +49,7 @@ def subnet_of(infra: Infra, machine: Resource) -> tuple[str, str, str]:
     network, said = given(nic, "network", None), given(nic, "subnetwork", None)
     assert network is not None or said is not None
     assert network is None or is_the_network(infra, network), network
-    return subnet(infra, "default" if said is None else said, given(nic, "subnetwork_project", project), region)
+    project = given(nic, "subnetwork_project", project)
+    found = subnet(infra, "default" if said is None else said, project, region)
+    assert found[0] == project, (found, project)
+    return found
