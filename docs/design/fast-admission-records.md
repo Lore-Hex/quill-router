@@ -24,9 +24,9 @@ it carries. Yet each request still leaves its own rows in Spanner:
 | the outboxes, the staged record, its share of a pack | about 1 KB | until drained, or 7 days after the lease retires | |
 
 That is about 20 KB. At the target of
-[`fast-admission-load-20000.md`](fast-admission-load-20000.md), 10,000 requests a second on
-average and 20,000 at the peak, it is some 26 billion requests and 500 TB a month. Two
-things in the table are plain waste:
+[`fast-admission-load-20000.md`](fast-admission-load-20000.md), 20,000 requests a second on
+average, it is some 52 billion requests and 1,000 TB a month. Two things in the table are
+plain waste:
 
 - **`tr_lease_record` holds a settle's full record twice.** The auditor writes a
   `generation` row and an `activity` row with the same body
@@ -48,7 +48,7 @@ break, so **the 30 days stay**:
 | A customer's question about a request or a settlement, by its ID or its trace | `routes/activity.py`, `routes/settlements.py`, `routes/mcp.py` |
 | Payouts to app owners and custom models, reconciled after the fact | `scripts/reconcile_app_markup_payouts.py`, `scripts/reconcile_custom_model_payouts.py` |
 | A video job's cost, asked for after the job | `routes/internal/video_jobs.py` |
-| A key's counters, held to the reservations behind them | `storage_gcp_counter_reconcile.py` |
+| A workspace's usage, held to the requests behind it | `storage_gcp_counter_reconcile.py` |
 
 What they need is the row, its keys and its small columns. The large columns are read in the
 first minutes and then almost never.
@@ -62,19 +62,24 @@ first minutes and then almost never.
    the request ended. A row without the time is never deleted by the policy: the rows of
    before, and those that a node of an older release still writes. A script sets their time
    to now, in small batches by primary key, once no such node runs.
-3. `tr_generation_by_terminal_at`, which holds the payload a second time, goes at the end of
-   the change that is under way
-   ([`fast-admission-time-ordered-indexes.md`](fast-admission-time-ordered-indexes.md)).
+
+The payload in `tr_generation_by_terminal_at` is a third thing held twice. It is not part of
+this step: that index goes with the change that is under way
+([`fast-admission-time-ordered-indexes.md`](fast-admission-time-ordered-indexes.md)).
 
 - *Order:* the column and the policy first, by `migrate_fastpath.sh`; then the node release
   that sets the column and leaves out the `activity` row; then the script.
-- *Gate:* the record comparison (`compare.go`) goes on as it is, since it reads the
-  `generation` row. It shows no difference for a day on the new release.
-- *Way back:* the release before. It writes both rows again, and nothing has missed the
-  second. A deleted row does not come back, which is why the policy has the age that the
-  authorizations have had since they got one.
+- *Gate:* a full day on the new release is closed off as the runbook has it ("Closing off a
+  day, or a size"), so that every pack of the day has its records. The comparer reads
+  neither the new column nor whether a second row is there, and it counts refunds and
+  releases without reading their records. So three more things are looked at. For fresh
+  requests of each outcome, read by their primary key: one row each, with its time. In the
+  schema: the policy, as written. And from the script: that it came to the end.
+- *Way back:* the release before. It writes both rows again, without a time, and nothing has
+  missed the second. The policy stays on, and a deleted row does not come back. After
+  rolling forward again the script runs once more, for the rows without a time.
 
-It takes a request from about 20 KB to about 15, and one write away from each settle.
+It takes a request from about 20 KB to about 16.5, and one write away from each settle.
 
 ## 4. Step 2: old bodies on the cheap disks
 
@@ -84,17 +89,23 @@ in the edition that we have). Hard disks cost a fifth. The row, its keys, its in
 its small columns stay where they are, every reader stays as it is, and moving costs
 nothing. So:
 
-- one locality group, `old_bodies`: solid-state for 2 days, then hard disk;
+- one locality group, `old_bodies`: solid-state for 3 days, then hard disk;
 - in it these columns and no others: `tr_lease_record.body`, `tr_generation.payload`,
   `tr_gateway_authorization.payload` and `.pricing_snapshot`.
 
 The tables stay in the default group, so whether a row exists is still known without the
 slow disks. That matters for each insert, and for the unique retry key.
 
-What changes for a reader: a body that is more than two to nine days old takes a read from
-a hard disk, some 1,000 a second for each node and region. What asks for one that old is
-section 2's list, by key and seldom. A rewrite puts the body back on the fast disks, and a
-row is last written when it settles.
+What changes: Spanner moves a body between 3 and 10 days after it was written, and from then
+on it is read from a hard disk, some 1,000 reads a second for each node and region.
+
+- Most of section 2's readers ask for one old body by its key, and seldom.
+- The two payout scripts read every body since a date. That is 48 hours unless told
+  otherwise, so on the fast disks. A longer recovery reads old bodies in bulk: how long one
+  takes is measured before this step.
+- Two rare repairs write an old body again: that of an activity, and a settle that comes
+  after its request was closed at zero. The new body goes to the fast disks and moves again
+  later.
 
 - *Order:* `tr_lease_record` first, since no customer waits for it, then `tr_generation`,
   then the authorizations, a week apart.
@@ -103,40 +114,42 @@ row is last written when it settles.
   low.
 - *Way back:* the group's storage is set to solid-state, and Spanner moves the data back
   within about a week.
-- *When:* once the database passes 1 TiB. Below that it saves less than $500 a month.
+- *When:* once the database passes 1 TiB. Below that it saves less than $200 a month.
 
 ## 5. What it costs
 
-A month of 26 billion requests held for 30 days, before discounts. Spanner's prices are
+A month of 52 billion requests held for 30 days, before discounts. Spanner's prices are
 those of the multi-region table for North America in Enterprise Plus: $3.705 a node-hour,
 about $0.52 a GiB-month on solid-state and $0.104 on hard disk. A node holds 10 TiB of both
-together. Bodies are taken to leave the fast disks after 9 days, the slowest.
+together. Bodies are taken to leave the fast disks after 10 days, the slowest.
 
-| | Bytes a request | Storage a month | Nodes only to hold it |
-|---|---|---|---|
-| Today's rows | about 20 KB | about $252,000 | 48 |
-| After step 1 | about 15 KB | about $189,000 | 36 |
-| After step 2 | the same, 6.5 KB of it on hard disks | about $123,000 | 36 |
-| No row for most requests (section 6) | under 1 KB | under $13,000 | 3 |
+| | Bytes a request | Storage a month | Nodes only to hold it | Those nodes a month |
+|---|---|---|---|---|
+| Today's rows | about 20 KB | about $502,000 | 95 | $257,000 |
+| After step 1 | about 16.5 KB | about $414,000 | 78 | $211,000 |
+| And without the old index by time | about 14.5 KB | about $364,000 | 69 | $187,000 |
+| And after step 2 | the same, 6.2 KB of it on hard disks | about $240,000 | 69 | $187,000 |
+| No row for most requests (section 6) | under 1 KB | under $26,000 | 5 | $14,000 |
 
-Each 100 bytes that a request leaves for 30 days cost about $1,300 a month at that size.
+Each 100 bytes that a request leaves for 30 days cost about $2,500 a month at that size.
+The month's size goes with the requests, so half of them cost half.
 
 The writes come on top. A run of 1,000 requests a second without any row at the start used
 about 15 points of one node
-([`fast-admission-p1-results.md`](fast-admission-p1-results.md)), which makes about ten
-nodes at the target's peak. With today's rows it has not been measured and is several times
-that. A node both holds and computes, so the larger of the two counts.
+([`fast-admission-p1-results.md`](fast-admission-p1-results.md)), which makes seven to ten
+nodes at the target. With today's rows it has not been measured and is several times that. A
+node both holds and computes, so the larger of the two counts.
 
-**So steps 1 and 2 halve the storage, and only section 6 ends it.** At today's volume all
-of it is small money. Step 1 is worth doing now since the table grows for good. The rest
-follows the load.
+**So the small steps halve the storage at best and leave the nodes, and only section 6
+reaches the target at a sane price.** At today's volume all of it is small money. Step 1 is
+worth doing now since the table grows for good. The rest follows the load.
 
 ## 6. What a design without rows has to settle
 
 Stage C begins after stage B has answered for 30 days, so in late January 2027. The way it
 would go: the record topic, which carries each settle's full record already, feeds
 ClickHouse, which answers what the rows answer; and a request that rides a lease gets no row
-at its start. The review of this note's first draft found what such a design may not pass
+at its start. The reviews of this note found what such a design may not pass
 over. Each needs an answer, with a test, before a row is left out:
 
 1. **One ID.** Today the gateway holds one authorization ID and the owner makes another
@@ -165,8 +178,9 @@ over. Each needs an answer, with a test, before a row is left out:
 8. **Something independent to compare with.** Once the auditor writes no generation, a row
    that ClickHouse lost must still be missed: by the packs while they are kept, and by the
    archive after.
-9. **The archive outlasts the outage that it is there for.** The record subscription keeps
-   31 days and the archive 30. A stager that is down for a month must still find both.
+9. **The archive stays the way back.** The record subscription keeps 31 days. The archive has
+   no end, and the repair after a longer outage begins from it. If a price makes it end one
+   day, then well after that repair could still need it.
 10. **The record topic is money's path already.** A settle needs its record published before
     the owner sees it. A request that does not stream, whose hold runs out while the topic is
     down, goes free.
@@ -174,10 +188,19 @@ over. Each needs an answer, with a test, before a row is left out:
     cannot read. So the readers go first there too.
 12. **ClickHouse's first hole**, that one host does all the writing
     ([`clickhouse-high-availability.md`](clickhouse-high-availability.md), G1), is closed.
+13. **A request that nobody wrote down.** An owner can admit a request, hold its money in
+    memory and stop before it logs anything. Its lease then closes, and gives the money back.
+    Today the open row still shows that the request was there, and the reaper ends it. Without
+    the row neither a pack nor the archive names it. The count of open rows by which an old
+    envelope key is retired (`store/census.go`) needs another source too.
+14. **A generation that the topic never had.** A settle whose full record is over 2 MiB, or
+    cannot be written, sends a short one, and Python writes the rest. And a settle that comes
+    after its request was closed at zero writes its free generation itself, with no message.
+    Each needs a lasting source of its own, and a check that it arrived.
 
-What takes the rows' place for the same month: Pub/Sub, about $18,000 for 6 KB a request
-published, read once and archived ($40, $40 and $50 a TiB); Cloud Storage, about $3,000 for
-30 days of it; and ClickHouse, not measured yet.
+What takes the rows' place for the same month: Pub/Sub, about $37,000 for 6 KB a request
+published, read once and archived ($40, $40 and $50 a TiB); Cloud Storage, about $6,000 a
+month for each month of the archive that is kept; and ClickHouse, not measured yet.
 
 **The other ways.** Bigtable would take the same rows with the same readers, at a third of
 the storage price. But no transaction spans it and Spanner, so points 5 and 6 would stay in
