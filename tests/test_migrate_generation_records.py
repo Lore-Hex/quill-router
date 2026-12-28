@@ -519,6 +519,6 @@ def test_dry_run_prints_the_statements_and_changes_nothing(
     assert run.ddl_statements == []
     assert run.state_polls == 0
     assert run.sleeps == []
-    # A statement stands after "DDL:" and goes on to the next line that has a time.
-    lines = re.split(r"^\[\d\d:\d\d:\d\d\] ", run.stdout + run.stderr, flags=re.M)
+    # A statement stands after "DDL:" and goes on to the next line that begins with a stamp.
+    lines = re.split(r"^\[[^\]\n]+\]\s+", run.stdout + run.stderr, flags=re.M)
     assert [_words(line.split("DDL:", 1)[1]) for line in lines if "DDL:" in line] == planned
