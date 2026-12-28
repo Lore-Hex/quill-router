@@ -1743,12 +1743,14 @@ wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s----pppptfpp--p-p-p---p---ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---m-pppffp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---m-pppffp---p-p-pp------ppp------ extra=0
+wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---m-ppptfpp--p-p-p-------p-p------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---m-ppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---m-ppptfpp--p-p-p-p-----ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---mppppffp---p-p-pp------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---mpppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---s-pppffp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---s-pppffp---p-p-pp------ppp------ extra=0
+wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---s-ppptfpp--p-p-p-------p-p------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---s-ppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---s-ppptfpp--p-p-p---p---ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--s---s-ppptfpp--p-p-p-p-----ppp------ extra=0
@@ -1878,6 +1880,7 @@ wire=older kind=settle again=0 endpoint=first route=chat.completions fields=ms--
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=ms--s---s-pppffp---p-p-p-------p-p------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=ms--s---s-pppffp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=ms--s---s-pppffp---p-p-pp------ppp------ extra=0
+wire=older kind=settle again=0 endpoint=first route=chat.completions fields=ms--s---s-ppptfpp--p-p-p-------p-p------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=ms--s---s-ppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=ms--s---s-ppptfpp--p-p-p-----p-ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=ms--s---s-ppptfpp--p-p-p---p---ppp------ extra=0
