@@ -16,7 +16,8 @@ from clickhouse.verify_spanner_delivery import (
     verify_delivery,
 )
 from tests.conformance.spanner_ddl import DDL
-from tests.test_migrate_generation_records import _words
+from tests.conformance.spanner_emulator import sql_code
+from tests.test_migrate_generation_records import EXPECTED_TABLE_DDL, _words
 from trusted_router.storage_gcp_generation_records import generation_record_body
 from trusted_router.storage_gcp_operational_analytics_outbox import activity_payload
 from trusted_router.storage_models import Generation
@@ -328,19 +329,13 @@ def test_the_projection_migration_leaves_lightweight_deletes_refused(variant: st
 
 
 def test_the_readers_shards_are_those_of_the_column() -> None:
-    root = Path(__file__).resolve().parents[1]
-    [table] = [statement for statement in DDL if statement.startswith("CREATE TABLE tr_generation ")]
-    column = re.compile(
-        r"end_shard INT64 AS \( MOD \( MOD \( FARM_FINGERPRINT \( generation_id \) , (\d+) \) \+ (\d+) , (\d+) \) \)")
-    for text, times in (
-        (table, 1),
-        ((root / "fastpath/schema/fastpath.sql").read_text(encoding="utf-8"), 1),
-        # One for a new table, and one that adds the column to the table that is there.
-        ((root / "scripts/deploy/migrate_generation_records.sh").read_text(encoding="utf-8"), 2),
-    ):
-        shards = column.findall(_words(text))
-        assert len(shards) == times
-        assert {int(number) for numbers in shards for number in numbers} == {END_SHARDS}
+    """Production's schema says how many there are. That fastpath.sql and the script that adds the
+    column say the same is held where the statements are taken apart (tests/test_migrate_generation_records.py)."""
+    [table] = [statement for statement in map(_words, DDL) if statement.startswith("CREATE TABLE tr_generation (")]
+    assert table == EXPECTED_TABLE_DDL
+    [shards] = re.findall(
+        r"end_shard INT64 AS \( MOD \( MOD \( FARM_FINGERPRINT \( generation_id \) , (\d+) \) \+ (\d+) , (\d+) \) \)", table)
+    assert {int(number) for number in shards} == {END_SHARDS}
 
 
 START = dt.datetime(2025, 1, 15, 10, 0, tzinfo=dt.UTC)
@@ -353,20 +348,24 @@ class _Database:
     A read of tr_generation by an index sees that index's own columns and no others, in a table that is
     ordered as the index is. A read without one is by the whole rows, and each that it touches is written
     down. A join that Spanner is told to keep in its order stays in it here too.
+
+    unasked: the order that a query gives none for is the other way round. ties: how the index has the rows
+    of one shard that ended at one time. A right answer is the same with either of either.
     """
 
-    def __init__(self, rows: list[tuple[str, int, dt.datetime]]) -> None:
+    def __init__(self, rows: list[tuple[str, int, dt.datetime]], *, unasked: bool = False, ties: str = "ASC") -> None:
         self.touched: list[str] = []
         self.steps = 0
         self.db = sqlite3.connect(":memory:")
         self.db.create_function("touch", 1, self._touch)
+        self.db.execute(f"PRAGMA reverse_unordered_selects = {int(unasked)}")
         self.db.execute(
             "CREATE TABLE whole_rows (generation_id TEXT PRIMARY KEY, end_shard INT, terminal_at TEXT, payload TEXT)"
             " WITHOUT ROWID")
         self.db.execute("CREATE VIEW tr_generation AS SELECT * FROM whole_rows WHERE touch(generation_id)")
         self.db.execute(
             "CREATE TABLE tr_generation_by_end (end_shard INT, terminal_at TEXT, generation_id TEXT,"
-            " PRIMARY KEY (end_shard, terminal_at DESC, generation_id)) WITHOUT ROWID")
+            f" PRIMARY KEY (end_shard, terminal_at DESC, generation_id {ties})) WITHOUT ROWID")
         for name, shard, ended in rows:
             self.db.execute("INSERT INTO whole_rows VALUES (?, ?, ?, ?)", (name, shard, ended.isoformat(), generation_record_body(_generation(name))))
             self.db.execute("INSERT INTO tr_generation_by_end VALUES (?, ?, ?)", (shard, ended.isoformat(), name))
@@ -385,14 +384,16 @@ class _Database:
 
     @staticmethod
     def _in_sqlite(sql: str) -> str:
-        sql = " ".join(sql.split())
+        sql = " ".join(sql_code(sql).split())  # A hint in a comment is none.
         read = re.compile(r"\btr_generation\s*@\s*\{([^}]*)\}", re.I)
-        sql = read.sub(lambda hint: _hints(hint[1])["FORCE_INDEX"], sql)
+        sql = read.sub(lambda hint: {"_BASE_TABLE": "tr_generation"}.get(name := _hints(hint[1])["FORCE_INDEX"], name), sql)
         # From the few names to their rows, one at a time. Else the optimizer may take the other way round.
         kept = {"JOIN_METHOD": "APPLY_JOIN", "FORCE_JOIN_ORDER": "TRUE"}
         for hint in re.findall(r"\bJOIN\b\s*(?:@\s*\{([^}]*)\})?", sql, re.I):
-            assert _hints(hint.upper()) == kept, "a join whose way is left to the optimizer"
+            assert _hints(hint) == kept, "a join whose way is left to the optimizer"
         sql = re.sub(r"\bJOIN\s*@\s*\{[^}]*\}", "CROSS JOIN", sql, flags=re.I)
+        # A join promises no order, so the names come to it in one that the answer may not have.
+        sql = re.sub(r"\bFROM (\w+) CROSS JOIN\b", r"FROM (SELECT * FROM \1 ORDER BY generation_id DESC LIMIT -1) AS \1 CROSS JOIN", sql, flags=re.I)
         # SQLite takes an arm with an order and a limit of its own only as a table of its own. The limit of
         # none around it keeps SQLite from carrying the limit that follows into an arm that has none.
         return re.sub(r"\(\s*SELECT\b((?:[^()]|\([^()]*\))*?)\)(?=\s*(?:UNION ALL|\)))", r"SELECT * FROM (SELECT * FROM (SELECT\1) LIMIT -1)", sql, flags=re.I)
@@ -408,7 +409,8 @@ class _Database:
 
 
 def _hints(text: str) -> dict[str, str]:
-    return dict(re.findall(r"(\w+)\s*=\s*(\w+)", text))
+    """Neither a hint's name nor its value minds the letter case."""
+    return dict(re.findall(r"(\w+)\s*=\s*(\w+)", text.upper()))
 
 
 def _ended(*rows: tuple[str, int, float]) -> list[tuple[str, int, dt.datetime]]:
@@ -416,18 +418,21 @@ def _ended(*rows: tuple[str, int, float]) -> list[tuple[str, int, dt.datetime]]:
     return [(name, shard, START + dt.timedelta(minutes=minutes)) for name, shard, minutes in rows]
 
 
-# More rows in one shard than most limits, equal ends within a shard and across shards, a shard for each
-# number, the first instant of the hour, and rows before it, at its end and after it.
+# More rows in one shard than most limits, equal ends within a shard and across shards (there the later
+# shard has the earlier name), a shard for each number, the first instant of the hour, and rows before it,
+# at its end and after it.
 ROWS = _ended(
     *((f"busy-{at}", 0, 55 if at < 4 else 50) for at in range(8)),
-    *((f"other-{shard:02d}", shard, 50 if shard < 7 else 60 - shard * 3) for shard in range(1, END_SHARDS)),
+    *((f"other-{END_SHARDS - shard:02d}", shard, 50 if shard < 7 else 60 - shard * 3) for shard in range(1, END_SHARDS)),
     ("first", 5, 0), ("before", 3, -0.01), ("at-the-end", 0, 60), ("after", 9, 61),
 )
 
 
+@pytest.mark.parametrize("ties", ["ASC", "DESC"])
+@pytest.mark.parametrize("unasked", [False, True])
 @pytest.mark.parametrize("limit", [1, 3, 4, 5, 9, 14, 23, 24, 25, 1000])
-def test_the_reader_takes_the_newest_of_the_hour_from_every_shard(limit: int) -> None:
-    database = _Database(ROWS)
+def test_the_reader_takes_the_newest_of_the_hour_from_every_shard(limit: int, unasked: bool, ties: str) -> None:
+    database = _Database(ROWS, unasked=unasked, ties=ties)
     source = SpannerGenerationSource.from_database(database)
 
     got = source.fetch(start=START, end=END, limit=limit)
