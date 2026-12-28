@@ -11,14 +11,18 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from datetime import datetime
 from fractions import Fraction
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from socketserver import ThreadingTCPServer
 from typing import Any
 
 import pytest
 
+from tests.patience import HANG
 from tests.terraform_eval import Infra
 from tests.test_fastpath_region_nodes import ADDRESS, NODE, _fleet
 from tests.test_logging_sampling import (
@@ -132,61 +136,41 @@ def parse_exec_argv(exec_start: str) -> tuple[str, dict[str, str | bool], list[s
     return binary, flags, positionals
 
 
-# curl, as far as the startup script goes: the metadata server under each of its
-# names, which answers only a request that has its header. Each path that is asked
-# for is kept until the service serves, and options are read as curl reads them.
-CURL = r"""
-import getopt, os, pathlib, re, sys
-from urllib.parse import urlsplit
+class _Metadata(BaseHTTPRequestHandler):
+    """The metadata server, by each of its names. It answers only a request that has
+    its header, and keeps each path that is asked for before the service serves."""
 
-node, log, failing = pathlib.Path(os.environ["NODE"]), pathlib.Path(os.environ["LOG"]), os.environ["FAILING"]
+    server: _MetadataServer
+
+    def do_GET(self) -> None:
+        asked = self.path.removeprefix("/computeMetadata/v1/instance/")
+        if not (self.server.log / "serving").exists():
+            self.server.asked.add(asked.removeprefix("attributes/"))
+        code, body = 404, "an error page"
+        if self.headers["Host"].removesuffix(":80") not in ("metadata.google.internal", "metadata", "169.254.169.254"):
+            code = 421
+        elif self.headers["Metadata-Flavor"] != "Google":
+            code = 403
+        elif asked == f"attributes/{self.server.failing}":
+            code = 500
+        elif asked in self.server.answers:
+            code, body = 200, self.server.answers[asked]
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body.encode())))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
 
 
-def unknown(what):
-    with (log / "unknown").open("a") as said:
-        print("curl:", what, file=said)
-    sys.exit(2)
+class _MetadataServer(ThreadingTCPServer):
+    daemon_threads = True
 
-
-try:
-    options, urls = getopt.gnu_getopt(sys.argv[1:], "sSfH:m:w:", [
-        "silent", "show-error", "fail", "header=", "max-time=", "connect-timeout=", "retry=", "retry-delay=",
-        "write-out=", "url="])
-    for name, value in options:
-        if name in ("-m", "--max-time", "--connect-timeout", "--retry", "--retry-delay"):
-            float(value)
-except (getopt.GetoptError, ValueError) as what:
-    unknown(what)
-given = [name for name, _ in options]
-urls += [value for name, value in options if name == "--url"]
-headers = [value.partition(":") for name, value in options if name in ("-H", "--header")]
-after = ([""] + [value for name, value in options if name in ("-w", "--write-out")])[-1]
-ended = 0
-for url in urls:
-    at = urlsplit(url)
-    if at.scheme != "http" or at.netloc not in ("metadata.google.internal", "metadata", "169.254.169.254"):
-        ended = 6
-        continue
-    asked = at.path.removeprefix("/computeMetadata/v1/instance/")
-    name = {"network-interfaces/0/ip": "ip"}.get(asked, asked.removeprefix("attributes/"))
-    if not (log / "serving").exists():
-        with (log / "asked").open("a") as said:
-            print(name, file=said)
-    code, body = 404, "an error page"
-    if not any(field.strip().lower() == "metadata-flavor" and value.strip() == "Google" for field, _, value in headers):
-        code = 403
-    elif name == failing:
-        code = 500
-    elif asked in ("network-interfaces/0/ip", "attributes/" + name) and (node / name).is_file():
-        code, body = 200, (node / name).read_text()
-    failed = code != 200 and ("-f" in given or "--fail" in given)
-    text = re.sub(r"%\{(?:http_code|response_code)\}", str(code), after)
-    if "%{" in text:
-        unknown("--write-out " + after)
-    sys.stdout.write(("" if failed else body) + text.replace("\\n", "\n"))
-    ended = 22 if failed else 0
-sys.exit(ended)
-"""
+    def __init__(self, answers: dict[str, str], log: Path, failing: str) -> None:
+        super().__init__(("127.0.0.1", 0), _Metadata)
+        self.answers, self.log, self.failing = answers, log, failing
+        self.asked: set[str] = set()
 
 
 class FakeNodeHost:
@@ -235,14 +219,8 @@ class FakeNodeHost:
         failing: str = "",
     ) -> subprocess.CompletedProcess[str]:
         self._run_count += 1
-        meta_dir = self.tmp / f"meta_{self._run_count}"
-        meta_dir.mkdir()
-        for key, value in {**metadata, "ip": address}.items():
-            (meta_dir / key).write_text(value, encoding="utf-8")
         log = self.tmp / f"systemctl_{self._run_count}"
         log.mkdir()
-        curl = self.tmp / "curl.py"
-        curl.write_text(CURL, encoding="utf-8")
 
         redirected = (
             script.replace("/opt/fastpath", str(self.opt))
@@ -251,9 +229,10 @@ class FakeNodeHost:
         )
 
         standins = (
-            # No wait takes time, and curl reaches the metadata server alone.
+            # No wait takes time. curl is the machine's own, and reaches the metadata
+            # server above whatever it is asked for, for as long as a hang may take.
             "sleep() { :; }\n"
-            'curl() { "$PYTHON" -I "$CURL" "$@"; }\n'
+            'curl() { command curl --connect-to "::127.0.0.1:$PORT" "$@" --max-time "$HANG"; }\n'
             "systemd-cat() {\n"
             '  local text; text="$(cat)"\n'
             '  if [ -e "$LOG/serving" ] && [[ "$text" == *[![:space:]]* ]]; then printf "%s\\n" "$*" >> "$LOG/said"; fi\n'
@@ -303,28 +282,35 @@ class FakeNodeHost:
         )
         bash = shutil.which("bash")
         assert bash
-        ran = subprocess.run(  # noqa: S603 - bash on the repository's own script
-            [bash, "-c", standins + redirected],
-            capture_output=True,
-            text=True,
-            check=False,
-            env={
-                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-                "NODE": str(meta_dir),
-                "BUCKET_DIR": str(self.bucket),
-                "LOG": str(log),
-                "FAILING": failing,
-                "SYSTEMD_DIR": str(self.systemd),
-                "PYTHON": sys.executable,
-                "CURL": str(curl),
-                "TMPDIR": str(self.tmp),
-            },
-        )
+        answers = {f"attributes/{name}": value for name, value in metadata.items()}
+        with _MetadataServer({**answers, "network-interfaces/0/ip": address}, log, failing) as server:
+            serves = threading.Thread(target=server.serve_forever)
+            serves.start()
+            try:
+                ran = subprocess.run(  # noqa: S603 - bash on the repository's own script
+                    [bash, "-c", standins + redirected],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env={
+                        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                        "HOME": str(self.tmp),
+                        "PORT": str(server.server_address[1]),
+                        "HANG": str(HANG),
+                        "BUCKET_DIR": str(self.bucket),
+                        "LOG": str(log),
+                        "FAILING": failing,
+                        "SYSTEMD_DIR": str(self.systemd),
+                        "TMPDIR": str(self.tmp),
+                    },
+                )
+            finally:
+                server.shutdown()
+                serves.join()
         asked = log / "asked"
         assert not re.search(r"command not found|No such file", ran.stderr), ran.stderr
-        unknown = log / "unknown"
-        assert not unknown.exists(), unknown.read_text(encoding="utf-8")
-        self.asked_before_serving = set(asked.read_text(encoding="utf-8").split()) if asked.exists() else set()
+        self.asked_before_serving = server.asked | (
+            set(asked.read_text(encoding="utf-8").split()) if asked.exists() else set())
         said = log / "said"
         self.said = [_priority(line) for line in said.read_text(encoding="utf-8").splitlines()] if said.exists() else []
         self._systemd_does(log)
@@ -841,16 +827,10 @@ def _arguments(words: list[str], flags: str = "", options: str = "") -> argparse
     return parser.parse_intermixed_args(words)
 
 
-def _shows_the_line(form: str) -> bool:
-    """Whether a gcloud --format prints what an entry says: whole entries, or a
-    column for its payload or the payload's MESSAGE. Nothing is said of a column
-    that is made into something else on its way, but for its label."""
-    parts = re.fullmatch(r"([\w-]+)(?:\[[^\]]*\])?(?:\((.*)\))?", form, re.S)
-    assert parts, form
-    if parts[2] is None:
-        return parts[1] in {"json", "yaml", "flattened", "text"}
-    column = r"""\s*(["']?)jsonPayload\1(\.(["']?)MESSAGE\3)?(:label=[\w"']*)?\s*"""
-    return any(re.fullmatch(column, one) for one in parts[2].split(","))
+# What the runbooks' queries print of an entry, compared whole: only gcloud reads its
+# own formats, and it is not on every machine that runs this. Another one is tried
+# with gcloud before it is put here; without any, gcloud shows whole entries.
+SHOWN = 'table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 
 
 @pytest.mark.parametrize("runbook, good", [("fastpath-alerts.md", False), ("fastpath-deploy.md", True)])
@@ -859,7 +839,7 @@ def test_the_runbooks_query_finds_the_second_regions_lines(tmp_path: Path, runbo
     asked = _arguments(words, options="--project --freshness --limit --format --order")
     logging, read, query = asked.rest
     assert (command, logging, read, asked.project) == ("gcloud", "logging", "read", ["quill-cloud-proxy"])
-    assert not asked.format or _shows_the_line(asked.format[-1]), asked.format
+    assert asked.format in ([], [SHOWN])
     lines = {True: "fastpath cell check: ok=true took_ms=9", False: "fastpath cell check: ok=false took_ms=9 what={}"}
     for zone in ("us-east4-b", "us-east4-c"):
         assert matches(query, _journal_entry(lines[good], zone=zone))
