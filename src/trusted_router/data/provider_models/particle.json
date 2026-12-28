@@ -188,7 +188,7 @@
     }
   ],
   "source": "https://us.api.particle.ai/v1/models",
-  "generated_at": "2026-12-28T08:46:38Z",
+  "generated_at": "2026-12-28T09:46:04Z",
   "price_scale": "microdollars_per_million",
   "model_count": 7
 }

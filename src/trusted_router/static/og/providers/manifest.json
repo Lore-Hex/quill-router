@@ -487,10 +487,10 @@
   },
   "kimi": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 7,
     "name": "Kimi",
     "privacy": "Policy documented",
-    "route_count": 12,
+    "route_count": 14,
     "route_mode": "Prepaid + BYOK",
     "slug": "kimi"
   },
