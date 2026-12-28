@@ -84,24 +84,6 @@ else
   fi
 fi
 
-index_exists="$(gc spanner databases execute-sql "$SPANNER_DATABASE_ID" \
-  --instance="$SPANNER_INSTANCE_ID" \
-  --sql="SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE index_name='tr_generation_by_terminal_at'" \
-  --format='value(rows[0])')"
-if [ "${index_exists:-0}" = "0" ]; then
-  INDEX_DDL="CREATE INDEX tr_generation_by_terminal_at ON tr_generation(terminal_at DESC) STORING (payload)"
-  if [ "$APPLY" -eq 0 ]; then
-    log "dry-run DDL: ${INDEX_DDL}"
-  else
-    gc spanner databases ddl update "$SPANNER_DATABASE_ID" \
-      --instance="$SPANNER_INSTANCE_ID" \
-      --ddl="$INDEX_DDL"
-    log "created tr_generation_by_terminal_at delivery-audit index"
-  fi
-else
-  log "tr_generation_by_terminal_at exists"
-fi
-
 end_index_exists="$(gc spanner databases execute-sql "$SPANNER_DATABASE_ID" \
   --instance="$SPANNER_INSTANCE_ID" \
   --sql="SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE index_name='tr_generation_by_end'" \

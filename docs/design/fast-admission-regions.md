@@ -63,7 +63,7 @@ which never leads to the nodes. The rest needs these:
 | What | Today | What it gets |
 |---|---|---|
 | Retried authorizes, and all of the control plane | one backend with Python's four regions. The balancer picks the nearest, and nothing tells it that a region answers with errors. So the gateways next to us-central1 would go on asking it | below |
-| Retried settles, every refund, 99 of 100 heartbeats | one backend with us-central1's Python alone | below |
+| Retried settles, every refund, and the heartbeats that `fastpath_edge_heartbeat_weight` does not send to the nodes, retried ones among them | one backend with us-central1's Python alone | below |
 | The settle outbox | a worker, and a scheduled drain behind it, both in us-central1. Without them two things wait: an intent in the outbox that its own request did not finish, and the reservation of a request whose gateway died. Neither is lost by waiting, but what they have not booked or given back stays reserved | one command in the runbook below, which starts the same schedule in us-east4 every minute, against the router there. Nothing stands by for it on a normal day: a second worker would be on all year, and a paused schedule would keep an old token after the next rotation. An intent of a leased request is not given up because the fast path has not decided it, however long an outage lasts: such a try does not count towards the eight, unless the intent has no creation time. What else counted before still does |
 | The deploy watchdog | cannot tell what a backend of two regions served, and drops what it cannot match with Terraform | nothing for now: it watches deploys, and none runs while the runbook is in use |
 | Terraform | its state is in us-central1 | the way back in an outage is a `gcloud` command in a runbook, not an apply |
@@ -248,8 +248,13 @@ has it.
    setting, but has no cell in the list, takes its ordinary way for a new
    request, and still asks the listed cells what a lease decides. A cell on
    trial is not in the list, and taking it out is how its nodes stop getting
-   work from Python. With an empty list, as today, there is one cell, and every
-   serving member is of it.
+   work from Python. With an empty list there is one cell, and every serving
+   member is of it: a node on trial too. So the list names us-central1 in every
+   region, and on the settle drain, before us-east4 has a node. A cell joins the
+   list before the balancer sends to it, so that what its edge admits is asked of
+   its own front doors and not across the two regions; a test holds that every
+   region that the balancer sends to is in the list. Section 7 has how a cell
+   leaves both.
 
 ### In Terraform
 
@@ -257,10 +262,10 @@ has it.
   script and one set of money settings, flags and release. What differs by
   region is computed from the zone (`local.fastpath_cells`,
   `infra/fastpath_second_region.tf`).
-- us-east4 gets its topics, subscriptions, archives, grants and a NAT gateway,
-  as new resources (`infra/fastpath_second_region.tf`, all but the gateway,
-  which costs money while it stands idle). The live ones keep their names: an
-  apply refuses to delete.
+- us-east4 gets its topics, subscriptions, archives and grants
+  (`infra/fastpath_second_region.tf`) and a NAT gateway
+  (`infra/fastpath_second_region_nat.tf`), as new resources. The live ones keep
+  their names: an apply refuses to delete.
 - The edge of us-east4's nodes has us-east4's Python as its upstream, with the
   snapshot and the policy of `gcp/us-east4`.
 - The billing port's firewall rules name us-central1's range. They get both.
@@ -332,8 +337,8 @@ prefers them again. An owner whose process lived on may still have its leases,
 and goes on with them. One that started again asks for new ones. If it was
 away for weeks, section 4 stops what is too old to judge.
 
-**A cell that is given up** stops in this order: out of the balancer and out of
-Python's list; then a wait until no router can still have it in its memory, and
+**A cell that is given up** stops in this order: out of the balancer, and then out
+of Python's list, since a router whose own cell is listed admits there; then a wait until no router can still have it in its memory, and
 its front doors have had no request, terminals for the other cell's leases
 among them; no new grant; every one of its leases **closed**; its records
 staged to the last. Only then do its auditors and stager stop. A record that a
@@ -369,7 +374,7 @@ front door published there may be the one that the other cell's work waits for.
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |
 | 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, the two policies below, and the rule below | the cell is given up as section 7 says |
 | 9 | The load run | a week of 8 with nothing paged | stop it |
-| 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both |
+| 10 | us-east4 in Python's list; and, once every region's routers and the settle drain have it, in the edge's backend, not preferred | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both, the backend first |
 | 11 | The first planned day | a week of 10 | turn it round |
 
 Step 7 may come before 5 and 6 are on every node: nothing reads or writes what it
@@ -403,8 +408,11 @@ zone in the read is all that keeps the other cell's out. From step 10 on the
 balancer can send to both cells. The reads then take both, and the gate's list
 names the nodes of both.
 
-Steps 1 to 4 are worth doing whatever becomes of the rest. Part two starts when
-the first cell's own rollout is done, so that two things do not change at once.
+Steps 1 to 4 are worth doing whatever becomes of the rest. Steps 5 to 8 go on
+beside the first cell's own rollout, since none of them gives the second cell a
+customer's request. Two things still do not change at once: no node of the first cell
+is replaced while a size of that rollout is being counted, and step 10 waits until
+the rollout is done.
 
 ## 10. Not decided here
 

@@ -11,7 +11,7 @@ locals {
   # so count no other region's nodes among their own
   # (docs/runbooks/fastpath-deploy.md, "The range of a region's nodes"). It is
   # true, and each of them runs with it, before a node of the second is made.
-  fastpath_first_region_range = false
+  fastpath_first_region_range = true
   # What a node is given by its region and by nothing else. Its range is its
   # region's subnet (vpc_flow_logs.tf), and the metadata here takes the place of
   # the fleet's own (google_compute_instance.fastpath_node).

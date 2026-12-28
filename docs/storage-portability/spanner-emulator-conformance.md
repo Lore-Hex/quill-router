@@ -698,7 +698,6 @@ ALTER TABLE tr_settle_outbox ADD ROW DELETION POLICY (OLDER_THAN(terminal_at, IN
 
 ```sql
 CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_trace_id ON tr_gateway_authorization (gateway_request_id)
-CREATE INDEX tr_generation_by_terminal_at ON tr_generation(terminal_at DESC) STORING (payload)
 CREATE INDEX tr_generation_by_end ON tr_generation(end_shard, terminal_at DESC)
 CREATE INDEX tr_credit_movement_by_time ON tr_credit_movement (account_id, created_at DESC)
 CREATE NULL_FILTERED INDEX tr_receipt_key_versions ON tr_entities (kid, att_sha256)

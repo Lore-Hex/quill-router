@@ -69,7 +69,7 @@ historical journey each run. No data goes to Google Ads or another ad platform.
 Run repository Ruff, mypy and the full test suite before releasing. Build only
 the worker directory with `cloudbuild.yaml`; the image contains four runtime
 modules, not operator tools or local caches. Deploy the immutable image digest,
-one task, no automatic retries, 240-second timeout, private VPC egress, and the
+one task, no automatic retries, 540-second timeout, private VPC egress, and the
 dedicated service account. The scheduler calls the authenticated Cloud Run job
 using a job-scoped invoker identity. There is no public HTTP endpoint.
 
@@ -93,11 +93,30 @@ UTC daily usage in Axiom. A successful lease skip is not a completed export.
 
 ### Growth capacity
 
-The committed-checkpoint log includes uncompressed and compressed bytes and the
-fraction of the highest state limit. At 70% it logs a warning, and at 85% an
-alert is mailed; another is mailed when nothing was committed for an hour
-(`infra/growth_export_alerts.tf`). The limits are
-500,000 acquisition events, 150,000 usage rows, 300 MB of JSON and 130 MB of gzip.
+The committed-checkpoint log includes uncompressed and compressed bytes, the
+fraction of the highest limit (`max_limit_pct`), the short name of that nearest
+resource (`limiting_resource`), gateway cursor lag (`gateway_lag_seconds`,
+counted from the run's time while behind the export cursor and 0 otherwise), and
+billing-owner directory freshness (`billing_owner_status` and
+`billing_directory_stale_seconds`). Those seconds are the run's time less an hour
+(`MAX_BILLING_DIRECTORY_AGE`) after the rows' own time, or after the last healthy
+read if that was earlier, and never less than 0. They count from the same moment
+whether a read failed, gave rows that are too old, or was not made: a replan run
+whose saved state still says `current` reports `stale` once its rows are too old,
+and leaves the saved state as it is.
+Plan-only capacity replans (`growth.source_replanned`) set `"replanned": true`
+on `growth.checkpoint_committed` (absent on export runs) and are excluded from
+the `growth_checkpoint_committed` metric (`NOT jsonPayload.replanned=true`) so
+repeated replans without an export still trip `growth_export_stopped` after an
+hour; the limit, gateway-lag, and stale-directory alerts read all lines. At 70%
+it logs a warning, and at 85% an alert is mailed; separate alerts are mailed
+when nothing was exported for an hour, when the gateway cursor is behind the
+export and an hour behind run time, or when the billing-owner directory has been
+stale or unavailable for an hour (`infra/growth_export_alerts.tf`). The limits are
+500,000 acquisition events, 150,000 usage rows, 300 MB of JSON, 130 MB of gzip,
+1,200,000 projection hashes, 20,000 retained gateway audits, 50,000 gateway
+milestones, and 50,000 billing owners (matching `MAX_WORKSPACES` in
+`clickhouse/refresh_workspace_directory.py`).
 Memory and time follow them, so they are raised only with runs at the new ones,
 which `scripts.axiom_growth.checkpoint_bench` makes over made-up rows with the
 worker's own code. On December 25 it gave, on a computer about 3.5 times as fast
@@ -126,13 +145,64 @@ These go together, and each has a test:
 - the export job's CPU, memory and time in the `deploy-growth-sync` workflow;
 - the memory of each other job that reads the checkpoint: the partition shadow
   (`ops/growth-partition-shadow/main.tf` and the workflow), the seed inventory and the
-  writer trial (`ops/growth-source-replay`, applied by hand). The trial makes the whole
-  export and compares it, so a step of it takes about twice the export's time. One
-  that takes more than 300 seconds overlaps the next, and one of the two fails: finish
-  the trial well before the limits, or make it faster first.
+  writer trial (`ops/growth-source-replay`, applied by hand). The shadow's
+  component ceiling is `MAX_EVENTS + MAX_DAILY` (650,000) and it projects each
+  component in one transaction under working-set and store bounds derived from
+  `MAX_STATE_BYTES` (`4 * MAX_STATE_BYTES`). On a full checkpoint near all
+  limits with 500,000 events, 150,000 usage rows, 50,000 billing owners, and
+  50,000 gateway milestones in one connected component (292.0 MB JSON, 118.4 MB
+  gzip, 800,000 hashes), `component_receipt` measured 3.50 GiB peak memory and
+  41.4 s local CPU (~145 s at 3.5x), so the shadow job uses 2 CPUs, 8 GiB and
+  540 seconds. The
+  trial makes the whole export and compares it, so a step of it takes about
+  twice the export's time. With one of more than 140 seconds the trial wins
+  back no backlog, since only one fits between two of its runs; one that takes
+  more than 300 seconds overlaps the next, and one of the two fails: finish the
+  trial well before the limits, or make it faster first.
 
-`max_limit_pct` counts the hashes too, and the 50,000 journeys that may keep a gateway
-milestone. A run that would go over any of them fails, and the export stops.
+`max_limit_pct` counts all eight limits, and `limiting_resource` names the
+nearest limit of what was saved (`state_bytes`, `compressed_bytes`, `events`,
+`usage`, `hashes`, `gateway_milestones`, `gateway_audits`, or
+`billing_owners`). A read refused for its size never reaches the saved counts,
+so the cause of a failure is in the failure's own line (`growth.sync_failed`,
+`growth.gateway_collection_failed`, or `growth.billing_directory_failed`, via
+its error class and `failed_at`). What stops, and
+what to do, depends on which resource is near or over its limit:
+
+- **`events`, `usage`, `state_bytes`, `compressed_bytes`, or `hashes`:** a run
+  that would go over any of these fails, and the whole export stops. Cut over to
+  the partitioned writer before hitting them, or only raise limits together with
+  benchmarked memory, CPU, and timeout updates.
+- **`gateway_audits` or `gateway_milestones`:** overflowing either is caught
+  inside `collect_gateway`; acquisition and daily usage keep committing, while
+  the gateway collector stops advancing (`gateway_status=unavailable`) and the
+  writer trial stops receiving reference receipts. When `gateway_lag_seconds`
+  reaches 3600 (one hour behind run time while behind the export cursor; one
+  slow cycle or a healthy export catch-up where both cursors match does not fire
+  it), `growth_export_gateway_stalled` fires (during a healthy replay after an
+  interruption, `gateway_lag_seconds` falls from line to line until it catches
+  up). Inspect
+  `growth.gateway_collection_failed` (`error_class` and `failed_at`) and
+  `growth.gateway_replanned` for the failure cause, and `limiting_resource` for
+  the nearest saved limit, before raising the audit or milestone bound or
+  resolving the source stall.
+- **`billing_owners` (and `clickhouse/refresh_workspace_directory.py`):**
+  exceeding the worker's 50,000-owner cap or failing to read ClickHouse is
+  caught so acquisition and daily usage keep committing with
+  `billing_owner_status=stale` (or `unavailable` with no cache). The worker
+  treats a directory read as `current` only when the newest
+  `billing_owner_observed_at` is at most one hour old
+  (`MAX_BILLING_DIRECTORY_AGE`: the 30-minute timer plus up to 5 minutes of
+  randomized delay and 5 minutes of timeout gives 40 minutes worst case, leaving
+  20 minutes of margin) and at most `MAX_BILLING_DIRECTORY_FUTURE` ahead of run
+  start (the 540-second task timeout plus 5 minutes for clock skew). `clickhouse/refresh_workspace_directory.py` logs
+  `max_source_rows` and `limit_pct` on every run and writes a `WARNING` to
+  stderr at 70%. An hour after the directory was too old
+  (`billing_directory_stale_seconds>=3600`), `growth_export_directory_stale`
+  fires with the next run that starts and commits: so at the latest with the first
+  committed run that started two hours or more after the last healthy read. Check `growth.billing_directory_failed`
+  (`error_class` and `failed_at`) on the worker and
+  `tr-clickhouse-workspace-directory.service` on the ClickHouse host.
 
 The way on is the partitioned writer, whose steps are in
 [axiom-partition-shadow.md](axiom-partition-shadow.md#independent-writer-qualification).
@@ -275,7 +345,10 @@ and on JSON would both have been reached around January 5, 2027. They were raise
 once more on December 25 ("Growth capacity"), which at that growth is enough until
 the first days of February. The partitioned writer must have taken over by then. An
 image from before that change reads at most 180 MB of JSON, 60 MB of gzip and
-750,000 hashes: after a larger checkpoint is committed, roll forward, and give the
+750,000 hashes: after a larger checkpoint is committed, roll forward. That is so
+too when the deploy workflow has put the old image back because the first run of
+the new one failed: if a larger checkpoint had been committed by then, the old
+image cannot read it, so mend the cause and dispatch the workflow again. Give the
 seed inventory and the writer trial an image with the change, and apply
 `ops/growth-source-replay`, which has their memory and time.
 
@@ -297,9 +370,16 @@ only a completely read range replaces its old rows. A failed read or CAS does
 not skip a slice. Learned widths are retained. Crossing source retention or
 exhausting the smallest slice requires intervention, never dropping data.
 
-`growth.source_replanned` is not evidence of delivery. On actual delivery
-inspect `source_window_mode`, `observed_through`, `acquisition_repair_next`,
-`usage_repair_next`, and `usage_live_day`. A partly refreshed day is not a
+`growth.source_replanned` is not evidence of delivery. Its
+`growth.checkpoint_committed` line carries `"replanned": true` so repeated
+replans do not reset `growth_export_stopped`, while still feeding the limit,
+gateway-lag, and stale-directory alerts. Because it commits a new
+checkpoint generation without a writer reference, it also breaks any active
+independent writer trial's generation chain; start a new trial from a fresh
+verified seed after normal advancing runs resume (see
+[axiom-partition-shadow.md](axiom-partition-shadow.md#independent-writer-qualification)).
+On actual delivery inspect `source_window_mode`, `observed_through`,
+`acquisition_repair_next`, `usage_repair_next`, and `usage_live_day`. A partly refreshed day is not a
 consistent point-in-time usage snapshot. These source controls do not waive
 the separate retained-state limits or the partition shadow promotion gates.
 

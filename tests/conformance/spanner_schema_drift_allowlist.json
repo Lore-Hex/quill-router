@@ -342,5 +342,31 @@
     "fixture": "STRING(0)",
     "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
     "verified_against_production": true
+  },
+  {
+    "object": "index/tr_generation/tr_generation_by_terminal_at",
+    "attribute": "object",
+    "production": {
+      "INDEX_STATE": "READ_WRITE",
+      "INDEX_TYPE": "INDEX",
+      "IS_NULL_FILTERED": false,
+      "IS_UNIQUE": false,
+      "PARENT_TABLE_NAME": "",
+      "columns": [
+        {
+          "COLUMN_NAME": "terminal_at",
+          "ORDINAL_POSITION": 1,
+          "COLUMN_ORDERING": "DESC"
+        },
+        {
+          "COLUMN_NAME": "payload",
+          "ORDINAL_POSITION": null,
+          "COLUMN_ORDERING": null
+        }
+      ]
+    },
+    "fixture": null,
+    "reason": "Read in production 2026-12-28: no script makes this index any more. The delivery check installed on the ClickHouse node reads it until the installer has run with the one that reads tr_generation_by_end. It stays until a script of its own drops it (docs/design/fast-admission-time-ordered-indexes.md, section 4, step 4), and that change takes this entry away.",
+    "verified_against_production": true
   }
 ]

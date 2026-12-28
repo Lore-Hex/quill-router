@@ -227,7 +227,7 @@ def test_sambanova_minimax_m3_delisting_is_a_feed_tombstone_not_a_credit_hold(mo
 
 
 def test_nvidia_unavailable_function_is_held_without_disabling_working_route(monkeypatch, tmp_path):
-    held, working = "nvidia/nemotron-3-super-120b-a12b", "nvidia/nemotron-3.5-lightning-30b-a3b"
+    held, working = "nvidia/nemotron-3-super-120b-a12b", "poolside/laguna-xs-2.1"
     served = _served(monkeypatch, tmp_path, {"nvidia-nim": [_row(held, **_HELD), _row(working, routable=True)]})
     assert ("nvidia-nim", held) not in served
     assert ("nvidia-nim", working) in served

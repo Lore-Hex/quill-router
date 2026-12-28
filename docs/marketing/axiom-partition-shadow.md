@@ -10,7 +10,9 @@ scrubs one sixteenth of unchanged slots. It separately selects four rotating
 source keys, follows their entire retained visitor/account/workspace graph, and
 independently reprojects facts, usage and journeys in memory against the
 legacy hashes. The first check verifies storage fidelity; only the second
-checks projection logic. Nothing but stable IDs, digests and cursors is written
+checks projection logic. The shadow compares results under limits derived from
+the saved state, while the writer trial is what runs under the incremental
+writer's own limits. Nothing but stable IDs, digests and cursors is written
 to the shadow bucket. A source-generation race or resource bound fails closed.
 
 The verifier also selects matched and unmatched daily usage when available.
@@ -301,6 +303,15 @@ release changes it, so start again any observation window that crosses one. The
 production writer emits a hash-only reference after both the delivery ACK and
 checkpoint CAS. Neither event starts the independent 12-hour clock.
 
+**Do not start the trial yet.** The writer that it tries reads and writes more in
+one transaction as more is stored, and stops at its own limit
+(`partition_store.MAX_IO_BYTES`). A seed of about 30,000 landing events of as many
+different visitors already does not get through the bootstrap, and production's has
+many more. Such a run logs `growth.independent_writer_failed` with
+`stage=writer_io_budget`, and so does each run after it. The writer has to do a
+bounded amount of work for each transaction first, whatever is stored; the limit is
+what the trial is to prove, so it is not raised for the trial.
+
 1. Verify a current source-reader smoke and seed inventory; both must pass.
    A seed with an output ID but no retained input cannot qualify. Never
    populate the candidate's index from the primary writer's output hashes.
@@ -311,15 +322,25 @@ checkpoint CAS. Neither event starts the independent 12-hour clock.
    stage the selected immutable primary checkpoint by GCS server-side copy;
    use destination generation precondition zero and check size and CRC32C.
    If the source generation expired, select and verify a fresh seed before
-   starting, never mid-trial. The private trial refuses data older than 36
-   hours; the bucket schedules object deletion at age two days.
-3. Run the manual smoke before enabling the `:04 + every five minutes`
-   schedule. Bootstrap, waiting for a reference, stale catch-up, source-only
+   starting, never mid-trial. The private trial refuses data 36 hours
+   old or older; the bucket schedules object deletion at age two days.
+3. Run the manual smoke within 20 minutes of the seed's watermark, and enable the
+   `:04 + every five minutes` schedule as soon as it has passed. The primary's
+   references name the workspace directory by its hash alone, and only the newest
+   version of it can be read. It is replaced every 30 minutes, so each run of the
+   trial keeps the version that it finds under `trial-v1/<seed>/owners/`, and a cut
+   of an hour ago is replayed with the version of then. Two versions can come
+   20 minutes apart, for the refresh starts up to five minutes late and takes up to
+   five: runs closer together than that see each of them. After a longer gap one
+   can be missing: the trial then logs `growth.independent_writer_failed` with `stage=directory_missed` at every
+   run and certifies nothing more, and only a fresh seed helps (step 5). Bootstrap, waiting for a reference, stale catch-up, source-only
    reads and synthetic fixtures are **not** parity receipts. On an unequal
    source cut, preserve the mismatch; do not change the reference to match a
    reread of mutable aggregates.
-4. Record the first **scheduled** fresh `growth.independent_writer_verified`
-   slot and the actual immutable component/trial image digests. To check
+4. Record the first **scheduled** slot whose run has exactly one
+   `growth.independent_writer_verified` receipt, a fresh one, and the actual
+   immutable component/trial image digests. (A run that catches up has stale
+   receipts before its fresh one, and its slot does not count.) To check
    qualification, run:
 
    ```sh
@@ -331,3 +352,25 @@ checkpoint CAS. Neither event starts the independent 12-hour clock.
    chain, and the component slots bracketing their full twelve hours.
    Exit 2 means pending; exit 1 means missing or failing evidence. A pass
    never updates, stops, or promotes a production writer.
+5. If a segmented capacity replan (`growth.source_replanned`) or any other
+   unreferenced primary checkpoint commit advances the primary past the
+   generation the trial is waiting for, the trial's generation chain is broken.
+   Once a `growth.writer_reference_v1` from a higher generation has been
+   visible in the log view for 15 minutes (counting from when the trial first
+   saw it) and a recheck still does not find the expected generation, the trial
+   marks its manifest `phase=failed` (`passed=false`,
+   `reason=generation_chain_broken`), logs `growth.independent_writer_failed`
+   with `stage=generation_chain_broken`, and exits 1 without accepting any gap
+   or relaxing any parity rule. A search that the log view has not finished
+   within ten pages is neither a find nor an absence: the trial logs
+   `growth.trial_awaiting_reference` with `search=incomplete` and asks again at
+   its next run. Each seed writes all of its pages, wire objects,
+   and manifest under its own prefix (`trial-v1/<seed>/`, with its manifest at
+   `trial-v1/<seed>/manifest`), so the failed trial stays as it is for the
+   record and a fresh seed shares nothing with the one before (so it cannot
+   reuse older objects near the bucket's two-day deletion age). Each trial also
+   stops 36 hours after its seed watermark (a step that ends later publishes
+   nothing and gives no parity receipt), well before any of its own objects
+   reach two days. To restart: pause the trial schedule, wait for normal
+   advancing primary commits, stage a fresh verified seed, set
+   `trial_seed_generation` to it, and start the trial.
