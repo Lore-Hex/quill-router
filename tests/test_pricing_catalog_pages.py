@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 import pytest
 
-from scripts.pricing import catalog_pages
+from scripts.pricing import catalog_pages, refresh
 from scripts.pricing.catalog_pages import catalog_get, collect_text_pages
 
 URL = "https://inventory.example/v1/models?plan=paid"
@@ -251,6 +251,11 @@ def _page_body(extra: dict[str, Any], row_id: str) -> dict[str, Any]:
      {}, {}, ("page", "2")),
     ([("Link", '<?plan=paid&page=1>; rel="prev"'), ("Link", '<?plan=paid&page=2>; rel="next"')],
      {}, {}, ("page", "2")),
+    ({"Link": "<?plan=paid&page=2>; rel='next'; title*=UTF-8'en'Next%20page"}, {}, {}, ("page", "2")),
+    ({"Link": r'<?plan=paid&page=2>; REL="last \n\e\x\t"'}, {}, {}, ("page", "2")),
+    # The first rel counts, and a link with an anchor is another page's.
+    ({"Link": "<?plan=paid&page=2>; rel=prev; rel=next"}, {}, None, None),
+    ({"Link": '<?plan=paid&page=2>; rel=next; anchor="/other"'}, {}, None, None),
     # Unreadable or non-next Link header without rel=next does not interfere.
     ({"Link": 'garbage; rel="canonical"'}, {}, None, None),
     ({"Link": '<?plan=paid&page=1>; rel="prev"; title="see rel=next"'}, {}, None, None),
@@ -260,6 +265,19 @@ def _page_body(extra: dict[str, Any], row_id: str) -> dict[str, Any]:
      {"pagination": {"current_page": 2, "total_pages": 2}}, ("page", "2")),
     ({}, {"next": "?page=2&plan=paid", "pagination": {"next": "?plan=paid&page=2"}}, {}, ("page", "2")),
     ({}, {"next_cursor": "tok", "nextCursor": "tok"}, {}, ("cursor", "tok")),
+    ({"Link": '<?plan=paid&page=2>; rel="next"'}, {"next_page": "?plan=paid&page=2"}, {}, ("page", "2")),
+    # Each name of a link, as text and as an object, and each place that has one.
+    *(({}, {name: link}, {}, ("page", "2")) for name in ("next", "next_page_url", "next_url", "NextPageLink", "next_page")
+      for link in ("?plan=paid&page=2", {"href": "?plan=paid&page=2"})),
+    *(({}, {place: {"next": "?plan=paid&page=2"}}, {}, ("page", "2"))
+      for place in ("pagination", "result_info", "meta", "links")),
+    *(({}, {"data": {place: {"next": "?plan=paid&page=2"}, "endpoints": [{"id": "first"}]}},
+       {"data": {"endpoints": [{"id": "later"}]}}, ("page", "2"))
+      for place in ("pagination", "result_info", "meta", "links")),
+    ({}, {"links": [{"rel": "self", "href": "?plan=paid"}, {"rel": "next", "href": "?plan=paid&page=2"}]},
+     {"links": [{"rel": "next", "href": None}]}, ("page", "2")),
+    # What is said twice may be said once later on.
+    ({}, {"page": 1, "total_pages": 2, "last_page": 2, "total_count": 2}, {"page": 2, "total_pages": 2}, ("page", "2")),
     ({}, {"next": None, "next_url": "", "NextPageLink": {}, "next_page_url": {"href": ""},
           "has_more": False, "next_cursor": "tok"}, {}, ("cursor", "tok")),
     ({}, {"has_more": True, "next_cursor": "tok"}, {"has_more": False}, ("cursor", "tok")),
@@ -329,7 +347,22 @@ def test_continuation_signs_that_agree_or_finish(
     ({"Link": '<?plan=paid&page=2>; title="secret; rel="next"'}, {}, None),
     ({"Link": '<?plan=paid&page=2>; rel="next'}, {}, None),
     ({"Link": "<?plan=paid&page=2>; rel=last next"}, {}, None),
-    ({"Link": "<?plan=paid&page=2>; rel='next'"}, {}, None),
+    ({"Link": "<?plan=paid&page=2>; rel='last next'"}, {}, None),
+    ({"Link": '<?plan=paid&page=2>rel="next"'}, {}, None),
+    ({"Link": "bad; rel=" + " " * 100_000 + "next"}, {}, None),
+    ({"Link": '<https://[secret-name]/v1/models>; rel="next"'}, {}, None),
+    ({}, {"next": "https://[secret-name]/v1/models"}, None),
+    ({}, {"links": [{"rel": ["next"], "url": "?plan=paid&page=2&s=secret"}]}, None),
+    # Signs of another kind than they should be.
+    *(({}, {name: value}, None) for name, value in (
+        ("next_cursor", 2), ("nextPageToken", ["secret"]), ("next", 2), ("next_page", 1), ("next_page", 3),
+        ("next_page", True), ("next_page", "2"), ("has_more", "secret"), ("hasMore", 1))),
+    # More rows are counted than there are, in each place that has a count.
+    *(({}, {"data": [{"id": "first"}], **block}, None) for block in (
+        {"total": 2}, {"meta": {"total_items": 2}}, {"links": {"pages": {"total_count": 2}}},
+        {"pagination": {"total": 1}, "result_info": {"total": 2}})),
+    *(({}, {"data": {"endpoints": [{"id": "first"}], **block}}, None) for block in (
+        {"total": 2}, {"meta": {"total_count": 2}}, {"links": {"pages": {"total_count": 2}}})),
     ({"Link": '<?plan=paid&page=1>; rel="prev" <?plan=paid&page=2>; rel="next"'}, {}, None),
     ({"Link": '<?plan=paid&page=2>; rel="next", <?plan=paid&page=3>; rel="next"'}, {}, None),
     ([("Link", '<?plan=paid&page=2>; rel="next"'), ("Link", '<?plan=paid&page=3>; rel="next"')], {}, None),
@@ -365,6 +398,9 @@ def test_continuation_signs_that_agree_or_finish(
     ({}, {"links": {"pages": {"page": 1, "total_pages": 2, "next": "?plan=paid&page=3"}}}, None),
     ({}, {"data": {"links": {"pages": {"page": 1, "total_pages": 2}}, "endpoints": [{"id": "first"}]}},
      {"data": {"links": {"pages": {"page": 2, "total_pages": 3}}, "endpoints": [{"id": "later"}]}}),
+    ({}, {"page": 1, "total_pages": 2, "meta": {"page": 1, "total_pages": 2}},
+     {"page": 2, "total_pages": 2, "meta": {"page": 2, "total_pages": 3}}),
+    ({}, {"page": 1, "total_pages": 2, "meta": {"page": 1, "total_pages": 3}}, None),
     # Loop detection across reordered query parameters.
     ({}, {"next": "?plan=paid&page=2"}, {"next": "?page=2&plan=paid"}),
 ])
@@ -394,7 +430,10 @@ def test_continuation_signs_that_conflict_or_lack_an_address_fail(
     ('<?plan=paid&page=2>; rel="next", <?plan=paid&page=3>; rel="next"', False),
 ])
 def test_text_pages_share_link_header_parsing(link_header: str, ok: bool) -> None:
+    seen: list[httpx.Request] = []
+
     def serve(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
         if req.url.params.get("page") == "2":
             return httpx.Response(200, text="page-two")
         return httpx.Response(200, text="page-one", headers={"Link": link_header})
@@ -405,4 +444,56 @@ def test_text_pages_share_link_header_parsing(link_header: str, ok: bool) -> Non
         else:
             with pytest.raises(ValueError):
                 collect_text_pages(URL, client.get(URL), client.get)
+    assert len(seen) == (2 if ok else 1)
+
+
+@pytest.mark.parametrize("wrong", [None, "a page is short", "the number of pages changes", "the count changes"])
+def test_every_page_of_a_long_list_is_read_and_checked(wrong: str | None) -> None:
+    def serve(req: httpx.Request) -> httpx.Response:
+        page = int(req.url.params.get("page", "1"))
+        last = page == 4
+        rows = [{"id": f"{page}-{n}"} for n in range(1 if last and wrong == "a page is short" else 2)]
+        return httpx.Response(200, json={"data": rows, "meta": {
+            "page": page, "total_pages": 5 if last and wrong == "the number of pages changes" else 4,
+            "total": 9 if page == 3 and wrong == "the count changes" else 8}})
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        if wrong:
+            with pytest.raises(ValueError):
+                catalog_get(client, URL)
+        else:
+            rows = catalog_get(client, URL).json()["data"]
+            assert rows == [{"id": f"{page}-{n}"} for page in range(1, 5) for n in range(2)]
+
+
+@pytest.mark.parametrize("body", [
+    '{"next_cursor": "two", "next_cursor": null, "data": [{"id": "one"}]}',
+    '{"data": [{"id": "secret"}], "data": [{"id": "one"}]}',
+    '{"data": [{"id": "one"}], "meta": {"total": 2, "total": 1}}',
+])
+def test_a_list_that_names_a_page_sign_twice_is_refused(body: str) -> None:
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, text=body))) as client:
+        with pytest.raises(ValueError, match="twice"):
+            catalog_get(client, URL)
+
+
+def test_the_refreshs_log_has_no_query_of_an_address(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    def refresh_one(**_: object) -> int:
+        def serve(req: httpx.Request) -> httpx.Response:
+            more = "cursor" not in req.url.params
+            return httpx.Response(200, json={"data": [{"id": str(more)}], "next_cursor": "secret" if more else None})
+
+        with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+            assert len(catalog_get(client, URL).json()["data"]) == 2
+        return 0
+
+    monkeypatch.setattr(refresh, "_copy_published_prices", dict)
+    monkeypatch.setattr(refresh, "_refresh", refresh_one)
+    with caplog.at_level(logging.INFO):
+        assert refresh.main([]) == 0
+    asked = [record.getMessage() for record in caplog.records if record.name == "httpx"]
+    assert len(asked) == 2 and all("inventory.example/v1/models" in line for line in asked)
+    assert "secret" not in caplog.text and "plan=paid" not in caplog.text
 

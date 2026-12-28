@@ -58,6 +58,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     configure_runtime_required_models,
     guard_manifest_prune,
+    keep_queries_out_of_the_log,
     log,
     parser_path,
     read_stale_provider_manifest,
@@ -1768,6 +1769,7 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    keep_queries_out_of_the_log()
     baseline = _copy_published_prices()
     status = 1
     try:

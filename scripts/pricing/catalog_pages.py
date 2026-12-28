@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable
 from functools import lru_cache
 from typing import Any, Protocol
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -28,31 +28,58 @@ _PLAIN_WORDS = frozenset(
     "value video write".split()
 )
 _PAGE_PARAMS = {"page", "offset", "after", "after_id", "cursor", "pageToken", "page_token"}
-_PARAM = r"""[ \t]*;[ \t]*([!#$%&'*+\-.^_`|~0-9A-Za-z]+)(?:[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^;,"'\s]+)))?"""
-_LINK_ITEM = re.compile(rf"[ \t,]*<([^<>]*)>((?:{_PARAM})*)[ \t]*(?:,|\Z)")
+_BLOCKS = ("pagination", "result_info", "meta", "links")
+_LINKS = ("next", "next_page_url", "next_url", "NextPageLink", "next_page")
+_COUNTS = ("total_count", "total_items", "total")
+_PAGING = frozenset((
+    *_ROW_KEYS, *_CURSORS, *_BLOCKS, *_LINKS, *_COUNTS, "pages", "page", "current_page", "total_pages", "last_page",
+    "per_page", "has_more", "hasMore", "last_id"))
+_PARAM = r"""\s*;\s*([\w!#$%&'*+.^`|~-]+)(?:\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s;,"]+)))?"""
+_LINK_ITEM = re.compile(rf"[\s,]*<([^<>]*)>((?:{_PARAM})*)\s*(?:,|\Z)")
 _LINK_PARAM = re.compile(_PARAM)
-_NEXT_REL = re.compile(r"""(?:^|[;,\s])rel\s*=\s*["']?(?:[^"',;]*\s)?next(?=$|[\s"',;])""", re.I)
 
 
 def _empty(value: Any) -> bool:
     return value is None or value == "" or value == {}
 
 
-def _url_key(url: str) -> tuple[str, str, str, tuple[tuple[str, str], ...]]:
+def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """An object of a reply. Of a field given twice json keeps the last, which may lose the next page."""
+    fields = dict(pairs)
+    if len(fields) < len(pairs):
+        names = [name for name, _ in pairs]
+        if any(names.count(name) > 1 for name in _PAGING & fields.keys()):
+            raise ValueError("catalog names a field twice")
+    return fields
+
+
+def _join(url: str, href: str) -> SplitResult:
+    try:
+        return urlsplit(urljoin(url, href))
+    except ValueError:  # Its text has a part of the address in it.
+        raise ValueError("invalid catalog continuation") from None
+
+
+def _url_key(url: str) -> tuple[Any, ...]:
+    """Equal for two addresses that differ only in the order of their parameters."""
     p = urlsplit(url)
-    return p.scheme, p.netloc, p.path, tuple(sorted(parse_qsl(p.query, keep_blank_values=True)))
+    pairs = parse_qsl(p.query, keep_blank_values=True, errors="surrogateescape")
+    return p.scheme, p.netloc, p.path, sorted(pairs, key=lambda pair: pair[0])
 
 
-def _blocks(payload: Any) -> list[tuple[str, dict[str, Any]]]:
-    """Every place in a reply that can speak of its pages, with a name for each."""
-    found: list[tuple[str, Any]] = []
-    for name, root in (("", payload), ("data.", payload.get("data") if isinstance(payload, dict) else None)):
+def _blocks(payload: Any) -> list[dict[str, Any]]:
+    """Every object of a reply that can speak of its pages."""
+    found: list[Any] = []
+    for root in (payload, payload.get("data") if isinstance(payload, dict) else None):
         if isinstance(root, dict):
             links = root.get("links")
-            found.append((name, root))
-            found.extend((name + key, root.get(key)) for key in ("pagination", "result_info", "meta", "links"))
-            found.append((name + "links.pages", links.get("pages") if isinstance(links, dict) else None))
-    return [(name, block) for name, block in found if isinstance(block, dict)]
+            found += [root, *(root.get(name) for name in _BLOCKS)]
+            if isinstance(links, dict):
+                found.append(links.get("pages"))
+            elif isinstance(links, list):
+                found += [{"next": link} for link in links
+                          if isinstance(link, dict) and re.search(r"\bnext\b", str(link.get("rel")), re.I)]
+    return [block for block in found if isinstance(block, dict)]
 
 
 def _replace_param(url: str, name: str, value: str) -> str:
@@ -65,7 +92,7 @@ def _link(url: str, href: str, *, numbered_document: bool = False) -> str:
     base = urlsplit(url)
     if not href.strip() or "\\" in href or any(ord(ch) < 32 for ch in href):
         raise ValueError("invalid catalog continuation")
-    dest = urlsplit(urljoin(url, href))
+    dest = _join(url, href)
     path_ok = base.path == dest.path
     if numbered_document and not path_ok:
         prev = re.fullmatch(r"(.*)/page/([1-9][0-9]*)/?", base.path)
@@ -82,46 +109,49 @@ def _link(url: str, href: str, *, numbered_document: bool = False) -> str:
     return dest.geturl()
 
 
-def _next_page(url: str, body: Any, http_next: list[str], page: int) -> str | None:
-    # These signs say where the next page is: the Link header, a link, a cursor,
-    # next_page and the numbers of the pages. All of them have to say the same.
-    # has_more only says that there is one. The last_id beside it is where to go
-    # on from when no other sign says where.
+def _next_page(url: str, body: Any, http_next: list[str], page: int) -> tuple[str | None, int | None]:
+    """Where the next page is, if there is one, and how many there are, if the reply says so.
+
+    The Link header, a link, a cursor, next_page and the pages' numbers say where
+    it is, and all of them have to say the same. has_more only says that there is
+    one: the last_id beside it counts when nothing else says where.
+    """
     targets = [_link(url, href) for href in http_next]
     after: list[str] = []
+    pages: set[int] = set()
     more = False
-    for _, obj in _blocks(body):
-        for name in ("next", "next_page_url", "next_url", "NextPageLink"):
+    for obj in _blocks(body):
+        for name in _LINKS:
             link = obj.get(name)
             if isinstance(link, dict) and link:
-                link = link["href"] if "href" in link else False
-            if not _empty(link):
-                if not isinstance(link, str):
-                    raise ValueError("unsupported catalog next link")
+                link = link.get("href", False)
+            if _empty(link):
+                continue
+            if name == "next_page" and type(link) is int:
+                if link != page + 1:
+                    raise ValueError("invalid next catalog page")
+                targets.append(_replace_param(url, "page", str(link)))
+            elif isinstance(link, str):
                 targets.append(_link(url, link))
+            else:
+                raise ValueError("unsupported catalog next link")
         for name, param in _CURSORS.items():
             if not _empty(token := obj.get(name)):
                 if not isinstance(token, str):
                     raise ValueError("invalid catalog cursor")
                 targets.append(_replace_param(url, param, token))
+        here = [obj[k] for k in ("current_page", "page") if not _empty(obj.get(k))]
         totals = [obj[k] for k in ("total_pages", "last_page") if not _empty(obj.get(k))]
-        cur = [obj[k] for k in ("current_page", "page") if not _empty(obj.get(k))]
-        if not totals and cur and not _empty(count := obj.get("total_count")):
+        if here and not totals and not _empty(count := obj.get("total_count")):
             size = obj.get("per_page")
             if type(count) is not int or type(size) is not int or size < 1 or count < 0:
                 raise ValueError("invalid catalog count or page size")
-            totals.append(max(1, (count + size - 1) // size))
+            totals = [max(1, (count + size - 1) // size)]
         if totals:
-            if (not cur or any(type(c) is not int or c != page for c in cur)
-                    or any(type(t) is not int or not page <= t <= _MAX_PAGES for t in totals)
-                    or len(set(totals)) > 1):
+            if (not here or any(type(n) is not int or n != page for n in here)
+                    or any(type(n) is not int or not page <= n <= _MAX_PAGES for n in totals)):
                 raise ValueError("inconsistent catalog page metadata")
-            if page < totals[0]:
-                targets.append(_replace_param(url, "page", str(page + 1)))
-        if not _empty(numbered := obj.get("next_page")):
-            if type(numbered) is not int or numbered != page + 1:
-                raise ValueError("invalid next catalog page")
-            targets.append(_replace_param(url, "page", str(numbered)))
+            pages.update(totals)
         for name in ("has_more", "hasMore"):
             if (flag := obj.get(name)) is True:
                 more = True
@@ -129,29 +159,35 @@ def _next_page(url: str, body: Any, http_next: list[str], page: int) -> str | No
                     after.append(_replace_param(url, "after_id", obj["last_id"]))
             elif flag is not False and not _empty(flag):
                 raise ValueError("catalog advertises more rows without a supported cursor")
+    if len(pages) > 1:
+        raise ValueError("inconsistent catalog page metadata")
+    last = next(iter(pages), None)
+    if last is not None and page < last:
+        targets.append(_replace_param(url, "page", str(page + 1)))
     targets = targets or after
     if more and not targets:
         raise ValueError("catalog advertises more rows without a supported cursor")
-    if len({_url_key(t) for t in targets}) > 1:
+    if any(_url_key(target) != _url_key(targets[0]) for target in targets):
         raise ValueError("conflicting catalog continuation signs")
-    return targets[0] if targets else None
+    return (targets[0] if targets else None), last
 
 
 def _http_next_links(response: object) -> list[str]:
-    """The targets of rel=next, read here because httpx loses a link that has "=" in another parameter."""
-    headers = dict(getattr(response, "headers", None) or {})
+    """The Link header's rel=next (RFC 8288). httpx loses a link that has "=" in another parameter."""
+    headers = getattr(response, "headers", None) or {}
     raw = ", ".join(value for name, value in headers.items() if name.lower() == "link")
     found: list[str] = []
     pos = 0
-    while m := _LINK_ITEM.match(raw, pos):
-        href, params, pos = m[1], m[2], m.end()
-        if any("next" in (re.sub(r"\\(.)", r"\1", p[2]) if p[2] is not None else (p[3] or "")).lower().split()
-               for p in _LINK_PARAM.finditer(params) if p[1].lower() == "rel"):
-            found.append(href)
-    if raw[pos:].strip(" \t,"):
-        if _NEXT_REL.search(re.sub(r"\\(.)", r"\1", raw)):
-            raise ValueError("invalid catalog Link header")
-        return []
+    while item := _LINK_ITEM.match(raw, pos):
+        pos = item.end()
+        given: dict[str, str] = {}
+        for name, quoted, plain in _LINK_PARAM.findall(item[2]):
+            given.setdefault(name.lower(), re.sub(r"\\(.)", r"\1", quoted) or plain.strip("'"))
+        # The first rel counts, and a link with an anchor is not one of this page.
+        if "next" in given.get("rel", "").lower().split() and "anchor" not in given:
+            found.append(item[1])
+    if raw[pos:].strip(" \t,") and re.search(r"\bnext\b", raw, re.I):
+        raise ValueError("invalid catalog Link header")
     return found
 
 
@@ -178,7 +214,8 @@ def collect_text_pages(
             raise ValueError("catalog document pagination made no progress or exceeded size limit")
         texts.append(source)
         http_links = _http_next_links(response)
-        if len({_url_key(urljoin(url, href)) for href in http_links}) > 1:
+        keys = [_url_key(_join(url, href).geturl()) for href in http_links]
+        if any(key != keys[0] for key in keys):
             raise ValueError("conflicting next catalog documents")
         link = http_links[0] if http_links else None
         if link is None and re.search(r"""\brel\s*=\s*["']?next\b""", source, flags=re.I):
@@ -189,7 +226,7 @@ def collect_text_pages(
             link = next(iter(targets), None) or None
         if link is None:
             return "\n".join(texts)
-        dest = urlsplit(urljoin(url, link))
+        dest = _join(url, link)
         # Documentation generators also mark the next article rel=next.
         # Never crawl it with the current page's credentials or treat it as pricing.
         numbered = re.search(r"/page/[0-9]+/?$", dest.path) is not None
@@ -206,14 +243,6 @@ def collect_text_pages(
             raise ValueError("catalog document continuation redirected")
         response.raise_for_status()
     raise AssertionError("unreachable")
-
-
-def _page_contract(payload: Any) -> tuple[tuple[str, str, Any, Any], ...]:
-    """A numbered feed cannot lose or change its advertised extent mid-walk."""
-    return tuple(
-        (name, total, block[total], None if _empty(block.get("per_page")) else block.get("per_page"))
-        for name, block in _blocks(payload) if any(not _empty(block.get(k)) for k in ("page", "current_page"))
-        for total in ("total_pages", "last_page", "total_count") if not _empty(block.get(total)))
 
 
 def price_fields(payload: Any) -> list[str]:
@@ -261,35 +290,32 @@ def collect_catalog(
 ) -> tuple[Any, bool]:
     """Return a complete list or raise. A partial read must never feed the manifest writer."""
     response = first
-    seen_urls = {_url_key(url)}
+    seen_urls = [_url_key(url)]
     seen_pages: set[bytes] = set()
     seen_ids: set[str] = set()
     combined: list[Any] = []
     row_key: tuple[str, ...] = ()
     expected_count: int | None = None
-    contract: tuple[tuple[str, str, Any, Any], ...] = ()
+    first_last: int | None = None
     for page in range(1, _MAX_PAGES + 1):
         response.raise_for_status()
         if getattr(response, "status_code", 200) == 206:
             raise ValueError("catalog reply is only part of the list")
-        payload = response.json()
+        payload = response.json(object_pairs_hook=_once) if isinstance(response, httpx.Response) else response.json()
         if page == 1:
             # So that a person can see which lists carry prices that we still read from a page.
             _say_price_fields(urlsplit(url).hostname, tuple(price_fields(payload)))
-            contract = _page_contract(payload)
-        elif _page_contract(payload) != contract:
+        target, last = _next_page(url, payload, _http_next_links(response), page)
+        if page == 1:
+            first_last = last
+        elif last != first_last:
             raise ValueError("catalog pagination contract changed between pages")
+        counts = [block[k] for block in _blocks(payload) for k in _COUNTS if type(block.get(k)) is int]
+        if counts:
+            if len(set(counts)) != 1 or counts[0] < 0 or (expected_count is not None and expected_count != counts[0]):
+                raise ValueError("catalog row count changed during pagination")
+            expected_count = counts[0]
         nested = payload.get("data") if isinstance(payload, dict) else None
-        target = _next_page(url, payload, _http_next_links(response), page)
-        if isinstance(payload, dict):
-            counts = []
-            for block in (payload, payload.get("result_info"), payload.get("pagination"), payload.get("meta")):
-                if isinstance(block, dict):
-                    counts.extend(block[k] for k in ("total_count", "total_items", "total") if type(block.get(k)) is int)
-            if counts:
-                if len(set(counts)) != 1 or counts[0] < 0 or (expected_count is not None and expected_count != counts[0]):
-                    raise ValueError("catalog row count changed during pagination")
-                expected_count = counts[0]
         if page == 1 and target is None and expected_count is None:
             return payload, False
         if isinstance(payload, dict) and {"signature", "signatures", "signed"} & payload.keys():
@@ -330,7 +356,7 @@ def collect_catalog(
             return (combined if not key else {**payload, key[0]: combined}), True
         if (target_key := _url_key(target)) in seen_urls or page == _MAX_PAGES:
             raise ValueError("catalog pagination loop or page limit exceeded")
-        seen_urls.add(target_key)
+        seen_urls.append(target_key)
         url, response = target, get_next(target)
     raise AssertionError("unreachable")
 

@@ -41,7 +41,7 @@ def _build(
         index = int(model_id.rsplit("-", 1)[1])
         if index in unavailable:
             if error:
-                raise httpx.ConnectError("upstream down")
+                raise httpx.ConnectError("upstream down", request=httpx.Request("GET", "https://openrouter.example"))
             return None
         return [_endpoint()]
 
@@ -88,3 +88,19 @@ def test_just_over_the_fraction_limit_refuses(monkeypatch: pytest.MonkeyPatch) -
         _build(monkeypatch, 100, set(range(26)))
     snapshot = _build(monkeypatch, 100, set(range(25)))
     assert snapshot["model_count"] == 75
+
+
+def test_a_failed_read_is_told_without_the_query_of_its_address(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fetch_endpoints(_client: Any, model_id: str) -> list[dict[str, Any]]:
+        if model_id.endswith("-0"):
+            request = httpx.Request("GET", "https://openrouter.example/endpoints?cursor=secret")
+            httpx.Response(503, request=request).raise_for_status()
+        return [_endpoint()]
+
+    monkeypatch.setattr(ingest, "fetch_models", lambda _client: [_model(index) for index in range(40)])
+    monkeypatch.setattr(ingest, "fetch_endpoints", fetch_endpoints)
+    ingest.build_snapshot()
+    told = capsys.readouterr().err
+    assert "author/model-0" in told and "503" in told and "secret" not in told

@@ -436,6 +436,17 @@ def _safe_log_url(url: str) -> str:
     return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
+def _no_query(record: logging.LogRecord) -> bool:
+    """httpx logs each address, and a next page's has in it what the provider's list gave us."""
+    if isinstance(record.args, tuple):
+        record.args = tuple(_safe_log_url(str(arg)) if isinstance(arg, httpx.URL) else arg for arg in record.args)
+    return True
+
+
+def keep_queries_out_of_the_log() -> None:
+    logging.getLogger("httpx").addFilter(_no_query)
+
+
 def safe_exception_summary(exc: Exception) -> str:
     """Return actionable network failure context without signed URLs.
 

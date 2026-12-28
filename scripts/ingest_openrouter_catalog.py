@@ -34,6 +34,7 @@ if not __package__:
     # Support the documented standalone "python scripts/..." entry point.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts.pricing.base import safe_exception_summary  # noqa: E402
 from scripts.pricing.catalog_pages import catalog_get  # noqa: E402
 from trusted_router import refreshed_data
 
@@ -285,7 +286,7 @@ def build_snapshot() -> dict[str, Any]:
                 try:
                     endpoints = future.result()
                 except httpx.HTTPError as exc:
-                    print(f"WARN: {model['id']} endpoints fetch failed: {exc}", file=sys.stderr)
+                    print(f"WARN: {model['id']} endpoints fetch failed: {safe_exception_summary(exc)}", file=sys.stderr)
                     unavailable.append(str(model["id"]))
                     continue
                 if endpoints is None:
