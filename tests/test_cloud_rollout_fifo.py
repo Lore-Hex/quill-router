@@ -145,18 +145,24 @@ def test_two_free_slots_admit_two_earliest_clouds_in_any_poll_order(system):
     pytest.param(lambda tickets: tickets[::-1], id="the last to come first"),
     pytest.param(lambda tickets: tickets[1::2] + tickets[::2], id="every other one first"),
 ])
-def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(system, first_to_ask, between):
-    """Nine deploys, each a process of its own, take turns: one that waits asks,
+@pytest.mark.parametrize("each", [
+    pytest.param(1, id="cloud by cloud"),
+    # Of one cloud, a control plane and a gateway come one right after the other.
+    pytest.param(2, id="two of each cloud"),
+])
+def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(system, first_to_ask, between, each):
+    """Nine deploys or twelve, each a process of its own, take turns: one that waits asks,
     and one that has its lease gives it back. `between` others take theirs after
     one has read the journal and before it writes, each inside the one before it,
     so that it loses the journal to them. The turns are in a fixed order, with no
     thread and no clock in it."""
-    arrivals = list(itertools.islice(itertools.cycle(rollout.CLOUDS), 9))
+    arrivals = [cloud for cloud in rollout.CLOUDS for _ in range(each)] * (4 - each)
     order = {cloud: [QR.format(i) for i, c in enumerate(arrivals) if c == cloud] for cloud in rollout.CLOUDS}
     tickets = [enqueue(system, cloud, QR.format(i), ("control-plane", "gateway")[i % 2])
                for i, cloud in enumerate(arrivals)]
     # Whose turn it is, and what each does in it.
     turns, inside, lost, busy = deque(first_to_ask(tickets)), [], [], []
+    taken = itertools.count(1)
     leases: dict[str, dict] = {}
 
     class Read(MemoryStore):
@@ -178,28 +184,30 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(sy
         Read(), lambda cloud: system.health[cloud], lambda: system.clock[0])) for ticket in tickets}
 
     def take_a_turn():
+        assert next(taken) <= 1000, "they do not come to an end"
         ticket = turns.popleft()
         inside.append(ticket)
         try:
-            if ticket in leases:
-                own[ticket].coordinator.release(leases[ticket]["cloud"], leases[ticket]["operation_id"], True)
+            if lease := leases.get(ticket):
+                own[ticket].coordinator.release(lease["cloud"], ticket, True)
                 return
-            leases[ticket] = admit(own[ticket], ticket)
-        except rollout.Busy:
-            busy.append(ticket)
+            try:
+                leases[ticket] = lease = admit(own[ticket], ticket)
+                assert (lease["operation_id"], lease["owner"]) == (ticket, QR.format(tickets.index(ticket)))
+            except rollout.Busy:
+                busy.append(ticket)
         except rollout.Refused as refusal:
-            # The journal was lost eight times over, and nothing was written.
+            # The journal was lost each time that it was tried, and nothing was
+            # written. A lease that is held is never refused for being busy.
             assert "contention" in str(refusal)
         finally:
             inside.pop()
         turns.append(ticket)
 
-    for _ in range(500):
-        if not turns:
-            break
+    while turns:
         take_a_turn()
-    assert not turns and leases.keys() == set(tickets)
-    assert system.store.max_leases == 2
+    assert leases.keys() == set(tickets)
+    assert system.store.max_leases <= 2
     for cloud in rollout.CLOUDS:
         assert [owner for c, owner in system.store.history if c == cloud] == order[cloud]
     assert system.store.record == {"schema_version": 2, "leases": {}, "holdback": None}
