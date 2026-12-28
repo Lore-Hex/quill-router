@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -299,8 +300,11 @@ def verify_reply_route(db, now):
         db.execute("INSERT OR REPLACE INTO reply_verified VALUES(1,?)", (now,))
 
 
-def tick(db, reader, ses, run, batch, now, reply_check=has_reply, *, checkpoint=None):
-    discover(db, reader, ses, run, now)
+def tick(
+    db, reader, ses, run, batch, now, reply_check=has_reply, *, checkpoint=None, until=math.inf
+):
+    """Send what is due, then enroll. No member's turn begins once time.monotonic() has
+    reached `until`; enrolling comes last, so that it takes no time from the turns."""
     # No unbounded history walk. Keep the identifiers only while the account is active.
     with db:
         db.execute(
@@ -333,6 +337,8 @@ def tick(db, reader, ses, run, batch, now, reply_check=has_reply, *, checkpoint=
     found = {a.workspace: a for a in reader.accounts(pending)}
     count = 0
     for ws, m in pending.items():
+        if time.monotonic() >= until:
+            break
         aid = m["aid"]
         a = found.get(ws)
         if (
@@ -389,6 +395,7 @@ def tick(db, reader, ses, run, batch, now, reply_check=has_reply, *, checkpoint=
         )
         if count >= 8:
             break
+    discover(db, reader, ses, run, now)
     return count
 
 
