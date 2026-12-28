@@ -31,7 +31,7 @@ What this proves, and what it does not: Python handles rows shaped as the
 golden says Go writes them (§5) exactly as it handles its own. It does not
 prove Go writes them; that is G10's row comparison, which must hold every
 column of both rows (all 25 of tr_gateway_authorization, typed columns
-included, and all 18 of tr_reservation) to the golden. Behaviour alone
+included, and all 18 that are stored of tr_reservation) to the golden. Behaviour alone
 cannot: Python falls back to the payload for a NULL typed column, and some
 facts are read by nothing these routes do. A NULL typed invocation_nonce,
 idempotency_fingerprint or stage_d_boot_kid, a wrong typed model_id,
@@ -137,7 +137,7 @@ GO_RESERVATION_COLUMNS = (
     "credit_reserved_micro", "key_reserved_micro", "hold_usage_type", "authorization_id",
     "idempotency_scope", "idempotency_fingerprint", "expires_at", "created_at",
 )
-# tr_reservation's other columns and their defaults: settled false, the rest NULL.
+# tr_reservation's other stored columns and their defaults: settled false, the rest NULL.
 RESERVATION_DEFAULTS = {"settled": False, "settled_usage_type": None, "actual_micro": None, "terminal_at": None}
 AUTHORIZATION_TIMESTAMPS = ("created_at", "terminal_at", "started_at", "heartbeat_at")
 # The reservation's created_at is the commit's timestamp (§5): the golden

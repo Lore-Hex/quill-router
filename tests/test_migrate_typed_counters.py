@@ -260,12 +260,15 @@ if command[2:-1] == ["execute-sql"]:
         print(json.dumps({"rows": rows}))
         sys.exit()
 
-    fail_query = os.environ["FAKE_FAIL_QUERY"]
+    # "fails" or "says" what (perhaps nothing), then the query's name.
+    how, _, rest = os.environ["FAKE_FAIL_QUERY"].partition(" ")
+    said, _, fail_query = rest.rpartition(" ")
 
     def counted(target, count):
-        if fail_query in (target, f"silent {target}"):
+        if fail_query == target:
             (state_dir / "failed_query").touch()
-            if fail_query == target:
+            print(said, end="\n" if said else "")
+            if how == "fails":
                 fail(f"{target} query")
             sys.exit()
         print(int(count))
@@ -299,6 +302,16 @@ if command[2:-1] == ["execute-sql"]:
         words,
     )
     if m_col_state:
+        polled = f"{m_col_state[1]}.{m_col_state[2]}"
+        db["state_polls"][polled] = db["state_polls"].get(polled, 0) + 1
+        save_db(db)
+        if fail_query == f"state:{polled}":
+            print(said, end="\n" if said else "")
+            fail(f"state query for {polled}")
+        if polled in db["fail_state_once"]:
+            db["fail_state_once"].remove(polled)
+            save_db(db)
+            fail(f"state query for {polled}, once")
         if m_col_state[2] in db["tables"].get(m_col_state[1], []):
             print("COMMITTED")
         sys.exit()
@@ -312,8 +325,7 @@ if command[2:-1] == ["execute-sql"]:
         db["state_polls"][idx] = db["state_polls"].get(idx, 0) + 1
         save_db(db)
         if fail_query == f"state:{idx}":
-            if os.environ["FAKE_FAIL_STATE_STDOUT"]:
-                print(os.environ["FAKE_FAIL_STATE_STDOUT"])
+            print(said, end="\n" if said else "")
             fail(f"state query for {idx}")
         if idx in db["fail_state_once"]:
             db["fail_state_once"].remove(idx)
@@ -488,7 +500,6 @@ def _db_state(
     reservation_indexes: list[str] | None = None,
     not_ready_polls: dict[str, int | str] | None = None,
     backfill_on_create: dict[str, int | str] | None = None,
-    fail_state_once: list[str] | None = None,
 ) -> dict[str, Any]:
     db = (
         {"tables": {}, "commit_ts": [], "indexes": []}
@@ -501,7 +512,7 @@ def _db_state(
         db["indexes"].extend(reservation_indexes)
     db["not_ready_polls"] = dict(not_ready_polls or {})
     db["backfill_on_create"] = dict(backfill_on_create or {})
-    db["fail_state_once"] = list(fail_state_once or [])
+    db["fail_state_once"] = []
     db["state_polls"] = {}
     return db
 
@@ -514,7 +525,6 @@ def _run_migration(
     batch_checks: bool = False,
     not_ready: str = "WRITE_ONLY",
     fail_query: str = "",
-    fail_state_stdout: str = "",
     fail_ddl: str = "",
 ) -> MigrationRun:
     bin_dir = _fake_gcloud(tmp_path).parent
@@ -549,7 +559,6 @@ def _run_migration(
         "FAKE_INSTANCE": INSTANCE,
         "FAKE_DATABASE": DATABASE,
         "FAKE_FAIL_QUERY": fail_query,
-        "FAKE_FAIL_STATE_STDOUT": fail_state_stdout,
         "FAKE_FAIL_DDL": fail_ddl,
         "FAKE_NOT_READY": not_ready,
         **({"TR_BATCH_SCHEMA_CHECKS": "true"} if batch_checks else {}),
@@ -654,7 +663,6 @@ def test_the_fake_refuses_bad_commands_and_missing_prerequisites(tmp_path: Path,
             "FAKE_DATABASE": DATABASE,
             "FAKE_FAIL_DDL": "",
             "FAKE_FAIL_QUERY": "",
-            "FAKE_FAIL_STATE_STDOUT": "",
             "FAKE_NOT_READY": "WRITE_ONLY",
         },
         capture_output=True,
@@ -787,12 +795,14 @@ def test_repeated_run_when_all_there_does_nothing_and_still_checks_read_write(
     assert second.state_polls["tr_reservation_open_by_expiry"] == 1
     assert second.sleeps == []
     if batch_checks:
-        col_queries = [
+        # One question for all the tables and columns, and none for each.
+        asked = [
             flags["--sql"]
             for command, flags in map(_command_and_flags, second.argvs)
-            if command[:4] == ["spanner", "databases", "execute-sql"] and flags.get("--format") == "value(rows[0])"
+            if command == ["spanner", "databases", "execute-sql", DATABASE]
         ]
-        assert not any("open_shard" in q or "open_expires_at" in q for q in col_queries)
+        assert sum("tr_reservation'" in q and "tr_credit_balance'" in q for q in asked) == 1, asked
+        assert not any(col in q for q in asked for col in ("'open_shard'", "'open_expires_at'")), asked
 
 
 NOT_READY = ["", "PREPARE", "WRITE_ONLY", "WRITE_ONLY_CLEANUP", "WRITE_ONLY_VALIDATE_UNIQUE"]
@@ -844,7 +854,7 @@ def test_index_never_ready_times_out_and_stops(tmp_path: Path) -> None:
     ],
     ids=["table", "open_shard", "open_expires_at", "open_index"],
 )
-@pytest.mark.parametrize("how", ["", "silent "], ids=["fails", "says nothing"])
+@pytest.mark.parametrize("how", ["fails", "fails 0", "fails 1", "says"])
 def test_unreadable_existence_state_stops_without_sending_more_ddl(
     tmp_path: Path, how: str, fail_query: str, expected_before: list[str],
 ) -> None:
@@ -855,12 +865,47 @@ def test_unreadable_existence_state_stops_without_sending_more_ddl(
             reservation_columns=PRE_EXISTING_RESERVATION_COLUMNS,
             reservation_indexes=OLD_RESERVATION_INDEXES,
         )
-    run = _run_migration(tmp_path, db=db, fail_query=how + fail_query)
+    run = _run_migration(tmp_path, db=db, fail_query=f"{how} {fail_query}")
     assert run.returncode not in (0, 4), run.stderr
     assert not run.ddl_after_a_failed_query
     assert run.ddl_statements == expected_before
     assert run.state_polls.get("tr_reservation_open_by_expiry", 0) == 0
     assert run.sleeps == []
+
+
+@pytest.mark.parametrize("how", ["fails", "fails 0", "fails 1", "says"])
+def test_an_unreadable_option_of_a_column_stops_the_script(tmp_path: Path, how: str) -> None:
+    run = _run_migration(
+        tmp_path,
+        db=_db_state(reservation_columns=PRE_EXISTING_RESERVATION_COLUMNS, reservation_indexes=OLD_RESERVATION_INDEXES),
+        fail_query=f"{how} option:tr_key_limit.source_updated_at",
+    )
+    assert run.returncode not in (0, 4), run.stderr
+    assert (run.ddl_statements, run.sleeps) == ([], [])
+
+
+@pytest.mark.parametrize("state", [
+    "tr_settle_outbox.queue_shard", "tr_reservation_by_authorization", "tr_reservation_open_by_expiry",
+])
+def test_a_failed_state_read_is_tried_again(tmp_path: Path, state: str) -> None:
+    first = _run_migration(tmp_path, db=_db_state(empty_all=True))
+    assert first.returncode == 0, first.stderr
+    db = json.loads((first.state_dir / "db.json").read_text(encoding="utf-8"))
+    run = _run_migration(tmp_path, db=db | {"state_polls": {}, "fail_state_once": [state]})
+    assert run.returncode == 0, run.stderr
+    assert (run.ddl_statements, run.state_polls[state], run.sleeps) == ([], 2, ["5"])
+
+
+def test_a_failed_read_of_a_columns_state_is_never_committed(tmp_path: Path) -> None:
+    first = _run_migration(tmp_path, db=_db_state(empty_all=True))
+    assert first.returncode == 0, first.stderr
+    db = json.loads((first.state_dir / "db.json").read_text(encoding="utf-8"))
+    run = _run_migration(
+        tmp_path, db=db | {"state_polls": {}}, fail_query="fails COMMITTED state:tr_settle_outbox.queue_shard",
+    )
+    assert run.returncode == 1, run.stderr
+    assert (run.ddl_statements, run.state_polls["tr_settle_outbox.queue_shard"]) == ([], 360)
+    assert run.sleeps in (["5"] * 359, ["5"] * 360)
 
 
 def test_failed_index_state_read_is_never_read_write_and_hits_bound(tmp_path: Path) -> None:
@@ -871,26 +916,12 @@ def test_failed_index_state_read_is_never_read_write_and_hits_bound(tmp_path: Pa
     run = _run_migration(
         tmp_path,
         db=db,
-        fail_query="state:tr_reservation_open_by_expiry",
-        fail_state_stdout="READ_WRITE",
+        fail_query="fails READ_WRITE state:tr_reservation_open_by_expiry",
     )
     assert run.returncode == 1, run.stderr
     assert run.ddl_statements == []
     assert run.state_polls["tr_reservation_open_by_expiry"] == 360
     assert run.sleeps in (["5"] * 359, ["5"] * 360)
-
-
-def test_transient_index_state_read_failure_retries_then_succeeds(tmp_path: Path) -> None:
-    db = _db_state(
-        reservation_columns=[*PRE_EXISTING_RESERVATION_COLUMNS, "open_shard", "open_expires_at"],
-        reservation_indexes=[*OLD_RESERVATION_INDEXES, "tr_reservation_open_by_expiry"],
-        fail_state_once=["tr_reservation_open_by_expiry"],
-    )
-    run = _run_migration(tmp_path, db=db)
-    assert run.returncode == 0, run.stderr
-    assert run.ddl_statements == []
-    assert run.state_polls["tr_reservation_open_by_expiry"] == 2
-    assert run.sleeps == ["5"]
 
 
 @pytest.mark.parametrize(

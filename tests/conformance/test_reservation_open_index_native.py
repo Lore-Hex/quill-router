@@ -53,6 +53,19 @@ def _read_indexes(
             order = [(_ts_key(exp), rid) for _, exp, rid in rows]
             assert order == sorted(order), (shard, rows)
             per_shard[shard] = rows
+        # The whole index, by no shard: a settled row has no entry, and none under NULL either.
+        whole = [
+            (row_shard, str(rid))
+            for row_shard, rid in snapshot.read(
+                table="tr_reservation",
+                columns=("open_shard", "reservation_id"),
+                keyset=KeySet(all_=True),
+                index=NEW_INDEX,
+            )
+        ]
+        assert sorted(whole, key=str) == sorted(
+            ((shard, rid) for rows in per_shard.values() for shard, _, rid in rows), key=str
+        )
 
         old_rows = [
             (bool(settled), exp, str(rid))
@@ -81,7 +94,7 @@ def _assert_indexes_match(
 
     # Whole-snapshot parity between tr_reservation_open_by_expiry (merged over
     # all sixteen shards) and tr_reservation_by_expiry for settled = false,
-    # with null-expiry rows first in the old index and last in the new one.
+    # with null-expiry rows first in the old index and, as the latest time there is, last in the new one.
     old_null = [rid for _, exp, rid in old_rows if exp is None]
     old_dated = [(exp, rid) for _, exp, rid in old_rows if exp is not None]
     assert [rid for _, _, rid in old_rows] == [*old_null, *(rid for _, rid in old_dated)]
@@ -90,7 +103,10 @@ def _assert_indexes_match(
         ((exp, rid) for _, exp, rid in all_new),
         key=lambda item: (_ts_key(item[0]), item[1]),
     )
-    expected_from_old = [*old_dated, *((MAX_TIMESTAMP, rid) for rid in old_null)]
+    expected_from_old = sorted(
+        [*old_dated, *((MAX_TIMESTAMP, rid) for rid in old_null)],
+        key=lambda item: (_ts_key(item[0]), item[1]),
+    )
     assert [(_ts_key(exp), rid) for exp, rid in merged_new] == [
         (_ts_key(exp), rid) for exp, rid in expected_from_old
     ]

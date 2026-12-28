@@ -241,9 +241,6 @@ func TestReservationIndexesAreProductions(t *testing.T) {
 			t.Errorf("fastpath.sql's %s:\n%s\nproduction's:\n%s", index, got, want)
 		}
 	}
-	if wait := []byte("\nfi\nwait_index_read_write tr_reservation_open_by_expiry\n"); bytes.Count(script, wait) != 1 {
-		t.Errorf("the script does not wait once for tr_reservation_open_by_expiry, after making it or finding it")
-	}
 }
 
 // TestGatewayAuthorizationIndexesAreProductions holds fastpath.sql's index of
