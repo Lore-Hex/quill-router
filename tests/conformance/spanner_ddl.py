@@ -23,6 +23,7 @@ SOURCE_DIGESTS = {'ops/welcome/infra/welcome.sql': '6b359f6d2c142b4984dc8d18ced4
  'scripts/deploy/migrate_spend_lease.sh': 'bd00812f7083a2c53f1650a7fcf808907b95c294ac32dd931acdf4f5856b8cda',
  'scripts/deploy/migrate_trust_reconciliation.sh': '7864237a2a0a187f5db14da4812e96481f105b28c4737bc2cfc83b481321140c',
  'scripts/deploy/migrate_typed_counters.sh': '68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809',
+ 'scripts/deploy/retire_generation_time_index.sh': 'ab71f4faf1c2f90d0efdc850c6712586033c48cd3a20a6a2e3ece721bf090f9e',
  'scripts/deploy/retire_settle_outbox_hot_index.sh': 'ce6bac93d3c5442eccfe88aa74eeff151033905161b2d6c87489b4ec9c08cd45'}
 
 DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT NULL, body '

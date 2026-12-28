@@ -76,8 +76,8 @@ generations go 30 days after their end too, and it says `row_missing` for those 
 for a record that is a short one, which it does not compare). No money hangs on it, and
 `pending_work_overdue` is raised in each hour of those 30 days. So nothing is built for it.
 
-The payload in `tr_generation_by_terminal_at` is a third thing held twice. It is not part of
-this step: that index goes with the change that is under way
+The payload in `tr_generation_by_terminal_at` was a third thing held twice. It is not part of
+this step: that index goes by itself
 ([`fast-admission-time-ordered-indexes.md`](fast-admission-time-ordered-indexes.md)).
 
 - *Order:* none between the two. The column and the policy come with a deploy of the
