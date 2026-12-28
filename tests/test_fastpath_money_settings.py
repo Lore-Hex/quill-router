@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from tests.terraform_eval import Infra
 from tests.test_fastpath_p1 import _command_flags, _source_at, _unit_flags
 from trusted_router import authorize_candidates, catalog
 from trusted_router.pricing import _flat_tier
@@ -421,5 +422,5 @@ def test_the_lower_allowances_reach_the_fleet_on_new_nodes() -> None:
     test_fastpath_edge_decide_cache_wait.py holds for its own attributes."""
     tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
     assert "ignore_changes = [metadata_startup_script]" in tf
-    nodes = re.findall(r'^\s*"tr-fastpath-(\d+)"\s*=\s*{ zone = "us-central1-[ab]"', tf, re.M)
-    assert nodes and all(int(node) >= 15 for node in nodes), nodes
+    nodes = Infra().of("google_compute_instance.fastpath_node")
+    assert nodes and all(int(name.removeprefix("tr-fastpath-")) >= 15 for name in nodes), list(nodes)

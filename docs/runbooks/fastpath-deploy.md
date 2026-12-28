@@ -21,6 +21,18 @@ infrastructure apply again (workflow dispatch) and check the backend's
 health reports it; until then the balancer sends the enclave's calls to
 the other node only.
 
+While the new node and the old ones serve together, the hourly gates of a route
+weight, the settles' and the heartbeats', are given all of them:
+`NODES=tr-fastpath-21,tr-fastpath-22,tr-fastpath-23`, for example. The hour in
+which the new node starts cannot be read, with it or without it, nor can a pool
+that has that hour in it. So the new node's start is a prescribed restart, and
+both reads begin afresh at the first hour boundary at least five minutes after its
+systemd start line: the pool with `--start` at that hour, the first hourly read
+too without `--previous-end`, and both with the `--restart-journal` that has that
+line ("Raising the settle route weight", `comparison`). The passes counted before
+are lost, so make the node when a weight has all of its own, before the next. What
+that section says of a node that is removed holds later, when an old one goes.
+
 1. Start the new node, at an address of its own, and check that the fleet
    can use it:
 
