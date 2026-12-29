@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import (
     PRIVACY_TIER_CONFIDENTIAL,
+    PRIVACY_TIER_NO_STORE,
     PRIVACY_TIER_ZERO_RETENTION,
     PROVIDERS,
     ModelEndpoint,
@@ -240,6 +241,7 @@ def route_impact(retirement: _Retirement, model: str, *, now: datetime) -> Route
         for label, tier in (
             ('Verified (provider.min_privacy="confidential")', PRIVACY_TIER_CONFIDENTIAL),
             ('ZDR (provider.min_privacy="zdr")', PRIVACY_TIER_ZERO_RETENTION),
+            ('no-store (provider.min_privacy="no_store")', PRIVACY_TIER_NO_STORE),
         )
         if remaining
         and any(_meets(endpoint, tier) for endpoint in retiring)

@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from trusted_router import provider_lifecycle
+from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.catalog_registry import MODEL_ENDPOINTS
+from trusted_router.services import retirement_notices
 
 # DeepInfra's 2026-12-29 notice deprecates tencent/Hy4-flash on
 # 2027-01-05 at 02:20 UTC and then redirects it to Hy4.1-flash, which is
@@ -58,3 +62,23 @@ def test_only_the_named_deepinfra_route_retires() -> None:
     }
     assert newly_retired <= named
     assert not _live_routes(_CUTOFF) & named
+
+
+def test_the_notice_tells_no_store_users_to_act(monkeypatch: pytest.MonkeyPatch) -> None:
+    # DeepInfra is the only host that promises not to store requests.
+    (entry,) = [
+        entry for entry in provider_lifecycle.provider_retirements()
+        if entry.provider == "deepinfra" and entry.effective_at == _CUTOFF
+    ]
+    routes = {
+        provider: ModelEndpoint(f"{_MODEL}@{provider}/prepaid", _MODEL, provider, "Credits", native)
+        for provider, native in (("deepinfra", _NATIVE), ("novita", _MODEL))
+    }
+    monkeypatch.setattr(retirement_notices, "MODEL_ENDPOINTS", routes)
+    impact = retirement_notices.route_impact(entry, _MODEL, now=_BEFORE)
+    assert impact.needs_action
+    assert impact.privacy_losses == ('no-store (provider.min_privacy="no_store")',)
+    # Another no-store host left: nobody has to act.
+    routes["together"] = ModelEndpoint(f"{_MODEL}@together/prepaid", _MODEL, "together", "Credits", _MODEL)
+    impact = retirement_notices.route_impact(entry, _MODEL, now=_BEFORE)
+    assert not impact.needs_action
