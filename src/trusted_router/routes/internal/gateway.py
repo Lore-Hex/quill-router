@@ -642,7 +642,7 @@ async def authorize_gateway(
         continuation = worker_continuation() if settings.speculative_provider_shadow_enabled else None
         with observe_reserve_pressure(subject) if observe else nullcontext():
             return await run_in_threadpool(
-                cast(Any, _authorize_gateway_sync),  # wrapper consumes the private handoff keyword
+                _authorize_and_name_managed_keys,
                 request,
                 body,
                 settings,
@@ -651,6 +651,21 @@ async def authorize_gateway(
             )
     finally:
         _AUTHORIZE_ADMISSION.release(subject)
+
+
+def _authorize_and_name_managed_keys(
+    request: Request, body: GatewayAuthorizeRequest, settings: Settings, raw_body: bytes, **handoff: Any,
+) -> dict[str, Any]:
+    """An authorize in its one worker, and which key of each managed provider to
+    use. Another wait for a worker after the hold might outlast the caller."""
+    # The wrapper consumes the private handoff keyword.
+    reply = cast(Any, _authorize_gateway_sync)(request, body, settings, raw_body, **handoff)
+    if not settings.managed_key_generations or "peanut_delivery_v1" in reply:
+        return reply
+    in_time = shared_rpc_budget_remaining() != 0
+    if cutovers := managed_key_cutovers.decisions(settings, STORE, reply["data"], in_time=in_time):
+        return {**reply, "data": {**reply["data"], "managed_key_cutovers": cutovers}}
+    return reply
 
 
 @timed_gateway_async
@@ -3276,15 +3291,7 @@ def register(router: APIRouter) -> None:
         settings: SettingsDep,
     ) -> dict[str, Any]:
         with spanner_rpc_until(caller_waits_until(request)):
-            reply = await authorize_gateway(request, body, settings)
-            if settings.managed_key_generations and "peanut_delivery_v1" not in reply:
-                decide = functools.partial(managed_key_cutovers.decisions, settings, STORE, reply["data"])
-                # Another wait for a worker is of no use once the time is over.
-                over = shared_rpc_budget_remaining() == 0
-                cutovers = decide(in_time=False) if over else await run_in_threadpool(decide)
-                if cutovers:
-                    reply = {**reply, "data": {**reply["data"], "managed_key_cutovers": cutovers}}
-            return reply
+            return await authorize_gateway(request, body, settings)
 
     @router.post("/internal/gateway/heartbeat")
     async def gateway_heartbeat(

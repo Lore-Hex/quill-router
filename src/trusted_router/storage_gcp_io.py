@@ -60,12 +60,11 @@ class SpannerTransportReset(InternalServerError):
 # does not affect them in practice; it only truncates the contended tail.
 TXN_BUDGET_SECONDS = 20.0
 _MIN_INNER_TIMEOUT_SECONDS = 0.5
-# Floor for the best-effort Rollback RPC issued when a transaction callback
-# fails with a deterministic API error. The failing statement usually spent the
-# shared ContextVar budget, and ``configure_spanner_rpc_deadlines`` raises
-# DeadlineExceeded for any RPC (rollback included) once that budget is gone —
-# which would silently leave the server-side locks held for Spanner's idle
-# reap (~16s) instead of releasing them now.
+# The least time that all tries of one transaction's Rollback have together. The
+# failing statement usually spent the shared ContextVar budget, and
+# ``configure_spanner_rpc_deadlines`` sends no other RPC once that is gone. A
+# Rollback refused with them would leave the server-side locks held for
+# Spanner's idle reap (~16s) instead of releasing them now.
 _ROLLBACK_FLOOR_SECONDS = 2.0
 _SPANNER_RPC_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "trusted_router_spanner_rpc_deadline",
@@ -79,8 +78,8 @@ class _Run:
 
     # Those of which a Commit may have gone out.
     commits: set[bytes] = field(default_factory=set)
-    # When (monotonic) the first try of each one's Rollback began.
-    rollbacks: dict[bytes, float] = field(default_factory=dict)
+    # When (monotonic) each try of each one's Rollback began.
+    rollbacks: dict[bytes, list[float]] = field(default_factory=dict)
 
 
 _RUN: contextvars.ContextVar[_Run | None] = contextvars.ContextVar(
@@ -371,11 +370,12 @@ def configure_spanner_rpc_deadlines(
             deadline = _SPANNER_RPC_DEADLINE.get()
             remaining = max_seconds if deadline is None else min(deadline - began, max_seconds)
             own_cleanup = _method_name == "rollback" and not _STRICT_RPC_DEADLINE.get()
-            first_try = began
+            tries: list[float] = []
             if own_cleanup:
                 if run is not None and ends:
-                    first_try = run.rollbacks.setdefault(ends, began)
-                remaining = max(remaining, first_try + _ROLLBACK_FLOOR_SECONDS - began)
+                    tries = run.rollbacks.setdefault(ends, tries)
+                tries.append(began)
+                remaining = max(remaining, tries[0] + _ROLLBACK_FLOOR_SECONDS - began)
             went_out = None
             if _method_name == "commit" and run is not None and ends:
                 went_out = functools.partial(run.commits.add, ends)
@@ -428,16 +428,15 @@ def configure_spanner_rpc_deadlines(
                 # that caps each call (the starter credit gate) is optional
                 # work that fails open, and never takes that two-second sleep,
                 # whatever its deadline has room for. Nor does a Rollback whose
-                # own time it would outlast: the client waits twice as long
-                # each time, so at most what went by since the first try and
-                # two seconds more. Match _helpers._retry's
+                # own time it would outlast: the client waits two seconds after
+                # the first try, and twice as long after each further one.
+                # Match _helpers._retry's
                 # exact class and _check_rst_stream_error's two markers; never
                 # carry the transport's text into diagnostics.
-                now = time.monotonic()
                 transport_reset = (
                     _method_name in ("commit", "begin_transaction", "rollback")
                     and (rpc_max is not None and deadline is not None
-                         or own_cleanup and now + (now - first_try) + 2 >= over)
+                         or own_cleanup and time.monotonic() + 2 ** len(tries) >= over)
                     and type(error) is InternalServerError
                     and any(marker in (getattr(error, "message", None) or "") for marker in (
                         "RST_STREAM", "Received unexpected EOS on DATA frame from server",
@@ -644,6 +643,11 @@ def _rollback_on_api_error(func: Callable[..., T]) -> Callable[..., T]:
             raise
         except GoogleAPICallError:
             _rollback_discarded_transaction(transaction)
+            raise
+        except Exception:
+            # The client rolls this one back itself, as its one attempt.
+            if transaction is not None:
+                transaction._tr_async_cleanup_attempted = True
             raise
 
     return rolled_back

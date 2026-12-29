@@ -7746,8 +7746,8 @@ class SpannerStore(OperationalAnalyticsReads):
             if lease_headroom_503:
                 # One snapshot, on the refusal path alone: the rows still
                 # cannot cover the hold and live leases hold the rest, for a
-                # workspace at or above the nodes' floor. Any other verdict,
-                # a read failure included, keeps today's 402.
+                # workspace at or above the nodes' floor. Any other verdict keeps
+                # today's 402, as does a read that failed with time left.
                 lease_verdict = self._lease_verdict_after_refusal(
                     workspace_id, hold, strict_deadline, lease_headroom_floor,
                 )

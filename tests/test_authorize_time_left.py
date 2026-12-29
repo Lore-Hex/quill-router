@@ -230,8 +230,8 @@ def test_the_callers_time_runs_from_the_requests_arrival(
 def test_the_managed_key_is_read_in_the_same_time(
     seeded: Any, clock: Clock, monkeypatch: pytest.MonkeyPatch, takes: float, read: bool, provider: str
 ) -> None:
-    """The one read after the hold: with no time left it isn't sent and waits
-    for no worker, and the authorize is answered all the same, naming no key."""
+    """The one read after the hold waits for no other worker. With no time left it
+    isn't sent, and the authorize is answered all the same, naming no key."""
     store, database, _key = seeded
     sdk = _timed_sdk(store, database, monkeypatch, clock)
     monkeypatch.setattr(database, "snapshot", lambda **options: nullcontext(Snapshot(sdk.session, **options)))
@@ -260,7 +260,23 @@ def test_the_managed_key_is_read_in_the_same_time(
     assert sdk.calls == (["read"] if read and managed else [])
     # What was left of the seven, and not the store's own twenty.
     assert sdk.given == ([pytest.approx(1.0)] if read and managed else [])
-    assert len(workers) == 1 + read
+    assert len(workers) == 1
+
+
+@pytest.mark.parametrize(
+    ("approval", "named"), [({}, True), ({"peanut_delivery_v1": {"provider": "minimax"}}, False)],
+    ids=["an authorize", "a delivery's approval"])
+def test_a_gateway_that_tells_no_time_is_named_the_managed_key(
+    seeded: Any, monkeypatch: pytest.MonkeyPatch, approval: dict[str, Any], named: bool
+) -> None:
+    """No budget is no spent one. An approval that holds nothing names no key."""
+    data = {"provider": "minimax", "usage_type": "Credits"}
+    monkeypatch.setattr(gateway, "_authorize_gateway_sync_impl", lambda *_args: {"data": data, **approval})
+    monkeypatch.setattr(seeded[0], "managed_key_promoted", lambda *_of: False)
+    generation = "0" * 64
+    answer = _post(_app(managed_key_generations={"minimax": generation}), "key")
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["data"].get("managed_key_cutovers") == ({"minimax": f"primary:{generation}"} if named else None)
 
 
 def test_a_request_whose_arrival_nobody_noted_counts_from_now(clock: Clock) -> None:
@@ -1037,6 +1053,7 @@ def test_a_rollback_has_its_floor_whatever_is_left(clock: Clock, monkeypatch: py
         (6.0, 0.0, [6.0, 4.0], 2.0),
         (7.0, 0.5, [7.0, 4.5], 3.0),
         (20.0, 0.0, [20.0, 18.0, 14.0, 6.0], 14.0),
+        (20.0, 1.0, [20.0, 17.0, 12.0, 3.0], 18.0),
     ],
 )
 def test_all_the_tries_of_a_rollback_share_its_time(
@@ -1061,6 +1078,62 @@ def test_all_the_tries_of_a_rollback_share_its_time(
         client.run(run)
     assert [given for _name, _began, given in network.attempts] == [pytest.approx(given) for given in tries]
     assert clock.now - (end - left) == pytest.approx(over)
+
+
+def test_a_slow_try_of_a_rollback_leaves_time_for_the_next(clock: Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three of its seven seconds went before the transport reset it. The client
+    waits two more, and what it raises after the rollback stays the answer."""
+    network = _Channel(clock, [(3.0, InternalServerError("RST_STREAM")), (0.5, None)])
+    client = _Client(clock, network, monkeypatch)
+    monkeypatch.setattr(sdk_helpers, "time", clock)
+    request = RollbackRequest(session="a session", transaction_id=uuid4().bytes)
+
+    def refused() -> None:
+        sdk_helpers._retry(
+            lambda: client.api.rollback(request),
+            allowed_exceptions={InternalServerError: sdk_helpers._check_rst_stream_error},
+        )
+        raise _Refused
+
+    with spanner_rpc_until(clock.now + 7), pytest.raises(_Refused):
+        client.run(refused)
+    assert [given for _name, _began, given in network.attempts] == [pytest.approx(7), pytest.approx(2)]
+
+
+class _Refused(Exception):
+    """What a callback raises to end its transaction, as a refusal for credit does."""
+
+
+@pytest.mark.parametrize("budget", ["nobody's", "the caller's"])
+def test_the_clients_own_rollback_that_failed_is_not_asked_for_again(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, budget: str
+) -> None:
+    """The client rolls back a callback that refused, and loses the answer. The
+    one that called the run doesn't add another two seconds."""
+    network = _Channel(clock, [(30.0, None)])
+    client = _Client(clock, network, monkeypatch)
+    begun = SimpleNamespace(rollback=lambda: client.api.rollback(
+        RollbackRequest(session="a session", transaction_id=uuid4().bytes)))
+
+    def run_in_transaction(work: Callable[[Any], None], **options: Any) -> None:
+        def whole() -> None:
+            try:
+                work(begun)
+            except _Refused:
+                begun.rollback()
+                raise
+
+        client.run(whole, **options)
+
+    def work(_transaction: Any) -> None:
+        raise _Refused
+
+    within = nullcontext() if budget == "nobody's" else spanner_rpc_until(clock.now + 1)
+    with within, pytest.raises(DeadlineExceeded):
+        run_in_transaction_with_retry(SimpleNamespace(run_in_transaction=run_in_transaction), work, total_budget_seconds=1.0)
+    ended = clock.now
+    _dispose_open_transaction([begun])
+    assert clock.now == ended and [name for name, _began, _given in network.attempts] == ["Rollback"]
 
 
 def _discarded(client: _Client, budget: str, clock: Clock) -> list[Any]:

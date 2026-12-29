@@ -443,10 +443,11 @@ the reserve's Spanner budget ends half a second before that, counted from the
 request's arrival at the process. The client's own second attempt of a call has
 what is left of that budget, and the time is read once more as gRPC takes the
 call. A commit whose time is over is not sent. If none of its
-transaction went out before it, the transaction is rolled back at once, whoever's
-budget it was, and a lease's hold is given back; one that may have landed keeps
-its hold, which then ends as any other does.
-That rollback has two seconds, for all the tries the client makes of it. A
+transaction went out before it, a transaction of the billing path
+(`run_in_transaction_with_retry`) is rolled back at once, whoever's budget it
+was, and a lease's hold is given back; one that may have landed keeps its hold,
+which then ends as any other does. All the tries that the client makes of a
+rollback share what is left of the request's time, and two seconds at least. A
 refusal for credit with no time left to look at the workspace's leases is a 503
 and no 402: the gateway remembers a 402 for the key, and the credit may only be
 held in leases. With less time left than a front door may take
