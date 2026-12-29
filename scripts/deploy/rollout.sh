@@ -349,11 +349,10 @@ add_secret_env_if_exists "TR_PAYPAL_WEBHOOK_ID" "trustedrouter-paypal-webhook-id
 # Enterprise requests to the Twenty CRM: docs/enterprise-requests-crm.md. No
 # process holds the key while this is false.
 TR_TWENTY_ENTERPRISE_ENABLED=false
-if [ "$TR_TWENTY_ENTERPRISE_ENABLED" = "true" ]; then
-  add_secret_env_if_exists "TR_TWENTY_API_KEY" "trustedrouter-twenty-api-key"
-else
-  REMOVE_SECRET_ENVS+=("TR_TWENTY_API_KEY")
-fi
+case "$TR_TWENTY_ENTERPRISE_ENABLED" in
+  true) add_secret_env_if_exists "TR_TWENTY_API_KEY" "trustedrouter-twenty-api-key" ;;
+  *) REMOVE_SECRET_ENVS+=("TR_TWENTY_API_KEY") ;;
+esac
 add_secret_env_if_exists "TR_ROUTABLE_API_TOKEN" "trustedrouter-routable-api-token"
 add_secret_env_if_exists \
   "TR_ROUTABLE_WEBHOOK_SECRET" "trustedrouter-routable-webhook-secret"

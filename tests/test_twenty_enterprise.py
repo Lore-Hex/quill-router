@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -257,12 +258,13 @@ def test_the_key_is_not_in_a_printed_configuration() -> None:
 @pytest.mark.parametrize("switch", ["false", "true"])
 def test_a_deploy_gives_out_the_key_only_while_the_crm_is_on(switch: str) -> None:
     rollout = (Path(__file__).parents[1] / "scripts/deploy/rollout.sh").read_text()
-    start = rollout.index("TR_TWENTY_ENTERPRISE_ENABLED=false\n")
-    block = rollout[start:rollout.index("\nfi\n", start) + 4].replace("=false", f"={switch}", 1)
+    committed = re.search(r"^TR_TWENTY_ENTERPRISE_ENABLED=(?:true|false)\n(case .*?^esac\n)", rollout, re.M | re.S)
+    assert committed
     script = f"""
 SECRET_ENVS=(); REMOVE_SECRET_ENVS=()
 add_secret_env_if_exists() {{ SECRET_ENVS+=("$1=$2"); }}
-{block}
+TR_TWENTY_ENTERPRISE_ENABLED={switch}
+{committed[1]}
 echo "bound: ${{SECRET_ENVS[*]-}} removed: ${{REMOVE_SECRET_ENVS[*]-}}"
 """
     done = subprocess.run(  # noqa: S603 - the deploy script's own lines
