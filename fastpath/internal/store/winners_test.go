@@ -299,8 +299,9 @@ func TestAFailedListOfTheLeasesIsNoList(t *testing.T) {
 					t.Errorf("%s: the list has priority %v", tc.name, p)
 				}
 				if tc.rows != nil {
-					// The rows that came are not all there are.
-					if err := stream.Send(&spannerpb.PartialResultSet{Last: tc.err == nil, Values: slices.Concat(tc.rows...), Metadata: fake.BeginMetadata(req.GetTransaction(), []*spannerpb.StructType_Field{
+					// The rows that came are not all there are. The client keeps
+					// them back until it could go on from behind them.
+					if err := stream.Send(&spannerpb.PartialResultSet{Last: tc.err == nil, ResumeToken: []byte("1"), Values: slices.Concat(tc.rows...), Metadata: fake.BeginMetadata(req.GetTransaction(), []*spannerpb.StructType_Field{
 						storetest.Field("lease_id", spannerpb.TypeCode_STRING),
 						storetest.Field("", spannerpb.TypeCode_BOOL),
 						storetest.Field("commit_version", spannerpb.TypeCode_INT64),

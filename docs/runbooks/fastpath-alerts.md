@@ -457,7 +457,9 @@ owner remembers which closed leases it has checked, and reads one again when
 its row's version or what it booked has changed, or when the read it was part
 of found a problem, so a fault is told at every pass while it lasts. A pass
 that could not read all of a workspace's leases counts it in `failed`, and the
-next goes on from there.
+next goes on from there. When the key moves between two reads, the pass ends
+there: the workspace is in neither `audited` nor `failed`, and the new owner
+begins with every lease.
 
 Each pass writes one line in the journal as it begins, one at least every
 30 minutes as it goes (its counts so far, `ended=false`), and one as it
