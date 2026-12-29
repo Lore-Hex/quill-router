@@ -1935,6 +1935,10 @@ HELD_PREPAID_SETTLEMENT_ENDPOINTS = {
 }
 HELD_PREPAID_SETTLEMENT_ENDPOINTS.update(_HELD_DECISION_ENDPOINTS)
 HELD_PREPAID_SETTLEMENT_ENDPOINTS.update(_WITHDRAWN_VIDEO_ENDPOINTS)
+# Retain Global decisions for settlement, not as products or sitemap URLs.
+for _model_id, _model in MODELS.items():
+    if _model.provider == "decisionmodelsio" and _model.supports_decide:
+        MODELS[_model_id] = replace(_model, internal_only=True)
 # Closed-weight reseller routes are refused at admission for every usage type.
 # Requests authorized by a control plane that still listed one must settle or
 # refund at the tariff they were quoted, so archive them settlement-only. This

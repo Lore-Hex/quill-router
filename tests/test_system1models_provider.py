@@ -1326,8 +1326,13 @@ def test_rebrand_preserves_keys_prices_and_residency(tier):
     assert URL == "https://api.decisionmodels.io/v1/models"
     assert PROVIDERS[slug].name == f"Decision Models ({'EU' if tier == 'eu' else 'Global'})"
     assert PROVIDERS[slug].provider_policy_url == "https://decisionmodels.io/legal/privacy"
-    assert provider_homepage_url(slug) == "https://decisionmodels.io/" + ("eu" if tier == "eu" else "")
-    assert all(url.startswith("https://decisionmodels.io/") for _, url in PROVIDER_INFERENCE_LOCATIONS[slug].sources)
+    if tier == "eu":
+        assert provider_homepage_url(slug) == "https://decisionmodels.io/eu"
+        assert all(url.startswith("https://decisionmodels.io/") for _, url in PROVIDER_INFERENCE_LOCATIONS[slug].sources)
+    else:
+        assert PROVIDERS[slug].internal_only and not PROVIDERS[slug].supports_prepaid
+        assert provider_homepage_url(slug) is None
+        assert slug not in PROVIDER_INFERENCE_LOCATIONS
     manifest = json.loads(adapter.manifest_path.read_text())
     assert manifest["provider"] == slug
     for row in manifest["models"]:
@@ -1375,7 +1380,7 @@ def test_legacy_public_links_and_api_ids_resolve_within_same_tier(client, suffix
 @pytest.mark.parametrize("native", ["s1-fast", "s1-fast-2", "s1-pro", "s1-pro-3"])
 async def test_previous_global_ids_use_only_the_matching_eu_endpoint(native):
     from tests.test_decide_models import _authorize
-    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
     from trusted_router.catalog_registry import (
         CATALOG_RESOLVED_AT,
         HELD_PREPAID_SETTLEMENT_ENDPOINTS,
@@ -1397,6 +1402,7 @@ async def test_previous_global_ids_use_only_the_matching_eu_endpoint(native):
             assert response.status_code in {400, 404, 410}
         return
     assert old in HELD_PREPAID_SETTLEMENT_ENDPOINTS
+    assert MODELS[f"decisionmodelsio/{native}"].internal_only
     assert MODEL_ENDPOINTS[endpoint].completion_price_microdollars_per_million_tokens == 0
     for prefix in ("decisionmodelsio", "system1models", "system1models-eu"):
         alias = f"{prefix}/{native}"
