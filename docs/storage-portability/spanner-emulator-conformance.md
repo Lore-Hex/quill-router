@@ -50,7 +50,7 @@ There are no additional directory or statement-pattern exemptions in the registr
 
 Explicit non-goals are DDL through an API or tool with **no DDL-specific token** (for example a generic `cursor.execute` supplied a connection externally), transport tokens or URLs assembled at runtime (for example `getattr(db, "update_" + "d" + "dl")`), **statement text outside the fixed migration list** (for example an `ALTER TABLE` literal in `clickhouse/build_public_snapshots.py` or `trusted_router.activity_delivery_repair_cli`), **root `tests/` and `docs/` (including deploy steps executing files there)**, **the exact data path `.test_durations`**, the build/dependency directories and binary files defined in (b) and (d), and anything applied outside the repository (console or manual commands). Statement text outside the list cannot reach Spanner without a transport; appending `database.update_ddl([...])` to either program fails, while appending only statement text passes. Recognizing a transport vocabulary cannot establish completeness. The real backstop is [Lore-Hex/quill-router#1372](https://github.com/Lore-Hex/quill-router/issues/1372): a scheduled production INFORMATION_SCHEMA comparison with the checked-in schema. That comparison is implemented by the scheduled metadata audit below.
 
-The generated schema contains **63 DDL statements: 21 tables, 14 secondary indexes, and 9 row-deletion policies**, including the additive column operations. This is the fully migrated **fresh-install** schema, not a claim that every production database already has each optional migration. In particular:
+The generated schema contains **126 DDL statements, among them 45 tables, 28 secondary indexes, and 13 row-deletion policies**, including the additive column operations. This is the fully migrated **fresh-install** schema, not a claim that every production database already has each optional migration. In particular:
 
 - Table, column, and index creation is generally guarded by `INFORMATION_SCHEMA` existence checks. The typed migration also reapplies `allow_commit_timestamp=true` on the two `source_updated_at` columns.
 - `migrate_request_retention.sh` is dry-run unless `--apply`; TTL policies require a zero-immediately-eligible-row preflight. `migrate_generation_records.sh` is also dry-run unless `--apply`.
@@ -572,6 +572,8 @@ CREATE TABLE tr_reservation ( reservation_id STRING(64) NOT NULL,
   created_at TIMESTAMP OPTIONS (allow_commit_timestamp=true),
   expires_at TIMESTAMP,
   terminal_at TIMESTAMP,
+  open_shard INT64 AS (IF(settled, NULL, MOD(MOD(FARM_FINGERPRINT(reservation_id), 16) + 16, 16))),
+  open_expires_at TIMESTAMP AS (IF(settled, NULL, COALESCE(expires_at, TIMESTAMP '9999-12-31T23:59:59.999999999Z'))),
   ) PRIMARY KEY (reservation_id)
 ALTER TABLE tr_reservation ADD ROW DELETION POLICY (OLDER_THAN(terminal_at, INTERVAL 30 DAY))
 ```
@@ -707,6 +709,7 @@ CREATE UNIQUE NULL_FILTERED INDEX tr_reservation_by_idemp ON tr_reservation (ide
 CREATE INDEX tr_reservation_by_expiry ON tr_reservation (settled, expires_at)
 CREATE NULL_FILTERED INDEX tr_reservation_by_authorization ON tr_reservation (authorization_id)
 CREATE NULL_FILTERED INDEX tr_reservation_by_terminal ON tr_reservation (settled, terminal_at) STORING (hold_usage_type, actual_micro, credit_reserved_micro)
+CREATE NULL_FILTERED INDEX tr_reservation_open_by_expiry ON tr_reservation (open_shard, open_expires_at)
 CREATE UNIQUE NULL_FILTERED INDEX tr_trust_event_adverse_dedup ON tr_trust_event (provider, adverse_ref, kind)
 CREATE UNIQUE NULL_FILTERED INDEX tr_trust_event_payment_dedup ON tr_trust_event (provider, original_payment_ref, kind)
 CREATE NULL_FILTERED INDEX tr_settle_outbox_due_v2 ON tr_settle_outbox (queue_shard, next_attempt_at)

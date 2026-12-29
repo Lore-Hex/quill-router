@@ -590,8 +590,8 @@ def test_gemini_tariff_manifest_spike_gate_and_publication(
     real_spiking_results = refresh._spiking_results
     holds = []
 
-    def inspect_candidate(baseline, results, held):
-        detected = real_spiking_results(baseline, results, held)
+    def inspect_candidate(baseline, results, held, rises):
+        detected = real_spiking_results(baseline, results, held, rises)
         holds.append(detected)
         # Exercise the workflow's CLI gate as well as the orchestrator's gate,
         # before rollback can hide an incorrect approval or rejection.

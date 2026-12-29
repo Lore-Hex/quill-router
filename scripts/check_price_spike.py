@@ -28,6 +28,10 @@ A verified real change of either size is approved per route, dimension and exact
 old and new value in APPROVED_ENDPOINT_PRICE_TRANSITIONS. Both prices
 going to 0 is not approvable that way; it always fails.
 
+A rise below MAX_CONFIRMED_RATIO needs no such entry once the refresh has
+confirmed it (scripts/pricing/price_rises.py). --confirmed-rises names the file
+that lists those of this run, each by the same exact values.
+
 Removed models are noted in --summary output. Individual removals do not
 fail, but losing more than MAX_REMOVED_MODEL_FRACTION of the catalog's models
 in one refresh does: that is an upstream outage, not retirements. On
@@ -39,15 +43,17 @@ Usage:
     python scripts/check_price_spike.py BEFORE.json AFTER.json --summary
     python scripts/check_price_spike.py BEFORE.json AFTER.json \
         --before-provider-manifests BEFORE_DIR \
-        --after-provider-manifests AFTER_DIR
+        --after-provider-manifests AFTER_DIR \
+        --confirmed-rises CONFIRMED.json
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from decimal import Decimal
 from pathlib import Path
 
@@ -60,6 +66,9 @@ DEFAULT_SPIKE_RATIO = 2.0  # 100% increase = ≥2× the previous value
 # 2026-11-19, the largest real cut on a continuing route was ÷15 (a cached-input
 # rate), and only six were ÷10 or more, so ÷100 leaves real cuts alone.
 DEFAULT_DROP_RATIO = 100.0
+# A larger rise is never confirmed without a person: cents read as dollars is
+# ×100, and per 1M read as per 1K is ×1,000.
+MAX_CONFIRMED_RATIO = Decimal(100)
 MAX_REMOVED_MODEL_FRACTION = 0.2
 MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 
@@ -68,6 +77,30 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # 2026-12-29: www.morphllm.com/api/models/json, USD per token.
+        ("deepseek/deepseek-v4.1-flash-1214 [morph:morph:morph-dsv41flash-1214]",
+         "prompt", Decimal("2.9e-8"), Decimal("7.5e-8")),
+        ("deepseek/deepseek-v4.1-flash-1214 [morph:morph:morph-dsv41flash-1214] cached-input",
+         "prompt", Decimal("1e-9"), Decimal("4e-9")),
+        # 2026-12-29: api.intelligence.io.solutions/api/v1/models, USD per token.
+        ("deepseek/deepseek-v3.2 [io-net:io-net:deepseek/deepseek-v3.2]",
+         "completion", Decimal("7.66667e-7"), Decimal("1.75e-6")),
+        ("deepseek/deepseek-v3.2 [io-net:io-net:deepseek-ai/DeepSeek-V3.2]",
+         "completion", Decimal("7.66667e-7"), Decimal("1.75e-6")),
+        # 2026-12-29: authenticated api.primalabs.ai/v1/models, USD per token. All doubled.
+        ("xiaomi/mimo-v2.6-pro [primalabs:primalabs/fp8:primalabs-ai/MiMo-V2.6-Pro]",
+         "prompt", Decimal("7.92e-7"), Decimal("1.584e-6")),
+        ("xiaomi/mimo-v2.6-pro [primalabs:primalabs/fp8:primalabs-ai/MiMo-V2.6-Pro]",
+         "completion", Decimal("1.584e-6"), Decimal("3.168e-6")),
+        ("xiaomi/mimo-v2.6-pro [primalabs:primalabs:primalabs-ai/MiMo-V2.6-Pro]",
+         "prompt", Decimal("7.92e-7"), Decimal("1.584e-6")),
+        ("xiaomi/mimo-v2.6-pro [primalabs:primalabs:primalabs-ai/MiMo-V2.6-Pro]",
+         "completion", Decimal("1.584e-6"), Decimal("3.168e-6")),
+        ("xiaomi/mimo-v2.6-pro [primalabs:primalabs:primalabs-ai/MiMo-V2.6-Pro] cached-input",
+         "prompt", Decimal("7.2e-9"), Decimal("1.44e-8")),
+        # 2026-12-29: authenticated inference.coralbricks.ai/v1/models, USD/M: $0.325 input.
+        ("deepseek/deepseek-v4.1-flash [coralbricks:coralbricks:deepseek-v4.1-flash-fast]",
+         "prompt", Decimal("1e-8"), Decimal("3.25e-7")),
         # https://www.upstage.ai/pricing/api: Solar Mini 4.5, Dec 16 UTC
         # through Jan 6. USD/M: $0.03 input, $0.12 output, $0.003 cached.
         ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5]",
@@ -1143,7 +1176,10 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
 
 RoutePrices = dict[str, dict[str, str]]
 PricePair = tuple[RoutePrices, RoutePrices]
+# One rate's change: its route, "prompt" or "completion", and the exact values.
+Change = tuple[str, str, Decimal, Decimal]
 CACHED_SUFFIX = " cached-input"
+_TOKEN_ROUTE = re.compile(r"\S+ \[\S+\]")
 # A manifest row's token prices, each compared with its own side or tier.
 TOKEN_PRICES = frozenset(
     {"input_token_price_per_m", "output_token_price_per_m", "cached_input_token_price_per_m", "price_tiers"})
@@ -1536,10 +1572,23 @@ def _with_cached(before: RoutePrices, after: RoutePrices) -> RoutePrices:
     return out
 
 
+class Rise(str):
+    """The failure line of a rise that the refresh may confirm, with its change."""
+
+    change: Change
+
+    def __new__(cls, line: str, change: Change) -> Rise:
+        value = super().__new__(cls, line)
+        value.change = change
+        return value
+
+
 def _compare(
     route: str, prev: dict[str, str], cur: dict[str, str], spike: Decimal, drop: Decimal,
+    confirmed: Collection[Change] | None = None,
 ) -> list[str]:
-    """Why one rate's change must not be published unseen."""
+    """Why one rate's change must not be published unseen. CONFIRMED is None for
+    a rate whose rises only a person may approve."""
     failures: list[str] = []
     prev_p, cur_p = _to_decimal(prev["prompt"]), _to_decimal(cur["prompt"])
     prev_c, cur_c = _to_decimal(prev["completion"]), _to_decimal(cur["completion"])
@@ -1556,8 +1605,13 @@ def _compare(
             # A customer pays the least charge for cached input that the
             # provider gives away.
             ratio = Decimal(_customer_price(int(curv * MICRODOLLARS_PER_M))) / _customer_price(0)
-        if ratio >= spike and not (approved_pair or (route, dim, prv, curv) in APPROVED_ENDPOINT_PRICE_TRANSITIONS):
-            failures.append(f"{route} {dim}: {prv} → {curv} (×{ratio:.2f} ≥ ×{spike})")
+        change = (route, dim, prv, curv)
+        if ratio >= spike and not (approved_pair or change in APPROVED_ENDPOINT_PRICE_TRANSITIONS):
+            line = f"{route} {dim}: {prv} → {curv} (×{ratio:.2f} ≥ ×{spike})"
+            if confirmed is None or ratio >= MAX_CONFIRMED_RATIO:
+                failures.append(line)
+            elif change not in confirmed:
+                failures.append(Rise(line, change))
         # A ≥100× drop on either dimension, including to 0: the signature of a
         # misread unit (a per-1K or per-token price read as per-1M is 1,000× or
         # 1,000,000× too low), which would under-bill silently. A real cut that
@@ -1577,6 +1631,7 @@ def _compare(
 
 def _failures(
     before: RoutePrices, after: RoutePrices, spike_ratio: float, drop_ratio: float,
+    confirmed: Collection[Change] = (),
 ) -> Iterator[tuple[str, list[dict[str, str]], list[str]]]:
     """Each rate, what the same tokens cost now, and why that must not be
     published unseen."""
@@ -1593,7 +1648,12 @@ def _failures(
                 if all(cur in also for cur in now):
                     yield route, now, []
                     continue
-        found = [failure for cur in now for failure in _compare(route, prev, cur, spike, drop)]
+        # A confirmation is for a route's one price per token, as its provider
+        # states it. A price per request, image and so on has its name after the route.
+        plain = (_TOKEN_ROUTE.fullmatch(base) is not None and route in after
+                 and base not in before_tiers and base not in after_tiers)
+        found = [failure for cur in now
+                 for failure in _compare(route, prev, cur, spike, drop, confirmed if plain else None)]
         yield route, now, list(dict.fromkeys(found))
 
 
@@ -1602,6 +1662,7 @@ def check(
     after: RoutePrices,
     spike_ratio: float = DEFAULT_SPIKE_RATIO,
     drop_ratio: float = DEFAULT_DROP_RATIO,
+    confirmed: Collection[Change] = (),
 ) -> tuple[list[str], list[str], list[str]]:
     """Return (failures, changes, removed).
 
@@ -1612,7 +1673,7 @@ def check(
     failures: list[str] = []
     changes: list[str] = []
     removed: list[str] = []
-    for route, now, found in _failures(before, after, spike_ratio, drop_ratio):
+    for route, now, found in _failures(before, after, spike_ratio, drop_ratio, confirmed):
         if not now:
             removed.append(route)
         failures.extend(found)
@@ -1654,14 +1715,18 @@ class SpikingRoute(str):
     It compares, hashes and sorts as the plain route key. ``reasons`` holds
     check()'s failure lines without the route prefix, for example
     ``prompt: 0.000001 → 0.000003 (×3.00 ≥ ×2.0)``, so a held provider's
-    report shows the exact values an approval must name.
+    report shows the exact values an approval must name. ``rises`` holds the
+    changes themselves when every failure is a rise that can be confirmed, and
+    is empty when one of them is for a person to approve.
     """
 
     reasons: tuple[str, ...]
+    rises: tuple[Change, ...]
 
-    def __new__(cls, route: str, reasons: tuple[str, ...] = ()) -> SpikingRoute:
+    def __new__(cls, route: str, reasons: tuple[str, ...] = (), rises: tuple[Change, ...] = ()) -> SpikingRoute:
         value = super().__new__(cls, route)
         value.reasons = reasons
+        value.rises = rises
         return value
 
 
@@ -1772,8 +1837,21 @@ def spiking_providers(
             continue
         for route, failures in sorted(failing_route_reasons(*pair, spike_ratio, drop_ratio).items()):
             reasons = tuple(failure.removeprefix(route).lstrip(" :") for failure in failures)
-            grouped.setdefault(route_provider(route), []).append(SpikingRoute(route, reasons))
+            rises = tuple(failure.change for failure in failures if isinstance(failure, Rise))
+            grouped.setdefault(route_provider(route), []).append(
+                SpikingRoute(route, reasons, rises if len(rises) == len(failures) else ()))
     return grouped
+
+
+def read_confirmed_rises(path: Path | None) -> frozenset[Change]:
+    """The rises this run's refresh confirmed; none when it wrote no file."""
+    if path is None or not path.exists():
+        return frozenset()
+    try:
+        return frozenset((str(route), str(dim), Decimal(old), Decimal(new))
+                         for route, dim, old, new in json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError, ArithmeticError) as exc:
+        raise ValueError(f"cannot read confirmed rises {path}: {exc!r}") from exc
 
 
 def _summary_line(changes: list[str], removed: list[str]) -> str:
@@ -1817,6 +1895,11 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="directory of supplemental provider manifests after refresh",
     )
+    parser.add_argument(
+        "--confirmed-rises",
+        type=Path,
+        help="rises the refresh confirmed (scripts/pricing/price_rises.py); a missing file is none",
+    )
     args = parser.parse_args(argv)
 
     if (args.before_provider_manifests is None) != (
@@ -1832,6 +1915,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
+        confirmed = read_confirmed_rises(args.confirmed_rises)
         snapshot_pair, manifest_pair = route_pairs(
             args.before,
             args.after,
@@ -1846,13 +1930,13 @@ def main(argv: list[str] | None = None) -> int:
         before_models, _load(args.after), args.spike_ratio, args.drop_ratio
     )
     failures, _snapshot_changes, _snapshot_removed = check(
-        *snapshot_pair, args.spike_ratio, args.drop_ratio
+        *snapshot_pair, args.spike_ratio, args.drop_ratio, confirmed
     )
     if mass_removal := mass_removal_failure(before_models, removed):
         failures.append(mass_removal)
     if manifest_pair is not None:
         provider_failures, provider_changes, provider_removed = check(
-            *manifest_pair, args.spike_ratio, args.drop_ratio
+            *manifest_pair, args.spike_ratio, args.drop_ratio, confirmed
         )
         failures.extend(provider_failures)
         changes.extend(provider_changes)

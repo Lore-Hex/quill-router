@@ -1137,6 +1137,14 @@ def _normalize_row(
             # By the generation's own id, which the two rows do not share; held to it where the row is read.
             assert val in range(16), row
             out[col] = "<SHARD>"
+        elif col == "open_shard" and table == "tr_reservation":
+            # Empty once settled; otherwise one of 16 shards by reservation_id.
+            assert val is None if row.get("settled") else val in range(16), row
+            out[col] = None if val is None else "<SHARD>"
+        elif col == "open_expires_at" and table == "tr_reservation":
+            # Empty once settled; otherwise the row's expiry or the latest timestamp.
+            assert (val is None) == bool(row.get("settled")), row
+            out[col] = "<TS>" if val is not None else None
         elif col == "payload":
             out[col] = norm_payload(val)
         else:
@@ -1504,6 +1512,9 @@ def _collect_and_validate_settled_rows(
     bench_payload = json.loads(bench_row["payload"])
     assert bench_payload["workspace_id"] == tenant.workspace_id, bench_payload
     assert bench_payload["id"] == bench_id, bench_payload
+
+    assert res_row["open_shard"] is None, res_row
+    assert res_row["open_expires_at"] is None, res_row
 
     assert gen_row["workspace_id"] == tenant.workspace_id, gen_row
     assert gen_row["key_hash"] == tenant.api_key.hash, gen_row

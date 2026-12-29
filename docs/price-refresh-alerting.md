@@ -37,6 +37,17 @@ the requested model ID, visible text, and consistent metered token counts.
   in that issue has its reason in the refresh's log (one kept by the mass-prune
   guard, for example). A provider that is off sale on purpose has no route, so
   it is not named.
+  Many rises of 2x or more end their own wait (`scripts/pricing/price_rises.py`):
+  one below 100x needs no approval once the provider's price API
+  (`PRICE_FEEDS`) has stated exactly this price in every refresh for about
+  three hours, at most 100 minutes apart, unless the refresh finds a lower one
+  for that provider on OpenRouter. The provider's list publishes when nothing
+  else in it is held, and the refresh's log and commit message name each such
+  rise. A person still approves the rest in
+  `APPROVED_ENDPOINT_PRICE_TRANSITIONS`: a rise read from a web page, one of a
+  price that depends on the prompt's length, a rise or fall of 100x or more,
+  and a rise that OpenRouter contradicts. The held-prices issue says which of
+  the two each one waits for.
 * **A price that is about to end:** `catalog-freshness` warns 48 hours before a
   provider's routes go off sale. It stays quiet for a sale whose end and next
   price the reader has already, with the price change approved
