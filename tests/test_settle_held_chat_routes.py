@@ -11,6 +11,8 @@ route that is known to have been sold at the held row's price alone.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +23,14 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import serve_on_fixture_route
-from tests.pinned_manifests import build_manifest_rows, serve_committed_route, serve_manifest_rows
+from tests.patience import HANG
+from tests.pinned_manifests import (
+    USE_PINNED_MANIFESTS,
+    build_manifest_rows,
+    pinned_manifests,
+    serve_committed_route,
+    serve_manifest_rows,
+)
 from tests.test_settle_endpoint_missing_here import (
     LYCEUM_ENDPOINT,
     LYCEUM_MODEL,
@@ -282,10 +291,10 @@ def test_the_route_sold_at_one_price_settles_at_it_without_frozen_prices(
     ({}, {"created_at": "2026-12-27T23:59:59.999999Z"}, {}),
     ({}, {"created_at": "2026-12-31T00:00:00Z"}, {}),
     # Its prices are frozen, and are not the whole of what it pays.
-    ({}, {"frozen": True, "stage_d_reason": "ok", "receipt_fee_basis_points": 1000}, {}),
-    ({}, {"frozen": True, "stage_d_reason": "ok", "additional_cost_reservation_microdollars": 5}, {}),
+    ({}, {"frozen": True, "receipt_fee_basis_points": 1000}, {}),
+    ({}, {"frozen": True, "additional_cost_reservation_microdollars": 5}, {}),
     # They are, and the request was no stream's.
-    ({}, {"frozen": True}, {}),
+    ({}, {"frozen": True, "stage_d_reason": "boot_not_accepted"}, {}),
     # The route that served is not told: it need not be the request's first.
     ({}, {"endpoint_id": TINFOIL_ENDPOINT, "model_id": TINFOIL_MODEL}, {"selected_endpoint": None}),
 ])
@@ -295,13 +304,21 @@ def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
     serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
-    if request_.pop("frozen", False):
-        # As a stream's authorize stores them, and a heartbeat its route.
-        request_["pricing_snapshot"] = canonical_pricing_snapshot(
-            endpoint_pricing_document((catalog.MODEL_ENDPOINTS[TINFOIL_ENDPOINT],))
+    frozen = request_.pop("frozen", False)
+    prior = _sold(client, inference_key, "prior", **({"stage_d_reason": "ok"} if frozen else request_))
+    if frozen:
+        # As a stream's authorize stores them, and a heartbeat its route. They
+        # would be what it pays, but for what this case changes.
+        stored = STORE.get_gateway_authorization(prior["authorization_id"])
+        assert stored is not None and len(stored.candidate_endpoint_ids) == 2
+        stored.pricing_snapshot = canonical_pricing_snapshot(
+            endpoint_pricing_document(tuple(catalog.MODEL_ENDPOINTS[each] for each in stored.candidate_endpoint_ids))
         )
-        request_["selected_endpoint_id"] = TINFOIL_ENDPOINT
-    prior = _sold(client, inference_key, "prior", **request_)
+        stored.selected_endpoint_id = TINFOIL_ENDPOINT
+        assert billing_pricing_snapshot(stored) is not None
+        for field, value in request_.items():
+            setattr(stored, field, value)
+        assert billing_pricing_snapshot(stored) is None
     before = _billing_state(inference_key, prior)
     with monkeypatch.context() as newer:
         _hold_tinfoil(newer, tmp_path, **row)
@@ -310,6 +327,28 @@ def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
         assert _billing_state(inference_key, prior) == before and _unsettled(prior)
     # The release that still sells the route settles it.
     assert _settle_tinfoil(client, prior, **settle).status_code == 200
+
+
+def test_a_release_starts_with_the_held_route_at_that_price(tmp_path: Path) -> None:
+    """What the other tests put into the held table is there by itself, read
+    from the manifest as the process starts."""
+    program = USE_PINNED_MANIFESTS + (
+        "import json\n"
+        "from types import SimpleNamespace\n"
+        "from trusted_router import catalog_registry as r\n"
+        "from trusted_router.routes.internal import gateway\n"
+        f"ID = {TINFOIL_ENDPOINT!r}\n"
+        "sold = SimpleNamespace(pricing_snapshot=None, created_at='2026-12-29T01:44:33Z')\n"
+        "print(json.dumps([gateway._was_sold_at_this_price(sold, r.HELD_CHAT_SETTLEMENT_ROUTES[ID][1]),\n"
+        "                  ID in r.MODEL_ENDPOINTS, ID in r.DELISTED_CHAT_SETTLEMENT_ROUTES]))\n"
+    )
+    ran = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", program],
+        env=pinned_manifests(tmp_path, [("tinfoil", {**TINFOIL_ROW, **UNCONFIRMED})]),
+        capture_output=True, text=True, timeout=HANG, check=False,
+    )
+    assert ran.returncode == 0, ran.stderr
+    assert json.loads(ran.stdout.splitlines()[-1]) == [True, False, False]
 
 
 def test_every_part_of_the_price_is_compared() -> None:
