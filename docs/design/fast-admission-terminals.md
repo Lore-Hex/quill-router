@@ -2146,6 +2146,7 @@ gate read goes on for it:
 | 12 | the marked rows it would give the second mark | not given it: Python writes its heartbeats to the row before it asks the owner | step 12's gate |
 | 14 | the second-marked heartbeats the edge would answer | passed through by the edge, which checks and prices it beside Python | step 13 |
 | 17 | the leased requests that do not stream which it would mark | their prices frozen and not marked: Python writes their rows, and the auditor compares | step 7 |
+| 15 | the leased `/v1/messages` requests, streams or not, which it would mark | as step 17's | step 7 |
 
 Each step's hundredth is its own: a hash of the row's authorization id
 (not the lease's own, §3) with the step's number, which Python, the edge
@@ -2235,7 +2236,7 @@ day is twenty-four hours in a row, and it counts when:
   the lease says won, by its id. Which of them are step 8's hundredth the
   routers count as they write them, under the hour in which each one's
   request was admitted (`step=8 admitted=<hour>` in the totals of
-  `metric=settle_held_back`, `services/leased_wire.py`; step 17's as `step=17`), and not one whose
+  `metric=settle_held_back`, `services/leased_wire.py`; step 17's as `step=17` and step 15's as `step=15`), and not one whose
   answer was the authorization's disposition and no win of its own
   (`settle_already_decided`), so the count is of no more than were written
   and can be of fewer: the comparer keeps

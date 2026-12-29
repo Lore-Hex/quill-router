@@ -1976,6 +1976,57 @@ def test_messages_exclusions_each_single_condition_refused(
         assert chat_row.lease_mark is None
 
 
+@pytest.mark.parametrize("overlap", [False, True], ids=["off-the-overlap-list", "on-the-overlap-list"])
+@pytest.mark.parametrize(("route_type", "stream", "mark"), [
+    ("messages", False, "settle"), ("messages", True, "settle"), ("chat.completions", False, None)])
+def test_a_ticket_for_a_leased_request_is_the_nodes_to_ask_for(
+    door: _Door, monkeypatch: pytest.MonkeyPatch, route_type: str, stream: bool, mark: str | None, overlap: bool,
+) -> None:
+    """A request that Python leases itself, as the deployed settings have it, is
+    answered with the frozen prices and no ticket, and settles on the older wire
+    (async_settle_admits_request); a node that leases the same one asks for the
+    ticket, which is of the same prices. The operator's overlap list alone has one
+    from Python too. So it is of a messages request, streams and others, as of chat."""
+    from tests.test_async_settle_ticket import runtime
+    from trusted_router.routes.internal.fastpath_async_ticket import EdgeTicketRequest
+    from trusted_router.services import async_settle
+
+    store, _database, key = _seed_with_lease()
+    door.answers["/v1/authorize"] = ADMIT_WITH_LEASE
+    settings = _messages_pilot(
+        fastpath_messages_percent=100, async_settle_enabled=True, async_settle_protection=True,
+        fastpath_edge_async_ticket_workspaces="*", storage_backend="spanner-clickhouse",
+        fastpath_pilot_all=True, fastpath_pilot_workspaces="",
+        async_settle_fastpath_overlap_workspaces=WORKSPACE if overlap else "",
+    )
+    switch = fd.EnabledWorkspaceCopy(lambda: frozenset({WORKSPACE}), clock=lambda: 0.0)
+    switch.refresh()
+    monkeypatch.setattr(gateway, "_fastpath_switch", switch)
+    monkeypatch.setattr(gateway, "_new_gateway_authorization_id", lambda: _auth_id_for_step15(held_back_step15=False))
+    request = Request({
+        "type": "http", "method": "POST", "path": "/", "app": SimpleNamespace(state=SimpleNamespace(async_settle=runtime())),
+        "headers": [(b"x-tr-boot-auth", b"kid=boot-pilot,sig=x"), (b"x-tr-settlement-mode", b"async-v1")]})
+    body = _body(key.hash, route_type=route_type, stream=stream, invocation_nonce="nonce-of-this-one")
+    answer = gateway._authorize_gateway_sync(request, body, settings)["data"]
+    row = store.get_gateway_authorization(answer["authorization_id"])
+    assert row is not None and (row.fastpath_envelope, row.lease_mark) == ("sealed-pilot", mark)
+    assert answer["billing_snapshot"]["candidates"]
+    assert answer["async_eligible"] is ("settlement_ticket" in answer) is overlap
+
+    asked = EdgeTicketRequest.model_validate({
+        "v": 1, "authorization_id": row.id, "workspace_id": row.workspace_id, "key_hash": row.key_hash,
+        "reservation_id": row.credit_reservation_id, "invocation_nonce": row.invocation_nonce, "route_type": route_type,
+        "streamed": stream, "region": row.region, "candidate_endpoint_ids": row.candidate_endpoint_ids,
+        "priced_at": int(dt.datetime.fromisoformat(row.created_at.replace("Z", "+00:00")).timestamp()),
+        "billing_snapshot_hash": answer["billing_snapshot_hash"]})
+    issued = async_settle.edge_ticket(body=asked, settings=settings, runtime=runtime(), typed=True, now=asked.priced_at)
+    assert issued["async_eligible"] is True
+    [claims] = [json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+                for part in issued["settlement_ticket"].split(".")[1:2]]
+    assert (claims["authorization_id"], claims["route_type"], claims["streamed"], claims["snapshot_hash"]) == (
+        row.id, route_type, stream, answer["billing_snapshot_hash"])
+
+
 def test_messages_stream_settle_records_streamed_true_on_older_wire(
     door: _Door, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

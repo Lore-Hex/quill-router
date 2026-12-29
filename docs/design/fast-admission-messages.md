@@ -45,7 +45,12 @@ for the reason it says today, `route` for a stream. The new reason is the row's 
 
 **A ticket** is given to a request whose row has the new reason, and to no other of the
 route: an unmarked settle with a ticket costs Python more commits than one on the older
-wire. So the ticket needs no setting of its own. Where the workspace has no share of
+wire. So the ticket needs no setting of its own. It is given as chat's is: a node that
+leases the request asks Python to sign one, and a request that Python leases itself (one
+that names the model by Anthropic's own id, say, which a node passes on) is answered with
+its frozen prices and no ticket, but for the operator's overlap list
+(`async_settle_admits_request`). Its row is marked all the same, and its settle comes on
+the older wire, where Python asks the lease. Where the workspace has no share of
 step 15, a node that asks Python to sign one for this route is answered
 `async_eligible` false (`messages_off`), as for a decide with its setting off, where the
 body was refused with a 422 before.

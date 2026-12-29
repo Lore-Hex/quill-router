@@ -986,6 +986,9 @@ def _parse_settle_line(node: str, match: re.Match[str], invocation_id: str) -> S
                 if key == "arrived" or count > whole.get(key, 0):
                     raise Refused(f"process {process} {subset}.{key} exceeds totals")
                 cleaned_subset[key] = count
+            for key, count in cleaned_subset.items():
+                if key.startswith("held_back.") and count > cleaned_subset.get(key.removeprefix("held_back."), 0):
+                    raise Refused(f"process {process} {subset}.{key} exceeds its own ends of that word")
             subsets[subset] = cleaned_subset
     ns_counts, msg_counts = subsets.get("not_streaming", {}), subsets.get("messages", {})
     if ns_counts and msg_counts:

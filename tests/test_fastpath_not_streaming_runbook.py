@@ -622,20 +622,37 @@ def test_the_older_ways_back_point_to_this_steps_release_floors() -> None:
     assert route.index("The releases do not go back") < route.index('("Pinning a release")')
 
 
-def test_step_15s_section_has_its_own_floors_and_commands() -> None:
-    """The floors here point to it, and what it has to be asked of a release is so
-    of this one: each command names what the source has under that name."""
+def test_step_15s_section_has_its_own_floors_and_commands(tmp_path: Path) -> None:
+    """The floors here point to it, and each of its two commands says of a release
+    whether it reads what it has to: the source here does, and one that lacks a
+    single member of it does not."""
     heading = "Claude-style requests (/v1/messages)"
     floors = " ".join(SECTION.split("**The releases do not go back.**", 1)[1].split())
     assert f'"Stopping and release floors" in "{heading}"' in floors
     section = RUNBOOK.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
     assert "\n- **Stopping and release floors.** " in section
     commands = [textwrap.dedent(block) for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, flags=re.M | re.S)]
-    assert len(commands) == 2
-    for command in commands:
-        for name, there in ((" HEAD ", 0), (" HEAD:docs ", 1)):
-            done = subprocess.run(["bash", "-c", command.replace(" HEAD ", name)], cwd=ROOT, capture_output=True, text=True, check=False)  # noqa: S603, S607
-            assert done.returncode == there, (command, done)
+    policy, python, go = ("fastpath/internal/routingsnapshot/edgepolicy.go", "src/trusted_router/stage_d.py",
+                          "fastpath/internal/gwauth/stage_d.go")
+    whole = {name: (ROOT / name).read_text(encoding="utf-8") for name in (policy, python, go)}
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def git(*argv: str) -> str:
+        return subprocess.run(["git", *argv], cwd=tmp_path, env=env, check=True, capture_output=True, text=True).stdout.strip()  # noqa: S603, S607
+
+    git("init", "-q")
+    for reads, needs in ((policy, [(policy, "fastpath_messages_percent"), (policy, "fastpath_edge_settle_messages")]),
+                         ("stage_d", [(python, "leased_messages"), (go, "leased_messages")])):
+        [command] = [one for one in commands if reads in one]
+        for lacks in (None, *needs):
+            for name, text in whole.items():
+                (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+                (tmp_path / name).write_text(
+                    text.replace(lacks[1], f"{lacks[1]}_yet") if lacks and lacks[0] == name else text, encoding="utf-8")
+            git("add", "-A")
+            git("-c", "user.name=one", "-c", "user.email=one@example.com", "commit", "-q", "--allow-empty", "-m", "one")
+            done = subprocess.run(["bash", "-c", command], cwd=tmp_path, env=env, capture_output=True, text=True, check=False)  # noqa: S603, S607
+            assert (done.returncode == 0) is (lacks is None), (lacks, done)
 
 
 RUN = "Before an older release is deployed or pinned, this exits 0 with that release in place of `HEAD`"

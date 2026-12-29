@@ -5392,13 +5392,16 @@ the same kind, by its own rows and settings: "Stopping and release floors" in
 Step 15 (`docs/design/fast-admission-messages.md`): a leased `/v1/messages`
 request, whether it streams or not, has its candidates' prices frozen on its row
 with reason `leased_messages` and is marked `settle`, never `settle,hb`. The
-lease is told `Stream` false and no `Ceiling`, and a ticket is given when the
-gateway asks for one (`X-TR-Settlement-Mode`). Two settings do it, one after the
-other (section 5 of the design):
+lease is told `Stream` false and no `Ceiling`, and the edge gives a ticket with a
+request that it leases when the gateway asks for one (`X-TR-Settlement-Mode`). One
+that Python leases itself, since the edge passed it on, is frozen and marked too and
+gets no ticket, as with chat: it settles on the older wire and is in none of the
+edge's counts. Two settings do it, one after the other (section 5 of the design):
 
 1. `TR_FASTPATH_MESSAGES_PERCENT`, in `scripts/deploy/fastpath_lists.sh`: the
-   share of workspaces at step 15 whose `/v1/messages` requests freeze their
-   prices, get tickets and are marked (all but step 15's hundredth). Requires
+   share of workspaces at step 15 whose leased `/v1/messages` requests freeze
+   their prices and are marked (all but step 15's hundredth), and get tickets
+   from the edge. Requires
    `TR_FASTPATH_SETTLE_MARK_PERCENT="100"`. Copied by the settle drain worker.
 2. `TR_FASTPATH_EDGE_SETTLE_MESSAGES`, in `scripts/deploy/rollout.sh`: the edge
    answers their marked settles, streams and non-streams alike. Requires
@@ -5407,8 +5410,14 @@ other (section 5 of the design):
 Everything else follows "Requests that do not stream" above, with these
 differences:
 
-- **No image setting of its own.** Images on `/v1/messages` follow
-  `TR_ASYNC_SETTLE_IMAGE_INPUT`, the same setting as chat and responses.
+- **Images stay as they are.** Images on `/v1/messages` follow
+  `TR_ASYNC_SETTLE_IMAGE_INPUT`, the one setting for all three routes. It is step
+  17's to turn on, and no size of step 15 waits for it or changes it. So the
+  five-service look, before the first size and after every deploy of step 15, wants
+  in its last place what it showed there before step 15's first deploy, whether that
+  is `[]`, `['false']` or `['true']`. "Then images" is no part of step 15, and "images
+  are live" no condition of its answers: while they are off, a request with an image
+  settles on the older wire.
 - **Gateway tickets.** The gateway asks for tickets on `/v1/messages` with
   `X-TR-Settlement-Mode: async-v1`. That release may go out before or after the
   router and node release; while the percent is `0`, authorize answers

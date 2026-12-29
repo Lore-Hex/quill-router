@@ -17186,6 +17186,8 @@ def test_each_route_reads_the_lines_that_the_edge_writes(name: str) -> None:
             ('{"same":2}', 'not_streaming={"same":1,"held_back.same":1} messages={"same":1,"held_back.same":1}', False),
             ('{"same":1}', 'messages={"same":2,"held_back.same":2}', True),
             ("{}", 'not_streaming={"same":2,"held_back.same":1}', True),
+            ('{"same":2}', 'messages={"same":2,"held_back.same":2}', False),
+            ('{"same":2}', 'messages={"same":1,"held_back.same":2}', True),
             ('{"same":1}', 'not_streaming={"same":1,"held_back.same":1} messages={"same":1,"held_back.same":1}', True),
         ):
             held = route.compared_total.search(
@@ -17193,7 +17195,7 @@ def test_each_route_reads_the_lines_that_the_edge_writes(name: str) -> None:
             )
             assert held is not None
             if refused:
-                with pytest.raises(gate.Refused, match="held_back.same exceeds? totals"):
+                with pytest.raises(gate.Refused, match="held_back.same exceeds? (totals|its own ends)"):
                     gate._parse_settle_line("node-1", held, "a" * 32)
             else:
                 assert gate._parse_settle_line("node-1", held, "a" * 32).totals == {"arrived": 2, "same": 2}

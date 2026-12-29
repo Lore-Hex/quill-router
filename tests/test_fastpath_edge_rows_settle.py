@@ -84,6 +84,7 @@ from trusted_router.services import (
     settle_outbox_apply,
     settle_outbox_drain,
 )
+from trusted_router.services.fastpath_shares import STEP_MESSAGES, STEP_NOT_STREAMING, share
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_codec import workspace_key_id
 from trusted_router.storage_gcp_counters import (
@@ -1146,16 +1147,18 @@ def test_go_rows_with_lease_id_are_the_rows_python_writes(case_name: str) -> Non
         go_view = dataclasses.asdict(go_world.store.get_gateway_authorization(go_world.authorization_id))
     assert set(python_authorization) == set(AUTHORIZATION_COLUMNS_WITH_LEASE), case_name
     assert python_authorization["lease_id"] == POPULATED_LEASE_ID
-    # The mark a case is named for is there to compare, along with its expiry.
+    # The mark a case is named for is there to compare, along with its expiry. A
+    # percent that is the workspace's own share leaves it out.
+    case_workspace = python_authorization["workspace_id"]
     if case_name not in MARK_CASES:
         expected_mark: str | None = None
     elif case_name.startswith("answer:mark:ns:"):
-        if any(part in case_name for part in ("held_back_step17", "percent:11:", "route_messages")):
+        if any(part in case_name for part in ("held_back_step17", f"percent:{share(case_workspace, STEP_NOT_STREAMING)}:", "route_messages")):
             expected_mark = None
         else:
             expected_mark = "settle"
     elif case_name.startswith("answer:mark:msg:"):
-        if any(part in case_name for part in ("held_back_step15", "percent:76:", "route_chat")):
+        if any(part in case_name for part in ("held_back_step15", f"percent:{share(case_workspace, STEP_MESSAGES)}:", "route_chat")):
             expected_mark = None
         else:
             expected_mark = "settle"
