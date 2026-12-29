@@ -107,6 +107,8 @@ OTHER = "the account list has another name or kind for a model: @cf/cloudflare/a
     ("no-name", "invalid short account page"),
     ("next", "invalid short account page"),
     ("next-scoped", "invalid short account page"),
+    ("cursor", "invalid short account page"),
+    ("partial", "invalid short account page"),
 ])
 def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatch, tmp_path, case, error):
     manifest = tmp_path / "cloudflare.json"
@@ -160,7 +162,11 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
             rows = []
         response = _short_page(rows, number)
         if number == 2 and case == ("next-scoped" if scoped else "next"):
-            response.headers["Link"] = '<https://example.test/search?page=3>; Rel="Next last"'
+            response.headers["Link"] = '<https://example.test/search?page=3>; Rel=Next, <https://example.test/search?page=3>; Rel=Last'
+        if case == "partial":
+            response.status_code = 206
+        if case == "cursor":
+            return httpx.Response(200, json={**response.json(), "next_cursor": "two"})
         if case == "count":
             body = response.json()
             body["result_info"]["count"] += 1

@@ -22,7 +22,7 @@ from scripts.pricing.base import (
     fetch_html,
     validate,
 )
-from scripts.pricing.catalog_pages import collect_catalog, http_next
+from scripts.pricing.catalog_pages import collect_catalog
 from scripts.pricing.manifest import (
     apply_canary_results,
     published_prices,
@@ -355,7 +355,10 @@ def _account_catalog(client: httpx.Client, url: str) -> tuple[dict[str, Any], di
         response.raise_for_status()
         data = response.json()
         meta, batch = data["result_info"], data["result"]
-        if (data.get("success") is not True or data.get("errors") or http_next(response) is not None
+        # Any word of a next page, wherever it stands, ends the exception.
+        if (response.status_code != 200 or "next" in response.headers.get("link", "").lower()
+                or not data.keys() <= {"result", "result_info", "success", "errors", "messages"}
+                or data.get("success") is not True or data.get("errors")
                 or not isinstance(batch, list) or len(batch) >= 100
                 or meta != {"page": number, "per_page": 100, "total_count": total, "count": len(batch)}
                 or not all(isinstance(r["name"], str) for r in batch)

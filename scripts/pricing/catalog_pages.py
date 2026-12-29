@@ -105,11 +105,10 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
     return None
 
 
-def http_next(response: object) -> str | None:
+def _http_next(response: object) -> str | None:
     links = getattr(response, "links", None)
     for link in links.values() if isinstance(links, dict) else ():
-        # RFC 8288: the parameter and its values in any case, and one of several.
-        if any(name.lower() == "rel" and "next" in value.lower().split() for name, value in link.items()):
+        if "next" in link.get("rel", "").lower().split():  # RFC 8288: in any case, and one of several.
             return link.get("url")
     return None
 
@@ -136,7 +135,7 @@ def collect_text_pages(
         if size > 32_000_000 or (texts and (not source.strip() or source in texts)):
             raise ValueError("catalog document pagination made no progress or exceeded size limit")
         texts.append(source)
-        link = http_next(response)
+        link = _http_next(response)
         if not link and re.search(r"""\brel\s*=\s*["']?next\b""", source, flags=re.I):
             tags = BeautifulSoup(source, "html.parser").select("link[rel~=next][href], a[rel~=next][href]")
             targets = {str(tag["href"]) for tag in tags}
@@ -240,7 +239,7 @@ def collect_catalog(
         elif _page_contract(payload) != contract:
             raise ValueError("catalog pagination contract changed between pages")
         nested = payload.get("data") if isinstance(payload, dict) else None
-        target = _next_page(url, payload, http_next(response), page)
+        target = _next_page(url, payload, _http_next(response), page)
         if target is None and isinstance(nested, dict):
             target = _next_page(url, nested, None, page)
         if isinstance(payload, dict):
