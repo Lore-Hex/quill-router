@@ -683,6 +683,21 @@ def test_the_memory_store_matrix_is_byte_identical(monkeypatch: pytest.MonkeyPat
     assert {400, 403, 501} <= set(statuses)
 
 
+@pytest.mark.parametrize("typed,meant", NEAR_MISSES.items())
+@pytest.mark.parametrize("route_type", ["chat.completions", "responses", "messages", "embeddings"])
+def test_a_misspelt_name_is_refused_as_it_was_typed(
+    typed: str, meant: str, route_type: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The matrix compares requests after both sides resolved the name, so it
+    # cannot see a name that begins to resolve. This holds the typed name.
+    outcome = json.loads(_run(gateway, {"model": typed, "route_type": route_type, "estimated_input_tokens": 1000},
+                              "memory", monkeypatch, caplog))
+    error = outcome["detail"]["error"]
+    assert (outcome["status"], error["type"], error["message"]) == (
+        400, "model_not_supported", f"Unknown model: {typed}. Did you mean {meant}?",
+    )
+
+
 def test_the_typed_store_matrix_is_byte_identical(monkeypatch: pytest.MonkeyPatch,
                                                   caplog: pytest.LogCaptureFixture) -> None:
     statuses = _compare(_cases(6_000, 2), "typed", monkeypatch, caplog)

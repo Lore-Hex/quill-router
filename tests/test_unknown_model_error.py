@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from trusted_router import routing
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, Model
 from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
+from trusted_router.catalog_data import NAMED_DECISION_MODEL_PROVIDERS, PRIVATE_PROXY_MODEL_TARGETS
 from trusted_router.config import Settings
 from trusted_router.routes import catalog as catalog_routes
 
@@ -66,7 +67,9 @@ def test_a_near_miss_is_refused_and_names_the_listed_id(
 
 @pytest.mark.parametrize("resolver", CHAT_RESOLVERS)
 @pytest.mark.parametrize("typed", ["nope/unknown-model", "vendor/solar-v4-2-flash", "other/solar-v4-1-flash", "solar-v4.1-flash",
-                                   "vendor/solar-v4-1-flash版", "vendor/solar-v4-1 -flash"])
+                                   "vendor/solar-v4-1-flash版", "vendor/solar-v4-1 -flash",
+                                   # A long s and a Kelvin sign turn into s and k when folded.
+                                   "vendor/\u017folar-v4-1-flash", "vendor/solar-v4-1-fla\u017fh"])
 def test_any_other_name_points_to_the_list(
     add: Callable[..., Model], resolver: Resolver, typed: str,
 ) -> None:
@@ -112,6 +115,17 @@ def test_a_model_served_by_others_is_named(typed: str, meant: str) -> None:
     assert _refusal(routing.chat_route_endpoint_candidates, typed) == f"Unknown model: {typed}. Did you mean {meant}?"
 
 
+def test_a_named_decision_model_nothing_can_serve_is_not_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    typed, meant = "trustedrouter/oev-1-0", "trustedrouter/oev-1.0"
+    resolver = routing.chat_route_endpoint_candidates
+    assert _refusal(resolver, typed) == f"Unknown model: {typed}. Did you mean {meant}?"
+    backing, chain = PRIVATE_PROXY_MODEL_TARGETS[meant], NAMED_DECISION_MODEL_PROVIDERS[meant]
+    for endpoint_id, route in list(MODEL_ENDPOINTS.items()):
+        if route.model_id == backing and route.provider in chain:
+            monkeypatch.delitem(MODEL_ENDPOINTS, endpoint_id)
+    assert _refusal(resolver, typed) == f"Unknown model: {typed}. {LIST}"
+
+
 def test_every_named_model_is_on_the_public_list() -> None:
     public = {shape["id"] for shape in catalog_routes._current_catalog_payload().shapes}
     offered = {model.id for model in MODELS.values() if routing._is_offered(model)}
@@ -132,6 +146,10 @@ def test_an_on_demand_featherless_id_is_not_called_unknown() -> None:
     model_id = "featherless/someone/some-model"
     assert _refusal(routing.chat_route_endpoint_candidates, model_id) == (
         f"Model does not support chat completions: {model_id}"
+    )
+    # This one cannot be: an on-demand ID names a publisher and a model.
+    assert _refusal(routing.chat_route_endpoint_candidates, "featherless/missing") == (
+        f"Unknown model: featherless/missing. {LIST}"
     )
 
 

@@ -45,19 +45,19 @@ from trusted_router.catalog import (
     endpoints_for_model,
     is_publicly_listed,
     meta_candidate_models,
+    model_to_openrouter_shape,
     request_model,
 )
 from trusted_router.catalog_aliases import is_listing_alias
 from trusted_router.catalog_capabilities import union_supported_parameters
 from trusted_router.catalog_data import (
     DECIDE_MODEL_ALIASES,
-    MONITOR_MODEL_ID,
-    NAMED_DECISION_MODEL_PROVIDERS,
     PROVIDER_JURISDICTION_CN,
 )
 from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slugs
 from trusted_router.config import Settings, get_settings
 from trusted_router.errors import api_error
+from trusted_router.featherless_listing import valid_native
 from trusted_router.featherless_on_demand import PREFIX as FEATHERLESS_PREFIX
 from trusted_router.gateway_confidential_routes import listing_provider
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
@@ -332,22 +332,22 @@ def chat_route_candidates(
     return candidates
 
 
+_SEPARATORS = str.maketrans("", "", "._-")
+
+
 def _loose_spelling(model_id: str) -> str:
     """The ID without case and without the separators people mix up (v4.1, v4-1)."""
-    return re.sub(r"[._-]", "", model_id.casefold())
+    return model_id.lower().translate(_SEPARATORS)
 
 
 def _is_offered(model: Model) -> bool:
-    """Whether GET /v1/models lists this ID and something serves it now."""
+    """Whether GET /v1/models lists this ID with a route, by that list's own rule."""
+    facts = model_to_openrouter_shape(model)["trustedrouter"]
     return (
-        is_publicly_listed(model)
-        and model.id != MONITOR_MODEL_ID
+        isinstance(facts, dict)
+        and not facts["internal_only"]
+        and bool(facts["prepaid_available"] or facts["byok_available"])
         and not is_listing_alias(model.id, MODELS)
-        and (
-            # A pool or a named decision model is served by other models' routes.
-            model.id in META_MODEL_IDS or model.id in NAMED_DECISION_MODEL_PROVIDERS
-            or bool(endpoints_for_model(model.id))
-        )
     )
 
 
@@ -357,9 +357,9 @@ def _unknown_model_error(model_id: str) -> HTTPException:
     The hint is about the name alone: the one offered ID that differs only in
     case and separators. Whether that model fits the request is for the next
     request to find out, which gets its own answer. Two such IDs are not
-    chosen between.
+    chosen between. Every model ID is ASCII, so no other spelling is near one.
     """
-    spelling = _loose_spelling(model_id)
+    spelling = _loose_spelling(model_id) if model_id.isascii() else None
     meant = [model.id for model in MODELS.values() if _loose_spelling(model.id) == spelling and _is_offered(model)]
     hint = f"Did you mean {meant[0]}?" if len(meant) == 1 else "GET /v1/models lists the exact IDs"
     return api_error(400, f"Unknown model: {model_id}. {hint}", ErrorType.MODEL_NOT_SUPPORTED)
@@ -372,7 +372,8 @@ def _supports_chat(model: Model) -> bool:
 def _unsupported_model_error(model_id: str, model: Model | None, *, decide: bool) -> HTTPException:
     if not decide:
         # An on-demand Featherless ID can be right and only lack a price now.
-        if model is None and not model_id.startswith(FEATHERLESS_PREFIX):
+        on_demand = model_id.startswith(FEATHERLESS_PREFIX) and valid_native(model_id.removeprefix(FEATHERLESS_PREFIX))
+        if model is None and not on_demand:
             return _unknown_model_error(model_id)
         return api_error(
             400,

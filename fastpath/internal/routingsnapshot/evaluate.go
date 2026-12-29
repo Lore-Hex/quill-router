@@ -335,9 +335,9 @@ func (s *Snapshot) Evaluate(req Request) Result {
 	for _, id := range ids {
 		m := s.models[id]
 		if m == nil {
-			// Python refuses it and names the listed model the ID was probably
-			// meant to be, which it takes from its whole catalog. Go does not
-			// compute that, so it does not state the refusal either.
+			// Python may know the name as an alias. It refuses any other and
+			// names the listed model the ID was probably meant to be, from its
+			// whole catalog. Go computes neither, so it does not answer.
 			return pass("model %q is not in the snapshot", id)
 		}
 		if !hostedDecide && !m.SupportsChat {
