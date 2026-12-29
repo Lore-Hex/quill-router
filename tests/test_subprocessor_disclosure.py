@@ -146,5 +146,6 @@ def test_the_new_entries_say_what_they_receive() -> None:
     assert "/v1/notify" in rows["Amazon Web Services SES/SNS"]["data_access"]
     assert "stay with Veriff" in rows["Veriff"]["data_access"]
     assert "callback URL" in rows["Veriff"]["data_access"]
-    assert "email address" in rows["Twenty"]["data_access"]
+    for received in ("email address", "which document", "reads its addresses and tags"):
+        assert received in rows["Twenty"]["data_access"]
     assert "PostHog" in subprocessor_packet()["customer_directed_destinations"]

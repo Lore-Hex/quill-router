@@ -64,7 +64,7 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
     {
         "name": "Twenty",
         "purpose": "Contact records (CRM) for people who ask for the Token Exchange buyer deck or security pack, when it is switched on.",
-        "data_access": "The email address entered in that form and which document was requested. No account or billing data, API prompts or outputs.",
+        "data_access": "The email address entered in that form and which document was requested, kept as a tag. If Twenty already has a contact with that address, TrustedRouter reads its addresses and tags and adds the tag to them. No account or billing data, API prompts or outputs.",
         "policy_url": "https://twenty.com/legal/privacy",
     },
     {
