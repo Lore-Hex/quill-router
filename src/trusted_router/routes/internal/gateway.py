@@ -155,7 +155,6 @@ from trusted_router.post_commit import defer_post_commit
 from trusted_router.pricing import (
     RAMPART_FEE_BASIS_POINTS,
     SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS,
-    _flat_tier,
     rampart_charge_microdollars,
     signed_receipt_price_microdollars,
 )
@@ -253,6 +252,8 @@ from trusted_router.stage_d import (
     endpoint_pricing_candidate,
     endpoint_pricing_document,
     parse_pricing_snapshot,
+    tariffs,
+    was_sold_at,
 )
 from trusted_router.standard_models import is_standard_route
 from trusted_router.storage import (
@@ -2229,7 +2230,13 @@ def _authorize_gateway_sync_impl(
         if is_fetch_request:
             pricing_document["fetch_upstream_cost_microdollars"] = FETCH_UPSTREAM_COST_MICRODOLLARS
         pricing_snapshot = canonical_pricing_snapshot(pricing_document)
-
+    # What is not frozen is told by a fingerprint, so that a release that no longer
+    # sells a route can tell whether its price is still this request's.
+    candidate_tariffs = (
+        tariffs(effective_endpoint(candidate_endpoint, at=pricing_effective_at)
+                for _candidate_model, candidate_endpoint in endpoint_candidates)
+        if pricing_snapshot is None and video_snapshot is None else None
+    )
 
     credit_reservation_id: str | None = None
     idempotent_replay = False
@@ -2490,6 +2497,7 @@ def _authorize_gateway_sync_impl(
                         if admitted is not None and not_streaming_snapshot is not None
                         else pricing_snapshot
                     ),
+                    candidate_tariffs=candidate_tariffs,
                     video_pricing_snapshot=video_snapshot,
                     stage_d_reason=(
                         NOT_STREAMING_SNAPSHOT_REASON
@@ -2936,6 +2944,7 @@ def _authorize_gateway_sync_impl(
             additional_cost_reservation_microdollars=additional_cost_reservation,
             native_batch_eligible=native_batch_eligible,
             video_pricing_snapshot=video_snapshot,
+            candidate_tariffs=candidate_tariffs,
             settlement=settlement,
             **({"pricing_snapshot": pricing_snapshot, "stage_d_reason": stage_d_reason}
                if stage_d_reason in {SPEECH_SNAPSHOT_REASON, TRANSCRIPTION_SNAPSHOT_REASON, FETCH_SNAPSHOT_REASON, featherless_on_demand.SNAPSHOT_REASON} else {}),
@@ -7611,35 +7620,6 @@ def _authorized_endpoint_missing_here(
     return str(missing[0]) if missing else f"{selected_model_id} (default endpoint)"
 
 
-# The customer's price of a route now held, and the days (UTC) of the requests that
-# were sold it at that price alone. Tinfoil's list gave this revision one price from
-# 2026-11-04 until it named the revision no longer, on 2026-12-28. Every release
-# that left the route out was then asked to settle what the one before it had
-# authorized, some of it without frozen prices. The days end soon after, since a
-# route that is listed again may have another price.
-_SOLD_AT_ONE_PRICE = {
-    "deepseek/deepseek-v4.1-flash-1017@tinfoil/prepaid": (
-        "2026-12-28", "2026-12-31", _flat_tier(633_000, 1_529_750, 10_550),
-    ),
-}
-
-
-def _was_sold_at_this_price(authorization: Any, endpoint: ModelEndpoint) -> bool:
-    """Whether a request that froze no prices was sold the route at the price
-    that its held row has. Such a request takes no heartbeats either."""
-    if (sold := _SOLD_AT_ONE_PRICE.get(endpoint.id)) is None:
-        return False
-    first_day, end, tiers = sold
-    return (
-        authorization.pricing_snapshot is None
-        and first_day <= str(authorization.created_at) < end
-        and endpoint.price_tiers == tiers
-        and endpoint.prompt_price_microdollars_per_million_tokens == tiers[0].prompt_price_microdollars_per_million_tokens
-        and endpoint.completion_price_microdollars_per_million_tokens == tiers[0].completion_price_microdollars_per_million_tokens
-        and endpoint.request_price_microdollars == 0
-    )
-
-
 def _held_settlement_endpoint(
     authorization: Any, body: GatewaySettleRequest, missing_here: str | None, *, success: bool
 ) -> ModelEndpoint | None:
@@ -7648,15 +7628,12 @@ def _held_settlement_endpoint(
 
     A refund charges nothing, so the route is enough. A settlement must name
     the endpoint that served it, since the primary route the authorization
-    implies may not be the one. A heartbeat must have recorded that endpoint,
-    unless it is the only one authorized: the first heartbeat can commit after
-    this read, and the endpoint it records never changes. A request that does not
-    stream has no heartbeat to wait for. A settlement also
-    needs prices frozen at authorization: the refresh can reprice a held row,
-    so its own tariff is not evidence of what was authorized. Priority is priced from
-    the catalog even with a snapshot. Without frozen prices the settlement
-    stays retryable, for a revision that still serves the route, unless the
-    route was sold at one price only (_was_sold_at_this_price).
+    implies may not be the one, and a heartbeat must not have recorded another.
+    It is charged from the prices frozen at authorization, or from the held
+    row's own when the authorization shows that they are the ones it was sold
+    at (stage_d.was_sold_at): the refresh can reprice a held row. Priority is
+    priced from the catalog even with a snapshot. Any other settlement stays
+    retryable, for a revision that still serves the route.
 
     _endpoint_for_id_compat leaves these routes out because an idempotent
     authorize replay also reads it, and a replay must not offer a held route."""
@@ -7664,18 +7641,14 @@ def _held_settlement_endpoint(
 
     if missing_here is None or (held := HELD_CHAT_SETTLEMENT_ROUTES.get(missing_here)) is None:
         return None
-    endpoint, recorded = held[1], authorization.selected_endpoint_id
-    one_price = _was_sold_at_this_price(authorization, endpoint)
+    endpoint = held[1]
     if success and (
         body.selected_endpoint_id != endpoint.id
-        or (
-            recorded is None
-            and not one_price
-            and authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
-            and _authorized_endpoint_ids(authorization) != {endpoint.id}
+        or authorization.selected_endpoint_id not in {None, endpoint.id}
+        or not (
+            billing_pricing_snapshot(authorization) is not None
+            or was_sold_at(authorization, effective_endpoint(endpoint, at=authorization.created_at))
         )
-        or recorded not in {None, endpoint.id}
-        or (billing_pricing_snapshot(authorization) is None and not one_price)
         or openai_priority_applies(
             endpoint, _actual_service_tier_or_error(body.service_tier), at=authorization.created_at
         )

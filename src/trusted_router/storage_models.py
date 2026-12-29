@@ -1406,6 +1406,10 @@ class GatewayAuthorization:
     selected_endpoint_id: str | None = None
     delivered_usage: str | None = None
     pricing_snapshot: str | None = None
+    # Of a request that froze no prices: a short fingerprint of each candidate
+    # endpoint's, in their order (stage_d.tariffs). It prices nothing. It shows
+    # whether a route's tariff is still the one that the request was sold.
+    candidate_tariffs: str | None = None
     # Immutable authorization-time binding for Stage D heartbeats. The live
     # accepted-image policy is never consulted again for this authorization.
     stage_d_boot_kid: str | None = None

@@ -130,6 +130,19 @@ policy:
   filter minus `reason=lease_recorded`, and opens an incident when more than
   two other marked settle 503s land in ten minutes, or more than five in an
   hour (the baseline is about one a week); read the lines' `reason=` first.
+  `endpoint_not_in_this_catalog` means that the settle names a route which
+  this revision does not sell. A route that a refresh put on hold still settles
+  what was authorized on it: at the prices the request froze or, when it froze
+  none, at those of the held row, if they are exactly what the request was sold
+  the route at. An authorization without frozen prices keeps a fingerprint of
+  its routes' prices for that (`candidate_tariffs`, `stage_d.was_sold_at`).
+  Refused are a route that no held table has (a customer's own key among them),
+  OpenAI's priority tier and, where the held row's prices are needed, a route
+  whose price changed since and an authorization that tells no price: from
+  before the fingerprints, or admitted by a fast-path lease without frozen
+  prices (a request that does not stream, until
+  `TR_FASTPATH_NOT_STREAMING_PERCENT` freezes them). The retry settles on a
+  revision that still sells the route.
   How to tell `lease_recorded` and `finish_unconfirmed` apart: `lease_recorded`
   means the fast-path front door answered `recorded` to a leased terminal
   within the undecided age window, logged beside

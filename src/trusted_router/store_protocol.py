@@ -1220,6 +1220,7 @@ class Store(Protocol):
         native_batch_eligible: bool = ...,
         video_pricing_snapshot: str | None = ...,
         pricing_snapshot: str | None = ...,
+        candidate_tariffs: str | None = ...,
         stage_d_reason: str | None = ...,
         # Deferred settlement. `settlement="deferred_home"` records that this
         # spend is debt owed to the home plane's ledger rather than a debit
@@ -1615,6 +1616,7 @@ class TypedBillingStore(Protocol):
         window_limits: dict[str, int] | None = ...,
         video_pricing_snapshot: str | None = ...,
         pricing_snapshot: str | None = ...,
+        candidate_tariffs: str | None = ...,
         stage_d_reason: str | None = ...,
         stage_d_prompt_tokens: int | None = ...,
         peanut_open_ms: int | None = ...,
