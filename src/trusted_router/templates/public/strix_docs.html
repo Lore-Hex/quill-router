@@ -28,10 +28,10 @@ strix --target ./my-app</code></pre>
 </tbody></table></div>
 <p>Strix says OpenAI, Anthropic and Gemini frontier models need access through each lab's security program for this work. Using them through TrustedRouter doesn't change that.</p>
 </section>
-<section class="content-section" id="privacy"><h2>Limit who can see the scan</h2>
-<p>To use only providers with zero data retention (ZDR), add this variable. Strix sends it with every model request.</p>
-<pre><code>export LLM_EXTRA_BODY='{"provider": {"min_privacy": "zdr"}}'</code></pre>
-<p>If no provider of that model qualifies, the request fails before any provider sees it.</p>
+<section class="content-section" id="privacy"><h2>Choose providers by price and privacy</h2>
+<p>Several providers serve each open-weight model, at different prices. This variable tries the cheapest first and uses only providers with zero data retention (ZDR). Strix sends it with every model request.</p>
+<pre><code>export LLM_EXTRA_BODY='{"provider": {"sort": "price", "min_privacy": "zdr"}}'</code></pre>
+<p>If no provider of that model qualifies, the request fails before any provider sees it. Without this variable, a scan can cost several times more, because speed and reliability come before price.</p>
 </section>
 <section class="content-section" id="budget"><h2>Cap the cost of a scan</h2>
 <p>Set a daily <a href="/docs/spend-controls">spend limit</a> on the key before you scan. Even a quick scan of one small file can send close to a million input tokens.</p>
