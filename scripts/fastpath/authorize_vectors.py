@@ -151,6 +151,7 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     edge_leased,
     edge_streams_on,
     heartbeat_marks,
+    messages_marks,
     not_streaming_marks,
     settle_marks,
     ticket_authority,
@@ -158,6 +159,7 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
 )
 from trusted_router.services.fastpath_shares import (  # noqa: E402
     STEP_HEARTBEATS,
+    STEP_MESSAGES,
     STEP_NOT_STREAMING,
     STEP_SETTLES,
     held_back,
@@ -225,6 +227,7 @@ ADMIT_LEASE = {**ADMIT, "Lease": "lease-e2-marks-0000000"}
 SETTLE_MARK_MEMBERS = ("fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent")
 HEARTBEAT_MARK_MEMBERS = ("fastpath_heartbeat_mark_workspaces", "fastpath_heartbeat_mark_percent")
 NOT_STREAMING_MARK_MEMBERS = ("fastpath_not_streaming_percent",)
+MESSAGES_MARK_MEMBERS = ("fastpath_messages_percent",)
 REFUND_WON = {"Status": "won", "Kind": "refund", "Charge": 0}
 SALT = hashlib.sha256(b"e2 p1 synthetic salt").hexdigest()
 FRONT_DOOR = "10.0.0.1:8080"
@@ -571,17 +574,21 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         fastpath_heartbeat_mark_workspaces=",".join(policy.get("fastpath_heartbeat_mark_workspaces", ())),
         fastpath_heartbeat_mark_percent=policy.get("fastpath_heartbeat_mark_percent", 0),
         fastpath_not_streaming_percent=policy.get("fastpath_not_streaming_percent", 0),
+        fastpath_messages_percent=policy.get("fastpath_messages_percent", 0),
         fastpath_heartbeat_fields=any(name in policy for name in HEARTBEAT_MARK_MEMBERS),
         fastpath_heartbeat_rules=any(name in policy for name in HEARTBEAT_MARK_MEMBERS),
         fastpath_marked_heartbeats=any(name in policy for name in HEARTBEAT_MARK_MEMBERS),
         fastpath_full_record=any(
-            name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS, *NOT_STREAMING_MARK_MEMBERS)
+            name in policy
+            for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS, *NOT_STREAMING_MARK_MEMBERS, *MESSAGES_MARK_MEMBERS)
         ),
         fastpath_marked_settles=any(
-            name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS, *NOT_STREAMING_MARK_MEMBERS)
+            name in policy
+            for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS, *NOT_STREAMING_MARK_MEMBERS, *MESSAGES_MARK_MEMBERS)
         ),
         fastpath_settle_followups=any(
-            name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS, *NOT_STREAMING_MARK_MEMBERS)
+            name in policy
+            for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS, *NOT_STREAMING_MARK_MEMBERS, *MESSAGES_MARK_MEMBERS)
         ),
     )
 
@@ -645,6 +652,7 @@ def edge_policy_body(policy: dict[str, Any], key: dict[str, Any], at: real_dt.da
         **settle_marks(settings),
         **heartbeat_marks(settings),
         **not_streaming_marks(settings),
+        **messages_marks(settings),
     }
 
 
@@ -1634,6 +1642,84 @@ def settle_mark_cases(add: Any) -> None:
     ns_mark("route_messages", policy=ns_all, body={**plain, "route_type": "messages"})
     ns_mark("two_candidates_tiers", policy=ns_all, body={"model": GEMINI, "models": [FLASH]})
     ns_mark("read_back", policy=ns_all, body=plain, insert="unknown_landed")
+
+    # Step 15: leased messages requests (streaming or not) freeze prices
+    # and take lease_mark="settle" alone (never settle,hb), governed by
+    # step 15's workspace share and hundredth (never step 8's). Streams are
+    # admitted with Stream false and Ceiling 0.
+    msg_base = {**STREAMS_POLICY, "fastpath_settle_mark_percent": 100}
+    msg_all = {**msg_base, "fastpath_messages_percent": 100}
+    msg_plain = {"model": GEMINI, "route_type": "messages"}
+    msg_stream = {"model": GEMINI, "route_type": "messages", "stream": True}
+
+    def msg_mark(
+        name: str,
+        *,
+        policy: dict[str, Any],
+        body: dict[str, Any],
+        held_step15: bool = False,
+        held_step8: bool = False,
+        **more: Any,
+    ) -> None:
+        tries = (f"answer:mark:msg:{name}:{n}" for n in itertools.count())
+        case = next(
+            c for c in tries
+            if held_back(case_ids(c)["authorization_id"], STEP_MESSAGES) is held_step15
+            and held_back(case_ids(c)["authorization_id"], STEP_SETTLES) is held_step8
+        )
+        add(case, body=body, policy=policy, door=ADMIT_LEASE, **more)
+
+    msg_edge = share(COHORT_WS, STEP_MESSAGES)
+    for percent in (msg_edge, msg_edge + 1, 100):
+        msg_mark(
+            f"percent:{percent}",
+            policy={**msg_base, "fastpath_messages_percent": percent},
+            body=msg_plain,
+        )
+    add(
+        f"pass:stream.stage_d:route:msg_percent:{msg_edge}",
+        "stream.stage_d:route",
+        body=msg_stream,
+        policy={**msg_base, "fastpath_messages_percent": msg_edge},
+        door=ADMIT_LEASE,
+    )
+    for percent in (msg_edge + 1, 100):
+        msg_mark(
+            f"stream:percent:{percent}",
+            policy={**msg_base, "fastpath_messages_percent": percent},
+            body=msg_stream,
+        )
+    msg_mark("held_back_step15", policy=msg_all, body=msg_plain, held_step15=True)
+    msg_mark("stream:held_back_step15", policy=msg_all, body=msg_stream, held_step15=True)
+    msg_mark("held_back_step8", policy=msg_all, body=msg_stream, held_step8=True)
+    msg_mark(
+        "stream:with_hb_percent",
+        policy={**msg_all, "fastpath_heartbeat_mark_percent": 100},
+        body=msg_stream,
+    )
+    msg_mark(
+        "stream:stage_d_disabled",
+        policy={**msg_all, "stage_d": {"eligibility_enabled": False}},
+        body=msg_stream,
+    )
+    msg_mark(
+        "stream:ceiling_not_sent",
+        policy={**msg_all, "fastpath_stream_ceiling": True},
+        body={
+            "model": FLASH,
+            "route_type": "messages",
+            "stream": True,
+            "estimated_input_tokens": 1_000,
+            "max_output_tokens": HOLD_OUTPUT_TOKENS + 1,
+        },
+    )
+    msg_mark("route_chat", policy=msg_all, body={"model": GEMINI})
+    msg_mark(
+        "two_candidates_tiers",
+        policy=msg_all,
+        body={"model": GEMINI, "models": [FLASH], "route_type": "messages", "stream": True},
+    )
+    msg_mark("stream:read_back", policy=msg_all, body=msg_stream, insert="unknown_landed")
 
 
 def cases() -> list[dict[str, Any]]:

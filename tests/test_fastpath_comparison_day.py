@@ -48,6 +48,7 @@ def _line(
     instance: str | None = None,
     held_back: dict[str, int] | None = None,
     not_streaming: dict[str, int] | None = None,
+    messages: dict[str, int] | None = None,
     **ends: int,
 ) -> str:
     totals = {"arrived": sum(ends.values()) + open_, **ends}
@@ -56,6 +57,8 @@ def _line(
     tail = f" held_back={json.dumps(held_back, separators=(',', ':'))}" if held_back is not None else ""
     if not_streaming is not None:
         tail += f" not_streaming={json.dumps(not_streaming, separators=(',', ':'))}"
+    if messages is not None:
+        tail += f" messages={json.dumps(messages, separators=(',', ':'))}"
     return (
         f"{prefix}2026-12-23T00:00:00Z INFO trusted_router metric={METRIC[of]} process={process} last={last} "
         f"at_ms={at} totals={json.dumps({word: n for word, n in totals.items() if n}, separators=(',', ':'))}{tail}\n"
@@ -1350,6 +1353,57 @@ def test_edge_totals_with_not_streaming_is_read_and_validated() -> None:
         f'at_ms={START + MINUTE} totals={{"arrived":1,"same":1}} held_back={{}} not_streaming={{"same":1}}\n'
     )
     assert any("unexpected not_streaming" in f for f in comparison_day.read([hb_with_ns], "edge_heartbeat").faults)
+
+
+def test_edge_totals_with_messages_is_read_and_validated() -> None:
+    """comparison_day reads edge settles total lines with messages={...} (alone
+    or right after not_streaming={...}), validates disjoint counts against totals,
+    and refuses messages={...} on heartbeat lines."""
+    with_msg = (
+        f"node-a fastpath edge settles total: metric=edge_settles process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":5,"answered":2,"same":3}} '
+        f'held_back={{"same":1}} not_streaming={{"answered":1,"same":1}} messages={{"answered":1,"same":2}}\n'
+    )
+    parsed = comparison_day.read([with_msg], "settle", size=True)
+    assert parsed.faults == []
+    assert dict(parsed.totals["a1"][0].not_streaming) == {"answered": 1, "same": 1}
+    assert dict(parsed.totals["a1"][0].messages) == {"answered": 1, "same": 2}
+
+    msg_only = (
+        f"node-a fastpath edge settles total: metric=edge_settles process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":2,"same":2}} held_back={{}} messages={{"same":2}}\n'
+    )
+    parsed_only = comparison_day.read([msg_only], "settle", size=True)
+    assert parsed_only.faults == [] and dict(parsed_only.totals["a1"][0].messages) == {"same": 2}
+
+    # Combined not_streaming + messages exceeding totals is refused.
+    over_combined = (
+        f"node-a fastpath edge settles total: metric=edge_settles process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":2,"same":2}} held_back={{}} '
+        f'not_streaming={{"same":1}} messages={{"same":2}}\n'
+    )
+    assert any("impossible not_streaming and messages" in f for f in comparison_day.read([over_combined], "settle").faults)
+
+    # arrived in messages is refused.
+    has_arrived = (
+        f"node-a fastpath edge settles total: metric=edge_settles process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":2,"same":2}} held_back={{}} messages={{"arrived":1}}\n'
+    )
+    assert any("messages" in f for f in comparison_day.read([has_arrived], "settle").faults)
+
+    # Unknown word under --size is refused.
+    bad_word = (
+        f"node-a fastpath edge settles total: metric=edge_settles process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":2,"same":2}} held_back={{}} messages={{"bogus":1}}\n'
+    )
+    assert any("invalid settle word" in f for f in comparison_day.read([bad_word], "settle", size=True).faults)
+
+    # messages on heartbeat lines is refused.
+    hb_with_msg = (
+        f"node-a fastpath edge heartbeats total: metric=edge_heartbeats process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":1,"same":1}} held_back={{}} messages={{"same":1}}\n'
+    )
+    assert any("unexpected messages" in f for f in comparison_day.read([hb_with_msg], "edge_heartbeat").faults)
 
 
 RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md"
@@ -4215,6 +4269,103 @@ def test_the_command_reads_a_size_of_step_17(tmp_path: Path, capsys: pytest.Capt
     assert comparison_day.main([*argv, "--not-streaming", "compared", str(log)]) == 0
     assert json.loads(capsys.readouterr().out)["not_streaming"] == "compared"
     assert comparison_day.main([*argv, "--not-streaming", "answered", str(log)]) == 1
+
+
+def _step_15(
+    answered: int, compared: int, *, held: int = 0, streams: int = 5000, ns_answered: int = 200,
+    end: int = SETTLE_SIZE_END, first_open: int = 0, at_end: Mapping[str, int] | None = None, **more: int,
+) -> list[str]:
+    """An edge that had answered 5 messages settles before a size and compared
+    30, beside streams and non-streaming settles, and in it did as many as told."""
+    def line(
+        at: int, open_: int, ns: Mapping[str, int], msg: Mapping[str, int], held: int, **ends: int,
+    ) -> str:
+        return _line(
+            at, of="settle", open_=open_, held_back={"same": held},
+            not_streaming=dict(ns), messages=dict(msg), **ends,
+        )
+
+    ns_had, ns_got = {"answered": 7, "same": 40}, {"answered": 7 + ns_answered, "same": 40}
+    had, got = {"answered": 5, "same": 30}, {"answered": 5 + answered, "same": 30 + compared, **more}
+    before = {"answered": 62, "same": 80}
+    after = {"answered": 62 + streams + ns_answered + answered, "same": 80 + 60 + compared, **more}
+    last = got if at_end is None else at_end
+    return [
+        line(START - 11 * MINUTE, 0, ns_had, had, 4, **before),
+        line(START - MINUTE, 0, ns_had, had, 4, **before),
+        line(START + MINUTE, first_open, ns_had, had, 4, **before),
+        *(line(at, 0, ns_got, got, 64 + held, **after) for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
+        line(end + MINUTE, 0, ns_got, last, 64 + held, **after),
+        line(end + 10 * MINUTE, 0, ns_got, last, 64 + held, **after),
+    ]
+
+
+def _read_step_15(
+    lines: list[str], what: str | None, *, end: int = SETTLE_SIZE_END, tenth: bool = False,
+) -> dict[str, Any]:
+    found, _ = _judge(
+        lines, "settle", START, end, _served_for(lines, "settle", end), size=True, tenth=tenth,
+        messages=what, passes=_passes_for(lines, "settle"),
+    )
+    return dict(found)
+
+
+@pytest.mark.parametrize(("what", "answered", "compared", "first_open", "counts", "held_back_least"), [
+    ("compared", 0, 1000, 0, True, 0), ("compared", 0, 999, 0, False, 0), ("compared", 0, 1000, 1, False, 0),
+    ("answered", 1000, 10, 0, True, 10), ("answered", 999, 10, 0, False, 10), ("answered", 1000, 9, 0, False, 10),
+    ("answered", 1001, 10, 1, False, 10), ("answered", 1000, 11, 1, False, 10), ("answered", 1001, 11, 1, True, 10),
+    ("answered", 0, 1000, 0, False, 10),
+])
+def test_a_size_of_step_15_is_filled_by_messages_alone(
+    what: str, answered: int, compared: int, first_open: int, counts: bool, held_back_least: int,
+) -> None:
+    held = compared if what == "answered" else 0
+    lines = _step_15(answered, compared, held=held, first_open=first_open)
+    found = _read_step_15(lines, what)
+    assert found["whole"] and found["wrong"] == {} and found["counts"] is counts, found
+    assert found["messages"] == what and found["held_back_least"] == held_back_least
+    assert found["served"] == max(0, (compared if what == "compared" else answered) - first_open)
+    assert found["held_back_compared"] == max(0, held - first_open) and found["held_back_ends"] == {"same": 60 + held}
+    assert found["messages_ends"] == {word: n for word, n in (("answered", answered), ("same", compared)) if n}
+    # Streams size says nothing of messages_ends.
+    streams = _read_step_15(lines, None)
+    assert streams["counts"] and "messages_ends" not in streams
+
+
+@pytest.mark.parametrize("ends", [{"answered": 1}, {"asked.refused": 1}, {"answered": 2, "asked.unreachable": 3}])
+def test_a_messages_settle_answered_too_soon_stops_the_size(ends: dict[str, int]) -> None:
+    lines = _step_15(ends.get("answered", 0), 1000, **{word: n for word, n in ends.items() if word != "answered"})
+    found = _read_step_15(lines, "compared")
+    assert found["whole"] and not found["counts"], found
+    assert found["wrong"] == {f"messages.{word}": n for word, n in ends.items()}
+    assert _read_step_15(lines, None)["wrong"] == {}
+
+
+def test_step_15_tenth_and_refusal_of_both_flags(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    end = START + DAY
+    assert _read_step_15(_step_15(0, 100, end=end), "compared", end=end, tenth=True)["counts"]
+    assert not _read_step_15(_step_15(0, 99, end=end), "compared", end=end, tenth=True)["counts"]
+    with pytest.raises(ValueError, match="its answers have one size"):
+        _read_step_15(_step_15(1000, 10, held=10, end=end), "answered", end=end, tenth=True)
+    with pytest.raises(ValueError, match="cannot be used together"):
+        comparison_day.day([], "settle", START, end, {}, size=True, not_streaming="compared", messages="compared")
+    with pytest.raises(SystemExit) as refused:
+        comparison_day.main([
+            "--of", "settle", "--size", "--not-streaming", "compared", "--messages", "compared",
+            "--start", _iso(START), "--served", "no.txt", "--passes", "no.log",
+        ])
+    assert refused.value.code == 2 and "cannot be used together" in capsys.readouterr().err
+
+    lines = _step_15(0, 1000)
+    log, passes = tmp_path / "msg_settles.log", tmp_path / "msg_passes.log"
+    log.write_text("".join(lines), encoding="utf-8")
+    passes.write_text("".join(_pass_line(said, seen.began, at) for said, seen in _passes_for(lines, "settle").items()
+                              for at in seen.at), encoding="utf-8")
+    argv = ["--of", "settle", "--size", "--start", _iso(START), "--end", _iso(SETTLE_SIZE_END), "--passes", str(passes),
+            "--served", str(_write_served(tmp_path / "msg_served.txt", _served_for(lines, "settle")))]
+    assert comparison_day.main([*argv, "--messages", "compared", str(log)]) == 0
+    assert json.loads(capsys.readouterr().out)["messages"] == "compared"
+    assert comparison_day.main([*argv, "--messages", "answered", str(log)]) == 1
 
 
 def test_a_wrong_end_fails_a_tenth() -> None:

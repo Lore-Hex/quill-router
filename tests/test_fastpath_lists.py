@@ -36,13 +36,14 @@ FIELDS = {
     "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "fastpath_heartbeat_mark_workspaces",
     "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "fastpath_heartbeat_mark_percent",
     "TR_FASTPATH_NOT_STREAMING_PERCENT": "fastpath_not_streaming_percent",
+    "TR_FASTPATH_MESSAGES_PERCENT": "fastpath_messages_percent",
 }
 # Every script that sources the lists, and the variables each renders.
 SOURCING = {
     ROLLOUT: ("TR_FASTPATH_PILOT_WORKSPACES", "TR_FASTPATH_PILOT_EXCLUDE",
               "TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT",
               "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES", "TR_FASTPATH_HEARTBEAT_MARK_PERCENT",
-              "TR_FASTPATH_NOT_STREAMING_PERCENT"),
+              "TR_FASTPATH_NOT_STREAMING_PERCENT", "TR_FASTPATH_MESSAGES_PERCENT"),
     JOB: ("TR_FASTPATH_PILOT_EXCLUDE", "TR_FASTPATH_ENABLER_INCLUDE"),
 }
 ASSIGNMENT = re.compile(r'^([A-Z][A-Z0-9_]*)="([^"$`\\]*)"$')
@@ -122,14 +123,16 @@ def test_each_list_is_one_the_settings_accept() -> None:
         "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 0,
         "fastpath_heartbeat_mark_workspaces": "", "fastpath_heartbeat_mark_percent": 0,
         "fastpath_not_streaming_percent": 0,
+        "fastpath_messages_percent": 0,
         "fastpath_edge_settles": False,
         "fastpath_edge_settle_workspaces": "", "fastpath_edge_settle_percent": 0,
         "fastpath_edge_settle_not_streaming": False,
+        "fastpath_edge_settle_messages": False,
         "fastpath_edge_heartbeats": False,
         "fastpath_edge_heartbeat_workspaces": "", "fastpath_edge_heartbeat_percent": 0,
     }
     for name, value in _assignments().items():
-        if "MARK" not in name and name != "TR_FASTPATH_NOT_STREAMING_PERCENT":
+        if "MARK" not in name and name not in {"TR_FASTPATH_NOT_STREAMING_PERCENT", "TR_FASTPATH_MESSAGES_PERCENT"}:
             Settings(_env_file=None, environment="test", **{**marks, FIELDS[name]: value})  # type: ignore[call-arg, arg-type]
 
 
@@ -361,6 +364,7 @@ def _every_region_with_the_plan_on() -> dict[str, str]:
         | {f"TR_FASTPATH_{name}": "true" for name in (
             "FULL_RECORD", "HEARTBEAT_FIELDS", "HEARTBEAT_RULES", "MARKED_SETTLES", "SETTLE_FOLLOWUPS",
             "MARKED_HEARTBEATS", "EDGE_SETTLES", "EDGE_HEARTBEATS", "EDGE_SETTLE_NOT_STREAMING",
+            "EDGE_SETTLE_MESSAGES",
         )}
         | {
             "TR_FASTPATH_SETTLE_MARK_WORKSPACES": "",
@@ -368,6 +372,7 @@ def _every_region_with_the_plan_on() -> dict[str, str]:
             "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "",
             "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100",
             "TR_FASTPATH_NOT_STREAMING_PERCENT": "100",
+            "TR_FASTPATH_MESSAGES_PERCENT": "100",
             "TR_FASTPATH_EDGE_SETTLE_PERCENT": "100",
             "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT": "100",
         }
@@ -401,6 +406,7 @@ def _check_deployed_marks_and_step_sizes(
         "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES",
         "TR_FASTPATH_HEARTBEAT_MARK_PERCENT",
         "TR_FASTPATH_NOT_STREAMING_PERCENT",
+        "TR_FASTPATH_MESSAGES_PERCENT",
     ):
         assert deployed[name] == lists[name], name
     assert SHADOWED in deployed
@@ -450,6 +456,8 @@ def _check_deployed_marks_and_step_sizes(
         part.strip() for part in lists["TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES"].split(",") if part.strip())
     assert str(settings.fastpath_not_streaming_percent) == lists["TR_FASTPATH_NOT_STREAMING_PERCENT"]
     assert settings.fastpath_edge_settle_not_streaming is (deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "true")
+    assert str(settings.fastpath_messages_percent) == lists["TR_FASTPATH_MESSAGES_PERCENT"]
+    assert settings.fastpath_edge_settle_messages is (deployed["TR_FASTPATH_EDGE_SETTLE_MESSAGES"] == "true")
     assert settings.async_settle_shadow_workspace_ids == frozenset(
         part.strip() for part in deployed[SHADOWED].split(",") if part.strip())
     for workspace in settings.fastpath_settle_mark_workspace_ids:
@@ -465,6 +473,8 @@ def _check_deployed_marks_and_step_sizes(
         "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT": "0",
         "TR_FASTPATH_NOT_STREAMING_PERCENT": "0",
         "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "false",
+        "TR_FASTPATH_MESSAGES_PERCENT": "0",
+        "TR_FASTPATH_EDGE_SETTLE_MESSAGES": "false",
     }
     for percent in (0, 10, 50, 100):
         s8 = _start_with(monkeypatch, step_8_base | {"TR_FASTPATH_SETTLE_MARK_PERCENT": str(percent)})
@@ -480,6 +490,8 @@ def _check_deployed_marks_and_step_sizes(
         "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT": "0",
         "TR_FASTPATH_NOT_STREAMING_PERCENT": "0",
         "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "false",
+        "TR_FASTPATH_MESSAGES_PERCENT": "0",
+        "TR_FASTPATH_EDGE_SETTLE_MESSAGES": "false",
     }
     for percent in (0, 10, 50, 100):
         sized = _start_with(monkeypatch, step_11_base | {"TR_FASTPATH_EDGE_SETTLE_PERCENT": str(percent)})
@@ -494,6 +506,15 @@ def _check_deployed_marks_and_step_sizes(
         step_17_base | {"TR_FASTPATH_NOT_STREAMING_PERCENT": "100", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "true"},
     )
     assert ns_answering.fastpath_not_streaming_percent == 100 and ns_answering.fastpath_edge_settle_not_streaming
+    # Step 15's sizes and answers: set step 8 and step 11 at 100 and step 15 explicitly.
+    for percent in (0, 10, 50, 100):
+        msg_sized = _start_with(monkeypatch, step_17_base | {"TR_FASTPATH_MESSAGES_PERCENT": str(percent)})
+        assert msg_sized.fastpath_messages_percent == percent and not msg_sized.fastpath_edge_settle_messages
+    msg_answering = _start_with(
+        monkeypatch,
+        step_17_base | {"TR_FASTPATH_MESSAGES_PERCENT": "100", "TR_FASTPATH_EDGE_SETTLE_MESSAGES": "true"},
+    )
+    assert msg_answering.fastpath_messages_percent == 100 and msg_answering.fastpath_edge_settle_messages
     return deployed, settings
 
 
@@ -510,6 +531,10 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert settings.fastpath_edge_settle_percent == 100
     assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
     assert not settings.fastpath_edge_settle_not_streaming
+    assert deployed["TR_FASTPATH_MESSAGES_PERCENT"] == "0"
+    assert settings.fastpath_messages_percent == 0
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_MESSAGES"] == "false"
+    assert not settings.fastpath_edge_settle_messages
 
 
 # Settings that rollout.sh sets for production/secret-backed services and that
@@ -642,8 +667,10 @@ WAY_BACK_CASES = [
             "TR_FASTPATH_SETTLE_MARK_WORKSPACES": "",
             "TR_FASTPATH_SETTLE_MARK_PERCENT": "0",
             "TR_FASTPATH_NOT_STREAMING_PERCENT": "0",
+            "TR_FASTPATH_MESSAGES_PERCENT": "0",
         },
-        ("TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_MARKED_HEARTBEATS", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"),
+        ("TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_MARKED_HEARTBEATS", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING",
+         "TR_FASTPATH_EDGE_SETTLE_MESSAGES"),
     ),
 ]
 
@@ -757,11 +784,18 @@ def test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch: pytest
     text, file, others, other_file, *_ = re.split(r"`scripts/deploy/([\w.]+)`", paragraph)
     assert (file, other_file) == (LISTS.name, ROLLOUT.name)
     switches = dict(re.findall(r"`(TR_\w+)`(?:\s+\w+){1,4}\s+`(\w+)`", others))
-    assert switches == {"TR_ASYNC_SETTLE_IMAGE_INPUT": "false", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "false"}
+    assert switches == {
+        "TR_ASYNC_SETTLE_IMAGE_INPUT": "false",
+        "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "false",
+        "TR_FASTPATH_EDGE_SETTLE_MESSAGES": "false",
+    }
     stopped = {name: value for names, value in re.findall(r'(.*?)\sto\s`"(\d*)"`', text, re.S)
                for name in re.findall(r"`(TR_\w+)`", names)}
     assert stopped == {f"TR_FASTPATH_{of}_MARK_{what}": value for of in ("SETTLE", "HEARTBEAT")
-                       for what, value in (("WORKSPACES", ""), ("PERCENT", "0"))} | {"TR_FASTPATH_NOT_STREAMING_PERCENT": "0"}
+                       for what, value in (("WORKSPACES", ""), ("PERCENT", "0"))} | {
+        "TR_FASTPATH_NOT_STREAMING_PERCENT": "0",
+        "TR_FASTPATH_MESSAGES_PERCENT": "0",
+    }
     stopped |= switches
     for name in list(os.environ):
         if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
@@ -772,7 +806,8 @@ def test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch: pytest
         monkeypatch.setenv(name, "true")
     marked = {"TR_FASTPATH_SETTLE_MARK_WORKSPACES": "", "TR_FASTPATH_SETTLE_MARK_PERCENT": "100",
               "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "", "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100",
-              "TR_FASTPATH_NOT_STREAMING_PERCENT": "100", **dict.fromkeys(switches, "true")}
+              "TR_FASTPATH_NOT_STREAMING_PERCENT": "100", "TR_FASTPATH_MESSAGES_PERCENT": "100",
+              **dict.fromkeys(switches, "true")}
     assert set(marked) == set(stopped)
 
     def start(values: dict[str, str]) -> Settings:
@@ -780,12 +815,20 @@ def test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch: pytest
             monkeypatch.setenv(name, value)
         return Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
 
-    def switched(settings: Settings) -> tuple[bool, bool]:
-        return settings.async_settle_image_input, settings.fastpath_edge_settle_not_streaming
+    def switched(settings: Settings) -> tuple[bool, bool, bool]:
+        return (
+            settings.async_settle_image_input,
+            settings.fastpath_edge_settle_not_streaming,
+            settings.fastpath_edge_settle_messages,
+        )
 
-    assert switched(start(marked)) == (True, True)
-    assert switched(start(stopped)) == (False, False)
-    for one in ("TR_FASTPATH_HEARTBEAT_MARK_PERCENT", "TR_FASTPATH_NOT_STREAMING_PERCENT"):
+    assert switched(start(marked)) == (True, True, True)
+    assert switched(start(stopped)) == (False, False, False)
+    for one in (
+        "TR_FASTPATH_HEARTBEAT_MARK_PERCENT",
+        "TR_FASTPATH_NOT_STREAMING_PERCENT",
+        "TR_FASTPATH_MESSAGES_PERCENT",
+    ):
         with pytest.raises(ValueError, match="requires fastpath_settle_mark_percent of 100"):
             start({**stopped, one: "100"})
 
@@ -803,17 +846,20 @@ def test_the_deployed_marks_are_in_the_one_spelling_that_the_worker_copies() -> 
         "TR_FASTPATH_SETTLE_MARK_WORKSPACES",
         "TR_FASTPATH_SETTLE_MARK_PERCENT",
         "TR_FASTPATH_NOT_STREAMING_PERCENT",
+        "TR_FASTPATH_MESSAGES_PERCENT",
     }
     lists = _assignments()
     workspaces = forms["TR_FASTPATH_SETTLE_MARK_WORKSPACES"][0]
     percent = forms["TR_FASTPATH_SETTLE_MARK_PERCENT"][0]
     assert forms["TR_FASTPATH_NOT_STREAMING_PERCENT"][0] == percent
+    assert forms["TR_FASTPATH_MESSAGES_PERCENT"][0] == percent
     for name, form in (
         ("TR_FASTPATH_SETTLE_MARK_WORKSPACES", workspaces),
         ("TR_FASTPATH_SETTLE_MARK_PERCENT", percent),
         ("TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES", workspaces),
         ("TR_FASTPATH_HEARTBEAT_MARK_PERCENT", percent),
         ("TR_FASTPATH_NOT_STREAMING_PERCENT", percent),
+        ("TR_FASTPATH_MESSAGES_PERCENT", percent),
     ):
         assert re.fullmatch(form, lists[name]), (name, lists[name])
     # The spellings that Settings takes and the canonical form refuses.

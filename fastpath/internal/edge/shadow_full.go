@@ -1755,7 +1755,8 @@ func authorizationDifferences(g gwauth.AuthorizationRow, p store.StoredAuthoriza
 func frozenByLease(g gwauth.AuthorizationRow) bool {
 	tree, _ := pyjson.Decode([]byte(g.Payload))
 	payload, _ := tree.(pyjson.Object)
-	return memberOf(payload, "stage_d_reason") == gwauth.StageDLeasedNotStreaming
+	reason, _ := memberOf(payload, "stage_d_reason").(string)
+	return gwauth.LeasedSnapshot(reason)
 }
 
 // settleStable are the columns of either row that settle, refund and

@@ -423,7 +423,7 @@ func validTicketClaims(c ticketClaims) bool {
 		return false
 	}
 	switch c.RouteType {
-	case "chat.completions", "responses":
+	case "chat.completions", "responses", "messages":
 		return true
 	case "decide":
 		return !c.Streamed

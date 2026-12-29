@@ -175,6 +175,12 @@ type EdgePolicy struct {
 	// (docs/design/fast-admission-not-streaming.md, section 4). Absent is 0
 	// (none); requires fastpath_settle_mark_percent of 100.
 	FastpathNotStreamingPercent *int64 `json:"fastpath_not_streaming_percent,omitempty"`
+	// FastpathMessagesPercent is optional: 1 to 100 percent of workspaces
+	// whose leased /v1/messages requests freeze their prices at admission and
+	// have their settles marked at step 15
+	// (docs/design/fast-admission-messages.md, section 4). Absent is 0 (none);
+	// requires fastpath_settle_mark_percent of 100.
+	FastpathMessagesPercent *int64 `json:"fastpath_messages_percent,omitempty"`
 	// FastpathEdgeSettles is optional: present while the edge works marked
 	// async-v1 settles out beside Python (docs/design/
 	// fast-admission-terminals.md, section 5.1), carrying the ticket-verifying
@@ -186,6 +192,11 @@ type EdgePolicy struct {
 	// fast-admission-not-streaming.md, section 4). Absent is off, the only form
 	// of off; requires fastpath_edge_settles with answer_percent of 100.
 	FastpathEdgeSettleNotStreaming *bool `json:"fastpath_edge_settle_not_streaming,omitempty"`
+	// FastpathEdgeSettleMessages is optional: true when the edge also answers
+	// marked /v1/messages settles (docs/design/fast-admission-messages.md,
+	// section 4). Absent is off, the only form of off; requires
+	// fastpath_edge_settles with answer_percent of 100.
+	FastpathEdgeSettleMessages *bool `json:"fastpath_edge_settle_messages,omitempty"`
 	// FastpathEdgeHeartbeats is optional: present while the edge checks and
 	// prices heartbeats beside Python (docs/design/
 	// fast-admission-terminals.md, section 5.2, steps 13 and 14), carrying
@@ -301,6 +312,24 @@ func (p *EdgePolicy) FreezesNotStreaming(workspace string) bool {
 // False when the publisher does not carry the member.
 func (p *EdgePolicy) AnswersNotStreamingSettles() bool {
 	return p != nil && p.FastpathEdgeSettleNotStreaming != nil && *p.FastpathEdgeSettleNotStreaming
+}
+
+// FreezesMessages is whether the workspace's leased /v1/messages requests
+// freeze their prices and have their settles marked, Python's
+// freezes_messages_of (src/trusted_router/services/fastpath_shares.py).
+// False when the publisher does not carry the member.
+func (p *EdgePolicy) FreezesMessages(workspace string) bool {
+	if p == nil || p.FastpathMessagesPercent == nil {
+		return false
+	}
+	return int64(marks.Share(workspace, marks.StepMessages)) < *p.FastpathMessagesPercent
+}
+
+// AnswersMessagesSettles is whether the edge also answers marked /v1/messages
+// settles (docs/design/fast-admission-messages.md, section 4).
+// False when the publisher does not carry the member.
+func (p *EdgePolicy) AnswersMessagesSettles() bool {
+	return p != nil && p.FastpathEdgeSettleMessages != nil && *p.FastpathEdgeSettleMessages
 }
 
 // SettleRules is what the edge reads an async-v1 settle by, and false when the policy has none.
@@ -882,6 +911,9 @@ func (p *EdgePolicy) validate() error {
 	if err := p.validateNotStreaming(); err != nil {
 		return err
 	}
+	if err := p.validateMessages(); err != nil {
+		return err
+	}
 	if h := p.FastpathEdgeHeartbeats; h != nil {
 		if p.AsyncSettle == nil {
 			return errors.New("fastpath_edge_heartbeats requires async_settle")
@@ -1009,6 +1041,32 @@ func (p *EdgePolicy) validateNotStreaming() error {
 			*p.FastpathEdgeSettles.AnswerPercent != 100 {
 			return errors.New(
 				"fastpath_edge_settle_not_streaming requires fastpath_edge_settles with answer_percent of 100",
+			)
+		}
+	}
+	return nil
+}
+
+// validateMessages holds fastpath_messages_percent and
+// fastpath_edge_settle_messages to one encoding and the settings' rules, as
+// parse_edge_policy does.
+func (p *EdgePolicy) validateMessages() error {
+	if percent := p.FastpathMessagesPercent; percent != nil {
+		if *percent < 1 || *percent > 100 {
+			return errors.New("fastpath_messages_percent is 1 to 100, and absent for none")
+		}
+		if p.FastpathSettleMarkPercent == nil || *p.FastpathSettleMarkPercent != 100 {
+			return errors.New("fastpath_messages_percent requires fastpath_settle_mark_percent of 100")
+		}
+	}
+	if flag := p.FastpathEdgeSettleMessages; flag != nil {
+		if !*flag {
+			return errors.New("fastpath_edge_settle_messages is absent when off, never false")
+		}
+		if p.FastpathEdgeSettles == nil || p.FastpathEdgeSettles.AnswerPercent == nil ||
+			*p.FastpathEdgeSettles.AnswerPercent != 100 {
+			return errors.New(
+				"fastpath_edge_settle_messages requires fastpath_edge_settles with answer_percent of 100",
 			)
 		}
 	}

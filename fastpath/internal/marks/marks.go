@@ -47,6 +47,10 @@ const StepHeartbeats = 12
 // heartbeats (section 8).
 const StepHeartbeatAnswers = 14
 
+// StepMessages is the number of the step that freezes and marks leased
+// /v1/messages requests (docs/design/fast-admission-messages.md, section 4).
+const StepMessages = 15
+
 // StepNotStreaming is the number of the step that freezes and marks leased
 // requests that do not stream (docs/design/fast-admission-not-streaming.md,
 // section 4).

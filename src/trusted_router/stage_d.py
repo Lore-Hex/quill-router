@@ -28,6 +28,8 @@ SPEECH_SNAPSHOT_REASON = "speech_token_usage"
 TRANSCRIPTION_SNAPSHOT_REASON = "transcription_token_usage"
 FETCH_SNAPSHOT_REASON = "fetch_request_fee"
 NOT_STREAMING_SNAPSHOT_REASON = "leased_not_streaming"
+MESSAGES_SNAPSHOT_REASON = "leased_messages"
+LEASED_SNAPSHOT_REASONS = frozenset({NOT_STREAMING_SNAPSHOT_REASON, MESSAGES_SNAPSHOT_REASON})
 TRANSCRIPTION_SNAPSHOT_ROUTES = frozenset({
     ("tinfoil", "mistralai/voxtral-small-24b"),
     ("google-ai-studio", "google/gemini-3.5-transcribe"),
@@ -55,7 +57,7 @@ def billing_pricing_snapshot(authorization: GatewayAuthorization) -> dict[str, A
     if (
         authorization.stage_d_reason not in {
             "ok",
-            NOT_STREAMING_SNAPSHOT_REASON,
+            *LEASED_SNAPSHOT_REASONS,
             ESTIMATED_USAGE_SNAPSHOT_REASON,
             SPEECH_SNAPSHOT_REASON,
             TRANSCRIPTION_SNAPSHOT_REASON,

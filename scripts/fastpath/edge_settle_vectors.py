@@ -72,6 +72,7 @@ from trusted_router.services.async_settle import (  # noqa: E402
     sign_ticket,
 )
 from trusted_router.stage_d import (  # noqa: E402
+    MESSAGES_SNAPSHOT_REASON,
     NOT_STREAMING_SNAPSHOT_REASON,
     canonical_pricing_snapshot,
     endpoint_pricing_document,
@@ -2155,6 +2156,91 @@ def _good_cases() -> list[dict[str, Any]]:
         )
     )
 
+    # 34-37. Leased messages rows (stream and non-stream, includes_cache and
+    # excludes_cache with cached tokens) with frozen prices and lease_mark="settle".
+    for case_name, auth_id, eps, ep_id, req_model, raw_usage, streamed in (
+        (
+            "leased_messages_stream_includes_cache",
+            "gwa-edge-leased-messages-stream-inc",
+            [BASE_ENDPOINT],
+            ENDPOINT_ID,
+            MODEL_ID,
+            {
+                "input_tokens": 150,
+                "output_tokens": 60,
+                "cache_read_tokens": 40,
+                "cache_creation_tokens": 10,
+                "reasoning_tokens": 25,
+            },
+            True,
+        ),
+        (
+            "leased_messages_non_stream_includes_cache",
+            "gwa-edge-leased-messages-plain-inc",
+            [BASE_ENDPOINT],
+            ENDPOINT_ID,
+            MODEL_ID,
+            {
+                "input_tokens": 150,
+                "output_tokens": 60,
+                "cache_read_tokens": 40,
+                "cache_creation_tokens": 10,
+                "reasoning_tokens": 25,
+            },
+            False,
+        ),
+        (
+            "leased_messages_stream_excludes_cache",
+            "gwa-edge-leased-messages-stream-exc",
+            [ANTHROPIC_ENDPOINT],
+            ANTHROPIC_ENDPOINT_ID,
+            ANTHROPIC_MODEL_ID,
+            {
+                "input_tokens": 120,
+                "output_tokens": 80,
+                "cache_read_tokens": 40,
+                "cache_creation_tokens": 15,
+                "reasoning_tokens": 25,
+            },
+            True,
+        ),
+        (
+            "leased_messages_non_stream_excludes_cache",
+            "gwa-edge-leased-messages-plain-exc",
+            [ANTHROPIC_ENDPOINT],
+            ANTHROPIC_ENDPOINT_ID,
+            ANTHROPIC_MODEL_ID,
+            {
+                "input_tokens": 120,
+                "output_tokens": 80,
+                "cache_read_tokens": 40,
+                "cache_creation_tokens": 15,
+                "reasoning_tokens": 25,
+            },
+            False,
+        ),
+    ):
+        a_msg = _auth(
+            auth_id,
+            endpoints=eps,
+            stage_d_reason=MESSAGES_SNAPSHOT_REASON,
+            lease_mark="settle",
+            region="us-central1",
+            requested_model_id=req_model,
+        )
+        out.append(
+            _run_case(
+                case_name,
+                db_row=_db_row_from_auth(a_msg),
+                ticket_auth=a_msg,
+                snapshot=_billing_snapshot(eps),
+                selected_endpoint=ep_id,
+                raw_usage=raw_usage,
+                route_type="messages",
+                streamed=streamed,
+            )
+        )
+
     return out
 
 
@@ -3035,7 +3121,7 @@ def _refused_cases() -> list[dict[str, Any]]:
         status=400,
     )
 
-    # A leased non-streaming row never carries the second heartbeat mark.
+    # A leased non-streaming or messages row never carries the second heartbeat mark.
     refuse(
         "refuse_leased_not_streaming_second_mark",
         db_row=row_with(
@@ -3044,6 +3130,16 @@ def _refused_cases() -> list[dict[str, Any]]:
         ),
         reason="not_as_written",
         rule="not_admitted_so:lease_mark_not_streaming_second_mark",
+        status=503,
+    )
+    refuse(
+        "refuse_leased_messages_second_mark",
+        db_row=row_with(
+            payload=mut_payload({"stage_d_reason": MESSAGES_SNAPSHOT_REASON, "lease_mark": "settle,hb"}),
+            cols={"lease_mark": "settle,hb"},
+        ),
+        reason="not_as_written",
+        rule="not_admitted_so:lease_mark_messages_second_mark",
         status=503,
     )
 

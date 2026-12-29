@@ -17154,8 +17154,39 @@ def test_each_route_reads_the_lines_that_the_edge_writes(name: str) -> None:
         assert bad_match is not None
         with pytest.raises(gate.Refused, match="not_streaming"):
             gate._parse_settle_line("node-1", bad_match, "a" * 32)
+        with_msg = (
+            f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+            f'totals={{"arrived":4,"answered":2,"same":2}} held_back={{}} '
+            f'not_streaming={{"answered":1,"same":1}} messages={{"answered":1,"same":1}}'
+        )
+        match_msg = route.compared_total.search(with_msg)
+        assert match_msg is not None
+        parsed_msg = gate._parse_settle_line("node-1", match_msg, "a" * 32)
+        assert parsed_msg.totals == {"arrived": 4, "answered": 2, "same": 2}
+        bad_msg = (
+            f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+            f'totals={{"arrived":1,"same":1}} held_back={{}} messages={{"same":-1}}'
+        )
+        bad_msg_match = route.compared_total.search(bad_msg)
+        assert bad_msg_match is not None
+        with pytest.raises(gate.Refused, match="messages"):
+            gate._parse_settle_line("node-1", bad_msg_match, "a" * 32)
+        over_msg = (
+            f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+            f'totals={{"arrived":2,"same":2}} held_back={{}} '
+            f'not_streaming={{"same":1}} messages={{"same":2}}'
+        )
+        over_msg_match = route.compared_total.search(over_msg)
+        assert over_msg_match is not None
+        with pytest.raises(gate.Refused, match="messages"):
+            gate._parse_settle_line("node-1", over_msg_match, "a" * 32)
     else:
         assert match_ns is None
+        with_msg_hb = (
+            f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+            f'totals={{"arrived":2,"answered":1,"same":1}} held_back={{}} messages={{"answered":1,"same":1}}'
+        )
+        assert route.compared_total.search(with_msg_hb) is None
     assert route.differs.search(f"{differs}gwa-1")
     # Another line can be given the name in an id.
     assert not route.differs.search(f"fastpath.other authorization_id=fastpath.{name}_differs")

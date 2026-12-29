@@ -66,7 +66,7 @@ OLDER = re.compile(
 )
 ASYNC = re.compile(
     r"wire=async-v1 kind=(settle|refund) mode=(sync|async) candidates=[1s] "
-    rf"route=(chat\.completions|responses|decide) stream=[tf] raw={CLASSES}{{5}} usage={CLASSES}{{6}} "
+    rf"route=(chat\.completions|responses|messages|decide) stream=[tf] raw={CLASSES}{{5}} usage={CLASSES}{{6}} "
     rf"charge=[01sml] observed={CLASSES}{{22}}"
 )
 VERDICT = re.compile(

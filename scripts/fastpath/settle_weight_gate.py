@@ -167,7 +167,11 @@ def _route(name: str) -> Route:
             r"at_ms=(?P<at_ms>0|[1-9][0-9]*) "
             r"totals=(?P<totals>\{[^{}]*\})"
             r"(?: held_back=(?P<held_back>\{[^{}]*\}))?"
-            + (r"(?: not_streaming=(?P<not_streaming>\{[^{}]*\}))?" if name == "settle" else "")
+            + (
+                r"(?: not_streaming=(?P<not_streaming>\{[^{}]*\}))?"
+                r"(?: messages=(?P<messages>\{[^{}]*\}))?"
+                if name == "settle" else ""
+            )
             + r"\s*$"
         ),
         differs=re.compile(rf"^fastpath\.{name}_differs\b"),
@@ -964,15 +968,27 @@ def _parse_settle_line(node: str, match: re.Match[str], invocation_id: str) -> S
             if not isinstance(key, str) or not key:
                 raise Refused(f"process {process} held_back has invalid key {key!r}")
             _non_neg_int(val, f"process {process} held_back.{key}")
-    not_streaming_raw = match.group("not_streaming") if "not_streaming" in match.re.groupindex else None
-    if not_streaming_raw is not None:
-        not_streaming = _loads_strict(not_streaming_raw, f"process {process} not_streaming")
-        if not isinstance(not_streaming, dict):
-            raise Refused(f"process {process} not_streaming must be a JSON object")
-        for key, val in not_streaming.items():
-            if not isinstance(key, str) or not key:
-                raise Refused(f"process {process} not_streaming has invalid key {key!r}")
-            _non_neg_int(val, f"process {process} not_streaming.{key}")
+    subsets: dict[str, dict[str, int]] = {}
+    for subset in ("not_streaming", "messages"):
+        subset_raw = match.group(subset) if subset in match.re.groupindex else None
+        if subset_raw is not None:
+            subset_map = _loads_strict(subset_raw, f"process {process} {subset}")
+            if not isinstance(subset_map, dict):
+                raise Refused(f"process {process} {subset} must be a JSON object")
+            cleaned_subset: dict[str, int] = {}
+            for key, val in subset_map.items():
+                if not isinstance(key, str) or not key:
+                    raise Refused(f"process {process} {subset} has invalid key {key!r}")
+                count = _non_neg_int(val, f"process {process} {subset}.{key}")
+                if key == "arrived" or count > totals.get(key, 0):
+                    raise Refused(f"process {process} {subset}.{key} exceeds totals")
+                cleaned_subset[key] = count
+            subsets[subset] = cleaned_subset
+    ns_counts, msg_counts = subsets.get("not_streaming", {}), subsets.get("messages", {})
+    if ns_counts and msg_counts:
+        for key in ns_counts.keys() | msg_counts.keys():
+            if ns_counts.get(key, 0) + msg_counts.get(key, 0) > totals.get(key, 0):
+                raise Refused(f"process {process} not_streaming and messages.{key} exceed totals")
     return SettleLine(
         node=node,
         process=process,

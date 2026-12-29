@@ -162,7 +162,7 @@ SELECT_ROUTE = "responses.polyphemus.select"
 PARTNER_PREFIX = "partner."
 ROUTE_WORDS = ("none", OTHER, "select", "partner.top_level", "partner.internal", "partner")
 # What the async-v1 wire's schema allows (billing_snapshot.TerminalEnvelope).
-ASYNC_ROUTES = ("chat.completions", "responses", "decide")
+ASYNC_ROUTES = ("chat.completions", "responses", "messages", "decide")
 # Not part of a settle's shape: who it is for, and what never reaches a record.
 OLDER_SKIPPED = frozenset({"authorization_id", "cache_affinity_key", "cache_affinity_explicit"})
 # A settle the older wire answers 503 before it is tried: the key has its
@@ -1029,11 +1029,11 @@ HEARTBEAT_RULES = RunningTotals(
 # which a minute's count that is carried from one line to the next cannot
 # give, and of it the hours that began after the size did: a settle that was
 # admitted then is in a window of the size's. There is a name for each step's
-# hour: two days of step 8's, and while step 17 has a share too, a day and a half
-# of both, which is more than a size lasts. 72 are as many as a line under
-# LINE_BYTES has room for.
+# hour: two days of step 8's, and while step 15 or 17 has a share too, a day and a
+# half of two steps or a day of all three, which is more than a size lasts. 72 are
+# as many as a line under LINE_BYTES has room for.
 HELD_BACK_NAMES = 48
-HELD_BACK_NAMES_OF_TWO = 72
+HELD_BACK_NAMES_OF_MORE = 72
 HELD_BACK = RunningTotals("settle_held_back", keep=HELD_BACK_NAMES)
 
 
@@ -1042,7 +1042,11 @@ def start_held_back(settings: Settings) -> None:
     back writes the line from its first minute, since a size's gate reads the
     last of a process's lines before the size's end."""
     HELD_BACK.on = settings.fastpath_marked_settles
-    HELD_BACK.keep = HELD_BACK_NAMES_OF_TWO if settings.fastpath_not_streaming_percent else HELD_BACK_NAMES
+    HELD_BACK.keep = (
+        HELD_BACK_NAMES_OF_MORE
+        if settings.fastpath_not_streaming_percent or settings.fastpath_messages_percent
+        else HELD_BACK_NAMES
+    )
 
 
 ALL: tuple[MinuteCounts, ...] = ()

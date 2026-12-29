@@ -1838,3 +1838,72 @@ func TestParseOpenMarkedRowLeasedNotStreaming(t *testing.T) {
 		t.Fatalf("not_streaming + settle: got ask=%v reason=%q, want %q", gotAsk, gotReason, ReasonNotAsWritten)
 	}
 }
+
+func TestParseOpenMarkedRowLeasedMessages(t *testing.T) {
+	cases := loadCheckedInSettleCases(t)
+	for _, tc := range []struct {
+		name         string
+		providerName string
+		wantStreamed bool
+		wantCharge   int64
+	}{
+		{"leased_messages_stream_includes_cache", "Fixture Provider", true, 253},
+		{"leased_messages_non_stream_includes_cache", "Fixture Provider", false, 253},
+		{"leased_messages_stream_excludes_cache", "Anthropic", true, 319},
+		{"leased_messages_non_stream_excludes_cache", "Anthropic", false, 319},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var base *settleCase
+			for i := range cases {
+				if cases[i].Name == tc.name {
+					base = &cases[i]
+					break
+				}
+			}
+			if base == nil {
+				t.Fatalf("missing %s vector", tc.name)
+			}
+			s := base.Settle.toSettle()
+			if s.RouteType != "messages" || s.Streamed != tc.wantStreamed || s.Charge != tc.wantCharge {
+				t.Fatalf("settle = {route:%q streamed:%v charge:%d}, want messages/%v/%d",
+					s.RouteType, s.Streamed, s.Charge, tc.wantStreamed, tc.wantCharge)
+			}
+			row := base.Row.toSettleRow(t)
+
+			// Valid leased_messages row with mark "settle" is accepted.
+			ask, reason := Compose(&s, row, tc.providerName)
+			if ask == nil || reason != "" {
+				t.Fatalf("leased_messages + settle: got ask=%v reason=%q, want accepted", ask, reason)
+			}
+			if ask.Settle.Charge != tc.wantCharge {
+				t.Fatalf("ask.Settle.Charge = %d, want %d", ask.Settle.Charge, tc.wantCharge)
+			}
+
+			// leased_messages with second mark "settle,hb" is ReasonNotAsWritten.
+			secondMark := row
+			secondMark.LeaseMark = spanner.NullString{StringVal: marks.SettlesAndHeartbeats, Valid: true}
+			secondMark.Payload = spanner.NullString{
+				StringVal: strings.Replace(row.Payload.StringVal, `"lease_mark":"settle"`, `"lease_mark":"settle,hb"`, 1),
+				Valid:     true,
+			}
+			if gotAsk, gotReason := Compose(&s, secondMark, tc.providerName); gotAsk != nil || gotReason != ReasonNotAsWritten {
+				t.Fatalf("leased_messages + settle,hb: got ask=%v reason=%q, want %q", gotAsk, gotReason, ReasonNotAsWritten)
+			}
+
+			// Plain route reason with mark "settle" stays refused as ReasonNotAsWritten.
+			plainRoute := row
+			plainRoute.Payload = spanner.NullString{
+				StringVal: strings.Replace(
+					row.Payload.StringVal,
+					`"stage_d_reason":"`+gwauth.StageDLeasedMessages+`"`,
+					`"stage_d_reason":"route"`,
+					1,
+				),
+				Valid: true,
+			}
+			if gotAsk, gotReason := Compose(&s, plainRoute, tc.providerName); gotAsk != nil || gotReason != ReasonNotAsWritten {
+				t.Fatalf("route + settle: got ask=%v reason=%q, want %q", gotAsk, gotReason, ReasonNotAsWritten)
+			}
+		})
+	}
+}

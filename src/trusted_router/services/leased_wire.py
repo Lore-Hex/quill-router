@@ -71,12 +71,11 @@ from typing import Any
 
 from trusted_router.config import Settings
 from trusted_router.services import fastpath_marks, shape_counts
+from trusted_router.services.fastpath_shares import STEP_SETTLES
 from trusted_router.storage_models import GatewayAuthorization
 
 WIRE_ASYNC = "async-v1"
 WIRE_OLDER = "older"
-HELD_BACK_STEP = "step=8"
-HELD_BACK_NOT_STREAMING_STEP = "step=17"
 
 
 def _instant(value: str | None) -> dt.datetime | None:
@@ -122,12 +121,12 @@ def heartbeats(seq: int | None) -> str:
     return "1" if seq == 1 else "2-9" if seq < 10 else "10+"
 
 
-def held_back_name(admitted: dt.datetime, *, step: str = HELD_BACK_STEP) -> str:
+def held_back_name(admitted: dt.datetime, *, step: int = STEP_SETTLES) -> str:
     """The name that a held-back settle is counted under: the step, and the UTC
     hour in which its request was admitted. Of one width, so that the names are
     in the order of their hours."""
     hour = admitted.astimezone(dt.UTC)
-    return f"{step} admitted={hour.year:04d}-{hour.month:02d}-{hour.day:02d}T{hour.hour:02d}"
+    return f"step={step} admitted={hour.year:04d}-{hour.month:02d}-{hour.day:02d}T{hour.hour:02d}"
 
 
 def settled(
@@ -152,14 +151,10 @@ def settled(
             f" wire={WIRE_ASYNC if wire == WIRE_ASYNC else WIRE_OLDER} age={age}"
             f" seq={seq}"
         )
-        if not closed and fastpath_marks.held_back_of(settings, authorization):
-            admitted = _instant(authorization.created_at)
-            if admitted is not None:
-                shape_counts.HELD_BACK.add(held_back_name(admitted))
-        elif not closed and fastpath_marks.not_streaming_held_back_of(settings, authorization):
-            admitted = _instant(authorization.created_at)
-            if admitted is not None:
-                shape_counts.HELD_BACK.add(held_back_name(admitted, step=HELD_BACK_NOT_STREAMING_STEP))
+        step = None if closed else fastpath_marks.held_back_of(settings, authorization)
+        admitted = _instant(authorization.created_at)
+        if step is not None and admitted is not None:
+            shape_counts.HELD_BACK.add(held_back_name(admitted, step=step))
     except Exception:  # noqa: BLE001, S110 - a count never fails a settle
         pass
 

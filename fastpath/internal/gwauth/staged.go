@@ -20,10 +20,10 @@ type Staged struct {
 	inserted     []byte
 	readBack     []byte
 	async        Async
-	// pricing is the frozen pricing snapshot (StageDOK stream or step 17
-	// non-streaming), "" for any other request.
+	// pricing is the frozen pricing snapshot (StageDOK stream, step 17
+	// non-streaming, or step 15 messages), "" for any other request.
 	pricing            string
-	notStreamingFrozen bool
+	leasedSnapshotStep int
 }
 
 // Stage builds the rows' fields and encodes the 200 body but its timing.
@@ -50,6 +50,9 @@ func Stage(in ComposeInput) (Staged, error) {
 	in.Candidates = slices.Clone(in.Candidates)
 	in.Regions = slices.Clone(in.Regions)
 
+	if in.LeasedSnapshotReason != "" && !LeasedSnapshot(in.LeasedSnapshotReason) {
+		return Staged{}, composeErr("unknown leased snapshot reason %q", in.LeasedSnapshotReason)
+	}
 	if in.Async != nil {
 		a := *in.Async
 		a.Request.RequestedParameters = slices.Clone(a.Request.RequestedParameters)
@@ -57,18 +60,19 @@ func Stage(in ComposeInput) (Staged, error) {
 	}
 	// The async-v1 additions, priced at the same instant as the estimate:
 	// the evaluator's price epoch is chosen by the instant's unix seconds.
-	async, err := asyncAdditions(in.Async, in.Candidates, in.At.Unix())
+	async, err := asyncAdditions(in.Async, in.Candidates, in.At.Unix(), in.LeasedSnapshotReason == StageDLeasedMessages)
 	if err != nil {
 		return Staged{}, err
 	}
 
-	// A stream Stage D lets in, or a non-streaming request covered at step 17:
-	// freeze prices at the estimate's epoch. Step 17 leaves stream nil so
-	// responseData stays byte-for-byte identical to today's answer.
+	// A stream Stage D lets in, a non-streaming request covered at step 17, or
+	// a messages request covered at step 15: freeze prices at the estimate's
+	// epoch. Steps 15 and 17 leave stream nil so responseData stays as today's
+	// answer (with step 15's ticket when asked).
 	var stream *streamPricing
 	var frozenSnapshot string
 	rowStageDReason := in.StageDReason
-	notStreamingFrozen := false
+	leasedSnapshotStep := 0
 	if in.StageDReason == StageDOK {
 		canonical, candidates, err := pricingSnapshot(in.Candidates, in.At.Unix())
 		if err != nil {
@@ -76,14 +80,18 @@ func Stage(in ComposeInput) (Staged, error) {
 		}
 		stream = &streamPricing{snapshot: canonical, candidates: candidates}
 		frozenSnapshot = canonical
-	} else if in.FreezesNotStreaming {
+	} else if LeasedSnapshot(in.LeasedSnapshotReason) {
 		canonical, _, err := pricingSnapshot(in.Candidates, in.At.Unix())
 		if err != nil {
 			return Staged{}, err
 		}
 		frozenSnapshot = canonical
-		rowStageDReason = StageDLeasedNotStreaming
-		notStreamingFrozen = true
+		rowStageDReason = in.LeasedSnapshotReason
+		if in.LeasedSnapshotReason == StageDLeasedMessages {
+			leasedSnapshotStep = marks.StepMessages
+		} else {
+			leasedSnapshotStep = marks.StepNotStreaming
+		}
 	}
 
 	generationID := GenerationID(in.AuthorizationID)
@@ -119,7 +127,7 @@ func Stage(in ComposeInput) (Staged, error) {
 		readBack:           readBack,
 		async:              async,
 		pricing:            frozenSnapshot,
-		notStreamingFrozen: notStreamingFrozen,
+		leasedSnapshotStep: leasedSnapshotStep,
 	}
 	return staged, nil
 }
@@ -137,7 +145,7 @@ func (s Staged) Input() ComposeInput { return s.in }
 // Admission is what the lease is told that the authorization is admitted with
 // (marks.Admission): "" when the workspace's settles are not marked.
 func (in ComposeInput) Admission() string {
-	if !in.MarksSettles && !in.FreezesNotStreaming {
+	if !in.MarksSettles && !LeasedSnapshot(in.LeasedSnapshotReason) {
 		return ""
 	}
 	return marks.Admission(in.AuthorizationID, in.ReservationID, in.IdempotencyScope, in.IdempotencyFingerprint, in.Estimate)
@@ -178,15 +186,16 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 	}
 	// Python's fastpath_marks.lease_mark. A stream Stage D let in is marked by
 	// step 8's hundredth and may also carry the second mark at step 12. A
-	// non-streaming request that froze its prices at step 17 gets settles alone,
-	// never the second mark, by step 17's hundredth (never step 8's).
+	// leased request that froze its prices without heartbeats (step 17 or step
+	// 15) gets settles alone, never the second mark, by its own step's
+	// hundredth (never step 8's).
 	mark := ""
 	if in.MarksSettles && in.StageDReason == StageDOK && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepSettles) {
 		mark = marks.Settles
 		if in.MarksHeartbeats && !marks.HeldBack(in.AuthorizationID, marks.StepHeartbeats) {
 			mark = marks.SettlesAndHeartbeats
 		}
-	} else if s.notStreamingFrozen && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepNotStreaming) {
+	} else if s.leasedSnapshotStep != 0 && pricing != nil && !marks.HeldBack(in.AuthorizationID, s.leasedSnapshotStep) {
 		mark = marks.Settles
 	}
 	expiresAt := in.At.Add(reservationTTL)

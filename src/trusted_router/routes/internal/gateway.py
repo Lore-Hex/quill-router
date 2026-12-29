@@ -246,6 +246,8 @@ from trusted_router.stage_d import (
     ESTIMATED_USAGE_SNAPSHOT_MODELS,
     ESTIMATED_USAGE_SNAPSHOT_REASON,
     FETCH_SNAPSHOT_REASON,
+    LEASED_SNAPSHOT_REASONS,
+    MESSAGES_SNAPSHOT_REASON,
     NOT_STREAMING_SNAPSHOT_REASON,
     SPEECH_SNAPSHOT_REASON,
     TRANSCRIPTION_SNAPSHOT_REASON,
@@ -2313,24 +2315,24 @@ def _authorize_gateway_sync_impl(
                 "upstream_model": endpoint.upstream_id, "usage_type": model_usage_type.value,
                 "estimate_micro": estimate,
             }}
-        # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
-        # section 12.4, PR 4): with fastpath_stream_ceiling, a stream whose
-        # reservation is below its estimate is admitted with the estimate as
-        # its ceiling, and its owner cuts it there; 0 sends none.
-        stream_ceiling = _fastpath.stream_ceiling(
-            enabled=settings.fastpath_stream_ceiling, stream=bool(body.stream),
-            reservation=reservation, estimate=estimate,
-        )
-        # Step 17 (docs/design/fast-admission-not-streaming.md section 2):
-        # compute the frozen snapshot before admission so nothing that can raise
-        # comes between admission and the row write. Attached only if a lease
-        # admits the request; the local stage_d_reason and the response stay
-        # unchanged.
-        not_streaming_snapshot = None
-        if (
-            settings.fastpath_freezes_not_streaming_of(workspace.id)
-            and body.stream is not True
+        # Steps 15 and 17 (fast-admission-messages.md and
+        # fast-admission-not-streaming.md, section 2): compute the frozen
+        # snapshot before admission so nothing that can raise comes between
+        # admission and the row write. Attached only if a lease admits the
+        # request; the local stage_d_reason and the response stay unchanged
+        # (except for step 15's ticket when asked).
+        leased_snapshot_reason: str | None = None
+        if body.route_type == "messages" and settings.fastpath_freezes_messages_of(workspace.id):
+            leased_snapshot_reason = MESSAGES_SNAPSHOT_REASON
+        elif (
+            body.stream is not True
             and body.route_type in {"chat.completions", "responses"}
+            and settings.fastpath_freezes_not_streaming_of(workspace.id)
+        ):
+            leased_snapshot_reason = NOT_STREAMING_SNAPSHOT_REASON
+        leased_snapshot = None
+        if (
+            leased_snapshot_reason is not None
             and pricing_snapshot is None
             and standard_endpoint_pricing
             and endpoint_candidates
@@ -2347,12 +2349,25 @@ def _authorize_gateway_sync_impl(
             and bool(boot_context["boot_verified"])
             and getattr(_typed_store, "request_record_write_mode", "legacy") == "typed"
         ):
-            not_streaming_snapshot = canonical_pricing_snapshot(
+            leased_snapshot = canonical_pricing_snapshot(
                 endpoint_pricing_document(
                     effective_endpoint(candidate_endpoint, at=pricing_effective_at)
                     for _candidate_model, candidate_endpoint in endpoint_candidates
                 )
             )
+        else:
+            leased_snapshot_reason = None
+        # A leased /v1/messages request sends no heartbeats, so the lease is
+        # asked as for one that does not stream.
+        heartbeats_will_come = bool(body.stream) and leased_snapshot_reason != MESSAGES_SNAPSHOT_REASON
+        # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
+        # section 12.4, PR 4): with fastpath_stream_ceiling, a stream whose
+        # reservation is below its estimate is admitted with the estimate as
+        # its ceiling, and its owner cuts it there; 0 sends none.
+        stream_ceiling = _fastpath.stream_ceiling(
+            enabled=settings.fastpath_stream_ceiling, stream=heartbeats_will_come,
+            reservation=reservation, estimate=estimate,
+        )
         # The fast path's pilot (docs/design/fast-admission-pilot.md): a
         # request in the cohort is admitted by the front door under a lease,
         # and the typed store then reserves nothing for it; any other answer,
@@ -2371,7 +2386,7 @@ def _authorize_gateway_sync_impl(
                 authorization_id=authorization_id,
                 # The lease holds the reservation; the row keeps the estimate.
                 estimate=reservation,
-                stream=bool(body.stream),
+                stream=heartbeats_will_come,
                 standard_endpoint_pricing=standard_endpoint_pricing,
                 # Every candidate priced in credits: a BYOK fallback books no
                 # credit usage today, and a lease would charge it.
@@ -2495,15 +2510,15 @@ def _authorize_gateway_sync_impl(
                     expires_at=expires_at,
                     window_limits=window_limits or None,
                     pricing_snapshot=(
-                        not_streaming_snapshot
-                        if admitted is not None and not_streaming_snapshot is not None
+                        leased_snapshot
+                        if admitted is not None and leased_snapshot is not None
                         else pricing_snapshot
                     ),
                     candidate_tariffs=candidate_tariffs,
                     video_pricing_snapshot=video_snapshot,
                     stage_d_reason=(
-                        NOT_STREAMING_SNAPSHOT_REASON
-                        if admitted is not None and not_streaming_snapshot is not None
+                        leased_snapshot_reason
+                        if admitted is not None and leased_snapshot_reason is not None
                         else stage_d_reason
                     ),
                     stage_d_prompt_tokens=input_tokens,
@@ -4120,7 +4135,7 @@ def _gateway_authorize_response(
             # Eligible requests bill the served endpoint's authorization-time
             # snapshot, including on retries after a catalog refresh.
             "candidate_cost_reporting": (
-                authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
+                authorization.stage_d_reason not in LEASED_SNAPSHOT_REASONS
                 and billing_pricing_snapshot(authorization) is not None
             ),
             # The gateway refuses an aligned-only request without this answer.

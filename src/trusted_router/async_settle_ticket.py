@@ -35,7 +35,7 @@ class TicketClaims(Frozen):
     epoch: UInt
     snapshot_version: Literal[1]
     snapshot_hash: Digest
-    route_type: Literal["chat.completions", "responses", "decide"]
+    route_type: Literal["chat.completions", "responses", "messages", "decide"]
     streamed: Annotated[bool, Field(strict=True)]
     reservation_id: NativeIdentity
     settle_origin: Literal["typed"]

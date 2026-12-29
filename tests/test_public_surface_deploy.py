@@ -416,6 +416,8 @@ def test_the_fleet_page_reads_the_follow_ups_heartbeat_exactly_while_the_control
                 {"name": "TR_FASTPATH_HEARTBEAT_MARK_PERCENT", "value": "10"},
                 {"name": "TR_FASTPATH_NOT_STREAMING_PERCENT", "value": "10"},
                 {"name": "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING", "value": "true"},
+                {"name": "TR_FASTPATH_MESSAGES_PERCENT", "value": "10"},
+                {"name": "TR_FASTPATH_EDGE_SETTLE_MESSAGES", "value": "true"},
             ]
             response = json.dumps(revision, separators=(",", ":"))
         responses.append((pattern, response))
@@ -440,6 +442,7 @@ def test_the_fleet_page_reads_the_follow_ups_heartbeat_exactly_while_the_control
         assert settings.stripe_secret_key is None and not settings.fastpath_marked_settles
         assert not settings.fastpath_marked_heartbeats and settings.fastpath_heartbeat_mark_percent == 0
         assert settings.fastpath_not_streaming_percent == 0 and not settings.fastpath_edge_settle_not_streaming
+        assert settings.fastpath_messages_percent == 0 and not settings.fastpath_edge_settle_messages
 
 
 def _traffic_calls(run) -> list[list[str]]:

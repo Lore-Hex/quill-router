@@ -355,19 +355,26 @@ def _settings(case: dict[str, Any]) -> Settings:
         fastpath_heartbeat_mark_workspaces=",".join(policy.get("fastpath_heartbeat_mark_workspaces", ())),
         fastpath_heartbeat_mark_percent=policy.get("fastpath_heartbeat_mark_percent", 0),
         fastpath_not_streaming_percent=policy.get("fastpath_not_streaming_percent", 0),
+        fastpath_messages_percent=policy.get("fastpath_messages_percent", 0),
         fastpath_heartbeat_fields=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
         fastpath_heartbeat_rules=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
         fastpath_marked_heartbeats=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
         fastpath_full_record=any(
-            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_"))
+            name.startswith(
+                ("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_", "fastpath_messages_")
+            )
             for name in policy
         ),
         fastpath_marked_settles=any(
-            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_"))
+            name.startswith(
+                ("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_", "fastpath_messages_")
+            )
             for name in policy
         ),
         fastpath_settle_followups=any(
-            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_"))
+            name.startswith(
+                ("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_", "fastpath_messages_")
+            )
             for name in policy
         ),
     )
@@ -1142,6 +1149,11 @@ def test_go_rows_with_lease_id_are_the_rows_python_writes(case_name: str) -> Non
         expected_mark: str | None = None
     elif case_name.startswith("answer:mark:ns:"):
         if any(part in case_name for part in ("held_back_step17", "percent:11:", "route_messages")):
+            expected_mark = None
+        else:
+            expected_mark = "settle"
+    elif case_name.startswith("answer:mark:msg:"):
+        if any(part in case_name for part in ("held_back_step15", "percent:76:", "route_chat")):
             expected_mark = None
         else:
             expected_mark = "settle"

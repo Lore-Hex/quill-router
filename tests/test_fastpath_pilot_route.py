@@ -1725,3 +1725,287 @@ def test_not_streaming_snapshot_is_computed_before_fastpath_admission(
         gateway._authorize_gateway_sync(_request(), _body(key.hash), settings)
     assert door.seen == []
 
+
+def _auth_id_for_step15(*, held_back_step15: bool, skip: int = 0) -> str:
+    from trusted_router.services.fastpath_shares import STEP_MESSAGES, held_back
+
+    seen = 0
+    for i in range(1, 2_000):
+        candidate = f"gwa-{i:032x}"
+        if held_back(candidate, STEP_MESSAGES) is held_back_step15:
+            if seen == skip:
+                return candidate
+            seen += 1
+    raise AssertionError("no matching authorization id")
+
+
+def _messages_pilot(**overrides: Any) -> Settings:
+    options: dict[str, Any] = {
+        "stage_d_eligibility_enabled": True,
+        "stage_d_pilot_workspace_ids": WORKSPACE,
+        "fastpath_pilot_streams": True,
+        "fastpath_stream_ceiling": True,
+        "fastpath_full_record": True,
+        "fastpath_marked_settles": True,
+        "fastpath_settle_followups": True,
+        "fastpath_settle_mark_percent": 100,
+    }
+    options.update(overrides)
+    return _pilot(**options)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+def test_messages_stream_and_non_stream_off_and_on(
+    door: _Door, monkeypatch: pytest.MonkeyPatch, stream: bool,
+) -> None:
+    """Step 15: with percent 0, a messages stream is not leased (reason route)
+    and a non-stream stays unfrozen. With percent 100, both are leased with
+    Stream=False and no Ceiling, get leased_messages + pricing_snapshot +
+    heartbeat_seq=0 + lease_mark='settle' (never 'settle,hb'), and keep their
+    existing authorize answer."""
+    from trusted_router.stage_d import MESSAGES_SNAPSHOT_REASON, parse_pricing_snapshot
+
+    store, _database, key = _seed_with_lease()
+    door.answers["/v1/authorize"] = ADMIT_WITH_LEASE
+    off = _messages_pilot(fastpath_messages_percent=0)
+    on = _messages_pilot(
+        fastpath_messages_percent=100,
+        fastpath_heartbeat_fields=True,
+        fastpath_heartbeat_rules=True,
+        fastpath_marked_heartbeats=True,
+        fastpath_heartbeat_mark_percent=100,
+    )
+    expected_answer_reason = "route" if stream else "not_streaming"
+
+    # Percent 0: stream is passed over (not leased); non-stream is leased unfrozen.
+    req_body = _body(key.hash, route_type="messages", stream=stream, max_output_tokens=16_384)
+    baseline = gateway._authorize_gateway_sync(_request(), req_body, off)["data"]
+    baseline_row = store.get_gateway_authorization(baseline["authorization_id"])
+    assert baseline_row is not None
+    assert baseline["stage_d"] == {"eligible": False, "reason": expected_answer_reason}
+    assert baseline["candidate_cost_reporting"] is False
+    assert "candidate_prices" not in baseline and "cap_micro" not in baseline
+    assert baseline_row.pricing_snapshot is None
+    assert baseline_row.heartbeat_seq is None
+    assert baseline_row.stage_d_reason == expected_answer_reason
+    assert baseline_row.lease_mark is None
+    if stream:
+        assert baseline_row.fastpath_envelope is None and door.seen == []
+    else:
+        assert baseline_row.fastpath_envelope == "sealed-pilot" and len(door.seen) == 1
+
+    # Percent 100: both stream and non-stream are leased with Stream=False, Ceiling=0.
+    door.seen.clear()
+    monkeypatch.setattr(gateway, "_new_gateway_authorization_id", lambda: _auth_id_for_step15(held_back_step15=False))
+    frozen = gateway._authorize_gateway_sync(_request(), req_body, on)["data"]
+    assert _without_per_request_fields(frozen) == _without_per_request_fields(baseline)
+    assert frozen["stage_d"] == {"eligible": False, "reason": expected_answer_reason}
+    assert frozen["candidate_cost_reporting"] is False
+    assert "candidate_prices" not in frozen and "cap_micro" not in frozen
+    assert len(door.seen) == 1
+    path, sent = door.seen[0]
+    assert path == "/v1/authorize"
+    assert sent["Stream"] is False
+    assert sent.get("Ceiling", 0) == 0
+
+    row = store.get_gateway_authorization(frozen["authorization_id"])
+    assert row is not None
+    assert row.fastpath_envelope == "sealed-pilot"
+    assert row.stage_d_reason == MESSAGES_SNAPSHOT_REASON
+    assert row.pricing_snapshot is not None
+    assert parse_pricing_snapshot(row.pricing_snapshot)["candidates"]
+    assert row.heartbeat_seq == 0
+    # Even with heartbeat marks at 100%, a messages row never gets settle,hb.
+    assert row.lease_mark == "settle"
+
+    # Step 15 hundredth: freezes prices with leased_messages, but gets no mark.
+    monkeypatch.setattr(gateway, "_new_gateway_authorization_id", lambda: _auth_id_for_step15(held_back_step15=True))
+    held_data = gateway._authorize_gateway_sync(_request(), req_body, on)["data"]
+    held_row = store.get_gateway_authorization(held_data["authorization_id"])
+    assert held_row is not None
+    assert held_row.stage_d_reason == MESSAGES_SNAPSHOT_REASON
+    assert held_row.pricing_snapshot is not None
+    assert held_row.heartbeat_seq == 0
+    assert held_row.lease_mark is None
+
+    # Front door declines (Status: off): row stays as today.
+    door.answers["/v1/authorize"] = {"Status": "off"}
+    monkeypatch.setattr(gateway, "_new_gateway_authorization_id", lambda: _auth_id_for_step15(held_back_step15=False, skip=1))
+    declined = gateway._authorize_gateway_sync(_request(), req_body, on)["data"]
+    declined_row = store.get_gateway_authorization(declined["authorization_id"])
+    assert declined_row is not None
+    assert declined_row.fastpath_envelope is None
+    assert declined_row.pricing_snapshot is None
+    assert declined_row.heartbeat_seq is None
+    assert declined_row.stage_d_reason == expected_answer_reason
+    assert declined_row.lease_mark is None
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+def test_messages_exclusions_each_single_condition_refused(
+    door: _Door, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stream: bool,
+) -> None:
+    """First proves the unchanged baseline is admitted with leased_messages,
+    then changes one condition per refusal case and checks it stays out."""
+    from tests.pinned_manifests import serve_committed_route
+    from trusted_router.services.fastpath_shares import STEP_MESSAGES, share
+    from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_REASON, MESSAGES_SNAPSHOT_REASON
+    from trusted_router.storage_models import OAuthApp
+
+    store, _database, key = _seed_with_lease()
+    door.answers["/v1/authorize"] = ADMIT_WITH_LEASE
+    ids = iter(_auth_id_for_step15(held_back_step15=False, skip=i) for i in range(20))
+    monkeypatch.setattr(gateway, "_new_gateway_authorization_id", lambda: next(ids))
+    covered = _messages_pilot(fastpath_messages_percent=100)
+    expected_unfrozen_reason = "route" if stream else "not_streaming"
+
+    # Baseline: unchanged messages request IS admitted with leased_messages.
+    base_row = store.get_gateway_authorization(
+        gateway._authorize_gateway_sync(
+            _request(), _body(key.hash, route_type="messages", stream=stream), covered,
+        )["data"]["authorization_id"]
+    )
+    assert base_row is not None
+    assert base_row.fastpath_envelope == "sealed-pilot"
+    assert base_row.stage_d_reason == MESSAGES_SNAPSHOT_REASON
+    assert base_row.pricing_snapshot is not None
+    assert base_row.heartbeat_seq == 0
+    assert base_row.lease_mark == "settle"
+
+    # 1. Uncovered workspace (percent equal to workspace share).
+    uncovered = _messages_pilot(fastpath_messages_percent=share(WORKSPACE, STEP_MESSAGES))
+    row = store.get_gateway_authorization(
+        gateway._authorize_gateway_sync(
+            _request(), _body(key.hash, route_type="messages", stream=stream), uncovered,
+        )["data"]["authorization_id"]
+    )
+    assert row is not None and row.pricing_snapshot is None and row.stage_d_reason == expected_unfrozen_reason
+    assert row.lease_mark is None
+    assert (row.fastpath_envelope is None) is stream
+
+    # 2. Claude web search (additional_cost_reservation_microdollars > 0).
+    row = store.get_gateway_authorization(
+        gateway._authorize_gateway_sync(
+            _request(),
+            _body(key.hash, route_type="messages", stream=stream, additional_cost_reservation_microdollars=10_000),
+            covered,
+        )["data"]["authorization_id"]
+    )
+    assert row is not None and row.pricing_snapshot is None and row.stage_d_reason == expected_unfrozen_reason
+    assert row.lease_mark is None
+
+    # 3. Receipt fee (inference_receipt=True).
+    row = store.get_gateway_authorization(
+        gateway._authorize_gateway_sync(
+            _request(), _body(key.hash, route_type="messages", stream=stream, inference_receipt=True), covered,
+        )["data"]["authorization_id"]
+    )
+    assert row is not None and row.pricing_snapshot is None and row.stage_d_reason == expected_unfrozen_reason
+    assert row.lease_mark is None
+
+    # 4. App markup.
+    markup_owner = store.ensure_user("pilot-markup@example.com")
+    markup_owner.identity_status = "approved"
+    markup_owner.identity_verified_name = "Pilot Owner"
+    store._write_entity("user", markup_owner.id, markup_owner)
+    markup_app = OAuthApp(
+        id="app-markup-msg", owner_user_id=markup_owner.id, name="Markup App",
+        redirect_uris=["https://app.example/cb"], markup_basis_points=500,
+    )
+    store.create_oauth_app(markup_app)
+    _raw_markup, markup_key = store.api_keys.create(
+        workspace_id=WORKSPACE, name="markup-key", creator_user_id=markup_owner.id, app_id=markup_app.id,
+    )
+    row = store.get_gateway_authorization(
+        gateway._authorize_gateway_sync(
+            _request(), _body(markup_key.hash, route_type="messages", stream=stream), covered,
+        )["data"]["authorization_id"]
+    )
+    assert row is not None and row.app_markup_basis_points == 500
+    assert row.pricing_snapshot is None and row.stage_d_reason == expected_unfrozen_reason
+    assert row.lease_mark is None
+
+    # 5. Service tier (first show the same model without service_tier is admitted).
+    priority_model = "openai/gpt-5.6-luna"
+    tier_base = store.get_gateway_authorization(
+        gateway._authorize_gateway_sync(
+            _request(), _body(key.hash, route_type="messages", stream=stream, model=priority_model), covered,
+        )["data"]["authorization_id"]
+    )
+    assert tier_base is not None and tier_base.stage_d_reason == MESSAGES_SNAPSHOT_REASON
+    assert tier_base.pricing_snapshot is not None and tier_base.lease_mark == "settle"
+    row = store.get_gateway_authorization(
+        gateway._authorize_gateway_sync(
+            _request(),
+            _body(key.hash, route_type="messages", stream=stream, model=priority_model, service_tier="priority"),
+            covered,
+        )["data"]["authorization_id"]
+    )
+    assert row is not None and row.fastpath_envelope is None
+    assert row.pricing_snapshot is None and row.stage_d_reason == expected_unfrozen_reason
+    assert row.lease_mark is None
+
+    # 6. Abliterate estimated usage beside another model stays unfrozen; alone keeps its own reason.
+    estimated = "abliterate/abliterate-0.3-fast"
+    serve_committed_route(monkeypatch, tmp_path, f"{estimated}@abliterate/prepaid")
+    row = store.get_gateway_authorization(
+        gateway._authorize_gateway_sync(
+            _request(),
+            _body(key.hash, route_type="messages", stream=stream, model=MODEL, models=[MODEL, estimated]),
+            covered,
+        )["data"]["authorization_id"]
+    )
+    assert row is not None and row.pricing_snapshot is None and row.stage_d_reason == expected_unfrozen_reason
+    assert row.lease_mark is None
+
+    alone = store.get_gateway_authorization(
+        gateway._authorize_gateway_sync(
+            _request(), _body(key.hash, route_type="messages", stream=stream, model=estimated), covered,
+        )["data"]["authorization_id"]
+    )
+    assert alone is not None and alone.stage_d_reason == ESTIMATED_USAGE_SNAPSHOT_REASON and alone.lease_mark is None
+
+    # 7. Non-messages route (chat.completions with step 17 off) is not frozen by step 15.
+    if not stream:
+        chat_row = store.get_gateway_authorization(
+            gateway._authorize_gateway_sync(
+                _request(), _body(key.hash, route_type="chat.completions", stream=False), covered,
+            )["data"]["authorization_id"]
+        )
+        assert chat_row is not None and chat_row.pricing_snapshot is None and chat_row.stage_d_reason == "not_streaming"
+        assert chat_row.lease_mark is None
+
+
+def test_messages_stream_settle_records_streamed_true_on_older_wire(
+    door: _Door, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A leased messages stream is admitted with Stream=False, and its settle
+    on the older wire records streamed=True in generation, activity, and benchmark."""
+    from trusted_router.stage_d import MESSAGES_SNAPSHOT_REASON
+
+    store, _database, key = _seed_with_lease()
+    door.answers["/v1/authorize"] = ADMIT_WITH_LEASE
+    settings = _messages_pilot(fastpath_messages_percent=100)
+    monkeypatch.setattr(gateway, "_new_gateway_authorization_id", lambda: _auth_id_for_step15(held_back_step15=True))
+
+    authorized = gateway._authorize_gateway_sync(
+        _request(), _body(key.hash, route_type="messages", stream=True), settings,
+    )["data"]
+    row = store.get_gateway_authorization(authorized["authorization_id"])
+    assert row is not None and row.stage_d_reason == MESSAGES_SNAPSHOT_REASON and row.lease_mark is None
+    assert door.seen[-1][1]["Stream"] is False
+
+    settle_body = _settle_body(authorized).model_copy(update={"route_type": "messages", "streamed": True})
+    door.answers["/v1/settle"] = {**WON, "Charge": 200}
+    data = gateway._settle_gateway_authorization(settle_body, success=True, settings=settings)["data"]
+    assert data["settled"] is True
+    path, sent = door.seen[-1]
+    assert path == "/v1/settle"
+    record = json.loads(base64.b64decode(sent["Full"]))
+    assert json.loads(record["authorization"]["payload"])["stage_d_reason"] == MESSAGES_SNAPSHOT_REASON
+    assert json.loads(record["generation"]["payload"])["route_type"] == "messages"
+    assert json.loads(record["generation"]["payload"])["streamed"] is True
+    assert json.loads(record["activity"]["payload"])["streamed"] is True
+    assert json.loads(record["benchmark"]["payload"])["route_type"] == "messages"
+    assert json.loads(record["benchmark"]["payload"])["streamed"] is True
+
