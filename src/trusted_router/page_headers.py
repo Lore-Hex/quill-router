@@ -126,7 +126,7 @@ SHORT_LINES: dict[str, str] = {
     "docs/term-llm": "One provider block, then pick a model or privacy pool.",
     "docs/freefall": "Choose who sees your screen, with one config file.",
     "docs/open-multi-agent": "One endpoint for the team, a model per agent.",
-    "docs/paperclip": "One key for every agent, one connection per API format.",
+    "docs/paperclip": "One key for your agents, one connection per API format.",
     "docs/capy": "One custom endpoint, then add any model by ID.",
     "docs/claude-desktop": "One gateway URL and key for Chat, Cowork and Code.",
     "docs/cut-llm-api-costs": "Change the model, measure the saving.",
