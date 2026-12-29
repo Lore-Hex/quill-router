@@ -54,18 +54,24 @@ def _script_wait_rule(script: str) -> re.Pattern[str]:
     return re.compile(rule.group(1))
 
 
+def _node_entry(name: str) -> str:
+    """The pattern of a node's entry in the nodes' for_each: its line, with or
+    without a remark after it."""
+    return rf'^[ \t]*"({name})"[ \t]*=[ \t]*\{{([^}}\n]*)\}}[ \t]*((?:#|//)[^\n]*)?$'
+
+
 def _node_cache_waits(tf: str) -> dict[str, str]:
     """Each node's own cache_wait, from the nodes' for_each."""
     resource = tf[tf.index('resource "google_compute_instance" "fastpath_node"'):]
     for_each = re.search(r"^\s*for_each\s*=\s*\{\n(.*?)^\s*\}$", resource, re.M | re.S)
     assert for_each
-    entries = re.findall(r'^\s*"(tr-fastpath-\d+)"\s*=\s*\{([^}\n]*)\}[ \t]*(?:(?:#|//).*)?$', for_each.group(1), re.M)
+    entries = re.findall(_node_entry(r"tr-fastpath-\d+"), for_each.group(1), re.M)
     # Every line of the map is an entry read here: a key written another way
     # (unquoted, say) is a node too.
     written = [line for line in for_each.group(1).splitlines() if line.strip() and not line.strip().startswith("#")]
     assert entries and len(entries) == len(written), written
     waits = {}
-    for name, body in entries:
+    for name, body, _ in entries:
         wait = re.search(r'\bcache_wait\s*=\s*"([^"]*)"', body)
         assert wait, name
         waits[name] = wait.group(1)
@@ -110,7 +116,7 @@ def _node_wait_problems(tf: str, script: str) -> list[str]:
 
 def _with_wait(tf: str, name: str, value: str) -> str:
     """infra/fastpath.tf with one node's cache_wait set to value."""
-    line = re.search(rf'^\s*"{name}"\s*=\s*\{{[^}}\n]*\}}$', tf, re.M)
+    line = re.search(_node_entry(name), tf, re.M)
     assert line, name
     return tf.replace(line.group(0), re.sub(r'cache_wait\s*=\s*"[^"]*"', f'cache_wait = "{value}"', line.group(0)))
 
@@ -191,9 +197,11 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
     # (docs/runbooks/fastpath-deploy.md, "A flag the unit passes"). 25 and 26 are the
     # second region's.
     assert waits == {f"tr-fastpath-{number}": "100ms" for number in (23, 24, 25, 26)}
-    # A remark beside an entry changes nothing.
-    remarked = re.sub(r'(^\s*"tr-fastpath-26"\s*=\s*\{[^}\n]*\})$', r"\1 # its region's second", tf, flags=re.M)
-    assert remarked != tf and _node_cache_waits(remarked) == waits
+    # A remark beside an entry changes nothing, whether there is one now or not.
+    for remark in ("", " # its region's second", " // its region's second"):
+        remarked, n = re.subn(_node_entry("tr-fastpath-26"), rf'  "\1" = {{\2}}{remark}', tf, flags=re.M)
+        assert n == 1 and _node_cache_waits(remarked) == waits
+        assert _node_cache_waits(_with_wait(remarked, "tr-fastpath-26", "7ms")) == {**waits, "tr-fastpath-26": "7ms"}
     # What the configuration comes to: where each is and of what size, under its
     # entry's name, which is what the runbook's commands look a machine up by.
     nodes = Infra().of("google_compute_instance.fastpath_node")

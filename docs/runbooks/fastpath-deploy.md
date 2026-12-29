@@ -3853,20 +3853,26 @@ fails every run).
 API key, and a watch that trips in a load run turns it off and holds it: then every
 check ends as `authorize_failed` with `authorized="off"`. Before the region's first
 node, and whenever that is what a check says, read its state and its hold, and why it
-was stopped (no row is no hold):
+was stopped:
 
 ```bash
 gcloud spanner databases execute-sql trusted-router \
   --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low \
-  --sql="SELECT s.enabled, s.changed_at, h.reason, h.detail, h.held_at
+  --sql="SELECT s.enabled, s.changed_at, h.reason, h.detail, h.held_at,
+                (SELECT f.held_at FROM tr_fastpath_workspace_hold f
+                 WHERE f.workspace_id = '*') AS all_stopped_at,
+                EXISTS (SELECT 1 FROM tr_fastpath_kill k
+                        WHERE k.kill_at = s.changed_at) AS off_by_disable_all
          FROM tr_fastpath_workspace s
          LEFT JOIN tr_fastpath_workspace_hold h ON h.workspace_id = s.workspace_id
          WHERE s.workspace_id = '8b682b96-d8ef-4631-b0ee-bbf41816f1f8'"
 ```
 
-If that is over, audit it, and only if the audit exits 0 turn it on, from
-a serving node (`FUNDED` is all that it was ever granted, in microdollars, as in
-`fastpath-p1.md`):
+With `all_stopped_at` set or `off_by_disable_all` true, `disable-all` stopped it with
+every other workspace: leave it off, and go on in `fastpath-turn-off.md`. Without a
+`reason` it has no hold of its own. If what stopped it is over, audit it, and only if
+the audit exits 0 turn it on, from a serving node (`FUNDED` is all that it was ever
+granted, in microdollars, as in `fastpath-p1.md`):
 
 ```bash
 /opt/fastpath/fastpathctl -database $DB -funded $FUNDED audit 8b682b96-d8ef-4631-b0ee-bbf41816f1f8 &&
@@ -3874,7 +3880,7 @@ a serving node (`FUNDED` is all that it was ever granted, in microdollars, as in
 ```
 
 The first check after it can still say `off` or `busy`, until the nodes have read the
-switch and the workspace has its first lease. Later, too, one bad minute is no
+switch and the workspace has its first lease. Later, too, one `busy` is no
 fault. The workspace's lease ends every hour, and a check that comes in the second
 before the next one is granted says `busy`. So can a node's check as another joins
 the region or leaves it, while the owner of the workspace changes.
