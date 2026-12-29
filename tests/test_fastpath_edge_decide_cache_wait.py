@@ -156,7 +156,7 @@ def test_the_node_check_refuses_a_bad_value_an_early_node_and_the_decide_path_of
     assert _node_wait_problems(_with_wait(tf, late, "100"), script) == [f"{late}: '100' is not 0 or 1ms to 250ms"]
     early = f"tr-fastpath-{FIRST_READING_NODE - 1}"
     resource = tf[tf.index('resource "google_compute_instance" "fastpath_node"'):]
-    first = re.search(r'^\s*"tr-fastpath-\d+"\s*=\s*\{[^}\n]*\}$', resource, re.M)
+    first = re.search(_node_entry(r"tr-fastpath-\d+"), resource, re.M)
     assert first and early not in waits
     early_entry = re.sub(r'cache_wait\s*=\s*"[^"]*"', 'cache_wait = "0"',
                          re.sub(r'"tr-fastpath-\d+"', f'"{early}"', first.group(0), count=1))

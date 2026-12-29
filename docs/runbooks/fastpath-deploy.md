@@ -3868,11 +3868,11 @@ gcloud spanner databases execute-sql trusted-router \
          WHERE s.workspace_id = '8b682b96-d8ef-4631-b0ee-bbf41816f1f8'"
 ```
 
-With `all_stopped_at` set or `off_by_disable_all` true, `disable-all` stopped it with
-every other workspace: leave it off, and go on in `fastpath-turn-off.md`. Without a
-`reason` it has no hold of its own. If what stopped it is over, audit it, and only if
-the audit exits 0 turn it on, from a serving node (`FUNDED` is all that it was ever
-granted, in microdollars, as in `fastpath-p1.md`):
+With `all_stopped_at` set, `disable-all` has stopped every workspace; with
+`off_by_disable_all` true, this one was on until then. In either case leave it off, and
+go on in `fastpath-turn-off.md`. Without a `reason` it has no hold of its own. If what
+stopped it is over, audit it, and only if the audit exits 0 turn it on, from a serving
+node (`FUNDED` is all that it was ever granted, in microdollars, as in `fastpath-p1.md`):
 
 ```bash
 /opt/fastpath/fastpathctl -database $DB -funded $FUNDED audit 8b682b96-d8ef-4631-b0ee-bbf41816f1f8 &&
