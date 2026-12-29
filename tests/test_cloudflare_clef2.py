@@ -108,7 +108,7 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
         {"id": "cloudflare/old", "upstream_id": "@cf/cloudflare/old", "routable": False, "routable_reason": "delisted-upstream"},
     ]}))
     if case == "respelled-delisted":
-        manifest.write_text(manifest.read_text().replace("cloudflare/old", "cloudflare/a"))
+        manifest.write_text(manifest.read_text().replace("cloudflare/a", "cloudflare/b").replace("cloudflare/old", "cloudflare/a"))
 
     def handle(req):
         scoped = req.url.params.get("task") == "Text Generation"
@@ -124,6 +124,7 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
             rows.append({**_row("a"), "task": None if number == 2 else {"name": "Embeddings"}})
         if not scoped:
             rows.append({"id": "two", "name": "@cf/embedding", "task": {"name": "Embeddings"}})
+            rows.append({**_row("clef-2"), "task": {"name": "text generation"}})
         if case == "duplicate":
             rows.append(rows[0])
         if number == 2 and case != ("extra-scoped" if scoped else "extra"):
@@ -139,7 +140,8 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
         url = "https://example.test/search?per_page=100"
         if error is None:
             catalog, gone = cf._account_catalog(client, url)
-            assert len(catalog["result"]) == 2
+            # Only what both queries state.
+            assert [row["name"] for row in catalog["result"]] == ["@cf/cloudflare/clef"]
             assert gone == {"cloudflare/" + name: "@cf/cloudflare/" + name for name in missing}
         else:
             with pytest.raises(ValueError, match="^cloudflare: (" + error + ")") as raised:
@@ -150,7 +152,7 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
 SCOUT = "@cf/meta/llama-4-scout-17b-16e-instruct"  # Ours is meta-llama/…
 
 
-@pytest.mark.parametrize("gone", ["@cf/cloudflare/clef-2", SCOUT])
+@pytest.mark.parametrize("gone", ["@cf/cloudflare/clef-2", "@cf/cloudflare/clairic-flash", SCOUT])
 def test_a_missing_cloudflare_model_leaves_sale_only_when_it_stops_answering(monkeypatch, tmp_path, gone):
     # From 2026-12-29 01:02Z on the account list no longer matched the
     # committed rows, and every Workers AI price stayed as it was.
@@ -167,9 +169,13 @@ def test_a_missing_cloudflare_model_leaves_sale_only_when_it_stops_answering(mon
         tested.append(name)
         return name not in refusing
 
-    monkeypatch.setattr(cf, "_clef_canary", lambda _client, _url, model_id: answers("@cf/" + model_id))
-    monkeypatch.setattr(cf, "probe_openai_chat", lambda **kw: "/clef" not in kw["model"] and answers(kw["model"]))
-    listed = {"@cf/cloudflare/clef": 0.24, "@cf/cloudflare/clef-2": 0.24, "@cf/cloudflare/clef-omni": 0.15, SCOUT: 0.27}
+    for own_test in ("_clef_canary", "_clairic_canary"):
+        monkeypatch.setattr(cf, own_test, lambda _client, _url, model_id: answers("@cf/" + model_id))
+    # An answer without usage or a message is none.
+    monkeypatch.setattr(cf, "probe_openai_chat", lambda **kw: (
+        "@cf/cloudflare/" not in kw["model"] and kw["require_usage"] and kw["require_message"] and answers(kw["model"])))
+    listed = {"@cf/cloudflare/clef": 0.24, "@cf/cloudflare/clef-2": 0.24, "@cf/cloudflare/clef-omni": 0.15,
+              "@cf/cloudflare/clairic-flash": 0.1, SCOUT: 0.27}
 
     def handle(req):
         rows = []
@@ -187,6 +193,7 @@ def test_a_missing_cloudflare_model_leaves_sale_only_when_it_stops_answering(mon
         """One refresh of this provider: its rows by native name, and its held prices."""
         before = json.loads(manifest.read_text())["models"]
         tested.clear()
+        cf.UPSTREAM_ID_MAP.clear()  # Every refresh is a new process.
         result = cf.fetch()
         cf.write_provider_manifest(result)
         written = json.loads(manifest.read_text())

@@ -389,7 +389,18 @@ def _account_catalog(client: httpx.Client, url: str) -> tuple[dict[str, Any], di
     missing = {name for name in missing if ours[name].get("routable_reason") != "delisted-upstream"}
     if not full or len(missing) > _MAX_MISSING:
         raise odd("too many models are missing from the account list", missing)
-    return {"result": all_rows}, {ours[name]["id"]: name for name in missing}
+    return {"result": [r for r in all_rows if r["name"] in full]}, {ours[name]["id"]: name for name in missing}
+
+
+def _answers(base_url: str, token: str, native_id: str) -> bool:
+    """Whether a chat model answers. Only the models of the price table have
+    shown that they repeat their name and give visible text within 16 tokens."""
+    strict = native_id in _TABLE_CHAT
+    return probe_openai_chat(
+        base_url=base_url + "/ai/v1", api_key=token, model=native_id,
+        extra_headers=_NATIVE_HEADERS, max_tokens=16, require_usage=True, require_message=True,
+        require_visible_content=strict, require_model_match=strict,
+    )
 
 
 def fetch() -> ProviderPricingResult:
@@ -509,12 +520,7 @@ def fetch() -> ProviderPricingResult:
                 if model_id not in holds:
                     row["pricing_source"] = "Workers AI account API"
             native_health[model_id] = bool(
-                account_enabled and price and context and probe_openai_chat(
-                    base_url=base_url + "/ai/v1", api_key=token, model=native_id,
-                    extra_headers=_NATIVE_HEADERS, max_tokens=16, require_usage=True,
-                    require_message=True, require_visible_content=True, require_model_match=True,
-                )
-            )
+                account_enabled and price and context and _answers(base_url, token, native_id))
         if price is not None:
             prices[model_id] = price
 
@@ -524,8 +530,7 @@ def fetch() -> ProviderPricingResult:
         prices[model_id] = on_sale[model_id]
         holds[model_id] = f"kept the price of {model_id}: Cloudflare's account list no longer has this model"
         if account_enabled and model_id not in native_health:
-            native_health[model_id] = probe_openai_chat(
-                base_url=base_url + "/ai/v1", api_key=token, model=native_id, extra_headers=_NATIVE_HEADERS)
+            native_health[model_id] = _answers(base_url, token, native_id)
 
     quoted = prices.keys() - _EARLY_ACCESS_PRICES.keys()
     kept_prices = holds.keys() & quoted
