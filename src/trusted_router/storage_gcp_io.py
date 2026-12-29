@@ -148,7 +148,10 @@ def spanner_rpc_until(deadline: float | None) -> Iterator[None]:
     """Let no Spanner call made inside run past ``deadline`` (monotonic).
 
     For a caller who said how long it waits. A budget begun inside is cut to
-    it; None, or a deadline later than one already set, changes nothing.
+    it; None, or a deadline later than one already set, changes nothing. Two
+    calls that make no hold keep their own time: the rollback that lets go of
+    a failed transaction's locks (``_ROLLBACK_FLOOR_SECONDS``), and the client's
+    creation of a session (not among ``SPANNER_RPC_METHODS``).
     """
     existing = _SPANNER_RPC_DEADLINE.get()
     if deadline is not None and existing is not None:
@@ -201,6 +204,31 @@ def shared_rpc_budget_remaining() -> float | None:
     """
     deadline = _SPANNER_RPC_DEADLINE.get()
     return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+class _Until:
+    """The time of a call that the client may try again: each attempt has what
+    is left until ``end`` (monotonic), and none begins after it.
+
+    The client's own (``TimeToDeadlineTimeout``, which it makes of a plain
+    number) gives an attempt the whole time again once less than a second is
+    left, so a Commit tried again could land long after its caller had gone.
+    """
+
+    def __init__(self, end: float) -> None:
+        self.end = end
+
+    def __call__(self, rpc: Callable[..., Any]) -> Callable[..., Any]:
+        from google.api_core.exceptions import DeadlineExceeded
+
+        @functools.wraps(rpc)
+        def attempt(*args: Any, **kwargs: Any) -> Any:
+            left = self.end - time.monotonic()
+            if left <= 0:
+                raise DeadlineExceeded("TrustedRouter Spanner call deadline exceeded")
+            return rpc(*args, **{**kwargs, "timeout": left})
+
+        return attempt
 
 
 def configure_spanner_rpc_deadlines(
@@ -284,6 +312,7 @@ def configure_spanner_rpc_deadlines(
             )
             if retry is not None and hasattr(retry, "with_timeout"):
                 kwargs["retry"] = retry.with_timeout(remaining)
+                kwargs["timeout"] = _Until(time.monotonic() + kwargs["timeout"])
             counter = _SPANNER_RPC_COUNTER.get()
             if counter is not None:
                 counter.increment()
@@ -483,13 +512,19 @@ def _rollback_on_api_error(func: Callable[..., T]) -> Callable[..., T]:
     ``Aborted`` is deliberately excluded: the client retries it and owns that
     transaction's lifecycle. Rollback is best-effort — the transaction is
     discarded either way — so its own failure never masks the real error.
+
+    A callback that ends with no time left is such a failure too: its Commit
+    would not be sent (``configure_spanner_rpc_deadlines``), and the locks of
+    its statements would stay in the same way.
     """
     from google.api_core.exceptions import Aborted, GoogleAPICallError
 
     @functools.wraps(func)
     def rolled_back(transaction: Any, *args: Any, **kwargs: Any) -> T:
         try:
-            return func(transaction, *args, **kwargs)
+            result = func(transaction, *args, **kwargs)
+            remaining_rpc_budget(TXN_BUDGET_SECONDS)
+            return result
         except Aborted:
             raise
         except GoogleAPICallError:

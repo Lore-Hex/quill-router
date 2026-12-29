@@ -198,8 +198,10 @@ from trusted_router.storage_gcp_email_blocks import SpannerEmailBlocks
 from trusted_router.storage_gcp_generations import SpannerGenerations
 from trusted_router.storage_gcp_group_buy import SpannerBedrockGroupBuy
 from trusted_router.storage_gcp_io import (
+    TXN_BUDGET_SECONDS,
     SpannerIO,
     configure_spanner_rpc_deadlines,
+    remaining_rpc_budget,
     run_in_transaction_with_retry,
     spanner_rpc_budget,
 )
@@ -6220,6 +6222,9 @@ class SpannerStore(OperationalAnalyticsReads):
                 ),
             ]
             execute_batch_dml(transaction, statements, [(1,)] * len(statements))
+            # With no time left the client sends no commit: this fails here,
+            # before the mark, and the caller gives the hold back.
+            remaining_rpc_budget(TXN_BUDGET_SECONDS)
             commit_could_be_sent = True
 
         def own_row() -> GatewayAuthorization | None:

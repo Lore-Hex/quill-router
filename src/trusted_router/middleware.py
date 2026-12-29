@@ -39,6 +39,7 @@ from trusted_router.acquisition import (
 )
 from trusted_router.auth import get_authorization_bearer
 from trusted_router.authorize_refusal_log import AuthorizeRefusalLog
+from trusted_router.authorize_time_left import AuthorizeArrival
 from trusted_router.config import Settings, parse_settlement_inbound_tokens
 from trusted_router.domains import (
     canonical_public_url,
@@ -500,6 +501,7 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
     # layer replaced (a 413 or 408 from the body limit) is not logged as the
     # 400 the application had built. Only where the authorize route is served.
     if settings.service_surface in {"combined", "internal"}:
+        app.add_middleware(AuthorizeArrival)
         app.add_middleware(AuthorizeRefusalLog)
 
 
