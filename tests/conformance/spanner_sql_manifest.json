@@ -3374,7 +3374,7 @@
       ]
     },
     "storage_gcp_trust:insert_trust_inbox_tx:1": {
-      "fingerprint": "7d46f1df0ba7d3d6a575d3de113efc38f8b8ab699c0f92a3ad1f5032440891de",
+      "fingerprint": "5adc1ab6ad572992c1f4c5db063b0ef1608374f0d8c2ea6dc5938c1e868cbc2f",
       "scenarios": [
         {
           "bindings": {},
@@ -3383,6 +3383,31 @@
             "payload": "STRING",
             "provider": "STRING",
             "received_at": "TIMESTAMP"
+          }
+        }
+      ]
+    },
+    "storage_gcp_trust:insert_trust_inbox_tx:2": {
+      "fingerprint": "5adc1ab6ad572992c1f4c5db063b0ef1608374f0d8c2ea6dc5938c1e868cbc2f",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "provider": "STRING",
+            "adverse_ref": "STRING"
+          }
+        }
+      ]
+    },
+    "storage_gcp_trust:insert_trust_inbox_tx:3": {
+      "fingerprint": "5adc1ab6ad572992c1f4c5db063b0ef1608374f0d8c2ea6dc5938c1e868cbc2f",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "provider": "STRING",
+            "adverse_ref": "STRING",
+            "payload": "STRING"
           }
         }
       ]
@@ -5504,7 +5529,7 @@
     "storage_gcp_trust:insert_credit_trust_event": "a16a6554e6493d096a98f771e6fe48e7858519238f8ecda75bca42717c37aac4",
     "storage_gcp_trust:_sync_principal_recovery_pause_tx": "04b609c410d77c9b02657a1e8cfa93616b81aaf8358e2bd1623e39485ae8edea",
     "storage_gcp_trust:apply_adverse_trust_event_tx": "b5937a9f6f440046a02bad00b3392925adc25bce614179301c29b77531082a43",
-    "storage_gcp_trust:insert_trust_inbox_tx": "7d46f1df0ba7d3d6a575d3de113efc38f8b8ab699c0f92a3ad1f5032440891de",
+    "storage_gcp_trust:insert_trust_inbox_tx": "5adc1ab6ad572992c1f4c5db063b0ef1608374f0d8c2ea6dc5938c1e868cbc2f",
     "storage_gcp_trust:_read_payment_tx": "9ac34a03bafecc780294d11ae6fb4cb82804c072636c8731137355a2f5836614",
     "storage_gcp_trust:absorb_unrecovered_recovery_tx": "fe449281da7a0c7604f2b99589f70ab9b04e25602f290f4343a1f1bda1c9c4de",
     "storage_gcp_trust:_debit_available_principal_tx": "4b84f597af7aa5e4a320710c132f72f7f0f2591a4c9b4a766f7028282e5fa0de",

@@ -1216,6 +1216,11 @@ class AdverseTrustEvent:
     # only whether the refund latches (trust_tiers.adverse_event_latches) and
     # is not stored on tr_trust_event.
     refund_reason: str = ""
+    # Another observation of the same refund or dispute was evidence of fraud,
+    # but only this one is written: the row that waits for its payment keeps the
+    # first observation, and a horizon retirement replaces the last. It latches
+    # and does nothing else; what happens to the money is this observation's.
+    fraud_evidence: bool = False
 
 
 @dataclass(frozen=True, slots=True)

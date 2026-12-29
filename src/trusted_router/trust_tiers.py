@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from trusted_router.storage_models import AdverseTrustEvent, CreditProvenance, TrustEvent
@@ -93,6 +93,7 @@ def adverse_event_payload(event: AdverseTrustEvent) -> str:
             "provider_ordering_watermark": event.provider_ordering_watermark,
             "payload": event.payload,
             "refund_reason": event.refund_reason,
+            "fraud_evidence": event.fraud_evidence,
         },
         separators=(",", ":"),
         sort_keys=True,
@@ -147,6 +148,7 @@ def adverse_event_from_payload(payload: str) -> AdverseTrustEvent:
         provider_ordering_watermark=str(body["provider_ordering_watermark"]),
         payload=str(body.get("payload") or ""),
         refund_reason=refund_reason,
+        fraud_evidence=body.get("fraud_evidence") is True,
     )
     validate_adverse_event(event)
     return event
@@ -188,10 +190,14 @@ def adverse_event_latches(event: AdverseTrustEvent) -> bool:
       only a dispute's current status. A Stripe inquiry (``pending``, or
       ``closed`` from ``warning_closed``), an Adyen notification of chargeback
       (``pending``) and a horizon terminalization do not latch.
+    * An observation marked ``fraud_evidence`` stands for another one of the
+      same refund or dispute that was evidence but is not itself written.
     * Adyen's notification of fraud is an issuer fraud report and latches.
       Adyen's cancellations, failed captures and reversed refunds do not.
     """
 
+    if event.fraud_evidence:
+        return True
     if event.kind == "refund":
         return event.refund_reason.strip().lower() == FRAUD_REFUND_REASON
     if event.kind != "dispute":
@@ -202,6 +208,22 @@ def adverse_event_latches(event: AdverseTrustEvent) -> bool:
         if event.provider_subtype in _ADYEN_NON_FRAUD_DISPUTE_SUBTYPES:
             return False
     return event.lifecycle_status in CHARGEBACK_STATUSES
+
+
+def mark_waiting_payload(waiting: str, event: AdverseTrustEvent) -> str | None:
+    """The waiting row's payload once ``event`` adds evidence of fraud to it.
+
+    ``None`` when it adds none. The row keeps the first observation of a refund
+    or dispute, so without the mark an inquiry that arrives before its payment
+    would swallow the chargeback that follows it.
+    """
+
+    if not adverse_event_latches(event):
+        return None
+    first = adverse_event_from_payload(waiting)
+    if adverse_event_latches(first):
+        return None
+    return adverse_event_payload(replace(first, fraud_evidence=True))
 
 
 def adverse_transition_outcome(

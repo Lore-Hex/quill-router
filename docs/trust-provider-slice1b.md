@@ -56,16 +56,18 @@ collide. PayPal/Adyen inbox keys additionally hash each lifecycle observation;
 the payload retains the canonical adverse identity. This prevents a pending
 observation from swallowing completion before the payment arrives. PostgreSQL
 inbox draining uses the payment transaction's connection, including historical
-fact insertion; no separate commit can escape rollback. Stripe/x402 keep the
-first observation under the adverse ID and the first one that is evidence of
-fraud under `<adverse ID>:fraud`, so an inquiry that arrives before the payment
-cannot swallow the chargeback that follows it.
+fact insertion; no separate commit can escape rollback. Stripe/x402 keep
+the first observation under the adverse ID, as before. A later one that is
+evidence of fraud marks that row (`fraud_evidence`), so an inquiry that arrives
+before its payment cannot swallow the evidence in the chargeback that follows.
+The mark only latches: what the replay does to the money is what the first
+observation does. PostgreSQL replays no waiting Stripe/x402 row, as before.
 
 ## Historical and rolling-deploy reconciliation
 
-A row beyond its horizon is first written as the provider reports it and only
-then retired as `terminal_by_horizon`, so a chargeback first seen at that point
-keeps its claim and its latch.
+A row beyond its horizon is retired as `terminal_by_horizon`. When what the
+provider reports at that point is evidence of fraud, the retirement carries the
+same mark, so it latches although the status no longer says why.
 
 The packaged entry point is available in the existing production image:
 

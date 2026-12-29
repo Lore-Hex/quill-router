@@ -31,6 +31,7 @@ from trusted_router.trust_tiers import (
     adverse_restamp_wins,
     adverse_transition_outcome,
     compute_trust_tier,
+    mark_waiting_payload,
     payment_recovery_target,
     validate_adverse_event,
 )
@@ -780,9 +781,13 @@ def insert_trust_inbox_tx(
     *,
     received_at: dt.datetime,
 ) -> None:
+    """Keep the first observation until its payment arrives, and mark it when a
+    later one is evidence of fraud."""
+
     from trusted_router.services.provider_trust import provider_inbox_key
 
-    transaction.execute_update(
+    key = provider_inbox_key(event)
+    inserted = transaction.execute_update(
         "INSERT INTO tr_trust_inbox (provider, adverse_ref, payload, received_at) "
         # Same GoogleSQL rule as insert_credit_trust_event above.
         "SELECT @provider, @adverse_ref, @payload, @received_at "
@@ -790,7 +795,7 @@ def insert_trust_inbox_tx(
         "SELECT 1 FROM tr_trust_inbox WHERE provider=@provider AND adverse_ref=@adverse_ref)",
         params={
             "provider": event.provider,
-            "adverse_ref": provider_inbox_key(event),
+            "adverse_ref": key,
             "payload": adverse_event_payload(event),
             "received_at": received_at,
         },
@@ -799,6 +804,26 @@ def insert_trust_inbox_tx(
             "adverse_ref": param_types.STRING,
             "payload": param_types.STRING,
             "received_at": param_types.TIMESTAMP,
+        },
+    )
+    if int(inserted) or not adverse_event_latches(event):
+        return
+    ((waiting,),) = transaction.execute_sql(
+        "SELECT payload FROM tr_trust_inbox WHERE provider=@provider AND adverse_ref=@adverse_ref",
+        params={"provider": event.provider, "adverse_ref": key},
+        param_types={"provider": param_types.STRING, "adverse_ref": param_types.STRING},
+    )
+    marked = mark_waiting_payload(str(waiting), event)
+    if marked is None:
+        return
+    transaction.execute_update(
+        "UPDATE tr_trust_inbox SET payload=@payload "
+        "WHERE provider=@provider AND adverse_ref=@adverse_ref",
+        params={"provider": event.provider, "adverse_ref": key, "payload": marked},
+        param_types={
+            "provider": param_types.STRING,
+            "adverse_ref": param_types.STRING,
+            "payload": param_types.STRING,
         },
     )
 

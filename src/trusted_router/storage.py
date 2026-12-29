@@ -188,6 +188,7 @@ from trusted_router.trust_tiers import (
     adverse_restamp_wins,
     adverse_transition_outcome,
     compute_trust_tier,
+    mark_waiting_payload,
     payment_or_grant_event,
     payment_recovery_target,
     validate_adverse_event,
@@ -2607,7 +2608,7 @@ class InMemoryStore:
                 from trusted_router.services.provider_trust import provider_inbox_key
 
                 inbox_key = provider_inbox_key(resolved_event)
-                self.trust_inbox.setdefault(
+                waiting = self.trust_inbox.setdefault(
                     (resolved_event.provider, inbox_key),
                     TrustInboxRow(
                         resolved_event.provider,
@@ -2616,6 +2617,11 @@ class InMemoryStore:
                         dt.datetime.now(dt.UTC),
                     ),
                 )
+                marked = mark_waiting_payload(waiting.payload, resolved_event)
+                if marked is not None:
+                    self.trust_inbox[(resolved_event.provider, inbox_key)] = dataclasses.replace(
+                        waiting, payload=marked
+                    )
                 resolved = AdverseTrustResult("inbox", provider=resolved_event.provider)
         if resolved.unrecovered_micro > 0 and resolved.workspace_id is not None:
             from trusted_router.services.trust_recovery import (
