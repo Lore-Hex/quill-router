@@ -1,18 +1,27 @@
-"""Private, replay-safe enterprise request tags. No access to mail or analytics."""
+"""Adds the visitor behind an enterprise request to the Twenty CRM, with a tag.
+
+It runs after the enterprise inbox has the request and the visitor has the
+document, so it can fail without losing either. The inbox stays the record: a
+failure is logged, without the address, and the entry can be made by hand.
+"""
 
 from __future__ import annotations
 
-import os
+import logging
 from typing import Any
 
 import httpx
 
-from trusted_router.services.enterprise_requests import EnterpriseRequest
+from trusted_router.safe_logging import safe_log
+
+log = logging.getLogger(__name__)
 
 API = "https://api.twenty.com/graphql"
+#: The multi-select field on Twenty's People that holds the tags.
+FIELD = "nyteEnterpriseRequestTags"
+TAGS = {"brochure": "BUYER_DECK", "security": "SECURITY_PACK"}
 FIND = """query Match($filter: PersonFilterInput!) {
-  people(first: 3, filter: $filter) {
-    pageInfo { hasNextPage }
+  people(first: 2, filter: $filter) {
     edges { node { id updatedAt emails { primaryEmail additionalEmails } nyteEnterpriseRequestTags } }
   }
 }"""
@@ -24,96 +33,72 @@ UPDATE = """mutation Tag($filter: PersonFilterInput!, $data: PersonUpdateInput!)
 }"""
 
 
-class SyncError(RuntimeError):
-    """Safe to report; never attach query variables, remote errors or credentials."""
+class CrmError(RuntimeError):
+    """Safe to log: names what failed, never the contact, a reply or the key."""
 
 
-class ContactError(SyncError):
-    """This one contact needs a person or a retry; the next request does not wait for it."""
-
-
-def graphql(client: httpx.Client, query: str, **variables: Any) -> dict[str, Any]:
+def _graphql(client: httpx.Client, query: str, **variables: Any) -> dict[str, Any]:
     response = client.post(API, json={"query": query, "variables": variables})
     if response.status_code != 200:
-        raise SyncError(f"Twenty HTTP {response.status_code}")
+        raise CrmError(f"http_{response.status_code}")
     value = response.json()
     if value.get("errors") or not isinstance(value.get("data"), dict):
-        raise SyncError("Twenty rejected operation")
-    return value["data"]
+        raise CrmError("rejected")
+    data: dict[str, Any] = value["data"]
+    return data
 
 
-def literal_like(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+def _tag_contact(client: httpx.Client, email: str, tag: str) -> None:
+    """One look and at most one write. Raises unless the tag is known to be there."""
 
-
-def sync_contact(client: httpx.Client, record: EnterpriseRequest) -> None:
-    email = record.email.casefold()
-    literal = literal_like(email)
-    matches = graphql(client, FIND, filter={"or": [
+    literal = email.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    found = _graphql(client, FIND, filter={"or": [
         {"emails": {"primaryEmail": {"ilike": literal}}},
         {"emails": {"additionalEmails": {"ilike": f'%"{literal}"%'}}},
-    ]})["people"]
-    edges = matches["edges"]
-    if matches["pageInfo"]["hasNextPage"] or len(edges) > 1:
-        raise ContactError("Ambiguous person; manual reconciliation required")
-    tag = record.request_type
-    if not edges:
-        # A lost response reuses this UUID. If a person already exists, never
-        # upsert by email with an incomplete field set: that can clear other tags.
-        new = graphql(client, CREATE, data={"id": str(record.request_id),
-                      "emails": {"primaryEmail": record.email}, "nyteEnterpriseRequestTags": [tag]})["createPerson"]
-        if new["id"] != str(record.request_id) or tag not in new["nyteEnterpriseRequestTags"]:
-            raise SyncError("Creation not confirmed")
+    ]})["people"]["edges"]
+    if len(found) > 1:
+        raise CrmError("several_contacts")
+    if not found:
+        made = _graphql(client, CREATE, data={"emails": {"primaryEmail": email}, FIELD: [tag]})["createPerson"]
+        if tag not in (made[FIELD] or []):
+            raise CrmError("tag_not_stored")
         return
-    person = edges[0]["node"]
-    addresses = person["emails"]
-    if email not in {x.casefold() for x in [addresses["primaryEmail"], *(addresses["additionalEmails"] or [])] if x}:
-        raise ContactError("Contact email did not match exactly")
-    tags = person["nyteEnterpriseRequestTags"] or []
+    person = found[0]["node"]
+    addresses = [person["emails"]["primaryEmail"], *(person["emails"]["additionalEmails"] or [])]
+    if email.casefold() not in {address.casefold() for address in addresses if address}:
+        raise CrmError("address_mismatch")
+    tags = person[FIELD] or []
     if tag in tags:
         return
-    # Compare-and-set: never overwrite a concurrent edit using a stale array.
-    updated = graphql(client, UPDATE, filter={"id": {"eq": person["id"]}, "updatedAt": {"eq": person["updatedAt"]}},
-                      data={"nyteEnterpriseRequestTags": [*tags, tag]})["updatePeople"]
-    if len(updated) != 1 or updated[0]["id"] != person["id"] or not set([*tags, tag]) <= set(updated[0]["nyteEnterpriseRequestTags"]):
-        raise ContactError("Contact changed; retry")
+    # The field is written whole, so only onto the version that was read: an
+    # edit made meanwhile keeps its tags.
+    changed = _graphql(
+        client, UPDATE,
+        filter={"id": {"eq": person["id"]}, "updatedAt": {"eq": person["updatedAt"]}},
+        data={FIELD: [*tags, tag]},
+    )["updatePeople"]
+    if len(changed) != 1 or tag not in (changed[0][FIELD] or []):
+        raise CrmError("contact_changed")
 
 
-def main() -> int:
-    from trusted_router.storage_gcp_enterprise_requests import (
-        CRM_SUBSCRIPTION,
-        drain_once,
-        queue_session,
-    )
+def record_enterprise_request(
+    email: str, resource: str, *, api_key: str, transport: httpx.BaseTransport | None = None,
+) -> bool:
+    """Tag the visitor in Twenty. Never raises, and never logs the address."""
 
-    done = waiting = 0
     try:
-        with queue_session() as session, httpx.Client(
-            headers={"Authorization": "Bearer " + os.environ["TR_TWENTY_ENTERPRISE_KEY"]},
-            follow_redirects=False, trust_env=False, timeout=10,
+        with httpx.Client(
+            headers={"Authorization": f"Bearer {api_key}"},
+            follow_redirects=False, trust_env=False, timeout=10, transport=transport,
         ) as client:
-            def write(rows: list[EnterpriseRequest]) -> None:
-                for row in rows:
-                    sync_contact(client, row)
-
-            for _ in range(20):
-                try:
-                    count, invalid = drain_once(session, write, subscription=CRM_SUBSCRIPTION, batch=1)
-                except ContactError:
-                    # Left unacknowledged, and leased to this run for longer than
-                    # the run takes to pull the next one, so the queue moves on.
-                    waiting += 1
-                    continue
-                done += count
-                waiting += invalid
-                if not count and not invalid:
-                    break
-    except Exception:
-        print(f"Twenty sync failed after {done} acknowledgements; retry pending.")
-        return 1
-    print(f"Twenty enterprise requests acknowledged: {done} waiting: {waiting}")
-    return int(waiting > 0)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+            try:
+                _tag_contact(client, email, TAGS[resource])
+            except CrmError:
+                # The two documents are often asked for together, and the other
+                # request may have made or changed the contact just now.
+                _tag_contact(client, email, TAGS[resource])
+        return True
+    except Exception as exc:  # noqa: BLE001 - a background task; the inbox has the request
+        reason = str(exc) if isinstance(exc, CrmError) else type(exc).__name__
+        safe_log(log, logging.ERROR, "enterprise_brief.crm_unavailable reason=%s", reason)
+        return False

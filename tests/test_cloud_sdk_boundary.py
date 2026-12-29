@@ -46,8 +46,6 @@ ALLOWED = {
     "storage_gcp_channel_failover.py",
     "storage_gcp_google_ads.py",
     "storage_gcp_io.py",
-    # Optional GCP-only Pub/Sub transport behind the enterprise request capture port.
-    "storage_gcp_enterprise_requests.py",
     "storage_gcp_settle_outbox.py",
     # The same store's table of the checks that follow a marked settle; a read by
     # key needs the SDK's KeySet.

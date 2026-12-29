@@ -29,6 +29,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 from starlette.types import Scope
@@ -194,7 +195,6 @@ from trusted_router.routes.notes import register_notes
 from trusted_router.routes.oauth_keys import agent_auth_md
 from trusted_router.scopes import KNOWN_SCOPES
 from trusted_router.services.email import EmailMessage, get_email_service, sendable_address
-from trusted_router.services.enterprise_requests import EnterpriseRequest, publish_request
 from trusted_router.services.reserved_tokens import (
     ReservationRequest,
     create_reservation_checkout,
@@ -211,6 +211,7 @@ from trusted_router.services.trust_release import (
     validated_aws_metadata,
     validated_azure_metadata,
 )
+from trusted_router.services.twenty_enterprise import record_enterprise_request
 from trusted_router.storage import STORE
 from trusted_router.storage_models import (
     ProviderBenchmarkSample,
@@ -963,19 +964,6 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
         return error("delivery_unavailable", 503)
 
     page_url = f"{exchange_origin}/" if exchange_origin else f"https://trustedrouter.com{page}"
-    if settings.enterprise_request_capture_enabled:
-        # Before the mail, so the request is kept even when the mail fails; never
-        # instead of it. The enterprise inbox is the record of last resort, so a
-        # queue that is down costs a copy, not the visitor's document or the lead.
-        try:
-            recorded = await run_in_threadpool(publish_request, EnterpriseRequest.new(
-                email=email, request_type="BUYER_DECK" if resource == "brochure" else "SECURITY_PACK",
-                source_site=urlparse(page_url).netloc,
-            ))
-        except Exception:  # Do not send customer data or provider error bodies to logs.
-            recorded = False
-        if not recorded:
-            log.error("enterprise_brief.capture_unavailable")
     campaign = exchange_site_campaign(request, payload.get("campaign")) if exchange_origin else {}
     campaign_lines = "".join(f"{name}: {value}\n" for name, value in campaign.items())
     message = EmailMessage(
@@ -1018,11 +1006,17 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
                                          properties={"requester_domain": requester_domain})
     elif payload.get("tracking_disabled") is not True:
         log_browser_funnel_event(request, event, requester_domain=requester_domain)
+    crm = None
+    if settings.twenty_enterprise_enabled and settings.twenty_api_key:
+        # After the response: neither the lead, already mailed, nor the
+        # visitor's document waits for the CRM.
+        crm = BackgroundTask(record_enterprise_request, email, resource, api_key=settings.twenty_api_key)
     return FileResponse(
         asset,
         media_type=media_type,
         filename=asset.name,
         headers=headers,
+        background=crm,
     )
 
 

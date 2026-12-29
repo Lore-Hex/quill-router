@@ -1,9 +1,0 @@
-[Unit]
-Description=Drain private enterprise requests every minute
-
-[Timer]
-OnCalendar=*-*-* *:*:00 UTC
-Persistent=true
-
-[Install]
-WantedBy=timers.target

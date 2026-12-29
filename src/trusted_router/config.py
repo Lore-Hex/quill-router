@@ -484,6 +484,8 @@ SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "github_alias_credentials_json": frozenset({"control"}),
     "x402_enabled": frozenset({"control"}),
     "notify_enabled": frozenset({"control"}),
+    "twenty_enterprise_enabled": frozenset({"actions"}),
+    "twenty_api_key": frozenset({"actions"}),
     "veriff_enabled": frozenset({"control"}),
     "veriff_api_key": frozenset({"control"}),
     "veriff_shared_secret_key": frozenset({"control"}),
@@ -1170,10 +1172,6 @@ class Settings(BaseSettings):
     # Destination for TrustedOS partner-inquiry form submissions (/trustedos).
     # Falls back to the enterprise inbox when unset so the lead never drops.
     partner_inquiry_email: str | None = None
-    # Copy enterprise form requests into the private ClickHouse feed, besides the
-    # email they always send (services/enterprise_requests.py). Off until the
-    # feed exists: docs/private-enterprise-requests.md has the order.
-    enterprise_request_capture_enabled: bool = False
     # Email verification sends (routes/email_verify.py and
     # services/verification_send_guard.py). Every send leaves from the one SES
     # account, so hard bounces from codes sent to made-up addresses count
@@ -1256,6 +1254,10 @@ class Settings(BaseSettings):
     # so this must never default on ahead of that. Registration, probing and
     # the public section work regardless; only serving is gated.
     user_models_dispatch_enabled: bool = False
+    # Adds enterprise visitors who ask for a document to the Twenty CRM. Off until
+    # Twenty is on /legal/subprocessors: it would receive their addresses.
+    twenty_enterprise_enabled: bool = False
+    twenty_api_key: str | None = None
     veriff_enabled: bool = False
     veriff_api_key: str | None = None
     veriff_shared_secret_key: str | None = None
@@ -3195,6 +3197,8 @@ class Settings(BaseSettings):
             ]
             if missing_veriff:
                 raise ValueError("TR_VERIFF_ENABLED requires " + ", ".join(missing_veriff))
+        if self.twenty_enterprise_enabled and not self.twenty_api_key:
+            raise ValueError("TR_TWENTY_ENTERPRISE_ENABLED requires TR_TWENTY_API_KEY")
         if self.routable_enabled:
             missing_routable = [
                 name

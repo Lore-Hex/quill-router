@@ -73,6 +73,7 @@ NOT_A_SUBPROCESSOR = {
     "routable_webhook_secret": OFF,
     "stage_d_probe_api_key": OURS,
     "synthetic_monitor_api_key": OURS,
+    "twenty_api_key": "Off in production; list Twenty before enabling it (see OFF_UNTIL_LISTED)",
 }
 
 # Vendor hosts written into the service layer, by published entry or reason.
@@ -87,6 +88,7 @@ HOSTS = {
     "github.com": "GitHub",
 }
 HOSTS_NOT_A_SUBPROCESSOR = {
+    "api.twenty.com": "Off in production; list Twenty before enabling it (see OFF_UNTIL_LISTED)",
     "trustedrouter.com": OURS,
     "nytokenexchange.com": OURS,
     # Broadcast: a workspace's own destination, with its own keys; disclosed as
@@ -100,6 +102,7 @@ HOSTS_NOT_A_SUBPROCESSOR = {
 # that switches one on must come with its published entry.
 OFF_UNTIL_LISTED = {
     "TR_ROUTABLE_ENABLED": "Routable",
+    "TR_TWENTY_ENTERPRISE_ENABLED": "Twenty",
     "TR_GOOGLE_DATA_MANAGER_ENABLED": "Google Ads Data Manager",
 }
 

@@ -194,6 +194,8 @@ _SENSITIVE_TEST_VALUES: dict[str, object] = {
     "paypal_client_id": "paypal-client",
     "paypal_client_secret": "paypal-secret",
     "paypal_webhook_id": "paypal-webhook",
+    "twenty_enterprise_enabled": True,
+    "twenty_api_key": "twenty-key",
     "routable_enabled": True,
     "routable_api_token": "routable-token",
     "routable_webhook_secret": "routable-webhook",
@@ -317,6 +319,10 @@ _EXPECTED_OWNER_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
     (
         frozenset({"control", "actions"}),
         ("aws_access_key_id", "aws_secret_access_key"),
+    ),
+    (
+        frozenset({"actions"}),
+        ("twenty_enterprise_enabled", "twenty_api_key"),
     ),
     (
         frozenset({"internal"}),
@@ -544,6 +550,8 @@ def test_every_sensitive_setting_rejects_an_unauthorized_deployed_surface(
             adyen_reference_key="r" * 32,
             adyen_merchant_account="merchant",
         )
+    if field_name == "twenty_enterprise_enabled":
+        overrides["twenty_api_key"] = "twenty-key"
     if field_name == "routable_enabled":
         overrides.update(
             routable_api_token="routable-token",  # noqa: S106 - test value.
