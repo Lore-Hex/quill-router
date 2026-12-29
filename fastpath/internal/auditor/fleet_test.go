@@ -552,6 +552,76 @@ func TestAStaleLeasedWorkspaceIsTold(t *testing.T) {
 	})
 }
 
+// TestAFaultIsNotAnAuditThatDidNotRun: a leased workspace whose checks all run
+// and find a fault is told of the fault at every pass, and never as one that
+// has not been audited.
+func TestAFaultIsNotAnAuditThatDidNotRun(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f := newFleetFixture()
+		f.members.serving([]string{"node-a"})
+		f.store.due = []store.FleetWorkspace{{Workspace: "w", Enabled: true, Leased: true}}
+		f.store.problems = map[string][]string{"w": {"p1"}}
+		fl := f.fleet(t, "node-a")
+		var want []string
+		for pass := range 6 {
+			fl.round(context.Background())
+			want = append(want, "fleet_audit_fault w: the fleet audit's identity check: p1")
+			if got := f.told(); !slices.Equal(got, want) {
+				t.Fatalf("pass %d: told %q, want %q", pass+1, got, want)
+			}
+			if sums := f.summaries(); len(sums) != pass+1 || !says(sums[pass],
+				"due=1 audited=1 leased_due=1 leased_audited=1 faults=1 failed=0 stale=0 complete=true") {
+				t.Fatalf("pass %d: summaries %q", pass+1, sums)
+			}
+			f.clock.advance(time.Hour)
+		}
+	})
+}
+
+// TestAPassThatIsStoppedTellsNoStaleness: a node that is leaving stops its pass,
+// which says nothing of a workspace it could not audit; the next pass that is not
+// stopped does.
+func TestAPassThatIsStoppedTellsNoStaleness(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f := newFleetFixture()
+		f.members.serving([]string{"node-a"})
+		f.store.due = []store.FleetWorkspace{{Workspace: "w", Enabled: true, Leased: true}}
+		f.store.failing = map[string]error{"w": errors.New("unavailable")}
+		fl := f.fleet(t, "node-a")
+		for range 3 {
+			fl.round(context.Background())
+			f.clock.advance(time.Hour)
+		}
+		stopped, stop := context.WithCancel(context.Background())
+		f.store.onAudit = func(int) { stop() }
+		fl.round(stopped)
+		if got := f.told(); len(got) != 0 || stopped.Err() == nil {
+			t.Fatalf("a stopped pass: told %q, stopped %v", got, stopped.Err())
+		}
+		f.store.onAudit = nil
+		f.clock.advance(time.Hour)
+		fl.round(context.Background())
+		if got := f.told(); len(got) != 1 || !strings.HasPrefix(got[0], "fleet_audit_stale w: ") {
+			t.Fatalf("the next pass: told %q", got)
+		}
+	})
+}
+
+// onlyFails makes one check of workspace w fail at each pass, with a lease whose
+// winners are read and agree when it is not the list of leases that fails.
+func onlyFails(failing string) func(*fleetFixture, int) {
+	return func(f *fleetFixture, _ int) {
+		f.store.failing = nil
+		f.store.leases = map[string][]store.LeaseBooking{"w": bookings("closed", 1)}
+		f.store.onCheck = func(_ context.Context, check, _ string) error {
+			if check == failing {
+				return errors.New("unavailable")
+			}
+			return nil
+		}
+	}
+}
+
 // TestAWorkspaceWhoseChecksKeepFailingIsTold: a workspace whose checks fail at
 // every try for three hours is told, and at each pass after, though it has no
 // lease, or has one at some passes and none at others; one pass whose checks
@@ -600,6 +670,26 @@ func TestAWorkspaceWhoseChecksKeepFailingIsTold(t *testing.T) {
 				f.clock.advance(-time.Second / 5)
 			}
 		}, []string{failing + "4h0m0s", failing + "5h0m0s", failing + "6h0m0s", failing + "7h0m0s"}},
+		{"only the identity check", func(int) bool { return false }, onlyFails("identity"),
+			[]string{failing + "3h0m0s", failing + "4h0m0s", failing + "5h0m0s", failing + "6h0m0s", failing + "7h0m0s"}},
+		{"only the booked usage check", func(int) bool { return false }, onlyFails("booked_usage"),
+			[]string{failing + "3h0m0s", failing + "4h0m0s", failing + "5h0m0s", failing + "6h0m0s", failing + "7h0m0s"}},
+		{"only the sums check", func(int) bool { return false }, onlyFails("sums"),
+			[]string{failing + "3h0m0s", failing + "4h0m0s", failing + "5h0m0s", failing + "6h0m0s", failing + "7h0m0s"}},
+		{"only the list of leases", func(int) bool { return false }, onlyFails("bookings"),
+			[]string{failing + "3h0m0s", failing + "4h0m0s", failing + "5h0m0s", failing + "6h0m0s", failing + "7h0m0s"}},
+		// No check fails by itself: the first has the time of the two beside it,
+		// ten seconds of each pass, told in whole minutes.
+		{"the identity check takes the Deadline", func(int) bool { return false }, func(f *fleetFixture, _ int) {
+			f.store.failing = nil
+			f.store.leases = map[string][]store.LeaseBooking{"w": bookings("closed", 1)}
+			f.store.onCheck = func(_ context.Context, check, _ string) error {
+				if check == "identity" {
+					f.clock.advance(10 * time.Second)
+				}
+				return nil
+			}
+		}, []string{failing + "3h1m0s", failing + "4h1m0s", failing + "5h1m0s", failing + "6h1m0s", failing + "7h1m0s"}},
 		// Its winners check alone fails, each time after a read that was good,
 		// from the first pass to the fifth; the first also reads closed leases
 		// that it needs not read again.
@@ -710,6 +800,47 @@ func TestAWorkspaceWhoseChecksKeepFailingIsTold(t *testing.T) {
 			}
 			if got := f.told(); !slices.Equal(got, tc.want) {
 				t.Fatalf("told %q, want %q", got, tc.want)
+			}
+		}))
+	}
+}
+
+// TestAFaultNeitherHidesNorEndsAFailure: a workspace that has a fault, told at
+// each pass that finds it, and a check that fails is told for both. A pass whose
+// checks all ran ends the hours of the failure though it found the fault, and
+// the next failure begins them again.
+func TestAFaultNeitherHidesNorEndsAFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		put  func(*fakeFleetStore)
+	}{
+		{"of its identity", func(s *fakeFleetStore) { s.problems = map[string][]string{"w": {"a problem"}} }},
+		{"of a lease's packs", func(s *fakeFleetStore) { s.wrong = map[string]string{"closed-00": "its packs charge less"} }},
+	} {
+		t.Run(tc.name, inBubble(func(t *testing.T) {
+			f := newFleetFixture()
+			f.members.serving([]string{"node-a"})
+			f.store.due = []store.FleetWorkspace{{Workspace: "w", Enabled: true}}
+			tc.put(f.store)
+			fl := f.fleet(t, "node-a")
+			for pass, stale := range []bool{false, false, false, true, false, false, false, false, true, true} {
+				onlyFails(map[bool]string{false: "sums"}[pass == 4])(f, pass)
+				before := len(f.told())
+				fl.round(context.Background())
+				want, counts := []string{"fleet_audit_fault w: "}, "audited=0 faults=1 failed=1 stale=0 complete=false"
+				if pass == 4 {
+					counts = "audited=1 faults=1 failed=0 stale=0 complete=true"
+				}
+				if stale {
+					want, counts = append(want, "fleet_audit_stale w: "), "audited=0 faults=1 failed=1 stale=1 complete=false"
+				}
+				if got := f.told()[before:]; !slices.EqualFunc(got, want, strings.HasPrefix) {
+					t.Errorf("pass %d told %q, want %q", pass, got, want)
+				}
+				if sums := f.summaries(); len(sums) != pass+1 || !says(sums[pass], counts) {
+					t.Errorf("pass %d: summaries %q, want %s last", pass, sums, counts)
+				}
+				f.clock.advance(time.Hour)
 			}
 		}))
 	}
@@ -1103,25 +1234,25 @@ func TestTheChecksHaveTheirDeadlines(t *testing.T) {
 		deadline time.Duration
 	}{
 		{"all in time", time.Hour, map[string]time.Duration{"a identity": 4 * s, "a booked_usage": 3 * s, "a sums": 2 * s,
-			"a bookings": 9 * s, "a winners": 9 * s}, 27 * s, 1, "audited=2 leased_due=0 leased_audited=0 faults=0 failed=0", "", 0},
+			"a bookings": 9 * s, "a winners": 9 * s}, 27 * s, 1, "audited=2 leased_due=0 leased_audited=0 faults=0 failed=0 complete=true", "", 0},
 		{"the first hangs", time.Hour, map[string]time.Duration{"a identity": -1, "a winners": 9 * s}, 19 * s, 1,
-			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckIdentity, 0},
+			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1 complete=false", CheckIdentity, 0},
 		{"with another Deadline", time.Hour, map[string]time.Duration{"a identity": -1, "a bookings": 6 * s, "a winners": 6 * s},
-			19 * s, 1, "audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckIdentity, 7 * s},
+			19 * s, 1, "audited=1 leased_due=0 leased_audited=0 faults=0 failed=1 complete=false", CheckIdentity, 7 * s},
 		{"the second hangs", time.Hour, map[string]time.Duration{"a identity": 4 * s, "a booked_usage": -1, "a winners": 9 * s},
-			19 * s, 1, "audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckBookedUsage, 0},
+			19 * s, 1, "audited=1 leased_due=0 leased_audited=0 faults=0 failed=1 complete=false", CheckBookedUsage, 0},
 		{"the last of the three hangs", time.Hour, map[string]time.Duration{"a identity": 4 * s, "a booked_usage": 3 * s,
-			"a sums": -1, "a winners": 9 * s}, 19 * s, 1, "audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckSums, 0},
+			"a sums": -1, "a winners": 9 * s}, 19 * s, 1, "audited=1 leased_due=0 leased_audited=0 faults=0 failed=1 complete=false", CheckSums, 0},
 		{"the list hangs", time.Hour, map[string]time.Duration{"a identity": 9 * s, "a bookings": -1}, 19 * s, 0,
-			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckWinners, 0},
+			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1 complete=false", CheckWinners, 0},
 		{"the pass ends in the three", 12 * s, map[string]time.Duration{"a winners": 8 * s, "b identity": -1}, 12 * s, 1,
-			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckIdentity, 0},
+			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1 complete=false", CheckIdentity, 0},
 		{"the pass ends in the list", 12 * s, map[string]time.Duration{"a winners": 8 * s, "b bookings": -1}, 12 * s, 1,
-			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckWinners, 0},
+			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1 complete=false", CheckWinners, 0},
 		{"the pass ends in a read", 12 * s, map[string]time.Duration{"a sums": 8 * s, "a winners": 9 * s}, 12 * s, 1,
-			"audited=0 leased_due=0 leased_audited=0 faults=0 failed=1", CheckWinners, 0},
+			"audited=0 leased_due=0 leased_audited=0 faults=0 failed=1 complete=false", CheckWinners, 0},
 		{"a read ends just before the pass", 12 * s, map[string]time.Duration{"a sums": 4 * s, "a winners": 8*s - 1}, 12*s - 1, 1,
-			"audited=2 leased_due=0 leased_audited=0 faults=0 failed=0", "", 0},
+			"audited=2 leased_due=0 leased_audited=0 faults=0 failed=0 complete=true", "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
@@ -1224,9 +1355,9 @@ func TestNoReadBeginsOnceItsTimeIsUp(t *testing.T) {
 			if !slices.Equal(asked, order[:tc.asks]) {
 				t.Errorf("asked %q, want %q", asked, order[:tc.asks])
 			}
-			counts := "audited=0 failed=1"
+			counts := "audited=0 failed=1 complete=false"
 			if tc.ok {
-				counts, told = "audited=1 failed=0", told[:1]
+				counts, told = "audited=1 failed=0 complete=true", told[:1]
 			}
 			if sums := f.summaries(); len(sums) != 1 || !says(sums[0], counts) {
 				t.Errorf("summary %q, want %s", sums, counts)
@@ -1274,6 +1405,9 @@ func TestNoReadBeginsOnceItsTimeIsUp(t *testing.T) {
 		f.fleet(t, "node-a").round(context.Background())
 		if got := f.store.reads(); !slices.Equal(asked, []string{"identity", "bookings"}) || len(got) != 1 {
 			t.Errorf("the Deadline over with the identity check: asked %q and read %q", asked, got)
+		}
+		if sums := f.summaries(); len(sums) != 1 || !says(sums[0], "audited=0 failed=1 stale=0 complete=false") {
+			t.Errorf("the Deadline over with the identity check: summary %q", sums)
 		}
 	})
 }
@@ -1582,23 +1716,28 @@ func TestAFaultNamesTheWorkspaceAndTheCheck(t *testing.T) {
 		f := newFleetFixture()
 		f.members.serving([]string{"node-a"})
 		f.store.due = []store.FleetWorkspace{{Workspace: "many", Enabled: true}, {Workspace: "rows", Enabled: true},
-			{Workspace: "down", Enabled: true}}
+			{Workspace: "past", Enabled: true}, {Workspace: "down", Enabled: true}}
 		f.store.problems = map[string][]string{"many": {"p1", "p2", "p3", "p4", "p5"}}
 		f.store.failing = map[string]error{"rows": fmt.Errorf("reading: %w", store.ErrCreditRowsIncomplete),
-			"down": errors.New("unavailable")}
+			"past": fmt.Errorf("adding: %w", store.ErrSumsPastInt64), "down": errors.New("unavailable")}
 		f.fleet(t, "node-a").round(context.Background())
 		got := f.told()
 		want := []string{
 			"fleet_audit_fault many: the fleet audit's identity check: p1; p2; p3 (and 2 more)",
 		}
-		for _, check := range []string{"identity", "booked_usage", "sums", "winners"} {
-			want = append(want, "fleet_audit_fault rows: the fleet audit's "+check+" check: reading: "+
-				store.ErrCreditRowsIncomplete.Error())
+		for _, refused := range []struct{ workspace, what string }{
+			{"past", "adding: " + store.ErrSumsPastInt64.Error()},
+			{"rows", "reading: " + store.ErrCreditRowsIncomplete.Error()},
+		} {
+			for _, check := range []string{"identity", "booked_usage", "sums", "winners"} {
+				want = append(want, "fleet_audit_fault "+refused.workspace+": the fleet audit's "+check+" check: "+
+					refused.what)
+			}
 		}
 		if !slices.Equal(got, want) {
 			t.Fatalf("told %q, want %q", got, want)
 		}
-		if sums := f.summaries(); len(sums) != 1 || !says(sums[0], "due=3 audited=2 faults=5 failed=1") {
+		if sums := f.summaries(); len(sums) != 1 || !says(sums[0], "due=4 audited=3 faults=9 failed=1") {
 			t.Fatalf("summary %q", sums)
 		}
 	})
