@@ -695,7 +695,8 @@ id or a reply body). Each of the three parts points to a different layer:
     "The second region's check" in `docs/runbooks/fastpath-deploy.md`.
   - `authorize_failed` with `authorized="busy"`: the shard's owner has no lease
     with room, gets no grant, or cannot be reached from this node; the workspace
-    lacks credit; or the front door has withdrawn.
+    lacks credit; or the front door has withdrawn. One such line at the hour that the
+    workspace's lease ends, or as a node joins or leaves, is normal.
   - `authorize_failed` with `authorized="failed"`: the owner could not seal the
     envelope, or what it sealed did not pass this node's look at it. The second is
     counted as `failed_admit_envelope` in the node's lines `fastpath front door:`, and

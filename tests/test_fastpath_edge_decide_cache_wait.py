@@ -59,7 +59,7 @@ def _node_cache_waits(tf: str) -> dict[str, str]:
     resource = tf[tf.index('resource "google_compute_instance" "fastpath_node"'):]
     for_each = re.search(r"^\s*for_each\s*=\s*\{\n(.*?)^\s*\}$", resource, re.M | re.S)
     assert for_each
-    entries = re.findall(r'^\s*"(tr-fastpath-\d+)"\s*=\s*\{([^}\n]*)\}$', for_each.group(1), re.M)
+    entries = re.findall(r'^\s*"(tr-fastpath-\d+)"\s*=\s*\{([^}\n]*)\}[ \t]*(?:(?:#|//).*)?$', for_each.group(1), re.M)
     # Every line of the map is an entry read here: a key written another way
     # (unquoted, say) is a node too.
     written = [line for line in for_each.group(1).splitlines() if line.strip() and not line.strip().startswith("#")]
@@ -191,6 +191,9 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
     # (docs/runbooks/fastpath-deploy.md, "A flag the unit passes"). 25 and 26 are the
     # second region's.
     assert waits == {f"tr-fastpath-{number}": "100ms" for number in (23, 24, 25, 26)}
+    # A remark beside an entry changes nothing.
+    remarked = re.sub(r'(^\s*"tr-fastpath-26"\s*=\s*\{[^}\n]*\})$', r"\1 # its region's second", tf, flags=re.M)
+    assert remarked != tf and _node_cache_waits(remarked) == waits
     # What the configuration comes to: where each is and of what size, under its
     # entry's name, which is what the runbook's commands look a machine up by.
     nodes = Infra().of("google_compute_instance.fastpath_node")
