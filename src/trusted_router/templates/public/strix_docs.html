@@ -34,7 +34,8 @@ strix --target ./my-app</code></pre>
 <p>If no provider of that model qualifies, the request fails before any provider sees it.</p>
 </section>
 <section class="content-section" id="budget"><h2>Cap the cost of a scan</h2>
-<p>Set a spend limit on the key first. Strix also has <code>--max-budget</code>, but it can only count spending it can price. For a custom endpoint, set <code>STRIX_LLM_INPUT_COST_PER_MTOK</code> and <code>STRIX_LLM_OUTPUT_COST_PER_MTOK</code> to the prices on the model's page.</p>
+<p>Set a daily <a href="/docs/spend-controls">spend limit</a> on the key before you scan. Even a quick scan of one small file can send close to a million input tokens.</p>
+<p>Don't rely on Strix's own <code>--max-budget</code> here. It uses one fixed price for the model, and what you pay depends on which provider answers.</p>
 </section>
 <section class="content-section" id="check"><h2>Check that Strix uses TrustedRouter</h2>
 <p>Strix tests the model connection before a scan starts. The request shows on the TrustedRouter <a href="/console/activity">Observability</a> page.</p>

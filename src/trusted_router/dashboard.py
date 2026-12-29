@@ -1977,8 +1977,8 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "key, and STRIX_LLM to openai/ followed by a TrustedRouter model ID, such as "
              "openai/z-ai/glm-5.3."),
             ("How do I cap what a Strix scan costs?",
-             "Set a spend limit on the TrustedRouter key. For Strix's own --max-budget to count "
-             "spending on a custom endpoint, also set its input and output price variables."),
+             "Set a daily spend limit on the TrustedRouter key. Strix's own --max-budget uses one "
+             "fixed price for the model, but what you pay depends on which provider answers."),
         ),
     ),
     "docs/coder": PublicPage(
