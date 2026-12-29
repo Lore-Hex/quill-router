@@ -61,7 +61,8 @@ the first observation under the adverse ID, as before. A later one that is
 evidence of fraud marks that row (`fraud_evidence`), so an inquiry that arrives
 before its payment cannot swallow the evidence in the chargeback that follows.
 The mark only latches: what the replay does to the money is what the first
-observation does. PostgreSQL replays no waiting Stripe/x402 row, as before.
+observation does. The backfill preview reads
+the scan and the recorded facts, not the waiting rows. PostgreSQL replays no waiting Stripe/x402 row, as before.
 
 ## Historical and rolling-deploy reconciliation
 

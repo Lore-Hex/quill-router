@@ -5560,7 +5560,8 @@ class PostgresStore(OperationalAnalyticsReads):
                     take = min(remaining, max(0, int(credits) - int(usage) - int(reserved)))
                     if take:
                         changed = conn.execute(
-                            "UPDATE tr_credit_balance SET total_credits = total_credits - %s "
+                            "UPDATE tr_credit_balance SET total_credits = total_credits - %s, "
+                            "updated_at = CURRENT_TIMESTAMP "
                             "WHERE workspace_id = %s AND shard = %s "
                             "AND total_credits - total_usage - reserved >= %s",
                             (take, payment.workspace_id, shard, take),
@@ -5581,7 +5582,8 @@ class PostgresStore(OperationalAnalyticsReads):
                 for shard, amount in enumerate(distribute_credit_amount(restore, len(balance_rows))):
                     if amount:
                         conn.execute(
-                            "UPDATE tr_credit_balance SET total_credits = total_credits + %s "
+                            "UPDATE tr_credit_balance SET total_credits = total_credits + %s, "
+                            "updated_at = CURRENT_TIMESTAMP "
                             "WHERE workspace_id = %s AND shard = %s",
                             (amount, payment.workspace_id, shard),
                         )
@@ -5640,7 +5642,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 causes = set(shard_pause_causes(causes))
                 conn.execute(
                     "UPDATE tr_credit_balance SET billing_pause_causes = %s::jsonb, "
-                    "pause_epoch = COALESCE(pause_epoch, 0) + 1 "
+                    "pause_epoch = COALESCE(pause_epoch, 0) + 1, updated_at = CURRENT_TIMESTAMP "
                     "WHERE workspace_id = %s",
                     (json.dumps(sorted(causes)), payment.workspace_id),
                 )

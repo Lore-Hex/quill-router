@@ -25,6 +25,7 @@ from trusted_router import storage as memory_storage
 from trusted_router import storage_gcp_trust, storage_postgres, trust_tiers
 from trusted_router.routes.internal.webhook import _stripe_adverse_events
 from trusted_router.storage import InMemoryStore
+from trusted_router.storage_gcp_trust import TRUST_EVENT_COLUMNS
 from trusted_router.storage_models import AdverseTrustEvent, CreditProvenance
 from trusted_router.storage_trust_reconciliation import SpannerTrustReconciliationRepository
 from trusted_router.stripe_trust_history import StripeTrustScan
@@ -47,6 +48,8 @@ class Backend:
     workspace_id: str
     latched: Callable[[], list[bool]]
     balance: Callable[[], int]
+    #: The stored payment, refund and dispute rows.
+    facts: Callable[[], list[dict[str, Any]]]
     #: The fake Spanner database, for the inbox tests that rewrite a row.
     database: Any = None
 
@@ -76,6 +79,7 @@ def _spanner(*, funded: bool) -> Backend:
         workspace_id,
         lambda: [row["trust_latched_at"] is not None for row in shards()],
         lambda: sum(int(row["total_credits"]) for row in shards()),
+        lambda: [dict(row) for row in database.typed.get("tr_trust_event", {}).values()],
         database,
     )
 
@@ -99,7 +103,11 @@ def _postgres(*, funded: bool) -> Backend:
         ).fetchone()
         return int(row[0])
 
-    return Backend(store, workspace_id, latched, balance)
+    def facts() -> list[dict[str, Any]]:
+        rows = conn.execute("SELECT " + ", ".join(TRUST_EVENT_COLUMNS) + " FROM tr_trust_event").fetchall()  # noqa: S608
+        return [dict(zip(TRUST_EVENT_COLUMNS, row, strict=True)) for row in rows]
+
+    return Backend(store, workspace_id, latched, balance, facts)
 
 
 def _memory(*, funded: bool) -> Backend:
@@ -116,6 +124,7 @@ def _memory(*, funded: bool) -> Backend:
             if owner == workspace_id
         ],
         lambda: int(store.credit_money_snapshot(workspace_id)[0]),
+        lambda: [dataclasses.asdict(row) for row in store.trust_events.values()],
     )
 
 
@@ -389,6 +398,13 @@ def _histories(name: str, story: str, apart: int) -> Iterator[tuple[tuple[Advers
             yield order, before
 
 
+#: What a fact says of the money and of its own state.
+FACTS = (
+    "kind", "event_id", "lifecycle_status", "amount_micro", "credited_micro", "recovered_micro",
+    "recovery_target", "unrecovered_micro", "cumulative_refunded", "debit_status", "provider_ordering_watermark",
+)
+
+
 def _live(name: str, order: tuple[AdverseTrustEvent, ...], before: int) -> tuple[Backend, list[Any]]:
     """Deliver the events, with the payment after the first ``before``, noting the money at each step."""
 
@@ -398,7 +414,9 @@ def _live(name: str, order: tuple[AdverseTrustEvent, ...], before: int) -> tuple
         if index == before:
             _credit(backend.store, backend.workspace_id)
         paused = backend.store.get_workspace(backend.workspace_id).billing_paused
-        money.append((backend.balance(), paused))
+        money.append((backend.balance(), paused, sorted(
+            tuple(str(row[column]) for column in FACTS) for row in backend.facts()
+        )))
         if index < len(order):
             money.append(dataclasses.replace(backend.store.record_adverse_trust_event(order[index])))
     return backend, money
@@ -428,8 +446,8 @@ def test_the_latch_does_not_depend_on_the_order_events_arrive_in(name: str, apar
 def test_evidence_of_fraud_never_changes_the_money(
     name: str, apart: int, story: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Outcome, claim, balance and pause at every step are those of a router
-    that never sees evidence: the mark and the latch only latch."""
+    """Outcome, claim, balance, pause and stored facts at every step are those of
+    a router that never sees evidence: the mark and the latch only latch."""
 
     histories = list(_histories(name, story, apart))
     seeing = [_live(name, *history) for history in histories]
