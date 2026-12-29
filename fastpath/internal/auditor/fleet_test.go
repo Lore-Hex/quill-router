@@ -137,10 +137,17 @@ func (s *fakeFleetStore) LeaseBookings(ctx context.Context, workspace string) ([
 	return slices.Clone(s.leases[workspace]), nil
 }
 
-// CheckLeaseWinners has the leases by their IDs: a read names a set of them.
-func (s *fakeFleetStore) CheckLeaseWinners(ctx context.Context, _ string, leases []string) ([]string, error) {
+// CheckLeaseWinners has the leases by their IDs: a read names a set of them, each
+// one of the workspace's own.
+func (s *fakeFleetStore) CheckLeaseWinners(ctx context.Context, workspace string, leases []string) ([]string, error) {
 	leases = slices.Sorted(slices.Values(leases))
 	s.mu.Lock()
+	for _, id := range leases {
+		if !slices.ContainsFunc(s.leases[workspace], func(l store.LeaseBooking) bool { return l.LeaseID == id }) {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("%q has no lease %q", workspace, id)
+		}
+	}
 	s.read = append(s.read, slices.Clone(leases))
 	hook := s.onRead
 	s.mu.Unlock()
@@ -1019,8 +1026,8 @@ func TestAFaultNeitherHidesNorEndsAFailure(t *testing.T) {
 	}
 }
 
-// TestAKeyThatMovesDuringAPassEndsTheTenure: a pass that sees its key gone, at
-// a workspace, before the first read of one's winners, between two, or only once
+// TestAKeyThatMovesDuringAPassEndsTheTenure: a pass that sees its key gone, before
+// the first workspace, at a later one, before the first read of one's winners, between two, or only once
 // the last workspace's checks are done, tells of nothing stale and forgets what it
 // remembered, though the key is back before the next round: that round makes
 // a pass at once, which reads every lease again and counts the hours that
@@ -1036,6 +1043,7 @@ func TestAKeyThatMovesDuringAPassEndsTheTenure(t *testing.T) {
 		summary                 string
 		reads                   int
 	}{
+		{"while it reads which are due", "due", "", "", "due=3 audited=0 leased_due=2 leased_audited=0 faults=0 failed=0 stale=0 complete=false", 0},
 		{"before a workspace", "sums", "a", "", "due=3 audited=2 leased_due=1 leased_audited=1 faults=0 failed=0 stale=0 complete=false", 2},
 		{"before the first read", "bookings", "m", "", "due=3 audited=0 leased_due=1 leased_audited=0 faults=0 failed=0 stale=0 complete=false", 0},
 		{"between two reads", "", "", "live-00", "due=3 audited=0 leased_due=1 leased_audited=0 faults=0 failed=0 stale=0 complete=false", 1},
@@ -1070,6 +1078,7 @@ func TestAKeyThatMovesDuringAPassEndsTheTenure(t *testing.T) {
 				}
 				return nil
 			}
+			f.store.onDue = func(ctx context.Context) error { return f.store.onCheck(ctx, "due", "") }
 			f.store.onRead = func(_ context.Context, leases []string) error {
 				if leases[0] == tc.lease {
 					leave()
@@ -1081,8 +1090,11 @@ func TestAKeyThatMovesDuringAPassEndsTheTenure(t *testing.T) {
 			f.at = nil
 			f.mu.Unlock()
 			f.store.due[1].Leased = true
+			// The first in order is then one without winners to read, before
+			// which the key is asked for too.
+			f.store.due[0].Leased = tc.check == "due"
 			hour()
-			f.store.onCheck, f.store.onRead = nil, nil
+			f.store.onDue, f.store.onCheck, f.store.onRead = nil, nil, nil
 			sums := f.summaries()
 			if len(sums) != 1 || !says(sums[0], tc.summary) {
 				t.Fatalf("summaries %q, want %q", sums, tc.summary)
@@ -1249,8 +1261,9 @@ func TestAClosedLeasesWinnersAreReadOnce(t *testing.T) {
 
 // TestAWinnersFaultIsToldAtEveryPass: a closed lease whose packs do not agree
 // with its row is a fault at every pass while they do not, and so are the
-// problems found before a read that failed; once they agree, it is read once
-// more and no longer told. The leases of a read that finds none are read once,
+// problems found before a read that failed, the first three by their text and
+// the rest by their number; once they agree, it is read once more and no longer
+// told. The leases of a read that finds none are read once,
 // whatever an earlier read of the pass found.
 func TestAWinnersFaultIsToldAtEveryPass(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
@@ -1260,7 +1273,9 @@ func TestAWinnersFaultIsToldAtEveryPass(t *testing.T) {
 		f.store.due = []store.FleetWorkspace{{Workspace: "w", Enabled: true}}
 		closed := bookings("closed", 65)
 		f.store.leases = map[string][]store.LeaseBooking{"w": closed}
-		f.store.wrong = map[string]string{"closed-21": "p21", "closed-64": "p64"}
+		// Three of one read, and one of another.
+		f.store.wrong = map[string]string{"closed-21": "p21", "closed-22": "p22", "closed-39": "p39", "closed-64": "p64"}
+		const four = "p21; p22; p39 (and 1 more)"
 		// As the store does, a read that fails gives what it found before.
 		fl := f.fleet(t, "node-a")
 		const fault = "fleet_audit_fault w: the fleet audit's winners check: "
@@ -1284,9 +1299,9 @@ func TestAWinnersFaultIsToldAtEveryPass(t *testing.T) {
 			}
 		}
 		all := ids(closed)
-		pass("the first pass", "p21; p64", "audited=1 leased_due=0 leased_audited=0 faults=1 failed=0",
+		pass("the first pass", four, "audited=1 leased_due=0 leased_audited=0 faults=1 failed=0",
 			all[:20], all[20:40], all[40:60], all[60:])
-		pass("the second", "p21; p64", "audited=1 leased_due=0 leased_audited=0 faults=1 failed=0 ", all[20:40], all[60:])
+		pass("the second", four, "audited=1 leased_due=0 leased_audited=0 faults=1 failed=0 ", all[20:40], all[60:])
 		// The second read fails: the first's problem is told all the same, and
 		// what the second had found.
 		f.store.onRead = func(_ context.Context, leases []string) error {
@@ -1295,7 +1310,7 @@ func TestAWinnersFaultIsToldAtEveryPass(t *testing.T) {
 			}
 			return nil
 		}
-		pass("a read that fails", "p21; p64", "audited=0 leased_due=0 leased_audited=0 faults=1 failed=1 ", all[20:40], all[60:])
+		pass("a read that fails", four, "audited=0 leased_due=0 leased_audited=0 faults=1 failed=1 ", all[20:40], all[60:])
 		// So is it when the read that fails had found nothing.
 		f.store.wrong = map[string]string{"closed-21": "p21"}
 		pass("a read that fails and finds nothing", "p21", "audited=0 leased_due=0 leased_audited=0 faults=1 failed=1 ", all[20:40], all[60:])

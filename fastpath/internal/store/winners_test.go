@@ -129,6 +129,19 @@ func TestTheWinnersOfTheLeasesNamed(t *testing.T) {
 	if got, err := s.LeaseBookings(ctx, ws); err != nil || !slices.Equal(got, want) {
 		t.Errorf("LeaseBookings: %+v %v, want %+v", got, err, want)
 	}
+	// All of a workspace that has more of them than a read of winners names,
+	// each closed and with nothing booked: it is checked all the same.
+	many := seedWorkspace(t, 5000)
+	want = nil
+	for range 21 {
+		ref := booked(many)
+		execLease(t, ref, closeIt)
+		want = append(want, LeaseBooking{LeaseID: ref.LeaseID, Closed: true})
+	}
+	slices.SortFunc(want, func(a, b LeaseBooking) int { return strings.Compare(a.LeaseID, b.LeaseID) })
+	if got, err := s.LeaseBookings(ctx, many); err != nil || !slices.Equal(got, want) {
+		t.Errorf("LeaseBookings of 21 that booked nothing: %+v %v, want %+v", got, err, want)
+	}
 	if got, err := s.LeaseBookings(ctx, storetest.UniqueID("none")); err != nil || len(got) != 0 {
 		t.Errorf("LeaseBookings of a workspace without leases: %+v %v", got, err)
 	}
@@ -254,6 +267,10 @@ func TestAProblemIsToldThoughTheNextReadFails(t *testing.T) {
 		if err == nil || len(got) != tc.want || tc.want > 0 && (!strings.Contains(got[0], "l-1") || !strings.Contains(got[0], "a-77")) {
 			t.Errorf("%s failed: %q %v, want the error and %d authorizations decided twice", tc.name, got, err, tc.want)
 		}
+		// The audit names a failure by its code.
+		if tc.rows != nil && spanner.ErrCode(err) != codes.PermissionDenied {
+			t.Errorf("%s failed: %v has the code %v", tc.name, err, spanner.ErrCode(err))
+		}
 	}
 }
 
@@ -289,7 +306,9 @@ func TestALeaseThatBooksWithoutAPackIsAProblem(t *testing.T) {
 }
 
 // TestAFailedListOfTheLeasesIsNoList, without a database: the list is asked for
-// at low priority, and one that fails, at once or after a row, is an error.
+// at low priority, and one that fails, at once or after a row, is an error with
+// the code it failed with. One that does not is every lease of it, those that
+// booked nothing too.
 func TestAFailedListOfTheLeasesIsNoList(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
@@ -301,6 +320,15 @@ func TestAFailedListOfTheLeasesIsNoList(t *testing.T) {
 	refused := status.Error(codes.PermissionDenied, "no")
 	row := []*structpb.Value{storetest.StrVal("l-1"), structpb.NewBoolValue(true), storetest.Int64Val(4),
 		storetest.Int64Val(5), storetest.Int64Val(6)}
+	var rows [][]*structpb.Value
+	var all []LeaseBooking
+	for i := range 45 {
+		l := LeaseBooking{LeaseID: fmt.Sprintf("l-%02d", i), Closed: i%2 == 0, Version: int64(i % 4),
+			Consumed: int64(i % 3), FaultUsage: int64(i % 5)}
+		all = append(all, l)
+		rows = append(rows, []*structpb.Value{storetest.StrVal(l.LeaseID), structpb.NewBoolValue(l.Closed),
+			storetest.Int64Val(l.Version), storetest.Int64Val(l.Consumed), storetest.Int64Val(l.FaultUsage)})
+	}
 	for _, tc := range []struct {
 		name string
 		rows [][]*structpb.Value
@@ -309,8 +337,7 @@ func TestAFailedListOfTheLeasesIsNoList(t *testing.T) {
 	}{
 		{"at once", nil, refused, nil},
 		{"after a row", [][]*structpb.Value{row}, refused, nil},
-		{"not at all", [][]*structpb.Value{row}, nil,
-			[]LeaseBooking{{LeaseID: "l-1", Closed: true, Version: 4, Consumed: 5, FaultUsage: 6}}},
+		{"not at all", rows, nil, all},
 	} {
 		fake.SetHandlers(storetest.FakeHandlers{
 			ExecuteStreamingSql: func(req *spannerpb.ExecuteSqlRequest, stream spannerpb.Spanner_ExecuteStreamingSqlServer) error {
@@ -337,5 +364,75 @@ func TestAFailedListOfTheLeasesIsNoList(t *testing.T) {
 		if (err != nil) != (tc.err != nil) || !slices.Equal(got, tc.want) {
 			t.Errorf("fails %s: %+v %v, want %+v", tc.name, got, err, tc.want)
 		}
+		if tc.err != nil && spanner.ErrCode(err) != codes.PermissionDenied {
+			t.Errorf("fails %s: %v has the code %v", tc.name, err, spanner.ErrCode(err))
+		}
+	}
+}
+
+// TestTheAuditsReadsEndWithTheirCaller, without a database: each query of the
+// list and of the winners' check has the deadline its caller gave it, and ends
+// at the database when the caller gives up while it streams: a read that hangs
+// must not hold the audit.
+func TestTheAuditsReadsEndWithTheirCaller(t *testing.T) {
+	bound, cancel := context.WithTimeout(context.Background(), guard)
+	defer cancel()
+	fake, client := storetest.StartFakeSpanner(t)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	end, _ := bound.Deadline()
+	for _, tc := range []struct {
+		name string
+		// at is which of its queries the caller gives up at.
+		at   int
+		read func(context.Context) error
+	}{
+		{"the list", 1, func(ctx context.Context) error {
+			_, err := s.LeaseBookings(ctx, "ws")
+			return err
+		}},
+		{"the packs", 1, func(ctx context.Context) error {
+			_, err := s.CheckLeaseWinners(ctx, "ws", []string{"l-1"})
+			return err
+		}},
+		{"the rows", 2, func(ctx context.Context) error {
+			_, err := s.CheckLeaseWinners(ctx, "ws", []string{"l-1"})
+			return err
+		}},
+	} {
+		ctx, giveUp := context.WithCancel(bound)
+		fake.Reset()
+		// The queries of one read come one after another.
+		ended := make(chan error, 1)
+		fake.SetHandlers(storetest.FakeHandlers{
+			ExecuteStreamingSql: func(req *spannerpb.ExecuteSqlRequest, stream spannerpb.Spanner_ExecuteStreamingSqlServer) error {
+				if len(fake.StreamingSQLs()) < tc.at {
+					return storetest.SendRows(stream, fake.BeginMetadata(req.GetTransaction(), nil), nil, nil)
+				}
+				// A deadline arrives as the time that was left.
+				if got, ok := stream.Context().Deadline(); !ok || got.After(end.Add(time.Second)) {
+					ended <- fmt.Errorf("the deadline %v (%v), want %v", got, ok, end)
+					return status.Error(codes.PermissionDenied, "no deadline")
+				}
+				giveUp()
+				<-stream.Context().Done()
+				ended <- nil
+				return stream.Context().Err()
+			},
+		})
+		if err := tc.read(ctx); spanner.ErrCode(err) != codes.Canceled {
+			t.Errorf("%s: %v, want the caller's end", tc.name, err)
+		}
+		select {
+		case err := <-ended:
+			if err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+		case <-bound.Done():
+			t.Fatalf("%s: its query did not end", tc.name)
+		}
+		giveUp()
 	}
 }
