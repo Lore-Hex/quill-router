@@ -881,14 +881,19 @@ locals {
   #   (fastpath_messages_percent, fastpath_edge_settle_messages), the row's reason
   #   leased_messages in the settles, the heartbeats and the audit, and counts of
   #   their own in the edge's totals. Without the members nothing is admitted or
-  #   answered in another way. Two things change at once.
-  #   The settle of an Ultrafast request that OpenAI served at another tier goes to
-  #   Python, since the row does not hold that tier's price (#4185). And a request
-  #   for a model that the routing snapshot lacks is passed to Python, which may
-  #   know the name or name a near miss, where it was refused (#4194). No flag of the
-  #   unit, permission or startup attribute is new. The nodes, one at a time with
-  #   the other serving, then the load generator ("Taking a pinned release"). The
-  #   way back is 633d096a6, in the same order, until step 15's percent was above 0.
+  #   answered in another way.
+  #   An async settle of an Ultrafast request that OpenAI served at another tier
+  #   would go to Python, since the row does not hold that tier's price (#4185).
+  #   633d096a6 would answer it at the Ultrafast price, but none comes: the gateways
+  #   that sell these models, all of quill-cloud-proxy #1430 or later
+  #   (EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL), send it on the older wire
+  #   (errServiceTierLowered), which every node leaves to Python. And a request for a
+  #   model that the routing snapshot lacks, which the edge passed to Python before
+  #   too, is no longer a refusal in the comparison of the routing (#4194).
+  #   No flag of the unit, permission or startup attribute is new. The nodes, one at a
+  #   time with the other serving, then the load generator ("Taking a pinned release").
+  #   The way back is 633d096a6, in the same order, while the policy has neither member
+  #   and step 15's percent was never above 0.
   fastpath_release        = "6f6359a7bd4a9cbc9ea6b0699031e29f12a728b9"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
