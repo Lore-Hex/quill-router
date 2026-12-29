@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import re
+import tomllib
+from html import unescape
 from urllib.parse import urlsplit
 
 import pytest
@@ -60,8 +62,15 @@ def test_client_examples_keep_protocols_and_secrets_separate(client: TestClient)
     keys = client.get("/coding-agent-api-keys").text
     assert 'wire_api = "responses"' in keys
     assert 'env_key = "TRUSTEDROUTER_API_KEY"' in keys
-    # Codex offers its hosted web search tool by default, which the gateway refuses. The key is
-    # top level, so it has to come before the first table.
-    config = keys.split('model_provider = "trustedrouter"', 1)[1]
-    assert 'web_search = "disabled"' in config.split("[model_providers.trustedrouter]", 1)[0]
     assert "Tab completion" in keys
+
+
+def test_codex_example_turns_off_cached_web_search(client: TestClient) -> None:
+    # Codex's default "cached" web search sends external_web_access=false, which the gateway
+    # refuses with a 501. Parse the example, because the setting only counts at the top level.
+    keys = client.get("/coding-agent-api-keys").text
+    example = re.search(r"<pre><code>(model = .*?)</code></pre>", keys, re.DOTALL)
+    assert example is not None
+    config = tomllib.loads(unescape(example.group(1)))
+    assert config["web_search"] == "disabled"
+    assert config["model_provider"] in config["model_providers"]
