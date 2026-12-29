@@ -2263,7 +2263,9 @@ def test_lifts_are_recorded_only_once_they_pass_together_on_the_snapshot_as_writ
 def spike_on(slug: str) -> Any:
     """A _spiking_results that holds SLUG's fresh data once, like a 2x price
     (never a stale recovery, which is no fresh price)."""
-    def spiking(_baseline: Path, results: dict[str, Any], held: dict[str, list[str]]) -> dict[str, list[str]]:
+    def spiking(
+        _baseline: Path, results: dict[str, Any], held: dict[str, list[str]], _rises: object,
+    ) -> dict[str, list[str]]:
         result = results.get(slug)
         fresh = result is not None and not result.source.startswith("stale_") and slug not in held
         return {slug: [f"acme/{slug} [{slug}::acme/{slug}]"]} if fresh else {}
@@ -2413,7 +2415,9 @@ def test_a_lifted_provider_that_spikes_later_stays_quarantined_and_the_loop_ends
         result = results.get(slug)
         return result is not None and not result.source.startswith("stale_")
 
-    def spiking(_baseline: Path, results: dict[str, Any], held: dict[str, list[str]]) -> dict[str, list[str]]:
+    def spiking(
+        _baseline: Path, results: dict[str, Any], held: dict[str, list[str]], _rises: object,
+    ) -> dict[str, list[str]]:
         checks.append("check")
         assert len(checks) < 10, "the spike-hold loop never ends"
         if not fresh(results, "good_b") and fresh(results, "good_c") and "good_c" not in held:
@@ -2646,6 +2650,8 @@ def test_the_refresh_reads_the_quarantine_before_any_provider_refresh() -> None:
     # A state lost to a transient artifact failure would refresh a quarantined
     # provider again: the download is retried before the empty state stands.
     assert run.index("for attempt in 1 2 3") < run.index("-n price-quarantine")
+    # The price rises that wait travel with it (scripts/pricing/price_rises.py).
+    assert run.index('echo "TR_PRICE_RISES=/tmp/price-rises" >> "$GITHUB_ENV"') < run.index("gh run")
     # Only the newest artifact: no fallback that could revive a quarantine.
     assert "sort_by(.created_at) | last" in run and "for run in" not in run
     # Only this workflow's own scheduled or dispatched runs on main may write it.
@@ -2684,6 +2690,51 @@ def test_quarantine_runs_only_after_a_failed_snapshot_ci_and_resaves_state() -> 
     assert save["with"]["name"] == "price-quarantine"
     assert recompute["if"] == "always() && steps.quarantine.outputs.quarantined == 'true'"
     assert recompute["run"].startswith("gh workflow run refresh-prices.yml --ref main")
+
+
+@pytest.mark.parametrize("rises", [True, False], ids=["rises", "none"])
+def test_the_waiting_price_rises_travel_with_the_quarantine_to_the_next_run(tmp_path: Path, rises: bool) -> None:
+    steps = workflow_steps()
+    keep, save = (step(steps, name)["run" if name.startswith("Keep") else "with"] for name in (
+        "Keep the active provider quarantine", "Save the provider quarantine for the next run"))
+    load = step(steps, "Load provider quarantine")["run"]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "uv").write_text("#!/bin/sh\n")
+    # The artifact holds the saved files, whichever there are, without their directory.
+    (bin_dir / "gh").write_text(
+        '#!/bin/sh\ncase "$*" in *"run download"*) cp -R "$SAVED" "$PREVIOUS" ;; *artifacts*) echo 7 ;; *) echo "[7]" ;; esac\n')
+    (bin_dir / "timeout").write_text('#!/bin/sh\nshift; exec "$@"\n')
+    (bin_dir / "date").write_text("#!/bin/sh\necho 2026-12-29T12:40:00Z\n")
+    for name in ("uv", "gh", "timeout", "date"):
+        (bin_dir / name).chmod(0o700)
+
+    def bash(script: str, root: Path, **env: str) -> None:
+        subprocess.run([BASHES[0], "-c", script.replace("/tmp/", f"{root}/")], check=True, timeout=240,  # noqa: S603, S108
+                       env={"PATH": f"{bin_dir}:/usr/bin:/bin", "GITHUB_ENV": str(root / "env"), "GITHUB_RUN_ID": "8",
+                            "GITHUB_REPOSITORY": "o/r", "GITHUB_STEP_SUMMARY": str(root / "summary"), "PUBLISHED": "",
+                            "ACCEPTED_SHA": "", "ACCEPTED_CI": "", **env})
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    (first / "price-rises").mkdir(parents=True)
+    second.mkdir()
+    if rises:
+        (first / "price-rises/pending.json").write_text("[1]")
+    bash(keep, first)
+    saved = [Path(line.replace("/tmp", str(first), 1)) for line in save["path"].split()]  # noqa: S108
+    assert {path.parent for path in saved} == {first / "price-quarantine-save"}
+    assert [path.name for path in saved if path.exists()] == ["price-rises.json"] * rises
+    (first / "price-quarantine-save/price-quarantine.json").write_text('{"quarantined": []}')
+    bash(load, second, SAVED=str(first / "price-quarantine-save"), PREVIOUS=str(second / "price-quarantine-previous"))
+    pending = second / "price-rises/pending.json"
+    assert pending.exists() is rises and (not rises or pending.read_text() == "[1]")
+
+
+def test_the_price_gate_reads_the_rises_the_refresh_confirmed() -> None:
+    steps = workflow_steps()
+    gate = step(steps, "Sanity-check for price spikes + record deltas")
+    assert steps.index(step(steps, "Refresh provider-direct prices (with self-heal)")) < steps.index(gate)
+    assert "--confirmed-rises /tmp/price-rises/confirmed.json \\\n" in gate["run"]  # noqa: S108
 
 
 def test_the_diagnosis_reads_the_spike_holds_the_refresh_recorded() -> None:

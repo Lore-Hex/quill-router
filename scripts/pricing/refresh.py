@@ -50,7 +50,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from scripts.check_price_spike import spiking_providers
+from scripts.check_price_spike import SpikingRoute, route_provider, spiking_providers
 from scripts.pricing.base import (
     PARSERS_DIR,
     ModelPrice,
@@ -72,6 +72,7 @@ from scripts.pricing.manifest import (
     proven_canary_holds,
     require_kept_tiers,
 )
+from scripts.pricing.price_rises import PriceRises
 from scripts.pricing.quarantine import (
     MAX_RECHECKS,
     PROBE_TIMEOUT_SECONDS,
@@ -349,8 +350,10 @@ def _spiking_results(
     baseline: Path,
     results: dict[str, ProviderPricingResult],
     held: dict[str, list[str]],
+    rises: PriceRises,
 ) -> dict[str, list[str]]:
-    """Freshly refreshed providers whose published routes now fail the spike gate."""
+    """Freshly refreshed providers whose published routes now fail the spike
+    gate, but for the rises that are confirmed (scripts/pricing/price_rises.py)."""
     try:
         spiking = spiking_providers(
             baseline / SNAPSHOT_PATH.name,
@@ -368,8 +371,11 @@ def _spiking_results(
         for route in routes:
             slug = _result_slug_for_provider(provider, route.partition(" [")[0])
             result = results.get(slug)
-            if result is not None and slug not in held and not result.source.startswith("stale_"):
-                hold.setdefault(slug, []).append(route)
+            if result is None or slug in held or result.source.startswith("stale_"):
+                continue
+            assert isinstance(route, SpikingRoute)
+            if (waiting := rises.waits(slug, result.source, route)) is not None:
+                hold.setdefault(slug, []).append(waiting)
     return hold
 
 
@@ -2002,6 +2008,8 @@ class _QuarantineRecheck:
 def _refresh(*, summary_only: bool, baseline: Path) -> int:
     log.info("pricing.refresh.openrouter_ingest")
     or_snapshot = build_openrouter_snapshot()
+    # Before anything replaces OpenRouter's own prices with a provider's.
+    rises = PriceRises.of_this_run(or_snapshot.get("models", []))
     committed_snapshot = _read_existing_snapshot()
     required_by_slug = _new_parser_requirements(or_snapshot, committed_snapshot)
     configure_runtime_required_models(required_by_slug)
@@ -2080,7 +2088,7 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
         # A quarantined provider on probation comes out once the spikes have
         # settled, unless its recorded tests pass (_QuarantineRecheck). Its
         # lift is recorded last, when nothing else holds anything.
-        while hold := (_spiking_results(baseline, results, held) or recheck.holds(results, spike=bool(held))
+        while hold := (_spiking_results(baseline, results, held, rises) or recheck.holds(results, spike=bool(held))
                        or recheck.record()):
             # A probation provider kept by its re-check, spiking (lifted or
             # not: no lift is recorded before the loop ends), or lifted no
@@ -2113,6 +2121,7 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
             record_spike_holds(held)
         except OSError as exc:
             log.warning("pricing.spike_holds_not_recorded error=%s", safe_exception_summary(exc))
+        rises.record()
         # The probation providers left (a rejected manifest made them failed
         # before this loop) end as quarantined providers always have; the tree
         # already holds them.
@@ -2149,6 +2158,14 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
         print("Supplemental provider manifests:")
         for note in manifest_notes:
             print(f"  {note}")
+    if published := sorted(
+        (change, why) for change, why in rises.confirmed.items()
+        if _result_slug_for_provider(route_provider(change[0]) or "", change[0].partition(" [")[0]) not in held
+    ):
+        print()
+        print("Price rises published without an approval (scripts/pricing/price_rises.py):")
+        for (route, dim, old, new), why in published:
+            print(f"  {route} {dim}: {old} → {new}; {why}")
     review_holds = _price_review_holds(results, held)
     if review_holds:
         print()
@@ -2164,7 +2181,8 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
         print(
             "::warning title=Provider prices held for review::"
             f"{', '.join(sorted(review_holds))} kept committed prices. Repair refresh "
-            "failures; verified price changes use APPROVED_ENDPOINT_PRICE_TRANSITIONS."
+            "failures; a rise that waits publishes by itself once it is confirmed, and any "
+            "other verified price change uses APPROVED_ENDPOINT_PRICE_TRANSITIONS."
         )
     if held_models:
         print()
