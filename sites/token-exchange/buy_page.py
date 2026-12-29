@@ -43,7 +43,7 @@ def buy_content(*, v3: bool = False) -> str:
             f'<label class="buy-choice"><input type="radio" name="grade" value="{code}"'
             f' data-price="{price}"' + (' checked' if code == 'A' else '') + '>'
             f'<span><strong>{code} {html.escape(grade["name"])}</strong>'
-            f'<span class="buy-price">${price:,}<small> / billion tokens</small></span>'
+            f'<span class="buy-price"><span id="buy-price-{code}">${price:,}</span><small> / billion tokens</small></span>'
             f'<small>{html.escape(grade["use"])}</small></span></label>'
         )
     body = (HERE / "nyte-v2/buy.html").read_text()

@@ -2,7 +2,7 @@
   "provider": "nvidia-nim",
   "source": "https://integrate.api.nvidia.com/v1/models",
   "pricing_source": "https://docs.api.nvidia.com/nim/docs/run-anywhere",
-  "generated_at": "2026-12-29T13:45:19Z",
+  "generated_at": "2026-12-29T14:46:29Z",
   "model_count": 137,
   "models": [
     {
@@ -2510,7 +2510,8 @@
       "upstream_id": "qwen/qwen4-35b-a3b",
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "routable": true
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "nvidia/nemotron-3.5-decision-8b",

@@ -76,6 +76,10 @@ class TokenIndexPageTests(unittest.TestCase):
         self.assertEqual(page.count('class="ti3-grade '), 4)
         self.assertEqual(page.count('<i class="on"></i>'), 10)
         self.assertEqual(page.count("data-ti-chart="), 2)
+        # No small-caps label or short bar above the headlines; the copy carries what they said.
+        self.assertNotIn("ti-eyebrow", page)
+        self.assertNotIn("ti3-bar", page)
+        self.assertIn("$NYTE tracks", page)
         self.assertNotIn("[Operator team]", page)
         self.assertNotIn("[Source and limits]", page)
 

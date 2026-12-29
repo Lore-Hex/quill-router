@@ -56,7 +56,7 @@ from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
 from tests.settle_budget_clock import pin_settle_handler_budgets
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
-from trusted_router import config
+from trusted_router import catalog, config
 from trusted_router.catalog import META_MODEL_IDS, MODELS, NAMED_DECISION_MODEL_PROVIDERS
 from trusted_router.catalog_data import PRIVATE_PROXY_MODEL_TARGETS
 from trusted_router.config import Settings
@@ -318,27 +318,53 @@ def _reference_context_candidates(candidates: Any, body: GatewayAuthorizeRequest
     return RoutingCandidates(kept, candidates.effective_preferences)
 
 
-def _reference_decide_refusal(exc: HTTPException, body: GatewayAuthorizeRequest) -> HTTPException:
-    """An independent statement of the approved decide wording (#jev-alias).
+# Misspellings the matrix sends, each with the one listed model it differs from
+# in case and separators alone. A pool has no route of its own and is not named.
+NEAR_MISSES: dict[str, str | None] = {
+    "openai/gpt-oss-20-b": "openai/gpt-oss-20b",
+    "OpenAI/GPT_OSS_20B": "openai/gpt-oss-20b",
+    "openai/text-embedding-3.small": "openai/text-embedding-3-small",
+    "trustedrouter/Auto_": None,
+}
 
-    On route_type "decide", a model the chat arm cannot take is named for what
-    it is: unknown (with OpenRouter's Jev spelling answered by our id), or
-    known but unable to decide. Chat routes keep the frozen message.
+
+def _unknown_model(model_id: str) -> str:
+    meant = NEAR_MISSES.get(model_id)
+    hint = f"Did you mean {meant}?" if meant else "GET /v1/models lists the exact IDs"
+    return f"Unknown model: {model_id}. {hint}"
+
+
+def _reference_refusal(model_ids: tuple[str, ...], route_type: str | None) -> HTTPException | None:
+    """An independent statement of the approved wording for models chat cannot take.
+
+    It reads the requested IDs and the catalog, never the resolver's answer. A
+    name that is no model is called unknown. On route_type "decide" the answer
+    also says what a decision takes (with OpenRouter's Jev spelling answered by
+    our id), and a known model is named for what it cannot do.
     """
-    prefix = "Model does not support chat completions: "
-    message = exc.detail.get("error", {}).get("message", "") if isinstance(exc.detail, dict) else ""
-    if body.route_type != "decide" or not message.startswith(prefix):
-        return exc
-    model = message.removeprefix(prefix)
-    if model in MODELS and MODELS[model].supports_decide:
-        text = f"Decision model {model} takes no variant suffix or fallback models"
-    elif model in MODELS:
-        text = f"Model does not support decisions: {model}"
-    elif model == "typesafe/jev-1.13":
-        text = 'Unknown model: typesafe/jev-1.13. Send "model": "typesafe-ai/jev"'
-    else:
-        text = f"Unknown model: {model}. A decision takes a decision model or a chat model from GET /v1/models"
-    return api_error(exc.status_code, text, exc.detail["error"]["type"])
+    for model_id in model_ids:
+        # The catalog of now, which a test may have replaced.
+        model = catalog.MODELS.get(model_id)
+        if model is not None and model.supports_chat and not model.supports_rerank:
+            continue
+        if route_type != "decide":
+            if model is not None:
+                text = f"Model does not support chat completions: {model_id}"
+            else:
+                text = _unknown_model(model_id)
+        elif model is not None and model.supports_decide:
+            text = f"Decision model {model_id} takes no variant suffix or fallback models"
+        elif model is not None:
+            text = f"Model does not support decisions: {model_id}"
+        elif model_id == "typesafe/jev-1.13":
+            text = 'Unknown model: typesafe/jev-1.13. Send "model": "typesafe-ai/jev"'
+        else:
+            text = (
+                f"Unknown model: {model_id}. A decision takes a decision model or a chat model "
+                "from GET /v1/models"
+            )
+        return api_error(400, text, "model_not_supported")
+    return None
 
 
 # X-TR-Credit-Refusal-Read as the route writes it; group 1 is the hold.
@@ -402,19 +428,19 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
             credential_only: set[tuple[str, str]] = set()
 
             def reference_chat(*args: Any, **kwargs: Any) -> Any:
-                try:
-                    # The approved workload contract supplies the gateway's
-                    # own estimates, independently of resolve_candidates.
-                    normalized = args[0] if isinstance(args[0], NormalizedRoutingInputs) else normalize_routing_inputs(
-                        args[0], args[1] if len(args) > 1 else None,
-                    )
-                    normalized = replace(normalized, preferences=replace(
-                        normalized.preferences, estimated_input_tokens=body.estimated_input_tokens,
-                        estimated_output_tokens=body.output_estimate,
-                    ))
-                    candidates = old_chat(normalized, *args[1:], **kwargs)
-                except HTTPException as exc:
-                    raise _reference_decide_refusal(exc, body) from None
+                # The approved workload contract supplies the gateway's
+                # own estimates, independently of resolve_candidates.
+                normalized = args[0] if isinstance(args[0], NormalizedRoutingInputs) else normalize_routing_inputs(
+                    args[0], args[1] if len(args) > 1 else None,
+                )
+                normalized = replace(normalized, preferences=replace(
+                    normalized.preferences, estimated_input_tokens=body.estimated_input_tokens,
+                    estimated_output_tokens=body.output_estimate,
+                ))
+                refusal = _reference_refusal(tuple(normalized.model_ids), body.route_type)
+                if refusal is not None:
+                    raise refusal
+                candidates = old_chat(normalized, *args[1:], **kwargs)
                 admitted = _reference_private_candidates(_reference_context_candidates(candidates, body))
                 # The frozen provider-only region predicate cannot distinguish
                 # a customer's key from a managed one. Check the raw origin here.
@@ -653,10 +679,27 @@ def test_the_memory_store_matrix_is_byte_identical(monkeypatch: pytest.MonkeyPat
     # Keep admission coverage high now that oversized prompts fail before billing.
     cases.extend({"model": "anthropic/claude-haiku-4.5", "route_type": "chat.completions",
                   "estimated_input_tokens": size, "max_tokens": 512} for size in range(500))
+    cases.extend({"model": model, "route_type": route_type, "estimated_input_tokens": 1000}
+                 for model in NEAR_MISSES for route_type in ROUTE_TYPES)
     statuses = _compare(cases, "memory", monkeypatch, caplog)
     # Positive control: the matrix admits and refuses in volume, with several error classes.
     assert statuses.get(200, 0) > 3_000 and sum(v for k, v in statuses.items() if k != 200) > 10_000
     assert {400, 403, 501} <= set(statuses)
+
+
+@pytest.mark.parametrize("typed", NEAR_MISSES)
+@pytest.mark.parametrize("route_type", ["chat.completions", "responses", "messages", "embeddings"])
+def test_a_misspelt_name_is_refused_as_it_was_typed(
+    typed: str, route_type: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The matrix compares requests after both sides resolved the name, so it
+    # cannot see a name that begins to resolve. This holds the typed name.
+    outcome = json.loads(_run(gateway, {"model": typed, "route_type": route_type, "estimated_input_tokens": 1000},
+                              "memory", monkeypatch, caplog))
+    error = outcome["detail"]["error"]
+    assert (outcome["status"], error["type"], error["message"]) == (
+        400, "model_not_supported", _unknown_model(typed),
+    )
 
 
 def test_the_typed_store_matrix_is_byte_identical(monkeypatch: pytest.MonkeyPatch,

@@ -527,7 +527,8 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     # Step 11: the edge answers the marked settles of every workspace, none of
     # them by name, but for the hundredth that Python answers and it compares.
     assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "100"
-    assert deployed["TR_FASTPATH_EDGE_HEARTBEAT_PERCENT"] == "10"
+    # Step 14: and their second-marked heartbeats, but for a hundredth of the streams.
+    assert deployed["TR_FASTPATH_EDGE_HEARTBEAT_PERCENT"] == "100"
     assert settings.fastpath_edge_settle_percent == 100
     assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
     assert not settings.fastpath_edge_settle_not_streaming

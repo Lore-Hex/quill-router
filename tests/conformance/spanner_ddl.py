@@ -22,7 +22,7 @@ SOURCE_DIGESTS = {'ops/welcome/infra/welcome.sql': '6b359f6d2c142b4984dc8d18ced4
  'scripts/deploy/migrate_speculation_shadow.sh': 'defd388fd3d507e1c8c7b1faf3059dd09df819a114ccccbb18fb6b978c1ba7e6',
  'scripts/deploy/migrate_spend_lease.sh': 'bd00812f7083a2c53f1650a7fcf808907b95c294ac32dd931acdf4f5856b8cda',
  'scripts/deploy/migrate_trust_reconciliation.sh': '7864237a2a0a187f5db14da4812e96481f105b28c4737bc2cfc83b481321140c',
- 'scripts/deploy/migrate_typed_counters.sh': '68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809',
+ 'scripts/deploy/migrate_typed_counters.sh': '63f913f5b36d604bcc83fbd833d6e37c0d8ab156244c5f35f8a0481251201223',
  'scripts/deploy/retire_generation_time_index.sh': 'ab71f4faf1c2f90d0efdc850c6712586033c48cd3a20a6a2e3ece721bf090f9e',
  'scripts/deploy/retire_settle_outbox_hot_index.sh': 'ce6bac93d3c5442eccfe88aa74eeff151033905161b2d6c87489b4ec9c08cd45'}
 
@@ -239,8 +239,10 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  'hold_usage_type STRING(16), settled_usage_type STRING(16), authorization_id STRING(64), '
  'settled BOOL NOT NULL DEFAULT (false), idempotency_scope STRING(256), '
  'idempotency_fingerprint STRING(64), created_at TIMESTAMP OPTIONS '
- '(allow_commit_timestamp=true), expires_at TIMESTAMP, terminal_at TIMESTAMP, ) PRIMARY KEY '
- '(reservation_id)',
+ '(allow_commit_timestamp=true), expires_at TIMESTAMP, terminal_at TIMESTAMP, open_shard INT64 '
+ 'AS (IF(settled, NULL, MOD(MOD(FARM_FINGERPRINT(reservation_id), 16) + 16, 16))), '
+ 'open_expires_at TIMESTAMP AS (IF(settled, NULL, COALESCE(expires_at, TIMESTAMP '
+ "'9999-12-31T23:59:59.999999999Z'))), ) PRIMARY KEY (reservation_id)",
  'CREATE TABLE tr_trust_event ( workspace_id STRING(64) NOT NULL, event_id STRING(255) NOT '
  'NULL, kind STRING(16) NOT NULL, provider STRING(16) NOT NULL, amount_micro INT64, '
  'original_payment_ref STRING(255), adverse_ref STRING(255), occurred_at TIMESTAMP NOT NULL, '
@@ -364,6 +366,8 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  '(authorization_id)',
  'CREATE NULL_FILTERED INDEX tr_reservation_by_terminal ON tr_reservation (settled, '
  'terminal_at) STORING (hold_usage_type, actual_micro, credit_reserved_micro)',
+ 'CREATE NULL_FILTERED INDEX tr_reservation_open_by_expiry ON tr_reservation (open_shard, '
+ 'open_expires_at)',
  'CREATE UNIQUE NULL_FILTERED INDEX tr_trust_event_adverse_dedup ON tr_trust_event (provider, '
  'adverse_ref, kind)',
  'CREATE UNIQUE NULL_FILTERED INDEX tr_trust_event_payment_dedup ON tr_trust_event (provider, '

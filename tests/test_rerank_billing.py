@@ -189,14 +189,22 @@ def test_rerank_model_refused_on_other_routes(monkeypatch, route):
     assert caught.value.detail == error(f"Model does not support chat completions: {RERANK}")
 
 
-@pytest.mark.parametrize("model", [CHAT, EMBED, "voyage/missing"])
-def test_other_models_refused_on_enabled_rerank(monkeypatch, model):
+def unknown_model(model):
+    return error(f"Unknown model: {model}. GET /v1/models lists the exact IDs")
+
+
+@pytest.mark.parametrize("model,refusal", [
+    (CHAT, error(f"Model does not support rerank: {CHAT}")),
+    (EMBED, error(f"Model does not support rerank: {EMBED}")),
+    ("voyage/missing", unknown_model("voyage/missing")),
+])
+def test_other_models_refused_on_enabled_rerank(monkeypatch, model, refusal):
     models(monkeypatch)
     _, _, key = seed()
     with pytest.raises(HTTPException) as caught:
         authorize(key, model, "rerank")
     assert caught.value.status_code == 400
-    assert caught.value.detail == error(f"Model does not support rerank: {model}")
+    assert caught.value.detail == refusal
 
 
 def test_provider_flag_checked_again_at_authorize(monkeypatch):
@@ -210,12 +218,13 @@ def test_provider_flag_checked_again_at_authorize(monkeypatch):
 
 @pytest.mark.parametrize("model", ["voyage/rerank-2", "cohere/rerank-5-fast", "cohere/rerank-5-pro", "absent/model"])
 def test_disabled_rerank_retains_baseline_refusal(model, all_rerank_disabled):
+    # With no rerank provider the catalog lists none of these models.
     assert all(not p.supports_rerank for p in PROVIDERS.values())
     _, _, key = seed()
     with pytest.raises(HTTPException) as caught:
         authorize(key, model, "rerank")
     assert caught.value.status_code == 400
-    assert caught.value.detail == error(f"Model does not support chat completions: {model}")
+    assert caught.value.detail == unknown_model(model)
 
 
 @pytest.mark.parametrize("model,route", [("anthropic/claude-haiku-4.5", "rerank"),

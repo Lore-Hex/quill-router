@@ -47,11 +47,17 @@ from trusted_router.catalog import (
     meta_candidate_models,
     request_model,
 )
+from trusted_router.catalog_aliases import is_listing_alias
 from trusted_router.catalog_capabilities import union_supported_parameters
-from trusted_router.catalog_data import DECIDE_MODEL_ALIASES, PROVIDER_JURISDICTION_CN
+from trusted_router.catalog_data import (
+    DECIDE_MODEL_ALIASES,
+    PROVIDER_JURISDICTION_CN,
+)
 from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slugs
 from trusted_router.config import Settings, get_settings
 from trusted_router.errors import api_error
+from trusted_router.featherless_listing import valid_native
+from trusted_router.featherless_on_demand import PREFIX as FEATHERLESS_PREFIX
 from trusted_router.gateway_confidential_routes import listing_provider
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
 from trusted_router.model_aliases import canonical_router_model_id, names_router_model
@@ -306,12 +312,8 @@ def chat_route_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = request_model(model_id)
-        if model is None or not model.supports_chat or model.supports_rerank:
-            raise api_error(
-                400,
-                f"Model does not support chat completions: {model_id}",
-                ErrorType.MODEL_NOT_SUPPORTED,
-            )
+        if model is None or not _supports_chat(model):
+            raise _unsupported_model_error(model_id, model, decide=False)
         if model.id not in seen:
             candidates.append(model)
             seen.add(model.id)
@@ -329,8 +331,55 @@ def chat_route_candidates(
     return candidates
 
 
+_SEPARATORS = str.maketrans("", "", "._-")
+
+
+def _loose_spelling(model_id: str) -> str:
+    """The ID without case and without the separators people mix up (v4.1, v4-1)."""
+    return model_id.lower().translate(_SEPARATORS)
+
+
+def _has_own_route(model: Model) -> bool:
+    """Whether GET /v1/models lists this ID and it is served by its own routes.
+
+    A pool, or a name served through another model, has none: what it can serve
+    depends on other models, so the hint leaves those to the list.
+    """
+    return (
+        is_publicly_listed(model)
+        and not is_listing_alias(model.id, MODELS)
+        and model.id not in PRIVATE_PROXY_MODEL_TARGETS
+        and model.id not in META_MODEL_IDS
+        and bool(endpoints_for_model(model.id))
+    )
+
+
+def _unknown_model_error(model_id: str) -> HTTPException:
+    """Refuse an ID that is no model, and name the one it was probably meant to be.
+
+    The hint is about the name alone: the one ID with a route of its own that
+    differs only in case and separators. Whether that model fits the request is for the next
+    request to find out, which gets its own answer. Two such IDs are not
+    chosen between. Every model ID is ASCII, so no other spelling is near one.
+    A renamed publisher (system1models/) has its new name here, which is the
+    name the hint should give.
+    """
+    spelling = _loose_spelling(model_id) if model_id.isascii() else None
+    meant = [model.id for model in MODELS.values() if _loose_spelling(model.id) == spelling and _has_own_route(model)]
+    hint = f"Did you mean {meant[0]}?" if len(meant) == 1 else "GET /v1/models lists the exact IDs"
+    return api_error(400, f"Unknown model: {model_id}. {hint}", ErrorType.MODEL_NOT_SUPPORTED)
+
+
+def _supports_chat(model: Model) -> bool:
+    return model.supports_chat and not model.supports_rerank
+
+
 def _unsupported_model_error(model_id: str, model: Model | None, *, decide: bool) -> HTTPException:
     if not decide:
+        # An on-demand Featherless ID can be right and only lack a price now.
+        on_demand = model_id.startswith(FEATHERLESS_PREFIX) and valid_native(model_id.removeprefix(FEATHERLESS_PREFIX))
+        if model is None and not on_demand:
+            return _unknown_model_error(model_id)
         return api_error(
             400,
             f"Model does not support chat completions: {model_id}",
@@ -367,7 +416,7 @@ def chat_route_endpoint_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = request_model(model_id)
-        if model is None or not model.supports_chat or model.supports_rerank:
+        if model is None or not _supports_chat(model):
             raise _unsupported_model_error(model_id, model, decide=decide)
         for endpoint in endpoints_for_model(model.id):
             if endpoint.id in seen:
@@ -742,7 +791,9 @@ def embeddings_route_endpoint_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = MODELS.get(model_id)
-        if model is None or not model.supports_embeddings or model.supports_rerank:
+        if model is None:
+            raise _unknown_model_error(model_id)
+        if not model.supports_embeddings or model.supports_rerank:
             raise api_error(
                 400,
                 f"Model does not support embeddings: {model_id}",
@@ -782,7 +833,9 @@ def rerank_route_endpoint_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = MODELS.get(model_id)
-        if model is None or not model.supports_rerank:
+        if model is None:
+            raise _unknown_model_error(model_id)
+        if not model.supports_rerank:
             raise api_error(
                 400,
                 f"Model does not support rerank: {model_id}",
