@@ -90,7 +90,9 @@ def accept(settings: Settings, store: Store, delivery: Delivery) -> tuple[str, s
     return e.provider, e.generation
 
 
-def decisions(settings: Settings, store: Store, data: dict[str, Any]) -> dict[str, str]:
+def decisions(settings: Settings, store: Store, data: dict[str, Any], *, in_time: bool = True) -> dict[str, str]:
+    """Which key of each managed provider to use. With no time left to look
+    (``in_time``) nothing is read, and none is named."""
     routes = [data, *(data.get("route_candidates") or [])]
     providers = {
         r.get("provider")
@@ -101,7 +103,7 @@ def decisions(settings: Settings, store: Store, data: dict[str, Any]) -> dict[st
     for provider, generation in settings.managed_key_generations.items():
         if provider not in providers or provider not in _MANAGED:
             continue
-        if not re.fullmatch("[0-9a-f]{64}", generation):
+        if not in_time or not re.fullmatch("[0-9a-f]{64}", generation):
             result[provider] = "unavailable"
             continue
         try:

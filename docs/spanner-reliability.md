@@ -432,6 +432,31 @@ a retry. That exchange is the point of the gate: the settle's 503 pages and
 rolls deploys back; a few seconds on the bursting workspace's own reserves
 does neither.
 
+**A reserve ends when its gateway stops waiting.** The gateway waits 28
+seconds for all its tries of one reserve together, and a try may take the
+whole 20-second budget here. On a contended row the first try takes it and is
+answered 503, and the second has some seven seconds left. Such a second try
+used to go on for up to 20, and its hold, made after the gateway had given up,
+belonged to no request: two hours later it paged as "TR Holds: released at
+expiry". A gateway says how long it still waits in `X-TR-Time-Left-Ms`, and
+the reserve's Spanner budget ends half a second before that, counted from the
+request's arrival at the process. The client's own second attempt of a call has
+what is left of that budget, and the time is read once more as gRPC takes the
+call. A commit whose time is over is not sent. If none of its
+transaction went out before it, a transaction of the billing path
+(`run_in_transaction_with_retry`) is rolled back at once, whoever's budget it
+was, and a lease's hold is given back; one that may have landed keeps its hold,
+which then ends as any other does. All the tries that the client makes of a
+rollback share what is left of the request's time, and two seconds at least. A
+refusal for credit with no time left to look at the workspace's leases is a 503
+and no 402: the gateway remembers a 402 for the key, and the credit may only be
+held in leases. With less time left than a front door may take
+(`TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS`) none is asked, since its owner holds
+before it answers and nobody could give a late answer's hold back; the reserve
+then makes its own. A gateway that does not say so gets the whole budget, as
+before. What Cloud Run lets a request wait before the process has it is not
+counted.
+
 **November 27: backpressure on new authorizations.** In the 17:14-17:15 UTC
 minute, 12 GCP instances served authorization traffic. 2,411 calls got a 429;
 273 of 275 successful calls still took at least a second. The local credit-row

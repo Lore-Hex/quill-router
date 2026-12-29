@@ -1875,7 +1875,13 @@ sequence 0), and does not when the lease reaped it at a later snapshot,
 whatever that cost; that one is in `fastpath leased reap reconciled`, not in
 `snapshot_bookings`.
 
-What to do: find the gateway exit. The line names no customer on purpose, so
+What to do: find the gateway exit. One is known: a second try that ended
+after its gateway had stopped waiting (docs/spanner-reliability.md, "A reserve
+ends when its gateway stops waiting"), as a gateway that does not send
+`X-TR-Time-Left-Ms` leaves it. Its rows were not `started`, their reason is
+`route`, and two hours before, authorizes of the same workspace were answered
+503 after 20 seconds. Compare that with the rows released before calling it
+the cause. The line names no customer on purpose, so
 start from the class of the released rows, an aggregate over the last hour by
 the reservation's terminal index (never a table read; tagged holds are in it
 too):

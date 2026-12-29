@@ -134,7 +134,7 @@ MUTATIONS = [
         ]),
     ], 'test_legacy_retry_preserves_accepted_amount[settle-False-False]'),
     ('second-cleanup-budget', [('src/trusted_router/storage_gcp_io.py', [
-        ('if getattr(transaction, "_tr_async_cleanup_attempted", False):', 'if False:'),
+        ('if getattr(transaction, "_tr_async_cleanup_attempted", False) is True:', 'if False:'),
     ])], 'test_late_batch_cleanup_chain_has_one_budget[True]'),
     ('insert-uniqueness-fake', [('tests/fakes/spanner.py', [
         ('raise FakeAlreadyExists(str(pk))  # duplicate PK', 'pass  # duplicate PK mutant'),

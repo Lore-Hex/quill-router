@@ -77,6 +77,7 @@ from trusted_router.authorize_candidates import (
 from trusted_router.authorize_candidates import (
     endpoint_cost_microdollars_from_document as _endpoint_cost_microdollars_from_document,
 )
+from trusted_router.authorize_time_left import caller_waits_until
 from trusted_router.byok_crypto import byok_cache_key, encrypted_secret_payload
 from trusted_router.catalog import (
     MODELS,
@@ -277,7 +278,11 @@ from trusted_router.storage_errors import (
     transient_store_error_types,
 )
 from trusted_router.storage_gcp_authorize import ReapPassResult
-from trusted_router.storage_gcp_io import spanner_rpc_budget
+from trusted_router.storage_gcp_io import (
+    shared_rpc_budget_remaining,
+    spanner_rpc_budget,
+    spanner_rpc_until,
+)
 from trusted_router.storage_gcp_request_records import AuthorizationDataError
 from trusted_router.storage_gcp_settle_outbox import (
     ENQ_EXISTS_TERMINAL,
@@ -638,7 +643,7 @@ async def authorize_gateway(
         continuation = worker_continuation() if settings.speculative_provider_shadow_enabled else None
         with observe_reserve_pressure(subject) if observe else nullcontext():
             return await run_in_threadpool(
-                cast(Any, _authorize_gateway_sync),  # wrapper consumes the private handoff keyword
+                _authorize_and_name_managed_keys,
                 request,
                 body,
                 settings,
@@ -647,6 +652,21 @@ async def authorize_gateway(
             )
     finally:
         _AUTHORIZE_ADMISSION.release(subject)
+
+
+def _authorize_and_name_managed_keys(
+    request: Request, body: GatewayAuthorizeRequest, settings: Settings, raw_body: bytes, **handoff: Any,
+) -> dict[str, Any]:
+    """An authorize in its one worker, and which key of each managed provider to
+    use. Another wait for a worker after the hold might outlast the caller."""
+    # The wrapper consumes the private handoff keyword.
+    reply = cast(Any, _authorize_gateway_sync)(request, body, settings, raw_body, **handoff)
+    if not settings.managed_key_generations or "peanut_delivery_v1" in reply:
+        return reply
+    in_time = shared_rpc_budget_remaining() != 0
+    if cutovers := managed_key_cutovers.decisions(settings, STORE, reply["data"], in_time=in_time):
+        return {**reply, "data": {**reply["data"], "managed_key_cutovers": cutovers}}
+    return reply
 
 
 @timed_gateway_async
@@ -3271,12 +3291,8 @@ def register(router: APIRouter) -> None:
         body: GatewayAuthorizeRequest,
         settings: SettingsDep,
     ) -> dict[str, Any]:
-        reply = await authorize_gateway(request, body, settings)
-        if settings.managed_key_generations and "peanut_delivery_v1" not in reply:
-            cutovers = await run_in_threadpool(managed_key_cutovers.decisions, settings, STORE, reply["data"])
-            if cutovers:
-                reply = {**reply, "data": {**reply["data"], "managed_key_cutovers": cutovers}}
-        return reply
+        with spanner_rpc_until(caller_waits_until(request)):
+            return await authorize_gateway(request, body, settings)
 
     @router.post("/internal/gateway/heartbeat")
     async def gateway_heartbeat(
@@ -6596,6 +6612,12 @@ def _fastpath_admission(
     if client is None:
         return None
     assert boot_kid is not None
+    left = shared_rpc_budget_remaining()
+    if left is not None and left < settings.fastpath_front_door_timeout_seconds:
+        # The caller may be gone before the answer comes, and the owner has made
+        # its hold by then: with the answer dropped, nobody could give it back.
+        logger.info("fastpath pilot passed over reason=time_left workspace_id=%s", workspace_id)
+        return None
     started = perf_counter()
     only_when_set: dict[str, Any] = {
         **({"ceiling": int(ceiling)} if ceiling else {}), **({"admission": admission} if admission else {})}
