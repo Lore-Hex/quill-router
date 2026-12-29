@@ -5338,6 +5338,17 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(credit)
 
+    def list_workspace_trust_events(self, workspace_id: str, *, limit: int) -> list[TrustEvent]:
+        def read(conn: Any) -> list[TrustEvent]:
+            rows = conn.execute(
+                "SELECT " + self._trust_event_select() + " FROM tr_trust_event "  # noqa: S608
+                "WHERE workspace_id = %s LIMIT %s",
+                (workspace_id, limit),
+            ).fetchall()
+            return [self._trust_event_from_row(row) for row in rows]
+
+        return self._run_transaction(read)
+
     def credit_event_recorded(self, event_id: str) -> bool:
         return self._read_entity("stripe_event", event_id, dict) is not None
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import logging
 from typing import Any
@@ -10,6 +11,8 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
+from tests.fakes.spanner import make_fake_store
 from trusted_router import storage_rate_limits
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -40,6 +43,7 @@ from trusted_router.services.paypal_topup_guard import (
     owner_is_established,
 )
 from trusted_router.storage import STORE, InMemoryStore
+from trusted_router.storage_models import CreditProvenance
 from trusted_router.typed_balance import live_credit_summary
 
 NOW = dt.datetime(2026, 11, 25, 12, 0, tzinfo=dt.UTC)
@@ -185,6 +189,138 @@ def test_new_workspace_small_topup_is_allowed() -> None:
         credit_amount_cents=2_500, settings=_settings(),
     )
     assert subject is not None and subject.established is False
+
+
+def _paid(store: Any, workspace_id: str) -> Any:
+    assert store.credit_workspace_typed_direct(
+        workspace_id, 10_000_000, "evt_returning",
+        provenance=CreditProvenance("checkout", "stripe", "pi_returning", NOW),
+        payment_amount_microdollars=11_000_000, currency="usd",
+    )
+    return next(row for row in store.list_workspace_trust_events(workspace_id, limit=101)
+                if row.event_id == "evt_returning")
+
+
+@pytest.mark.parametrize("backend", ["memory", "spanner", "postgres"])
+def test_returning_cap_needs_30_days_since_payment_and_credit(backend: str) -> None:
+    store: Any = InMemoryStore()
+    if backend == "spanner":
+        store, _ = make_fake_store()
+    if backend == "postgres":
+        store = postgres_store_on(sqlite_postgres_conn())
+    workspace = store.create_workspace("owner", "clean payer", trial_credit_microdollars=0)
+    row = _paid(store, workspace.id)
+    at = max(row.recorded_at, row.occurred_at) + dt.timedelta(days=30)
+    cap = paypal_topup_guard.paypal_workspace_cap_cents
+    assert cap(store, workspace.id, _settings(), now=at - dt.timedelta(microseconds=1)) == 2500
+    assert cap(store, workspace.id, _settings(), now=at) == 5000
+    assert cap(store, "another-workspace", _settings(), now=at) == 2500
+    assert cap(store, workspace.id, _settings(paypal_new_workspace_max_topup_cents=2200), now=at) == 2200
+
+
+@pytest.mark.parametrize("condition", ["dispute", "refund", "abuse", "gift_card", "scan", "partial", "outage"])
+def test_unclean_or_incomplete_history_preserves_base_cap(
+    monkeypatch: pytest.MonkeyPatch, condition: str,
+) -> None:
+    store = InMemoryStore()
+    workspace = store.create_workspace("owner", "history", trial_credit_microdollars=0)
+    row = _paid(store, workspace.id)
+    at = max(row.recorded_at, row.occurred_at) + dt.timedelta(days=31)
+    if condition == "gift_card":
+        row.provider_subtype = condition
+    elif condition == "scan":
+        store.stripe_events.remove(row.event_id)
+    elif condition == "outage":
+        def down(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("offline")
+        monkeypatch.setattr(InMemoryStore, "list_workspace_trust_events", down)
+    elif condition == "partial":
+        monkeypatch.setattr(InMemoryStore, "list_workspace_trust_events", lambda *a, limit: [row] * limit)
+    else:
+        store.trust_events[(workspace.id, "adverse")] = dataclasses.replace(
+            row, event_id="adverse", kind=condition, lifecycle_status="won",
+        )
+    assert paypal_topup_guard.paypal_workspace_cap_cents(store, workspace.id, _settings(), now=at) == 2500
+
+
+def test_returning_cap_does_not_establish_or_override_first_payment() -> None:
+    workspace_id, user_id = _account()
+    row = _paid(STORE, workspace_id)
+    at = max(row.recorded_at, row.occurred_at) + dt.timedelta(days=30)
+
+    def checkout(cents: int) -> Any:
+        return check_paypal_checkout(
+            STORE, workspace_id=workspace_id, initiating_user_id=user_id, settings=_settings(),
+            credit_amount_cents=cents, now=at,
+        )
+
+    assert not checkout(5000).established
+    with pytest.raises(HTTPException) as raised:
+        checkout(5001)
+    assert _refusal(raised) == (403, GUARD_CODE_AMOUNT_CAP)
+    assert raised.value.detail["error"]["paypal_max_credit_cents"] == 5000
+    assert "up to $50" in raised.value.detail["error"]["message"]
+    owner = STORE.get_user(user_id)
+    assert owner is not None
+    owner.phone_verified = False
+    with pytest.raises(HTTPException) as raised:
+        checkout(5000)
+    assert _refusal(raised) == (403, GUARD_CODE_UNAVAILABLE)
+    first = STORE.signup(email="first@example.com")
+    assert first
+    first.user.phone_verified = True
+    workspace_id, user_id = first.workspace.id, first.user.id
+    with pytest.raises(HTTPException) as raised:
+        checkout(5000)
+    assert _refusal(raised) == (403, paypal_topup_guard.GUARD_CODE_FIRST_TOPUP)
+
+
+@pytest.mark.parametrize("disputed", [False, True])
+def test_returning_cap_rechecks_at_capture_before_charging(
+    monkeypatch: pytest.MonkeyPatch, disputed: bool,
+) -> None:
+    workspace_id, user_id = _account()
+    row = _paid(STORE, workspace_id)
+    row.recorded_at = row.occurred_at = dt.datetime(2020, 1, 1, tzinfo=dt.UTC)
+    check_paypal_checkout(
+        STORE, workspace_id=workspace_id, initiating_user_id=user_id,
+        credit_amount_cents=5000, settings=_settings(),
+    )
+    if disputed:
+        STORE.trust_events[(workspace_id, "risk")] = dataclasses.replace(
+            row, event_id="risk", kind="dispute", lifecycle_status="pending",
+        )
+    calls: list[str] = []
+    order = _order(workspace_id, user_id)
+    unit = order["purchase_units"][0]
+    unit["custom_id"] = f"tr1|{workspace_id}|5000|5272|{user_id}"
+    unit["payments"]["captures"][0]["amount"]["value"] = "52.72"
+    order["payment_source"] = {"paypal": {"account_status": "VERIFIED", "email_address": "owner@example.com"}}
+
+    def fetch(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append("fetch")
+        return order
+
+    def capture(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append("capture")
+        return order
+
+    monkeypatch.setattr(paypal_billing, "_paypal_get", fetch)
+    monkeypatch.setattr(paypal_billing, "_paypal_post", capture)
+    if disputed:
+        with pytest.raises(HTTPException) as raised:
+            capture_paypal_order_for_workspace(
+                order_id=order["id"], workspace_id=workspace_id, settings=_settings(),
+            )
+        assert _refusal(raised) == (403, GUARD_CODE_AMOUNT_CAP)
+        assert raised.value.detail["error"]["paypal_max_credit_cents"] == 2500
+        assert calls == ["fetch"]
+    else:
+        result = capture_paypal_order_for_workspace(
+            order_id=order["id"], workspace_id=workspace_id, settings=_settings(),
+        )
+        assert result.credited and result.amount_microdollars == 50_000_000
+        assert calls == ["fetch", "capture"]
 
 
 def test_new_workspace_amount_cap_refuses_with_its_own_code() -> None:
@@ -523,8 +659,12 @@ def _console_client() -> tuple[TestClient, Any, Any]:
     return client, user, workspace
 
 
-def test_console_checkout_over_cap_redirects_with_the_cap_line() -> None:
-    client, _, _ = _console_client()
+@pytest.mark.parametrize("cap", [25, 50])
+def test_console_checkout_over_cap_redirects_with_the_cap_line(cap: int) -> None:
+    client, _, workspace = _console_client()
+    if cap == 50:
+        row = _paid(STORE, workspace.id)
+        row.recorded_at = row.occurred_at = dt.datetime(2020, 1, 1, tzinfo=dt.UTC)
     response = client.post(
         "/console/credits/checkout",
         headers={"Origin": "http://testserver"},
@@ -534,7 +674,16 @@ def test_console_checkout_over_cap_redirects_with_the_cap_line() -> None:
     assert response.status_code == 303
     assert response.headers["location"] == f"/console/credits?error={GUARD_CODE_AMOUNT_CAP}"
     page = client.get(response.headers["location"]).text
-    assert "up to $25 per PayPal payment" in page
+    assert f"up to ${cap} per PayPal payment" in page
+    assert f'name="amount" value="{cap}" checked' in page
+    assert '<option value="paypal" selected>' in page
+    assert 'data-checkout-submit-label>Continue to PayPal' in page
+    assert f'data-summary-credit>${cap}.00' in page
+    retry = client.post(
+        "/console/credits/checkout", headers={"Origin": "http://testserver"},
+        data={"amount": str(cap), "payment_method": "paypal"}, follow_redirects=False,
+    )
+    assert retry.headers["location"] == "/console/credits?checkout=mock"
 
 
 def test_console_capture_for_latched_workspace_redirects_without_capturing(
