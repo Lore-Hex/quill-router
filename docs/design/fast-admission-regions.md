@@ -1,7 +1,7 @@
 # The fast path when a region is lost
 
 Status: us-central1's nodes serve, and us-east4 is on trial (section 9, step 8): it has
-a first node, which no customer's request reaches. Its settle log and archives are in
+two nodes, which no customer's request reaches. Its settle log and archives are in
 `infra/fastpath_second_region.tf`. Section 9 lists the steps.
 
 This builds on section 4 of

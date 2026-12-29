@@ -30,9 +30,11 @@ from trusted_router.catalog_data import (
     model_vendor_provider_slugs,
 )
 from trusted_router.gateway_confidential_routes import (
+    TRUSTED_MAPLE_MODELS,
     confidential_ai_managed_endpoint,
     local_gateway_endpoint,
     phala_managed_embedding,
+    trusted_identity,
 )
 from trusted_router.managed_retention import managed_retention_policy
 from trusted_router.provider_contracts import (
@@ -105,7 +107,8 @@ def _model_provider_privacy_override(
     if provider_slug == "maple":
         if model_id != MAPLE_MODEL_ID and not maple_gateway_regions(model_id):
             return _unqualified_maple_privacy()
-        if model_id in {DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MODEL_ID, MAPLE_INKLING_MODEL_ID}:
+        if model_id in TRUSTED_MAPLE_MODELS:
+            maple = PROVIDERS["maple"]
             worker, review = {
                 DEEPSEEK_FLASH_1214: ("i03", 1210),
                 MAPLE_UNCENSORED_1214_MODEL_ID: ("i04", 1236),
@@ -113,8 +116,9 @@ def _model_provider_privacy_override(
             }[model_id]
             return ModelProviderPrivacyOverride(
                 privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
-                stores_content=False, provider_zero_data_retention=True,
-                provider_confidential_compute=True, provider_e2ee=True,
+                stores_content=False, provider_zero_data_retention=maple.prepaid_zero_data_retention,
+                provider_confidential_compute=maple.provider_confidential_compute,
+                provider_e2ee=maple.provider_e2ee,
                 provider_policy="The measured gateway uses Maple Transport V2 and accepts only a front "
                 "release Maple has signed for production or TrustedRouter has reproduced. "
                 "The reviewed front routes this checkpoint only to its dedicated "
@@ -266,7 +270,8 @@ def _model_provider_privacy_tier(model_id: str, provider_slug: str) -> int:
         and model_provider_e2ee(model_id, provider_slug) is True
         and model_provider_zero_data_retention(model_id, provider_slug) is True
     ):
-        if provider_slug in TRUSTED_PROVIDER_SLUGS or (model_id in LOCAL_GATEWAY_MODELS and provider_slug == "trustedrouter"):
+        if (provider_slug in TRUSTED_PROVIDER_SLUGS and (provider_slug != "maple" or model_id in TRUSTED_MAPLE_MODELS)
+                or (model_id in LOCAL_GATEWAY_MODELS and provider_slug == "trustedrouter")):
             return PRIVACY_TIER_TRUSTED
         return PRIVACY_TIER_CONFIDENTIAL
     if override is not None:
@@ -391,8 +396,7 @@ def endpoint_meets_privacy_requirement(endpoint: ModelEndpoint, requirement: int
         return endpoint_zero_data_retention(endpoint) is True
     if requirement in {PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED}:
         return (
-            (requirement != PRIVACY_TIER_TRUSTED or endpoint.provider in TRUSTED_PROVIDER_SLUGS
-             or local_gateway_endpoint(endpoint))
+            (requirement != PRIVACY_TIER_TRUSTED or trusted_identity(endpoint))
             and endpoint_confidential_compute(endpoint) is True
             and endpoint_e2ee(endpoint) is True
             and endpoint_zero_data_retention(endpoint) is True

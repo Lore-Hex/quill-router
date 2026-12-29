@@ -13,12 +13,16 @@ from collections.abc import Collection
 from trusted_router.catalog_data import (
     PRIVACY_TIER_CONFIDENTIAL,
     PRIVACY_TIER_TRUSTED,
+    TRUSTED_PROVIDER_SLUGS,
     ModelEndpoint,
 )
 from trusted_router.provider_contracts import (
     CONFIDENTIAL_AI_MODEL,
     CONFIDENTIAL_AI_NATIVE,
+    DEEPSEEK_FLASH_1214,
     LOCAL_GATEWAY_MODELS,
+    MAPLE_INKLING_MODEL_ID,
+    MAPLE_UNCENSORED_1214_MODEL_ID,
     PHALA_QWEN_EMBED,
     PHALA_QWEN_NATIVE,
     TINFOIL_DECISIONS,
@@ -126,10 +130,29 @@ _GATEWAY_ROUTES: dict[tuple[str, str, str], bool] = {
 }
 
 
+# Mirror the reviewed Maple subset in quill-cloud-proxy #1310, not the
+# broader inventory of transports or every present and future Maple route.
+TRUSTED_MAPLE_MODELS = frozenset({DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MODEL_ID, MAPLE_INKLING_MODEL_ID})
+
+
+def trusted_identity(endpoint: ModelEndpoint) -> bool:
+    if endpoint.provider not in TRUSTED_PROVIDER_SLUGS:
+        return local_gateway_endpoint(endpoint)
+    if endpoint.provider == "maple":
+        return (
+            endpoint.model_id in TRUSTED_MAPLE_MODELS
+            and endpoint.upstream_id is not None
+            and (endpoint.provider, endpoint.model_id, endpoint.upstream_id) in _GATEWAY_ROUTES
+            and endpoint.id == f"{endpoint.model_id}@maple/prepaid"
+            and endpoint.usage_type == "Credits" and endpoint.input_modalities == ("text",)
+        )
+    return endpoint.provider in {"tinfoil", "privatemode"}
+
+
 def gateway_supports_floor(endpoint: ModelEndpoint, requirements: Collection[int]) -> bool:
     if endpoint.model_id in LOCAL_GATEWAY_MODELS:
         return local_gateway_endpoint(endpoint)
-    if PRIVACY_TIER_TRUSTED in requirements and endpoint.provider not in {"tinfoil", "privatemode"}:
+    if PRIVACY_TIER_TRUSTED in requirements and not trusted_identity(endpoint):
         return False
     if PRIVACY_TIER_CONFIDENTIAL not in requirements and PRIVACY_TIER_TRUSTED not in requirements:
         return True
