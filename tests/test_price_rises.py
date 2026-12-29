@@ -321,6 +321,25 @@ def test_the_gate_reads_the_confirmed_rises_from_a_file(tmp_path: Path, text: st
                                    "--confirmed-rises", str(confirmed)]) == status
 
 
+def test_the_gate_accepts_a_cached_rise_that_both_files_state_like_the_workflow_runs_it(tmp_path: Path) -> None:
+    # It is checked once, on the manifest's route.
+    for name, cached in (("before", 31_000), ("after", 77_000)):
+        rates = {"prompt": "0.000001", "completion": "0.000001", "input_cache_read": str(Decimal(cached) / 10**12)}
+        (tmp_path / name).write_text(json.dumps({"models": [{"id": MODEL, "pricing": rates, "endpoints": [{
+            "tr_provider_slug": "together", "tag": "together", "model_id": "zai-org/GLM-5.3-Flash", "pricing": rates}]}]}))
+        (tmp_path / f"{name}-manifests").mkdir()
+        (tmp_path / f"{name}-manifests/together.json").write_text(json.dumps({"provider": "together", "models": [{
+            "id": MODEL, "upstream_id": "zai-org/GLM-5.3-Flash", "input_token_price_per_m": 1_000_000,
+            "output_token_price_per_m": 1_000_000, "cached_input_token_price_per_m": cached}]}))
+    gate = [str(tmp_path / "before"), str(tmp_path / "after"),
+            "--before-provider-manifests", str(tmp_path / "before-manifests"),
+            "--after-provider-manifests", str(tmp_path / "after-manifests")]
+    assert check_price_spike.main(gate) == 1
+    for new, status in ((NEW, 0), (NEW * 2, 1)):
+        (tmp_path / "confirmed.json").write_text(json.dumps([[CACHED, "prompt", str(OLD), str(new)]]))
+        assert check_price_spike.main([*gate, "--confirmed-rises", str(tmp_path / "confirmed.json")]) == status
+
+
 # --- The refresh, run by run ---------------------------------------------------
 
 @pytest.fixture
