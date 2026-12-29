@@ -1648,11 +1648,11 @@ resource "google_compute_instance" "fastpath_node" {
   # control plane tries two nodes a call, so with two of them in one zone the loss of
   # that zone could take both tries.
   #
-  # 25 is the first node of the second region (docs/design/fast-admission-regions.md,
-  # section 9, step 8). It is behind no balancer (local.fastpath_edge_regions) and not
-  # in the control plane's list (TR_FASTPATH_CELLS), so no customer's request reaches
-  # it: its own check asks it a few things every minute. Another follows by a change of
-  # its own, once this one has been verified and has run for an hour with nothing
+  # 25 and 26 are the second region's (docs/design/fast-admission-regions.md,
+  # section 9, step 8). They are behind no balancer (local.fastpath_edge_regions) and
+  # not in the control plane's list (TR_FASTPATH_CELLS), so no customer's request
+  # reaches them: each one's own check asks it a few things every minute. 26 came by a
+  # change of its own, once 25 had been verified and had run for an hour with nothing
   # paged.
   #
   # cache_wait is the node's own fastpath-edge-decide-cache-wait: "" adds
@@ -1669,6 +1669,7 @@ resource "google_compute_instance" "fastpath_node" {
     "tr-fastpath-23" = { zone = "us-central1-c", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-24" = { zone = "us-central1-f", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-25" = { zone = "us-east4-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
+    "tr-fastpath-26" = { zone = "us-east4-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }
 
   project      = local.gcp_project_id
