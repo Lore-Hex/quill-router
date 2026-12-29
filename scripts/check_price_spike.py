@@ -68,6 +68,30 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # 2026-12-29: www.morphllm.com/api/models/json, USD per token.
+        ("deepseek/deepseek-v4.1-flash-1214 [morph:morph:morph-dsv41flash-1214]",
+         "prompt", Decimal("2.9e-8"), Decimal("7.5e-8")),
+        ("deepseek/deepseek-v4.1-flash-1214 [morph:morph:morph-dsv41flash-1214] cached-input",
+         "prompt", Decimal("1e-9"), Decimal("4e-9")),
+        # 2026-12-29: api.intelligence.io.solutions/api/v1/models, USD per token.
+        ("deepseek/deepseek-v3.2 [io-net:io-net:deepseek/deepseek-v3.2]",
+         "completion", Decimal("7.66667e-7"), Decimal("1.75e-6")),
+        ("deepseek/deepseek-v3.2 [io-net:io-net:deepseek-ai/DeepSeek-V3.2]",
+         "completion", Decimal("7.66667e-7"), Decimal("1.75e-6")),
+        # 2026-12-29: authenticated api.primalabs.ai/v1/models, USD per token. All doubled.
+        ("xiaomi/mimo-v2.6-pro [primalabs:primalabs/fp8:primalabs-ai/MiMo-V2.6-Pro]",
+         "prompt", Decimal("7.92e-7"), Decimal("1.584e-6")),
+        ("xiaomi/mimo-v2.6-pro [primalabs:primalabs/fp8:primalabs-ai/MiMo-V2.6-Pro]",
+         "completion", Decimal("1.584e-6"), Decimal("3.168e-6")),
+        ("xiaomi/mimo-v2.6-pro [primalabs:primalabs:primalabs-ai/MiMo-V2.6-Pro]",
+         "prompt", Decimal("7.92e-7"), Decimal("1.584e-6")),
+        ("xiaomi/mimo-v2.6-pro [primalabs:primalabs:primalabs-ai/MiMo-V2.6-Pro]",
+         "completion", Decimal("1.584e-6"), Decimal("3.168e-6")),
+        ("xiaomi/mimo-v2.6-pro [primalabs:primalabs:primalabs-ai/MiMo-V2.6-Pro] cached-input",
+         "prompt", Decimal("7.2e-9"), Decimal("1.44e-8")),
+        # 2026-12-29: authenticated inference.coralbricks.ai/v1/models, USD/M: $0.325 input.
+        ("deepseek/deepseek-v4.1-flash [coralbricks:coralbricks:deepseek-v4.1-flash-fast]",
+         "prompt", Decimal("1e-8"), Decimal("3.25e-7")),
         # https://www.upstage.ai/pricing/api: Solar Mini 4.5, Dec 16 UTC
         # through Jan 6. USD/M: $0.03 input, $0.12 output, $0.003 cached.
         ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5]",
