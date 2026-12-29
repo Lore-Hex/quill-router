@@ -7,8 +7,11 @@ from pathlib import Path
 import pytest
 
 from trusted_router import wafer_policy
-from trusted_router.catalog_data import ModelEndpoint
-from trusted_router.catalog_privacy import endpoint_zero_data_retention
+from trusted_router.catalog_data import PROVIDERS, ModelEndpoint
+from trusted_router.catalog_privacy import (
+    endpoint_provider_policy_url,
+    endpoint_zero_data_retention,
+)
 from trusted_router.routes.internal.gateway import _gateway_provider_route_payload
 
 
@@ -81,3 +84,19 @@ def test_wafer_zdr_policy_fails_closed_on_invalid_manifest(
     )
 
     assert wafer_policy.wafer_zdr_support("moonshotai/kimi-k3") is None
+
+
+@pytest.mark.parametrize("zdr", [True, False])
+def test_wafer_links_to_its_zdr_policy(tmp_path: Path, monkeypatch, zdr: bool) -> None:  # noqa: ANN001
+    policy = "https://docs.wafer.ai/serverless/zero-data-retention"
+    _set_manifest(monkeypatch, tmp_path / "wafer.json", {
+        "models": [{"id": "fixture/model", "upstream_id": "Fixture", "zdr_supported": zdr}],
+    })
+    endpoint = ModelEndpoint(
+        id="wafer-fixture", model_id="fixture/model",
+        provider="wafer", usage_type="Credits", upstream_id="Fixture",
+    )
+    assert PROVIDERS["wafer"].provider_policy_url == policy
+    assert endpoint_provider_policy_url(endpoint) == policy
+    # The label still follows the model's own flag, whatever the policy says.
+    assert endpoint_zero_data_retention(endpoint) is zdr
