@@ -80,7 +80,7 @@ def test_replay_fails_closed_when_no_stored_route_qualifies() -> None:
 
 
 def test_confidential_replay_only_keeps_stored_measured_routes(monkeypatch):
-    model = "deepseek/deepseek-v4.1-flash-1017"
+    model = "deepseek/deepseek-v4.1-flash"
     valid = serve_on_fixture_route(monkeypatch, model, "tinfoil", author="deepseek", upstream_id="deepseek-v4-1-flash")
     unknown = serve_on_fixture_route(monkeypatch, model, "chutes", author="deepseek", upstream_id="new-TEE")
     fresh = [(MODELS[model], valid)]

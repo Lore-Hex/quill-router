@@ -11,10 +11,17 @@ from scripts.pricing.providers import tinfoil
 from tests.pinned_manifests import build_manifest_rows
 from trusted_router import catalog_ingest
 from trusted_router.catalog import endpoint_confidential_compute, endpoint_e2ee
+from trusted_router.provider_lifecycle import LIFECYCLE_CLOCK_OVERRIDE_ENV
 
 BASE = "deepseek/deepseek-v4.1-flash"
 DATED = BASE + "-1017"
 NATIVE = "deepseek-v4-1-flash"
+
+
+@pytest.fixture(autouse=True)
+def before_1017_retired(monkeypatch) -> None:
+    # Tinfoil stopped serving 1017 on 2026-12-28; its last full day on sale.
+    monkeypatch.setenv(LIFECYCLE_CLOCK_OVERRIDE_ENV, "2026-12-27T00:00:00+00:00")
 
 
 @pytest.fixture

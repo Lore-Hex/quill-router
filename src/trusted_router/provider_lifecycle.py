@@ -171,6 +171,7 @@ DEEPINFRA_INKLING_SMALL_RETIREMENT_AT = datetime(2026, 12, 24, 14, 22, tzinfo=UT
 # (its public model list: deprecated 1799055152, 32 seconds later) and then
 # redirects it to the different model inclusionAI/Ling-3.3-flash.
 DEEPINFRA_LING_32_FLASH_RETIREMENT_AT = datetime(2027, 1, 4, 9, 32, tzinfo=UTC)
+TINFOIL_DEEPSEEK_FLASH_1017_RETIREMENT_AT = datetime(2026, 12, 29, tzinfo=UTC)
 # Decart's December 2026 changelog retires Lucy Image 2 (lucy-image-2 and its
 # aliases) with no replacement image-editing model; POST
 # /v1/generate/lucy-image-2 returns HTTP 410 Gone. The hourly refresh still
@@ -3008,6 +3009,17 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"deepseek-ai/DeepSeek-V4-Flash-0731"}),
         effective_at=TOGETHER_OCTOBER_22_RETIREMENT_AT,
         replacement_model_ids=("deepseek/deepseek-v4.1-flash",),
+    ),
+    # Tinfoil's router moved both of its DeepSeek V4.1 Flash names onto the 1214
+    # weights on 2026-12-28 (confidential-model-router 34fa95b3), so nothing it
+    # serves is 1017 any more. The native id lives on under the undated model:
+    # upstream_ids must stay empty, or that route would retire with this one.
+    _Retirement(
+        provider="tinfoil",
+        model_ids=frozenset({"deepseek/deepseek-v4.1-flash-1017"}),
+        upstream_ids=frozenset(),
+        effective_at=TINFOIL_DEEPSEEK_FLASH_1017_RETIREMENT_AT,
+        replacement_model_ids=("deepseek/deepseek-v4.1-flash-1214",),
     ),
     _Retirement(
         provider="phala",

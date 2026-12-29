@@ -137,7 +137,7 @@ def test_mixed_experts_and_nested_text_quantization_are_preserved() -> None:
     ds = endpoint_precision_metadata(_reviewed_endpoint("tinfoil", "deepseek/deepseek-v4.1-flash"))
     assert ds["label"] == "FP8 + FP4 experts"
     assert ds["weight_formats"] == ["fp8", "fp4"]
-    assert ds["kv_cache_dtype"] is None
+    assert ds["kv_cache_dtype"] == "fp8_ds_mla"
     kimi = endpoint_precision_metadata(_reviewed_endpoint("chutes", "moonshotai/kimi-k2.6"))
     assert kimi["quantization"] == "int4"
     assert "excluded" in kimi["notes"]
