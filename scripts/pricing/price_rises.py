@@ -8,15 +8,17 @@ nobody had entered yet kept its whole price list as it was: four providers were
 stuck that way on that day, one of them for 1.8 days, each over a single model.
 
 A rise below MAX_CONFIRMED_RATIO is now confirmed when the provider's own price
-API (PRICE_FEEDS) has stated exactly this price in every refresh for about
-three hours, and OpenRouter lists no lower price of that provider for the
-model. A glitch or a price that jumps for one hour is gone by then.
+API (PRICE_FEEDS) has stated exactly this price for the model in every refresh
+for about three hours. A glitch or a price that jumps for one hour is gone by
+then. A lower price of that provider for the model on OpenRouter stops it, if
+the refresh got one from there.
 
 Everything else waits for a person as before: a price read from a web page (a
-reader that takes the wrong column takes it every hour), a price that depends
-on the prompt's length, a cached price that the API does not state, larger
-rises, falls of 100x or more, and two prices that go to 0. The provider keeps
-its committed prices meanwhile.
+reader that takes the wrong column takes it every hour), one that depends on
+the prompt's length, one that the reader did not just read (kept from the last
+refresh, guessed, or filled in from OpenRouter), larger rises, falls of 100x or
+more, and two prices that go to 0. The provider keeps its committed prices
+meanwhile.
 
 The refresh runs once an hour in a new job, so what it has read so far travels
 in a file, beside the quarantine state in the ``price-quarantine`` workflow
@@ -37,14 +39,15 @@ from decimal import Decimal
 from pathlib import Path
 
 from scripts.check_price_spike import CACHED_SUFFIX, Change, SpikingRoute, route_provider
+from scripts.pricing.base import ProviderPricingResult
 from trusted_router.model_aliases import canonical_openrouter_model_id, canonical_router_model_id
 
 # Refreshes start about an hour apart, some of them early: the fourth reading.
 CONFIRM_AFTER = timedelta(hours=2, minutes=30)
 # A longer time between two readings means that a refresh in between read none.
 MAX_GAP = timedelta(minutes=100)
-# OpenRouter rounds some prices.
-ROUNDING = Decimal("0.001")
+# Prices are read in microdollars per million tokens, and compared per token.
+MICRODOLLARS_PER_M = Decimal(10**12)
 
 # The readers (scripts/pricing/providers) that take every token price as a
 # number from the provider's own API. A reader of a web page, or one that fills
@@ -77,29 +80,29 @@ class PriceRises:
             now = datetime.now(UTC)
         return cls(listed_models, Path(directory) if directory else None, now if now.tzinfo else datetime.now(UTC))
 
-    def waits(self, slug: str, source: str, route: SpikingRoute) -> SpikingRoute | None:
+    def waits(self, result: ProviderPricingResult, route: SpikingRoute) -> SpikingRoute | None:
         """ROUTE with what it waits for added to its reasons, or None when every
-        one of its rises is confirmed. SLUG is the reader and SOURCE how it read."""
-        if not route.rises:
+        one of its rises is confirmed. RESULT is what this refresh read."""
+        if not route.rises or self._directory is None:
             return route
-        if source != "api" or slug not in PRICE_FEEDS:
-            waiting = ["waits for an approval: this price is not read from a price API"]
-        else:
-            waiting = [why for change in route.rises if (why := self._waits(change))]
+        waiting = [why for change in route.rises if (why := self._waits(result, change))]
         return SpikingRoute(route, (*route.reasons, *waiting), route.rises) if waiting else None
 
-    def _waits(self, change: Change) -> str | None:
+    def _waits(self, result: ProviderPricingResult, change: Change) -> str | None:
+        route, dim, _old, new = change
+        base = route.removesuffix(CACHED_SUFFIX)
+        model_id = base.partition(" [")[0]
+        dim = "input_cache_read" if base != route else dim
+        if _read_from_a_feed(result, model_id).get(dim) != new:
+            return "waits for an approval: no price API states this price"
+        listed = self._listed.get((_model(model_id), route_provider(base), dim))
+        if listed is not None and listed < new:
+            return f"waits for an approval: OpenRouter lists {dim} {listed}"
+
         since, last = self._before.get(change, (self._now, self._now))
         if not timedelta(0) <= self._now - last <= MAX_GAP:
             since = self._now
         self._pending[change] = since, self._now
-
-        route, dim, _old, new = change
-        base = route.removesuffix(CACHED_SUFFIX)
-        listed = self._listed.get(
-            (_model(base.partition(" [")[0]), route_provider(base), "input_cache_read" if base != route else dim))
-        if listed is not None and listed < new * (1 - ROUNDING):
-            return f"waits for an approval: OpenRouter lists {dim} {listed}"
         said = f"its price API has said so since {since:%Y-%m-%dT%H:%MZ}"
         if self._now - since < CONFIRM_AFTER:
             return f"waits about three hours: {said}"
@@ -123,9 +126,22 @@ def _stated(change: Change) -> list[str]:
     return [str(part) for part in change]
 
 
+def _read_from_a_feed(result: ProviderPricingResult, model_id: str) -> dict[str, Decimal]:
+    """The rates per token that the provider's price API just stated for a model."""
+    price = result.prices.get(model_id)
+    if (result.source != "api" or result.slug not in PRICE_FEEDS or model_id in result.price_holds
+            or price is None or len(price.tiers) != 1):
+        return {}
+    tier = price.tiers[0]
+    rates = {"prompt": tier.prompt_micro_per_m, "completion": tier.completion_micro_per_m,
+             "input_cache_read": tier.prompt_cached_micro_per_m}
+    return {dim: rate / MICRODOLLARS_PER_M for dim, rate in rates.items() if rate is not None}
+
+
 def _model(model_id: str) -> str:
-    """One name for the names that we and OpenRouter have for a model."""
-    return canonical_router_model_id(canonical_openrouter_model_id(model_id))
+    """One name for the names that we, the provider and OpenRouter have for a
+    model. Publishers have several too, and one provider sells one such model."""
+    return canonical_router_model_id(canonical_openrouter_model_id(model_id)).rpartition("/")[2].lower()
 
 
 def _lowest_listed(models: Iterable[object]) -> dict[tuple[str, str | None, str], Decimal]:

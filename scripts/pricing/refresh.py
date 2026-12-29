@@ -374,7 +374,7 @@ def _spiking_results(
             if result is None or slug in held or result.source.startswith("stale_"):
                 continue
             assert isinstance(route, SpikingRoute)
-            if (waiting := rises.waits(slug, result.source, route)) is not None:
+            if (waiting := rises.waits(result, route)) is not None:
                 hold.setdefault(slug, []).append(waiting)
     return hold
 

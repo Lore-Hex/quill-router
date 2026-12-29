@@ -39,8 +39,8 @@ the requested model ID, visible text, and consistent metered token counts.
   it is not named.
   Many rises of 2x or more end their own wait (`scripts/pricing/price_rises.py`):
   one below 100x publishes once the provider's price API (`PRICE_FEEDS`) has
-  stated exactly this price in every refresh for about three hours, unless
-  OpenRouter lists a lower one for that provider. The refresh's log and commit
+  stated exactly this price in every refresh for about three hours, unless the
+  refresh finds a lower one for that provider on OpenRouter. The refresh's log and commit
   message name each. A person still approves the rest in
   `APPROVED_ENDPOINT_PRICE_TRANSITIONS`: a rise read from a web page, one of a
   price that depends on the prompt's length, a rise or fall of 100x or more,
