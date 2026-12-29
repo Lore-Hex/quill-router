@@ -209,6 +209,14 @@ func canonicalRouterModelID(id string) string {
 
 // routerModelIDAliases is model_aliases._ROUTER_MODEL_ID_ALIASES.
 var routerModelIDAliases = map[string]string{
+	"decisionmodelsio/s1-fast":                 "decisionmodelsio-eu/s1-fast",
+	"decisionmodelsio/s1-fast-2":               "decisionmodelsio-eu/s1-fast-2",
+	"decisionmodelsio/s1-pro":                  "decisionmodelsio-eu/s1-pro",
+	"decisionmodelsio/s1-pro-3":                "decisionmodelsio-eu/s1-pro-3",
+	"system1models/s1-fast":                    "decisionmodelsio-eu/s1-fast",
+	"system1models/s1-fast-2":                  "decisionmodelsio-eu/s1-fast-2",
+	"system1models/s1-pro":                     "decisionmodelsio-eu/s1-pro",
+	"system1models/s1-pro-3":                   "decisionmodelsio-eu/s1-pro-3",
 	"deepseek/deepseek-chat":                   "deepseek/deepseek-v3",
 	"deepseek/deepseek-chat-v3-0324":           "deepseek/deepseek-v3-0324",
 	"deepseek/deepseek-chat-v3.1":              "deepseek/deepseek-v3.1",
