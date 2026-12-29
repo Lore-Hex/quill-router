@@ -192,13 +192,9 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
         description="Inference integration pending valid credentials and verified current pricing.",
         resources=(("Documentation", "https://hyperbolic.ai/docs/overview/overview"),),
     ),
-    "decisionmodelsio": ProviderBrand(
-        "https://decisionmodels.io/",
-        description="Formerly System1 Models. Models use the decisionmodelsio namespace. The Global route uses the peer-to-peer tier.",
-    ),
     "decisionmodelsio-eu": ProviderBrand(
         "https://decisionmodels.io/eu",
-        description="Formerly System1 Models. Models use the decisionmodelsio-eu namespace. The EU route remains EU-only.",
+        description="Formerly System1 Models. The four former Global model IDs now use Decision Models (EU) at EU prices. There is no Global fallback.",
     ),
     "privatemode": ProviderBrand("https://www.privatemode.ai/"),
     "maple": ProviderBrand(
