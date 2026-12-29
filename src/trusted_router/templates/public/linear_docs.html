@@ -1,0 +1,39 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://linear.app">Linear</a>'s cloud coding agent writes code from issues, using Claude Code or Codex. A workspace owner or admin can send its model requests to TrustedRouter through a custom endpoint. Steps follow Linear's <a href="https://linear.app/docs/linear-cloud-coding-agent">coding agent documentation</a> as of <time datetime="2026-12-29">December 29, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why use your own endpoint</h2>
+<p>By default, coding sessions spend Linear AI credits on model usage. With a custom endpoint, TrustedRouter bills the model usage instead, on the same key and bill as your other agents. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>. Linear still charges its own credits for the sandbox that runs the code.</p>
+</section>
+<section class="content-section" id="config"><h2>Set it up</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>In Linear, open the <a href="https://linear.app/settings/ai/coding-sessions">cloud coding agent settings</a> and find <strong>Inference</strong>.</li>
+<li>For Claude Code, select <strong>API key</strong> in the <strong>Anthropic</strong> row, set <strong>Provider</strong> to <strong>Custom endpoint</strong>, and enter <code>https://api.trustedrouter.com</code> with your key. This URL has no <code>/v1</code>.</li>
+<li>For Codex, select <strong>OpenAI API key</strong> in the <strong>OpenAI</strong> row, set <strong>Provider</strong> to <strong>Custom endpoint</strong>, and enter <code>{{ api_base_url }}</code> with your key.</li>
+<li>Choose <strong>Test connection</strong>, then <strong>Save</strong>.</li>
+</ol>
+<p>You can set one row and leave the other on Linear credits. The connection covers the whole workspace, so members don't need their own keys. It applies to new sessions; existing ones keep the provider they started with.</p>
+</section>
+<section class="content-section" id="models"><h2>Which models work</h2>
+<p>Linear chooses the model name it sends. TrustedRouter accepts Anthropic's and OpenAI's own names, such as <code>claude-sonnet-5-6</code> and <code>gpt-6.1-terra</code>, for models in its <a href="/models">catalog</a>, and refuses a name it doesn't list. Examples:</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-sonnet-5.6</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Claude Code, through the Anthropic row.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-opus-5.6</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Claude Code, through the Anthropic row.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>openai/gpt-6.1-terra</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Codex, through the OpenAI row.</td></tr>
+</tbody></table></div>
+<p>The Anthropic row serves Claude models only.</p>
+</section>
+<section class="content-section" id="check"><h2>Check that sessions use TrustedRouter</h2>
+<p>Start a new coding session on a small issue. Its requests show on the TrustedRouter <a href="/console/activity">Observability</a> page.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401 or "Invalid API key":</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>The Anthropic test fails with 404:</strong> remove <code>/v1</code> from the URL in that row.</li>
+<li><strong>Sessions stop:</strong> Linear doesn't fall back to its own credits. Check the TrustedRouter balance and the key's spend limit.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

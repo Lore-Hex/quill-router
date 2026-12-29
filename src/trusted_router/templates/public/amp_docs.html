@@ -1,0 +1,43 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://ampcode.com">Amp</a> is a coding agent for the terminal and editors. Its Model Routing settings accept a custom URL, which is how it reaches TrustedRouter. Setting names follow Amp's <a href="https://ampcode.com/docs/customize/model-routing">model routing documentation</a> as of <time datetime="2026-12-29">December 29, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why route Amp through TrustedRouter</h2>
+<p>Amp uses several models in one thread. TrustedRouter serves them from one key and one bill, with {{ public_catalog_claim() }} from 100+ providers. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>. <a href="/who-can-see-your-data">Who can see your data</a> compares the privacy tiers.</p>
+</section>
+<section class="content-section" id="config"><h2>Set it up</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>Open <a href="https://ampcode.com/settings/model-routing">Amp's Model Routing settings</a>, choose <strong>Add Provider</strong> and add a custom URL.</li>
+<li>Set the base URL to <code>{{ api_base_url }}</code>, paste your key, and keep the API format on <code>chat-completions</code>.</li>
+<li>Add the models to route, as shown below.</li>
+<li>Save, then choose <strong>Check Access</strong>.</li>
+</ol>
+<p>A personal connection covers your own threads. A workspace admin can add one for everyone in Workspace Model Routing. Amp tries personal connections first, then the workspace's, then Amp credits.</p>
+</section>
+<section class="content-section" id="models"><h2>Map models</h2>
+<p>Amp writes some model names differently from TrustedRouter: Claude versions use a dash in Amp and a dot here. An arrow sends the TrustedRouter ID:</p>
+<pre><code>anthropic/claude-opus-5-5 -&gt; anthropic/claude-opus-5.5
+openai/gpt-5.6-sol
+moonshotai/kimi-k3</code></pre>
+<p><strong>Refresh Models List</strong> reads TrustedRouter's list. When you check a model that Amp knows, Amp adds the arrow for you. Avoid <code>*/*</code>, which sends Amp's own spelling for every model.</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-opus-5.5</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>A strong model for long coding tasks. Needs the arrow above.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>openai/gpt-5.6-sol</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Same name in Amp and TrustedRouter.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>moonshotai/kimi-k3</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>An open-weight model. Same name in both.</td></tr>
+</tbody></table></div>
+<p>Amp shows a model only when it knows its token limits. For any other TrustedRouter model, set input tokens, output tokens and tools under <strong>Model Metadata Overrides</strong>.</p>
+</section>
+<section class="content-section" id="check"><h2>Check that threads use TrustedRouter</h2>
+<p>Send a short prompt with a mapped model. The request shows on the TrustedRouter <a href="/console/activity">Observability</a> page. If it doesn't, Amp served it from another connection or from Amp credits.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401 or "Invalid API key":</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>A Claude model isn't found:</strong> add the arrow with the dotted ID, such as <code>anthropic/claude-opus-5.5</code>.</li>
+<li><strong>Amp warns about the base URL:</strong> end it at <code>/v1</code>, without <code>/chat/completions</code>.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

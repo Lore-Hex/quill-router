@@ -1,0 +1,49 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://conductor.build">Conductor</a> runs several coding agents side by side on a Mac, each in its own copy of your repo. It passes your settings to Claude Code and OpenCode, and both work with TrustedRouter. Menu names follow Conductor's <a href="https://www.conductor.build/docs/guides/providers">provider guide</a> as of <time datetime="2026-12-29">December 29, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why run Conductor on TrustedRouter</h2>
+<p>Parallel agents mean parallel model bills. TrustedRouter puts them on one key and one bill, and keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>. Conductor says it doesn't bill or resell model usage, so you pay TrustedRouter's price for each request.</p>
+</section>
+<section class="content-section" id="claude-code"><h2>Set up Claude Code</h2>
+<p>This path serves Claude models only.</p>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>In Conductor, open <strong>Settings → Environment</strong> and add these two variables, with your key as the token.</li>
+<li>Remove <code>ANTHROPIC_API_KEY</code> if it holds an Anthropic key.</li>
+<li>Check the sign-in status under <strong>Settings → Agents → Claude Code</strong>.</li>
+</ol>
+<pre><code>ANTHROPIC_BASE_URL=https://api.trustedrouter.com
+ANTHROPIC_AUTH_TOKEN=your-trustedrouter-key</code></pre>
+<p>The base URL has no <code>/v1</code>, because Claude Code adds it. The <a href="/docs/claude-code">Claude Code guide</a> covers model aliases, prices and limits.</p>
+</section>
+<section class="content-section" id="opencode"><h2>Set up OpenCode for other models</h2>
+<p>OpenCode has TrustedRouter built in, so it can use the rest of the <a href="/models">catalog</a>.</p>
+<ol>
+<li>In <strong>Settings → Environment</strong>, add <code>TRUSTEDROUTER_API_KEY</code> with your key.</li>
+<li>Open <strong>Settings → Agents → OpenCode</strong> and choose which TrustedRouter models to show.</li>
+<li>Pick one in the model picker. Conductor shows each model with its provider.</li>
+</ol>
+<p>The <a href="/docs/opencode">OpenCode guide</a> has model selectors and a config file example.</p>
+</section>
+<section class="content-section" id="models"><h2>Choose models</h2>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-sonnet-5.6</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>A strong general coding model. Works in Claude Code and OpenCode.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>z-ai/glm-5.3</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>An open-weight coding model. OpenCode only.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to providers with zero data retention (ZDR). OpenCode only.</td></tr>
+</tbody></table></div>
+<p><a href="/who-can-see-your-data">Who can see your data</a> compares the privacy tiers.</p>
+</section>
+<section class="content-section" id="check"><h2>Check that agents use TrustedRouter</h2>
+<p>Start a workspace and send a short prompt. The request shows on the TrustedRouter <a href="/console/activity">Observability</a> page. In Claude Code, <code>/status</code> shows the base URL in use.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401 or "Invalid API key":</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>Claude Code still bills Anthropic:</strong> an <code>ANTHROPIC_API_KEY</code> is set, or the workspace started before you changed the variables. Remove it and start a new workspace.</li>
+<li><strong>OpenCode doesn't list TrustedRouter:</strong> check the key under <strong>Settings → Environment</strong> and the provider status under <strong>Settings → Agents → OpenCode</strong>.</li>
+</ul>
+</section>
+</div>
+{% endblock %}
