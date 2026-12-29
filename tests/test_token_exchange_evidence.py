@@ -9,14 +9,6 @@ from tests.pinned_manifests import TINFOIL_DEEPSEEK_V4_1_FLASH, serve_manifest_r
 from trusted_router import token_exchange as exchange
 from trusted_router.catalog import endpoints_for_model
 from trusted_router.catalog_data import DEEPSEEK_V4_1_FLASH_1017_MODEL_ID, ModelEndpoint
-from trusted_router.provider_lifecycle import LIFECYCLE_CLOCK_OVERRIDE_ENV
-
-
-@pytest.fixture
-def before_1017_retired(monkeypatch):
-    # Tinfoil stopped serving 1017 on 2026-12-28; the label rule is tested
-    # with the clock on a day it was still sold.
-    monkeypatch.setenv(LIFECYCLE_CLOCK_OVERRIDE_ENV, '2026-12-27T00:00:00+00:00')
 
 
 @pytest.fixture
@@ -49,7 +41,6 @@ def test_catalog_parity():
         assert Decimal(row['output']) * 1_000_000 == endpoint.completion_price_microdollars_per_million_tokens
 
 
-@pytest.mark.usefixtures('before_1017_retired')
 def test_1017_is_first_using_the_existing_confidential_route(monkeypatch, confidential_endpoint):
     assert exchange.MODELS[0] == ('deepseek/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')
     monkeypatch.setattr(exchange, 'endpoints_for_model', lambda _: [confidential_endpoint])
@@ -60,7 +51,6 @@ def test_1017_is_first_using_the_existing_confidential_route(monkeypatch, confid
     assert rows[0]['source'].endswith('/deepseek/deepseek-v4.1-flash#provider-tinfoil')
 
 
-@pytest.mark.usefixtures('before_1017_retired')
 @pytest.mark.parametrize('state', ['absent', 'byok', 'other-provider', 'non-confidential', 'non-e2ee'])
 def test_deepseek_label_tracks_tinfoil_1017_credit_route(monkeypatch, state):
     base = 'deepseek/deepseek-v4.1-flash'
@@ -109,7 +99,6 @@ def test_deepseek_label_tracks_tinfoil_1017_credit_route(monkeypatch, state):
     assert exchange.confidential_prices() == before
 
 
-@pytest.mark.usefixtures('before_1017_retired')
 @pytest.mark.parametrize('state', ['held', 'absent'])
 def test_deepseek_label_drops_1017_when_manifest_row_is_held(monkeypatch, tmp_path, state):
     base = 'deepseek/deepseek-v4.1-flash'

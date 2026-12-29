@@ -24,6 +24,7 @@ from trusted_router import catalog
 NOW = datetime(2026, 12, 25, 12, tzinfo=UTC)
 ROUTE = "vendor/model@host/prepaid"
 DELISTED = {"routable": False, "routable_reason": "delisted-upstream", "missing_since": "2026-12-24"}
+UNCONFIRMED = {**DELISTED, "routable_reason": "upstream-revision-unconfirmed"}
 
 
 def _serve(monkeypatch: pytest.MonkeyPatch, *usage_types: str) -> None:
@@ -43,6 +44,7 @@ def _held(hours_ago: float, count: int = 1) -> dict[str, Any]:
 
 @pytest.mark.parametrize(("row", "reason"), [
     (DELISTED, "delisted-upstream since 2026-12-24"),
+    (UNCONFIRMED, "upstream-revision-unconfirmed since 2026-12-24"),
     (_held(1), "provider-route-unserved, held until 2026-12-26 11:00Z"),
     # The refresh ends a hold in its first run after the hold's time.
     (_held(24 + 5.9), "provider-route-unserved, held until 2026-12-25 06:06Z"),
@@ -69,6 +71,9 @@ def test_the_refreshs_own_reasons_explain_a_dark_route(row: dict[str, Any], reas
     {**DELISTED, "missing_since": "2099-01-01"},
     {**DELISTED, "missing_since": "2026-W52"},  # on which day?
     {**DELISTED, "routable": True},
+    {**UNCONFIRMED, "missing_since": None},
+    {**UNCONFIRMED, "missing_since": "2099-01-01"},
+    {**UNCONFIRMED, "routable": True},
     {"routable": False, "routable_reason": ["delisted-upstream"]},
     {"routable": False, "routable_reason": "upstream-output-limit-unenforced"},  # given by hand
     {"routable": False, "routable_reason": "provider-canary-failed"},  # lifted by hand at some providers
@@ -108,6 +113,16 @@ def test_a_named_route_is_served_or_explained(monkeypatch: pytest.MonkeyPatch) -
     rows["host", "vendor/model"] = [DELISTED, {"routable": True}]
     with pytest.raises(AssertionError, match="recorded no reason"):
         assert_still_served(ROUTE)
+
+
+@pytest.mark.parametrize("row", [DELISTED, UNCONFIRMED], ids=["delisted", "revision-unconfirmed"])
+def test_a_route_others_depend_on_needs_a_hold_that_ends(monkeypatch: pytest.MonkeyPatch, row: dict[str, Any]) -> None:
+    monkeypatch.setattr(provider_holds, "committed_rows", lambda *_: [row])
+    _serve(monkeypatch)
+    with pytest.warns(UserWarning):
+        assert not assert_still_served(ROUTE)
+    with pytest.raises(AssertionError, match="recorded no reason"):
+        assert_still_served(ROUTE, timed_hold_only=True)
 
 
 def test_a_route_in_an_expired_file_is_not_served(monkeypatch: pytest.MonkeyPatch) -> None:

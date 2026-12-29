@@ -95,6 +95,11 @@ def vendor_prefixes_on_reviewed_hold() -> set[str]:
 # provider's second miss: the row stays listed, unroutable, with the day it
 # went missing.
 DELISTED_REASON = "delisted-upstream"
+# What a reader writes when a provider's own list no longer confirms which
+# weights stand behind a dated model: Tinfoil moved the name it served 1017
+# under to 1214. The reader frees the row again once the list confirms it.
+REVISION_UNCONFIRMED_REASON = "upstream-revision-unconfirmed"
+_DATED_REASONS = frozenset({DELISTED_REASON, REVISION_UNCONFIRMED_REASON})
 
 
 def row_delisted_by_refresh(row: dict[str, Any]) -> bool:
@@ -108,7 +113,8 @@ def row_delisted_by_refresh(row: dict[str, Any]) -> bool:
 
 def row_taken_down_by_refresh(row: dict[str, Any]) -> bool:
     """Every state the hourly refresh can put a routable row in on its own,
-    with no review: delisted, held as unserved, or quarantined after a failed
+    with no review: delisted, held as unserved, held because the provider no
+    longer confirms the dated weights, or quarantined after a failed
     canary (the reasons provider_manifest_policy accepts for a quarantine).
     A release test that expects a committed row to route accepts these; a row
     unroutable for any other reason (an operator hold, a missing price) still
@@ -116,6 +122,8 @@ def row_taken_down_by_refresh(row: dict[str, Any]) -> bool:
     return (
         row_on_unserved_route_hold(row)
         or row_delisted_by_refresh(row)
+        or (row.get("routable") is False and row.get("routable_reason") == REVISION_UNCONFIRMED_REASON
+            and bool(row.get("missing_since")))
         or (row.get("routable") is False and row.get("routable_reason") in _CANARY_QUARANTINE_REASONS)
     )
 
@@ -146,8 +154,8 @@ ROUTE_ID = re.compile(r"(?P<model>.+)@(?P<provider>[a-z0-9-]+)/(?P<kind>prepaid|
 
 def why_dark(row: dict[str, Any], *, now: datetime | None = None) -> str | None:
     """Why the refresh itself keeps this row dark, until it brings the row back
-    by itself: the provider delisted the model, or the route is held as
-    unserved. None when nothing on record explains it, or the hold should have
+    by itself: the provider delisted the model or no longer confirms its dated
+    weights, or the route is held as unserved. None when nothing on record explains it, or the hold should have
     ended by now, or it lies on a row that was dark before it and stays so
     after. A failed canary does not count: at some providers only a person may
     lift it. A row that is wrong in any way explains nothing, by the
@@ -157,7 +165,7 @@ def why_dark(row: dict[str, Any], *, now: datetime | None = None) -> str | None:
     reason = row.get("routable_reason")
     if row.get("routable") is not False:
         return None
-    if reason == DELISTED_REASON:
+    if isinstance(reason, str) and reason in _DATED_REASONS:
         since = row.get("missing_since")
         try:
             day = date.fromisoformat(since)
@@ -191,7 +199,7 @@ def assert_still_served(endpoint_id: str, *, timed_hold_only: bool = False) -> b
 
     timed_hold_only is for a route something else depends on, such as a fixed
     host chain: a hold, which ends by itself, still explains it, and the
-    provider dropping the model, which does not, fails."""
+    provider dropping the model or its dated weights, which does not, fails."""
     route = ROUTE_ID.fullmatch(endpoint_id)
     assert route, f"{endpoint_id} is no route: model@provider/prepaid or /byok"
     from trusted_router.catalog import endpoints_for_model
@@ -206,7 +214,7 @@ def assert_still_served(endpoint_id: str, *, timed_hold_only: bool = False) -> b
     # rows, each one must be explained: a listed one should have a route.
     rows = committed_rows(route["provider"], route["model"])
     reasons = [
-        None if timed_hold_only and row.get("routable_reason") == DELISTED_REASON else why_dark(row)
+        None if timed_hold_only and row.get("routable_reason") in tuple(_DATED_REASONS) else why_dark(row)
         for row in rows
         if route["kind"] == "prepaid" or row.get("routable_reason") == DELISTED_REASON
         or route["provider"] in _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS

@@ -17,7 +17,7 @@ function evidence() {
   const checked = dateMode === 'missing' ? null : dateMode === 'future' ? new Date(Date.now()+86400000).toISOString() : mode === 'stale' ? new Date(Date.now() - 5 * 86400000).toISOString() : stamp();
   const component = (id, name, percent, status) => ({id, name, status, last_checked_at: checked, uptime_24h_percent: percent, sample_count_24h: 1000, history: [{bucket_start: checked, status:historyState, sample_count: 1000}]});
   return {generated_at: stamp(), prices: [
-    {model:'deepseek/deepseek-v4.1-flash', label:'DeepSeek V4.1 Flash 1017', provider:'tinfoil', input:'0.68575', output:'1.52975'},
+    {model:'deepseek/deepseek-v4.1-flash', label:'DeepSeek V4.1 Flash', provider:'tinfoil', input:'0.68575', output:'1.52975'},
     {model:'z-ai/glm-5.3-flash', label:'GLM 5.3 Flash', provider:'tinfoil', input:'0.07385', output:'0.2532'},
     {model:'openai/gpt-oss-120b', label:'GPT OSS 120B', provider:'tinfoil', input:'0.15825', output:'0.633'}],
     components: omitComponents ? [] : [component('canonical_api','Canonical API',99.9485,states[0]), component('us_east4_regional_api','US East Regional API',99.6910,states[1])],
@@ -78,7 +78,7 @@ const site = http.createServer((req,res) => {
       }
       assert.match(await page.locator('[data-live-services]').textContent(),/99.69%/);
       assert.match(await page.locator('[data-live-prices]').textContent(),/\$0.07385(?: \/ )?\$0.2532/);
-      assert.equal(await page.locator('[data-live-prices] h3').first().textContent(),'DeepSeek V4.1 Flash 1017');
+      assert.equal(await page.locator('[data-live-prices] h3').first().textContent(),'DeepSeek V4.1 Flash');
       assert(!((await page.locator('[data-live-services]').textContent()).includes('Model Inference')));
       for (const width of [320,390,1440]) {
         await page.setViewportSize({width,height:1000});
