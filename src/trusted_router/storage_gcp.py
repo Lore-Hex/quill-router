@@ -7826,7 +7826,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 )
         except Exception:
             log.warning(
-                "lease headroom read failed after a refusal; keeping the 402 workspace=%s",
+                "lease headroom read failed after a refusal; the refusal stands while the request has time workspace=%s",
                 workspace_id,
                 exc_info=True,
             )

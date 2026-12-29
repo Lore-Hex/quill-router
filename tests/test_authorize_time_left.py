@@ -52,6 +52,7 @@ from google.cloud.spanner_v1.types import (
     Transaction,
 )
 from google.protobuf.empty_pb2 import Empty
+from grpc import _channel as grpc_channel
 from starlette.requests import Request
 
 from tests.fakes import spanner as spanner_fake
@@ -81,6 +82,7 @@ from trusted_router.auth import settings_from_request
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.internal import gateway
+from trusted_router.storage_gcp_authorize import _dispose_open_transaction
 from trusted_router.storage_gcp_channel_failover import ChannelProbe, FailoverChannel
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_gcp_io import (
@@ -186,12 +188,14 @@ def test_the_work_ends_before_the_caller_stops_waiting(
 
 
 @pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("surface", ["combined", "internal"])
 @pytest.mark.parametrize("waits_for", ["a worker for the settings", "its body", "a worker for the work"])
 def test_the_callers_time_runs_from_the_requests_arrival(
-    clock: Clock, monkeypatch: pytest.MonkeyPatch, waits_for: str, path: str
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, waits_for: str, surface: str, path: str
 ) -> None:
+    """On the surface that is deployed for the gateways, too."""
     seen = _record_budgets(monkeypatch)
-    client = _app()
+    client = _app(service_surface=surface)
     settings = client.app.state.settings  # type: ignore[attr-defined]
     if waits_for == "a worker for the settings":
 
@@ -680,10 +684,11 @@ class _Stream:
 
 class _Channel(grpc.Channel):
     """The network below the generated Spanner client: every call takes a time
-    and answers as told."""
+    and answers as told. Like gRPC it adds the call's time to its own clock,
+    after a ``pause`` if told so."""
 
-    def __init__(self, clock: Clock, answers: list[tuple[float, Exception | None]]) -> None:
-        self.clock, self.answers = clock, answers
+    def __init__(self, clock: Clock, answers: list[tuple[float, Exception | None]], *, pause: float = 0) -> None:
+        self.clock, self.answers, self.pause = clock, answers, pause
         # Each attempt: its method, when it began, and how long it was given.
         self.attempts: list[tuple[str, float, float]] = []
 
@@ -691,10 +696,12 @@ class _Channel(grpc.Channel):
         name = method.removeprefix("/google.spanner.v1.Spanner/")
 
         def call(_request: Any, *, timeout: float, **_kwargs: Any) -> Any:
-            self.attempts.append((name, self.clock.now, timeout))
+            self.clock.now += self.pause
+            given = 0.0 + timeout
+            self.attempts.append((name, self.clock.now, given))
             takes, error = self.answers.pop(0)
-            self.clock.now += min(takes, timeout)
-            if takes > timeout:
+            self.clock.now += min(takes, given)
+            if takes > given:
                 raise DeadlineExceeded("the attempt's own time")
             if error is not None:
                 raise error
@@ -734,7 +741,7 @@ class _Client:
     (here the start of its timer) takes so long."""
 
     def __init__(
-        self, clock: Clock, network: _Channel, monkeypatch: pytest.MonkeyPatch, *,
+        self, clock: Clock, network: grpc.Channel, monkeypatch: pytest.MonkeyPatch, *,
         oversleeps: float = 0, pauses: list[float] | None = None,
     ) -> None:
         self.due: list[Callable[[], None]] = []
@@ -847,15 +854,16 @@ def test_a_call_tried_again_has_what_is_left_and_no_more(
 
 @EVERY_CALL
 @pytest.mark.parametrize(("pause", "sent"), [(0.0, True), (6.75, True), (7.0, False), (8.0, False)])
-@pytest.mark.parametrize("where", ["in the client", "in the channel"])
+@pytest.mark.parametrize("where", ["in the client", "in the channel", "in gRPC", "in gRPC without a failover"])
 def test_a_pause_before_a_call_is_part_of_its_time(
     clock: Clock, monkeypatch: pytest.MonkeyPatch, name: str, method: str, asks: Callable[[], Any], pause: float,
     sent: bool, where: str,
 ) -> None:
     """The process may stand still between the look at the clock and the call,
     and the channel has work of its own before it: a lock, a timer's thread."""
-    network = _Channel(clock, [(0.0, None)])
-    client = _Client(clock, network, monkeypatch, pauses=[pause if where == "in the channel" else 0.0])
+    network = _Channel(clock, [(0.0, None)], pause=pause if where.startswith("in gRPC") else 0.0)
+    client = _Client(clock, network, monkeypatch, pauses=None if where.endswith("without a failover") else [
+        pause if where == "in the channel" else 0.0])
     if where == "in the client":
         until = storage_gcp_io._Until.__init__
 
@@ -871,6 +879,56 @@ def test_a_pause_before_a_call_is_part_of_its_time(
         else:
             error = _refused(lambda: client.run(lambda: getattr(client.api, method)(asks())))
             assert commit_never_sent(error) == (name == "Commit")
+    assert network.attempts == ([(name, began + pause, pytest.approx(7 - pause))] if sent else [])
+
+
+@EVERY_CALL
+def test_grpc_itself_asks_for_the_time_as_it_sends(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, name: str, method: str, asks: Callable[[], Any]
+) -> None:
+    """The real channel, whose deadline is the time of day. Nobody listens."""
+    monkeypatch.setattr(grpc_channel, "time", SimpleNamespace(time=lambda: 1000.0))
+    left = storage_gcp_io.TimeLeft(clock.now + 7)
+    clock.now += 3
+    assert grpc_channel._deadline(left) == pytest.approx(1004.0)
+    attempt = storage_gcp_io.TimeLeft.__new__
+
+    def late(cls: Any, end: float) -> Any:
+        made = attempt(cls, end)
+        clock.now = end
+        return made
+
+    with grpc.insecure_channel("unix:/no/such/socket") as real:
+        client = _Client(clock, real, monkeypatch)
+        monkeypatch.setattr(storage_gcp_io.TimeLeft, "__new__", late)
+        with spanner_rpc_until(clock.now + 7):
+            error = _refused(lambda: client.run(lambda: getattr(client.api, method)(asks())))
+    assert getattr(error, "tr_call_not_sent", False)
+    assert commit_never_sent(error) == (name == "Commit")
+
+
+@TRIED_AGAIN
+@pytest.mark.parametrize(("pause", "sent"), [(6.75, True), (7.0, False)])
+def test_so_is_a_pause_before_its_end_is_made(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, name: str, method: str, asks: Callable[[], Any], pause: float, sent: bool,
+) -> None:
+    """The look at the clock is one, and the end is counted from it, whatever
+    is done in between."""
+    network = _Channel(clock, [(0.0, None)])
+    client = _Client(clock, network, monkeypatch)
+    with_timeout = retry_unary.Retry.with_timeout
+
+    def paused(self: Any, timeout: Any) -> Any:
+        clock.now += pause
+        return with_timeout(self, timeout)
+
+    monkeypatch.setattr(retry_unary.Retry, "with_timeout", paused)
+    began = clock.now
+    with spanner_rpc_until(began + 7):
+        if sent:
+            client.run(lambda: getattr(client.api, method)(asks()))
+        else:
+            _refused(lambda: client.run(lambda: getattr(client.api, method)(asks())))
     assert network.attempts == ([(name, began + pause, pytest.approx(7 - pause))] if sent else [])
 
 
@@ -1005,12 +1063,14 @@ def test_all_the_tries_of_a_rollback_share_its_time(
     assert clock.now - (end - left) == pytest.approx(over)
 
 
-def _discarded(client: _Client, budget: str, clock: Clock) -> None:
+def _discarded(client: _Client, budget: str, clock: Clock) -> list[Any]:
     """A transaction whose commit is not sent, since a statement took the time."""
+    opened: list[Any] = []
 
     def run_in_transaction(work: Callable[[Any], None], **options: Any) -> None:
         begun = SimpleNamespace(rollback=lambda: client.api.rollback(
             RollbackRequest(session="a session", transaction_id=uuid4().bytes)))
+        opened.append(begun)
 
         def whole() -> None:
             work(begun)
@@ -1026,6 +1086,7 @@ def _discarded(client: _Client, budget: str, clock: Clock) -> None:
               "the asynchronous settle's": lambda: spanner_rpc_deadline(clock.now + 1)}[budget]
     with within():
         _refused(lambda: run_in_transaction_with_retry(database, work, total_budget_seconds=1.0))
+    return opened
 
 
 @pytest.mark.parametrize(
@@ -1038,3 +1099,16 @@ def test_a_transaction_that_sent_no_commit_is_rolled_back_in_little_time(
     network = _Channel(clock, [(0.0, None)])
     _discarded(_Client(clock, network, monkeypatch), budget, clock)
     assert network.attempts == [("Rollback", clock.now, pytest.approx(given))]
+
+
+@pytest.mark.parametrize("budget", ["nobody's", "the caller's", "the asynchronous settle's"])
+def test_a_rollback_that_failed_is_not_asked_for_again(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, budget: str
+) -> None:
+    """The run rolls back, and so does what called it: its own time is one."""
+    network = _Channel(clock, [(9.0, None)])
+    client = _Client(clock, network, monkeypatch)
+    opened = _discarded(client, budget, clock)
+    ended = clock.now
+    _dispose_open_transaction(opened)
+    assert clock.now == ended and [name for name, _began, _given in network.attempts] == ["Rollback"]

@@ -166,7 +166,8 @@ def spanner_rpc_until(deadline: float | None) -> Iterator[None]:
     it; None, or a deadline later than one already set, changes nothing. Two
     calls that make no hold keep their own time: a rollback, which lets go of
     a transaction's locks (``_ROLLBACK_FLOOR_SECONDS``), and the client's
-    creation of a session (not among ``SPANNER_RPC_METHODS``).
+    creation of a session, or its look at one long idle (neither is among
+    ``SPANNER_RPC_METHODS``).
     """
     existing = _SPANNER_RPC_DEADLINE.get()
     if deadline is not None and existing is not None:
@@ -230,8 +231,10 @@ def _call_not_sent() -> DeadlineExceeded:
 class TimeLeft(float):
     """The seconds until ``end`` (monotonic), for a call on its way out.
 
-    A timeout counts from when the network takes it, so a pause before that
-    would lengthen it. What sends the call at last asks for ``now()``.
+    A timeout counts from when gRPC takes it, so a pause before that would
+    lengthen it. gRPC makes its deadline of ``its clock + timeout`` just before
+    it sends, on whatever channel, and this answers that sum with the time that
+    is left then, or refuses when there is none.
     """
 
     end: float
@@ -244,8 +247,8 @@ class TimeLeft(float):
         made.end = end
         return made
 
-    def now(self) -> TimeLeft:
-        return TimeLeft(self.end)
+    def __radd__(self, clock: float) -> float:
+        return clock + float(TimeLeft(self.end))
 
 
 def _noted(rpc: Callable[..., T], went_out: Callable[[], object] | None) -> Callable[..., T]:
@@ -651,11 +654,11 @@ def _rollback_discarded_transaction(transaction: Any) -> None:
     if not callable(rollback):
         return
     # A lost reply leaves SDK rolled_back=False. Share the attempt marker across
-    # the callback wrapper and outer disposer; never grant a second async floor.
-    if _STRICT_RPC_DEADLINE.get():
-        if getattr(transaction, "_tr_async_cleanup_attempted", False):
-            return
-        transaction._tr_async_cleanup_attempted = True
+    # the runner, the callback wrapper and the outer disposer; never grant a
+    # second floor.
+    if getattr(transaction, "_tr_async_cleanup_attempted", False) is True:
+        return
+    transaction._tr_async_cleanup_attempted = True
     # Independent floor for the Rollback RPC: the failing statement typically
     # exhausted the shared ContextVar budget, and the bounded RPC wrappers
     # would otherwise raise DeadlineExceeded before the request is even sent.
