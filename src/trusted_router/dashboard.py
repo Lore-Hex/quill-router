@@ -4373,6 +4373,29 @@ def _provider_page_node(settings: Settings, provider: Provider) -> dict[str, obj
     }
 
 
+# Pages that take a reader through connecting one app. They close with a link
+# to star the repository, after the setup steps and the questions.
+SETUP_GUIDE_PAGES = frozenset({
+    "docs/agent-setup",
+    "docs/agentrun",
+    "docs/capy",
+    "docs/claude-code",
+    "docs/claude-desktop",
+    "docs/cline",
+    "docs/coder",
+    "docs/deepseek-harness",
+    "docs/freefall",
+    "docs/gomodel",
+    "docs/open-multi-agent",
+    "docs/opencode",
+    "docs/opencode-deepseek",
+    "docs/paperclip",
+    "docs/sonarqube",
+    "docs/strix",
+    "docs/term-llm",
+})
+
+
 def public_page_html(
     settings: Settings,
     page_key: str,
@@ -4844,6 +4867,7 @@ def _render_public_page(
             # comparison pages' closing band. /openrouter-alternative keeps its
             # own hero and buttons.
             guide_page=page.template.startswith("public/seo_") and page_key != "openrouter-alternative",
+            setup_guide=page_key in SETUP_GUIDE_PAGES,
             verified_on_label=verified_on_label,
             json_ld_blob=_json_ld_graph(
                 settings,
