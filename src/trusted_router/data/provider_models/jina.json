@@ -419,7 +419,7 @@
   ],
   "source": "https://api.jina.ai/v1/models",
   "pricing_source": "https://api.jina.ai/v1/models",
-  "generated_at": "2026-12-29T03:56:52Z",
+  "generated_at": "2026-12-29T04:57:48Z",
   "price_scale": "microdollars_per_million",
   "model_count": 19
 }
