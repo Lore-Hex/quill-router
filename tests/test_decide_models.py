@@ -31,6 +31,7 @@ from trusted_router.catalog import (
 )
 from trusted_router.catalog_data import (
     DECIDE_PATH,
+    GEMMEV_1_0_MODEL_ID,
     GEV_1_0_MODEL_ID,
     NAMED_DECISION_MODEL_PROVIDERS,
     NAMED_DECISION_MODELS,
@@ -1071,7 +1072,7 @@ async def test_an_unavailable_compatible_named_host_stays_retryable(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_id", [OEV_1_0_MODEL_ID, GEV_1_0_MODEL_ID])
+@pytest.mark.parametrize("model_id", [GEMMEV_1_0_MODEL_ID, GEV_1_0_MODEL_ID])
 async def test_relaxed_deny_named_chain_recovers_from_a_retryable_outage(
     model_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

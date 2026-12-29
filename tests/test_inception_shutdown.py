@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import html
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -36,3 +38,7 @@ def test_the_provider_page_offers_neither_credits_nor_your_own_key(client: Any) 
     assert "TrustedRouter has no Inception Labs models on offer right now" in page.text
     assert "Bring your own Inception Labs key" not in page.text
     assert "shut down its Mercury API" in page.text
+    # Nor does the text shown by search engines and link previews.
+    descriptions = re.findall(r'<meta (?:name|property)="(?:og:|twitter:)?description" content="([^"]*)"', page.text)
+    assert descriptions and all("no Inception Labs models on offer" in text for text in descriptions)
+    assert 120 <= len(html.unescape(descriptions[0])) <= 160

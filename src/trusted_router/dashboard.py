@@ -6298,7 +6298,16 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             ),
             None,
         )
-    description = _provider_description(provider.name, pricing_example)
+    description = (
+        fit_seo_description(
+            (f"TrustedRouter has no {_snippet_name(provider.name)} models on offer right now.",),
+            " See its privacy policy and operator.",
+            " Read its location notes and sources.",
+            " Compare other providers.",
+            fallback="TrustedRouter has no models from this provider on offer right now.",
+        )
+        if hero_label == HERO_NOT_ON_OFFER else _provider_description(provider.name, pricing_example)
+    )
     return (
         _env()
         .get_template("public/provider_detail.html")
