@@ -7,6 +7,7 @@ import pytest
 from trusted_router import provider_lifecycle
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.catalog_registry import MODEL_ENDPOINTS
+from trusted_router.config import Settings
 from trusted_router.services import retirement_notices
 
 # DeepInfra's 2026-12-29 notice deprecates tencent/Hy4-flash on
@@ -82,3 +83,20 @@ def test_the_notice_tells_no_store_users_to_act(monkeypatch: pytest.MonkeyPatch)
     routes["together"] = ModelEndpoint(f"{_MODEL}@together/prepaid", _MODEL, "together", "Credits", _MODEL)
     impact = retirement_notices.route_impact(entry, _MODEL, now=_BEFORE)
     assert not impact.needs_action
+
+
+@pytest.mark.parametrize(("impact", "subject"), [
+    (retirement_notices.RouteImpact(("novita (Credits)",), ('no-store (provider.min_privacy="no_store")',), ()),
+     "Check your privacy settings: 1 model you use will lose a private route"),
+    (retirement_notices.RouteImpact((), (), ()), "Action needed: 1 model you use will stop working"),
+    (retirement_notices.RouteImpact(("novita (Credits)",), (), ()),
+     "Upcoming TrustedRouter route changes (no action needed)"),
+], ids=["privacy-only", "stops", "nothing"])
+def test_the_subject_says_what_happens(
+    impact: retirement_notices.RouteImpact, subject: str,
+) -> None:
+    notice = retirement_notices.RouteNotice("r", "deepinfra", _MODEL, _CUTOFF, impact)
+    message = retirement_notices.build_retirement_notice_email(
+        Settings(), recipient="a@example.com", workspace_id="w", notices=[notice],
+    )
+    assert message.subject == subject

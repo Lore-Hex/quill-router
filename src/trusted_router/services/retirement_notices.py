@@ -316,10 +316,14 @@ def build_retirement_notice_email(
     action = [notice for notice in notices if notice.impact.needs_action]
     info = [notice for notice in notices if not notice.impact.needs_action]
     count = len({notice.model for notice in action})
-    subject = (
-        f"Action needed: {count} model{'s' if count != 1 else ''} you use will stop working"
-        if action else "Upcoming TrustedRouter route changes (no action needed)"
-    )
+    plural = "s" if count != 1 else ""
+    if any(notice.impact.stops_working for notice in action):
+        subject = f"Action needed: {count} model{plural} you use will stop working"
+    elif action:
+        # The model stays; only requests with a privacy requirement lose their route.
+        subject = f"Check your privacy settings: {count} model{plural} you use will lose a private route"
+    else:
+        subject = "Upcoming TrustedRouter route changes (no action needed)"
 
     text = [f"Upcoming model changes for your TrustedRouter workspace {workspace_id}."]
     if action:
