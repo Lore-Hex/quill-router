@@ -618,7 +618,7 @@ func (s *Store) LeaseBookings(ctx context.Context, workspace string) ([]LeaseBoo
 // (internal/auditor/member.go), a drain row's and a reap's alike, and a
 // commit writes the booking and its pack together, so the sums agree for
 // every lease still there: the packs are retained with their lease, seven
-// days past its close. It reads a week of the workspace's settles, so what
+// days past its retirement. It reads a week of the workspace's settles, so what
 // it takes grows with them: the fleet audit reads the leases named, by
 // CheckLeaseWinners.
 func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, error) {

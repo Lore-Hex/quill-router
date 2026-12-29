@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -46,12 +45,16 @@ func TestTheWinnersOfTheLeasesNamed(t *testing.T) {
 		return ref
 	}
 	open, closed, twice, more := booked(ws, 7), booked(ws, 9), booked(ws, 3, 4), booked(ws, 5)
+	closedMore := booked(ws, 20)
 	elsewhere := booked(seedWorkspace(t, 1000), 1, 1)
 	execLease(t, closed, closeIt)
+	execLease(t, closedMore, closeIt)
+	execLease(t, closedMore, `UPDATE tr_lease SET consumed = consumed + 1 WHERE workspace_id = @w AND lease_id = @l`)
 	execLease(t, more, `UPDATE tr_lease SET consumed = consumed + 2 WHERE workspace_id = @w AND lease_id = @l`)
 	// Each problem by what it must name: its lease, and the authorization
 	// decided twice, or what the packs charge and the row books.
 	twiceProblem, moreProblem := []string{twice.LeaseID, "auth", "1", "2"}, []string{more.LeaseID, "5", "7"}
+	closedMoreProblem := []string{closedMore.LeaseID, "20", "21"}
 	tells := func(got []string, want ...[]string) bool {
 		word := func(text, name string) bool {
 			return regexp.MustCompile(`(^|[^\w-])` + regexp.QuoteMeta(name) + `($|[^\w-])`).MatchString(text)
@@ -76,19 +79,20 @@ func TestTheWinnersOfTheLeasesNamed(t *testing.T) {
 		{"both that agree", []string{closed.LeaseID, open.LeaseID}, nil},
 		{"the one that decides twice", []string{twice.LeaseID}, [][]string{twiceProblem}},
 		{"the one that books more", []string{more.LeaseID}, [][]string{moreProblem}},
+		{"the closed one that books more", []string{closedMore.LeaseID}, [][]string{closedMoreProblem}},
 		{"it and one that agrees", []string{more.LeaseID, open.LeaseID}, [][]string{moreProblem}},
 		{"one of no lease", []string{NewLeaseID(), closed.LeaseID}, nil},
 		{"another workspace's", []string{elsewhere.LeaseID}, nil},
-		{"all, and that one", []string{more.LeaseID, elsewhere.LeaseID, twice.LeaseID, open.LeaseID, closed.LeaseID},
-			[][]string{twiceProblem, moreProblem}},
+		{"all, and that one", []string{more.LeaseID, elsewhere.LeaseID, twice.LeaseID, open.LeaseID, closed.LeaseID, closedMore.LeaseID},
+			[][]string{twiceProblem, moreProblem, closedMoreProblem}},
 	} {
 		got, err := s.CheckLeaseWinners(ctx, ws, tc.of)
 		if err != nil || !tells(got, tc.want...) {
 			t.Errorf("%s: %q %v, want %q", tc.name, got, err, tc.want)
 		}
 	}
-	if all, err := s.CheckWinners(ctx, ws); err != nil || !tells(all, twiceProblem, moreProblem) {
-		t.Errorf("CheckWinners: %q %v, want %q and %q", all, err, twiceProblem, moreProblem)
+	if all, err := s.CheckWinners(ctx, ws); err != nil || !tells(all, twiceProblem, moreProblem, closedMoreProblem) {
+		t.Errorf("CheckWinners: %q %v, want %q, %q and %q", all, err, twiceProblem, moreProblem, closedMoreProblem)
 	}
 
 	// The rows it is told which leases to name from: the workspace's own,
@@ -98,6 +102,7 @@ func TestTheWinnersOfTheLeasesNamed(t *testing.T) {
 	want := []LeaseBooking{
 		{LeaseID: open.LeaseID, Version: 1, Consumed: 7},
 		{LeaseID: closed.LeaseID, Closed: true, Version: 1, Consumed: 9},
+		{LeaseID: closedMore.LeaseID, Closed: true, Version: 1, Consumed: 21},
 		{LeaseID: twice.LeaseID, Version: 2, Consumed: 7},
 		{LeaseID: more.LeaseID, Version: 1, Consumed: 7, FaultUsage: 6},
 	}
@@ -146,7 +151,7 @@ func TestTheWinnersOfLeasesNamedAreReadInOneSnapshot(t *testing.T) {
 			return storetest.SendRows(stream, meta, nil, nil)
 		},
 	})
-	if got, err := s.CheckLeaseWinners(ctx, "ws", nil); err != nil || got != nil || len(fake.StreamingSQLs()) != 0 {
+	if got, err := s.CheckLeaseWinners(ctx, "ws", nil); err != nil || len(got) != 0 || len(fake.StreamingSQLs()) != 0 {
 		t.Fatalf("no lease named: %v %v, %d queries", got, err, len(fake.StreamingSQLs()))
 	}
 	if got, err := s.CheckLeaseWinners(ctx, "ws", []string{"l-2", "l-1"}); err != nil || len(got) != 0 {
@@ -167,11 +172,16 @@ func TestTheWinnersOfLeasesNamedAreReadInOneSnapshot(t *testing.T) {
 			if p := req.GetRequestOptions().GetPriority(); p != spannerpb.RequestOptions_PRIORITY_LOW {
 				t.Errorf("query %d has priority %v", i, p)
 			}
-			params := req.GetParams().AsMap()
-			leases, _ := params["leases"].([]any)
-			slices.SortFunc(leases, func(a, b any) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) })
-			if want := map[string]any{"w": "ws", "leases": []any{"l-1", "l-2"}}; !reflect.DeepEqual(params, want) {
-				t.Errorf("query %d has the parameters %v, want %v", i, params, want)
+			var asks []string
+			for _, value := range req.GetParams().AsMap() {
+				if leases, ok := value.([]any); ok {
+					slices.SortFunc(leases, func(a, b any) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) })
+				}
+				asks = append(asks, fmt.Sprint(value))
+			}
+			slices.Sort(asks)
+			if want := []string{"[l-1 l-2]", "ws"}; !slices.Equal(asks, want) {
+				t.Errorf("query %d asks for %q, want %q", i, asks, want)
 			}
 		}
 	}
@@ -189,7 +199,7 @@ func TestAProblemIsToldThoughTheNextReadFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const pack = `{"v":1,"winners":[{"a":"auth","kind":"settle","charge":5,"record_id":"o1"}]}`
+	const pack = `{"v":1,"winners":[{"a":"a-77","kind":"settle","charge":5,"record_id":"o1"}]}`
 	for _, tc := range []struct {
 		name  string
 		packs []string
@@ -218,7 +228,7 @@ func TestAProblemIsToldThoughTheNextReadFails(t *testing.T) {
 			},
 		})
 		got, err := s.CheckLeaseWinners(ctx, "ws", []string{"l-1"})
-		if err == nil || len(got) != 1 || !strings.Contains(got[0], "l-1") || !strings.Contains(got[0], "auth") {
+		if err == nil || len(got) != 1 || !strings.Contains(got[0], "l-1") || !strings.Contains(got[0], "a-77") {
 			t.Errorf("%s failed: %q %v, want the authorization decided twice and the error", tc.name, got, err)
 		}
 	}
