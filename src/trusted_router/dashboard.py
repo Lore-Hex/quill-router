@@ -1880,7 +1880,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         description="Connect Paperclip's Codex, Claude Code, OpenCode and Hermes agents to TrustedRouter: which connection to pick, the base URL for each, and model IDs.",
         faq_items=(
             ("How do I use TrustedRouter in Paperclip?",
-             "In Connectors, add a custom API connection with your TrustedRouter key: Responses API for "
+             "In Plugins, add a custom API connection with your TrustedRouter key: Responses API for "
              "Codex or Chat Completions API for OpenCode and Hermes, both with base URL "
              "https://api.trustedrouter.com/v1. Then pick that connection on the agent."),
             ("Which base URL do Claude Code agents in Paperclip need?",
