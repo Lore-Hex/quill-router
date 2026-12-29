@@ -63,6 +63,7 @@ from trusted_router.storage_models import (
     SyntheticRollup,
     TopupFailureEmailClaim,
     TopupFailureNotice,
+    TrustEvent,
     TrustInboxRow,
     TrustOverride,
     User,
@@ -864,6 +865,9 @@ class Store(Protocol):
 
     # Credit ledger -----------------------------------------------------------
     def get_credit_account(self, workspace_id: str) -> CreditAccount | None: ...
+    def list_workspace_trust_events(self, workspace_id: str, *, limit: int) -> list[TrustEvent]:
+        """Strong, bounded workspace history. A full page may be incomplete."""
+        ...
     def credit_event_recorded(self, event_id: str) -> bool:
         """Display only. Actual credits must still use the transactional insert."""
         ...

@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from functools import cache
 from typing import Any
 
 import httpx
@@ -248,11 +249,18 @@ def capture_paypal_order_for_workspace(
         approved = fetch_paypal_order(settings, order_id)
         return paypal_payer_facts(approved)
 
+    @cache
+    def approved_reference() -> _PayPalCreditReference:
+        nonlocal approved
+        if approved is None:
+            approved = fetch_paypal_order(settings, order_id)
+        return _require_paypal_order_owner(approved, order_id=order_id, workspace_id=workspace_id)
+
     def report_refusal(reasons: Sequence[str]) -> None:
         # Never fetch an order for analytics or trust another workspace's reference.
         if approved is not None:
             try:
-                reference = _require_paypal_order_owner(approved, order_id=order_id, workspace_id=workspace_id)
+                reference = approved_reference()
             except HTTPException:
                 pass
             else:
@@ -268,11 +276,10 @@ def capture_paypal_order_for_workspace(
         workspace_id=workspace_id,
         settings=settings,
         load_payer=load_payer,
+        load_credit_cents=lambda: approved_reference().credit_amount_cents,
         on_refusal=report_refusal,
     )
-    if approved is None:
-        approved = fetch_paypal_order(settings, order_id)
-    _require_paypal_order_owner(approved, order_id=order_id, workspace_id=workspace_id)
+    approved_reference()
     order = _paypal_post(
         settings,
         f"/v2/checkout/orders/{order_id}/capture",
