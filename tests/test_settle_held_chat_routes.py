@@ -4,7 +4,8 @@ The hourly refresh holds a route (a failed canary, an unserved route) while
 requests on it are running. The held row keeps its tariff, but the refresh can
 also reprice it, so the row may finish old requests without pricing them: a
 refund charges nothing, and a settlement bills only the prices frozen at
-authorization. Without those it stays the retryable 503 it was.
+authorization. Without those it stays the retryable 503 it was, but on the one
+route that is known to have been sold at the held row's price alone.
 """
 
 from __future__ import annotations
@@ -239,17 +240,30 @@ def test_the_route_sold_at_one_price_settles_at_it_without_frozen_prices(
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
     serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
+    key = STORE.get_key_by_raw(inference_key)
+    assert key is not None
+    # A key with a limit holds, too.
+    key.limit_microdollars = 100_000_000
     before = _settle_tinfoil(client, _sold(client, inference_key, "before", created_at=created_at), cached=cached)
     assert before.status_code == 200, before.text
     prior = _sold(client, inference_key, "prior", created_at=created_at)
     refunded = _sold(client, inference_key, "refunded", created_at=created_at)
     _hold_tinfoil(monkeypatch, tmp_path)
-    after = _settle_tinfoil(client, prior, cached=cached)
-    assert after.status_code == 200, after.text
     fresh, read = 26_904 - cached, cached
     price = round(fresh * 0.633) + round(read * 0.01055) + round(64 * 1.52975)
+    stored = STORE.get_gateway_authorization(prior["authorization_id"])
+    assert stored is not None
+    money = STORE.credit_money[key.workspace_id]
+    held = stored.estimated_microdollars
+    assert held > 0
+    reserved, used = money.reserved_microdollars, money.total_usage_microdollars
+    key_reserved, key_used = key.reserved_microdollars, key.usage_microdollars
+    after = _settle_tinfoil(client, prior, cached=cached)
+    assert after.status_code == 200, after.text
     for data in (before.json()["data"], after.json()["data"]):
         assert (data["endpoint_id"], data["cost_microdollars"]) == (TINFOIL_ENDPOINT, price)
+    assert (money.reserved_microdollars, money.total_usage_microdollars) == (reserved - held, used + price)
+    assert (key.reserved_microdollars, key.usage_microdollars) == (key_reserved - held, key_used + price)
     # Once, whatever is sent again.
     booked = _billing_state(inference_key, prior)
     assert _settle_tinfoil(client, prior, cached=cached).json()["data"]["already_settled"]
@@ -267,11 +281,13 @@ def test_the_route_sold_at_one_price_settles_at_it_without_frozen_prices(
     # Sold before the days looked at, or after them.
     ({}, {"created_at": "2026-12-27T23:59:59.999999Z"}, {}),
     ({}, {"created_at": "2026-12-31T00:00:00Z"}, {}),
-    # Its prices are not the whole of what it pays, or a heartbeat is to tell its route.
-    ({}, {"pricing_snapshot": "{}"}, {}),
-    ({}, {"pricing_snapshot": "{}", "stage_d_reason": "ok"}, {}),
-    # The route that served is not told.
-    ({}, {}, {"selected_endpoint": None}),
+    # Its prices are frozen, and are not the whole of what it pays.
+    ({}, {"frozen": True, "stage_d_reason": "ok", "receipt_fee_basis_points": 1000}, {}),
+    ({}, {"frozen": True, "stage_d_reason": "ok", "additional_cost_reservation_microdollars": 5}, {}),
+    # They are, and the request was no stream's.
+    ({}, {"frozen": True}, {}),
+    # The route that served is not told: it need not be the request's first.
+    ({}, {"endpoint_id": TINFOIL_ENDPOINT, "model_id": TINFOIL_MODEL}, {"selected_endpoint": None}),
 ])
 def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -279,11 +295,16 @@ def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
     serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
+    if request_.pop("frozen", False):
+        # As a stream's authorize stores them, and a heartbeat its route.
+        request_["pricing_snapshot"] = canonical_pricing_snapshot(
+            endpoint_pricing_document((catalog.MODEL_ENDPOINTS[TINFOIL_ENDPOINT],))
+        )
+        request_["selected_endpoint_id"] = TINFOIL_ENDPOINT
     prior = _sold(client, inference_key, "prior", **request_)
     before = _billing_state(inference_key, prior)
     with monkeypatch.context() as newer:
         _hold_tinfoil(newer, tmp_path, **row)
-        newer.setattr(gateway, "default_endpoint_for_model", lambda _model: None)
         refused = _settle_tinfoil(client, prior, **settle)
         assert refused.status_code == 503 and refused.headers["Retry-After"] == "1", refused.text
         assert _billing_state(inference_key, prior) == before and _unsettled(prior)
@@ -292,6 +313,9 @@ def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
 
 
 def test_every_part_of_the_price_is_compared() -> None:
+    assert gateway._SOLD_AT_ONE_PRICE == {
+        TINFOIL_ENDPOINT: ("2026-12-28", "2026-12-31", _flat_tier(633_000, 1_529_750, 10_550)),
+    }
     route = ModelEndpoint(
         id=TINFOIL_ENDPOINT, model_id=TINFOIL_MODEL, provider="tinfoil", usage_type="Credits",
         prompt_price_microdollars_per_million_tokens=633_000,

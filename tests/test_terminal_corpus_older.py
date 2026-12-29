@@ -2049,7 +2049,9 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._endpoint_for_id_compat", gateway._endpoint_for_id_compat, _GW, "_endpoint_for_id_compat", "bfc3d7d004066dd6"),
     ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "50d4af90a8e47003"),
     # Held chat routes, consulted only for an endpoint already found authorized
-    # and absent: a refund may use one, a settle only with its frozen prices.
+    # and absent: a refund may use one, a settle only with its frozen prices or
+    # on the one route that _SOLD_AT_ONE_PRICE names (all of it is held in
+    # tests/test_settle_held_chat_routes.py).
     ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "1e385000662bafc6"),
     ("gateway._was_sold_at_this_price", gateway._was_sold_at_this_price, _GW, "_was_sold_at_this_price", "1c11b7fdfda90832"),
     ("gateway._actual_service_tier_or_error", gateway._actual_service_tier_or_error, _GW, "_actual_service_tier_or_error", "d326d4337e31b884"),
