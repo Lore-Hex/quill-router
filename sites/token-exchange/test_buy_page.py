@@ -206,6 +206,7 @@ fields.grades.querySelectorAll = priceLines;
 const flow = {querySelector: () => ({setAttribute() {}})};
 const choose = () => {};
 const money = new Intl.NumberFormat('en-US', {style:'currency',currency:'USD',maximumFractionDigits:0});
+const dollars = money.format; // Index prices in this check are whole dollars.
 const catalogue = () => {};
 const updateReservation = () => {};
 '''

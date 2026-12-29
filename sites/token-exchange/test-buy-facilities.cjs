@@ -37,6 +37,7 @@ function setup(search = '', options = {}) {
     removeAttribute(key) { delete this[key]; }
     addEventListener(event, handler) { this[event] = handler; }
     get dateTime() { return this.datetime; }
+    set dateTime(value) { this.datetime = value; }
     focus() {}
     scrollIntoView() {}
     replaceChildren(...children) { this.children = children; }
@@ -47,7 +48,7 @@ function setup(search = '', options = {}) {
     for (const match of tag.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) attrs[match[1]] = match[2] || '';
     return attrs;
   }
-  for (const match of html.matchAll(/<(?:input|select|fieldset|p|div|label|h2|time|a|button|section)\b([^>]*)>/g)) {
+  for (const match of html.matchAll(/<(?:input|select|fieldset|p|div|label|h2|time|a|button|section|span)\b([^>]*)>/g)) {
     const attrs = attributes(match[1]);
     const node = new Node(attrs);
     if (attrs.id) nodes.set(attrs.id, node);
@@ -95,7 +96,7 @@ function setup(search = '', options = {}) {
     NYTECatalog: {read: async () => ({data:[]})}};
   const timers = new Map(); let timerId = 0;
   vm.runInNewContext(source, {document, window, location, history, URL, URLSearchParams, Intl, Date,
-    setTimeout(fn) { timers.set(++timerId, fn); return timerId; }, clearTimeout(id) { timers.delete(id); },
+    setTimeout(fn, delay) { fn.delay = delay; timers.set(++timerId, fn); return timerId; }, clearTimeout(id) { timers.delete(id); },
     fetch: options.fetch || (async () => ({ok:false})),
   });
   const radio = (name, value) => radios.find(node => node.name === name && node.value === value);
@@ -103,7 +104,7 @@ function setup(search = '', options = {}) {
   const input = value => { get('blocks').value = value; handlers.input({target:get('blocks')}); };
   const click = attr => handlers.click({target: {closest: () => ({hasAttribute: key => key === attr})}});
   const delta = value => handlers.click({target: {closest: () => ({hasAttribute: key => key === 'data-block-delta', dataset:{blockDelta:String(value)}})}});
-  return {get, radio, change, input, click, delta, prices, steps, events, location, buttons, timers, handlers};
+  return {nodes, get, radio, change, input, click, delta, prices, steps, events, location, buttons, timers, handlers};
 }
 
 for (const query of ['', '?facility=unlisted', '?facility=__proto__', '?facility=underwater%22%5D']) {
