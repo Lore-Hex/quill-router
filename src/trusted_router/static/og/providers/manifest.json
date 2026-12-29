@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 124,
+    "model_count": 123,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 229,
+    "route_count": 227,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -802,10 +802,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 5,
+    "route_count": 7,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
@@ -1009,10 +1009,10 @@
   },
   "tencent": {
     "card_version": 2,
-    "model_count": 61,
+    "model_count": 60,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 91,
+    "route_count": 89,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },

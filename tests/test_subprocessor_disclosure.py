@@ -36,6 +36,7 @@ LISTED = {
     "stripe_webhook_secret": "Stripe",
     "telnyx_api_key": "Telnyx",
     "turnstile_secret_key": "Cloudflare Turnstile",
+    "twenty_api_key": "Twenty",
     "twilio_account_sid": "Twilio",
     "twilio_api_key_secret": "Twilio",
     "twilio_api_key_sid": "Twilio",
@@ -73,12 +74,12 @@ NOT_A_SUBPROCESSOR = {
     "routable_webhook_secret": OFF,
     "stage_d_probe_api_key": OURS,
     "synthetic_monitor_api_key": OURS,
-    "twenty_api_key": "Off in production; list Twenty before enabling it (see OFF_UNTIL_LISTED)",
 }
 
 # Vendor hosts written into the service layer, by published entry or reason.
 HOSTS = {
     "api.telnyx.com": "Telnyx",
+    "api.twenty.com": "Twenty",
     "api.twilio.com": "Twilio",
     "challenges.cloudflare.com": "Cloudflare Turnstile",
     "checkout-test.adyen.com": "Adyen",
@@ -88,7 +89,6 @@ HOSTS = {
     "github.com": "GitHub",
 }
 HOSTS_NOT_A_SUBPROCESSOR = {
-    "api.twenty.com": "Off in production; list Twenty before enabling it (see OFF_UNTIL_LISTED)",
     "trustedrouter.com": OURS,
     "nytokenexchange.com": OURS,
     # Broadcast: a workspace's own destination, with its own keys; disclosed as
@@ -146,4 +146,6 @@ def test_the_new_entries_say_what_they_receive() -> None:
     assert "/v1/notify" in rows["Amazon Web Services SES/SNS"]["data_access"]
     assert "stay with Veriff" in rows["Veriff"]["data_access"]
     assert "callback URL" in rows["Veriff"]["data_access"]
+    for received in ("email address", "which document", "reads its addresses and tags"):
+        assert received in rows["Twenty"]["data_access"]
     assert "PostHog" in subprocessor_packet()["customer_directed_destinations"]
