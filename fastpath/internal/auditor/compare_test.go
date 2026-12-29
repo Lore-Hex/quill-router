@@ -4171,7 +4171,7 @@ func (v *vectorDB) compare(t *testing.T) (lines []string, alerts []compareAlert)
 // writes them: three have no elapsed time, and the others differ in the
 // generation's time alone, for the named reason.
 func vectorsAlike() string {
-	return counted{settles: 19, compared: 19, equal: 3, harmless: 16, timed: 19, p99: 5000, maxLag: 5000}.line()
+	return counted{settles: 21, compared: 21, equal: 3, harmless: 18, timed: 21, p99: 5000, maxLag: 5000}.line()
 }
 
 // Python's own statements write the rows here, so a rule of the comparer's
