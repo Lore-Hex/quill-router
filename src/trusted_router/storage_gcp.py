@@ -1516,15 +1516,24 @@ class SpannerStore(OperationalAnalyticsReads):
         return self._run_in_transaction(txn)
 
     def _workspace_trust_events_tx(
-        self, transaction: Any, workspace_id: str
+        self, transaction: Any, workspace_id: str, *, limit: int | None = None,
     ) -> list[TrustEvent]:
+        params: dict[str, Any] = {"pk": workspace_id}
+        types = {"pk": self._param_types.STRING}
+        if limit is not None:
+            params["limit"] = limit
+            types["limit"] = self._param_types.INT64
         rows = transaction.execute_sql(
             "SELECT " + ", ".join(TRUST_EVENT_COLUMNS) + " FROM tr_trust_event "  # noqa: S608
-            "WHERE workspace_id=@pk",
-            params={"pk": workspace_id},
-            param_types={"pk": self._param_types.STRING},
+            "WHERE workspace_id=@pk" + (" LIMIT @limit" if limit is not None else ""),
+            params=params,
+            param_types=types,
         )
         return [TrustEvent(*row) for row in rows]
+
+    def list_workspace_trust_events(self, workspace_id: str, *, limit: int) -> list[TrustEvent]:
+        with self._database.snapshot() as snapshot:
+            return self._workspace_trust_events_tx(snapshot, workspace_id, limit=limit)
 
     def set_workspace_trust_override(
         self,
