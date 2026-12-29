@@ -2964,12 +2964,11 @@ ARCHIMEDES_1_0_BACKING_MODEL_ID = "mistralai/mistral-large-4"
 # name per tuned configuration, so a caller picks "the fast one" or "the cheap
 # one" without tracking which open model and host currently wins. The names
 # rhyme with Jev, the hosted decision model they sit beside; the first letter
-# is the family (t for TrustedRouter's flagship, m Mercury, z Z.ai's GLM, l
-# Llama, g Gemini, d DeepSeek, o gpt-oss). Gemma is "gemmev": it was mev-1.0 for
-# a few hours on 2026-09-20, before Mercury took that name.
+# is the family (t for TrustedRouter's flagship, z Z.ai's GLM, l Llama, g
+# Gemini, d DeepSeek, o gpt-oss). Gemma is "gemmev": mev-1.0 was Mercury, and
+# left on 2026-12-29 when Inception, its only host, shut down its API.
 TREV_1_0_MODEL_ID = "trustedrouter/trev-1.0"
 TREV_1_0_BACKING_MODEL_ID = "openai/gpt-oss-120b"
-MEV_1_0_MODEL_ID = "trustedrouter/mev-1.0"
 ZEV_1_0_MODEL_ID = "trustedrouter/zev-1.0"
 LEV_1_0_MODEL_ID = "trustedrouter/lev-1.0"
 GEV_1_0_MODEL_ID = "trustedrouter/gev-1.0"
@@ -3057,12 +3056,6 @@ NAMED_DECISION_MODELS: tuple[NamedDecisionModel, ...] = (
         "TrustedRouter Trev 1.0",
         TREV_1_0_BACKING_MODEL_ID,
         ("cerebras", "sambanova", "fireworks", "together"),
-    ),
-    # Mercury 3 since 2026-10-27: Inception, its only host, retires Mercury 2
-    # on 2026-11-15. Reasoning off: 370 ms median, 8/8 valid and 29/29 on the
-    # eval. At "low" effort it reasons past the budget, so the name stays off.
-    NamedDecisionModel(
-        MEV_1_0_MODEL_ID, "TrustedRouter Mev 1.0", "inception/mercury-3", ("inception",)
     ),
     # GLM 5.3 Fast since 2026-11-25: Baseten, GLM 5.2 Fast's last host, retires
     # it on 2026-12-24 01:00 UTC and names GLM 5.3 Fast as the successor.
@@ -4026,7 +4019,6 @@ NATIVE_DECISION_MODEL_IDS: tuple[str, ...] = (
     *(named.id for named in NAMED_DECISION_MODELS),
     # The chat models behind the names stay callable under their own ids, tuned
     # the same way: a name is a convenience, not a gate.
-    "inception/mercury-3",
     "z-ai/glm-5.3-fast",
     "meta-llama/llama-3.3-70b-instruct",
     "google/gemini-3.1-flash-lite",
@@ -4045,7 +4037,6 @@ NATIVE_DECISION_MODEL_IDS: tuple[str, ...] = (
 # only OpenAI route is bring-your-own-key, so most customers could not call it.
 NATIVE_DECISION_MODEL_PROVIDERS: dict[str, str] = {
     **{named.id: named.chain[0] for named in NAMED_DECISION_MODELS},
-    "inception/mercury-3": "inception",
     "z-ai/glm-5.3-fast": "fireworks",
     "meta-llama/llama-3.3-70b-instruct": "wandb",
     "google/gemini-3.1-flash-lite": "google-ai-studio",

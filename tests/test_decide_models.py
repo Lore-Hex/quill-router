@@ -32,7 +32,6 @@ from trusted_router.catalog import (
 from trusted_router.catalog_data import (
     DECIDE_PATH,
     GEV_1_0_MODEL_ID,
-    MEV_1_0_MODEL_ID,
     NAMED_DECISION_MODEL_PROVIDERS,
     NAMED_DECISION_MODELS,
     NATIVE_DECISION_MODEL_PROVIDERS,
@@ -272,7 +271,7 @@ def test_every_native_decision_model_has_a_prepaid_route_on_its_unretired_chain(
         assert set(expected) & providers, f"{model_id} has no host serving on its chain {expected}"
 
 
-def test_the_named_models_are_the_eight_people_were_promised() -> None:
+def test_the_named_models_are_the_ones_people_were_promised() -> None:
     # Public model ids are forever once someone hardcodes one. The exceptions
     # on record: mev-1.0 meant Gemma 4 E4B for a few hours on 2026-09-20, before
     # Joseph gave the name to Mercury 2 and Gemma became gemmev-1.0. And on
@@ -282,11 +281,11 @@ def test_the_named_models_are_the_eight_people_were_promised() -> None:
     # 2026-11-15, Joseph moved mev-1.0 to Mercury 3 the same way. On
     # 2026-11-25, with Baseten (its last host) retiring GLM 5.2 Fast on
     # 2026-12-24, Joseph moved zev-1.0 to GLM 5.3 Fast, the successor Baseten
-    # names, on the same Fireworks-then-Baseten chain. Otherwise do
+    # names, on the same Fireworks-then-Baseten chain. On 2026-12-29 mev-1.0
+    # left: Inception shut down its API and no other host serves Mercury. Otherwise do
     # not do that to a name with traffic: ship a new name or a new version.
     assert [(named.id, named.backing_model_id) for named in NAMED_DECISION_MODELS] == [
         ("trustedrouter/trev-1.0", "openai/gpt-oss-120b"),
-        ("trustedrouter/mev-1.0", "inception/mercury-3"),
         ("trustedrouter/zev-1.0", "z-ai/glm-5.3-fast"),
         ("trustedrouter/lev-1.0", "meta-llama/llama-3.3-70b-instruct"),
         ("trustedrouter/gev-1.0", "google/gemini-3.1-flash-lite"),
@@ -370,9 +369,9 @@ def test_resolvers_expose_relaxed_policy_without_changing_normalized_inputs(
         _serve_jev_as_built(monkeypatch)
     else:
         # A chat route on a host that stores content, so `deny` alone empties it.
-        _serve_on_fixture_routes(monkeypatch, MEV_1_0_MODEL_ID)
+        serve_on_fixture_route(monkeypatch, "fixture/stored-chat", "inception", author="inception")
     inputs = normalize_routing_inputs({
-        "model": JEV if hosted else PRIVATE_PROXY_MODEL_TARGETS[MEV_1_0_MODEL_ID],
+        "model": JEV if hosted else "fixture/stored-chat",
         "provider": {
             "only": ["typesafe" if hosted else "inception"],
             "data_collection": "deny",
@@ -661,7 +660,7 @@ def _a_served_outsider(model_id: str, monkeypatch: pytest.MonkeyPatch) -> str:
     """A host OUTSIDE the name's chain that really can serve its backing model on
     Credits. Without one, "pinned outside the chain is refused" proves nothing:
     a host that does not serve the model is refused with or without the chain
-    guard (that was the case for oev and mev, and the tests passed with the
+    guard (that was the case for oev, and the tests passed with the
     guard removed). Where no such host exists, one is added to the catalog for
     the test."""
     from dataclasses import replace
@@ -890,10 +889,8 @@ async def test_excluding_every_named_host_is_not_a_retryable_outage(
 async def test_byok_billing_without_a_key_is_never_a_retryable_outage(
     model_id: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # mev-1.0 has no backing BYOK endpoint, so routing returns its generic
-    # model_not_supported before the named-chain check. Every other name
-    # reaches the chain and rejects BYOK as a request conflict: a 400 with no
-    # Retry-After, and never the outage log line that pages.
+    # Every name reaches the chain and rejects BYOK as a request conflict: a
+    # 400 with no Retry-After, and never the outage log line that pages.
     with caplog.at_level(logging.INFO, logger="trusted_router.routes.internal.gateway"):
         response = await _authorize(
             {
@@ -909,12 +906,8 @@ async def test_byok_billing_without_a_key_is_never_a_retryable_outage(
     _assert_no_financial_side_effects()
     assert PRIVATE_PROXY_MODEL_TARGETS[model_id] not in response.text
     assert "billing.authorize_named_chain_unavailable" not in caplog.text
-    if model_id == MEV_1_0_MODEL_ID:
-        assert response.json()["error"]["type"] == "model_not_supported"
-        assert "billing.authorize_named_chain_filtered_by_request" not in caplog.text
-    else:
-        assert response.json()["error"]["type"] == "bad_request"
-        assert "billing.authorize_named_chain_filtered_by_request" in caplog.text
+    assert response.json()["error"]["type"] == "bad_request"
+    assert "billing.authorize_named_chain_filtered_by_request" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1068,7 +1061,7 @@ async def test_an_unavailable_compatible_named_host_stays_retryable(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_id", [MEV_1_0_MODEL_ID, GEV_1_0_MODEL_ID])
+@pytest.mark.parametrize("model_id", [OEV_1_0_MODEL_ID, GEV_1_0_MODEL_ID])
 async def test_relaxed_deny_named_chain_recovers_from_a_retryable_outage(
     model_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1530,11 +1523,11 @@ def test_a_decision_models_api_page_shows_the_decide_call(
 
 
 def _serve_the_compared_names(monkeypatch: pytest.MonkeyPatch) -> None:
-    """mev, trev and oev with their chat models (Mercury 2, gpt-oss-120b and
+    """trev and oev with their chat models (gpt-oss-120b and
     gpt-oss-20b), on fixture routes: a comparison page needs both models in the
     catalog, and a provider delisting the one host behind a name drops the name."""
     bypass_catalog_caches(monkeypatch)
-    for model_id in (MEV_1_0_MODEL_ID, TREV_1_0_MODEL_ID, OEV_1_0_MODEL_ID):
+    for model_id in (TREV_1_0_MODEL_ID, OEV_1_0_MODEL_ID):
         _serve_on_fixture_routes(monkeypatch, model_id)
 
 
@@ -1544,11 +1537,11 @@ def test_a_comparison_page_shows_a_call_the_model_accepts(
     """The comparison page ended with `client.chat.completions.create(model=<left>)`
     whatever the left model was: for a decision model, a call that is refused."""
     _serve_the_compared_names(monkeypatch)
-    page = client.get("/compare/models/trustedrouter/mev-1.0/vs/trustedrouter/trev-1.0")
+    page = client.get("/compare/models/trustedrouter/oev-1.0/vs/trustedrouter/trev-1.0")
     assert page.status_code == 200, page.text[:200]
     assert "chat.completions.create" not in page.text
     assert "/decide" in page.text
-    assert '"model": "trustedrouter/mev-1.0"' in page.text
+    assert '"model": "trustedrouter/oev-1.0"' in page.text
     # Control: a chat model still gets the chat example, and a tuned chat model
     # is labelled for both routes.
     chat = client.get("/compare/models/openai/gpt-oss-20b/vs/openai/gpt-oss-120b")
@@ -1585,7 +1578,7 @@ def test_a_comparison_faq_names_a_call_both_models_accept(
     assert f"Both take the same request on POST {DECIDE_PATH}" in mixed
     assert "TrustedRouter Oev 1.0 does not take chat requests." in mixed
     assert "OpenAI-compatible TrustedRouter base URL and API key" not in mixed  # the chat answer
-    both_decide = client.get("/compare/models/trustedrouter/mev-1.0/vs/trustedrouter/trev-1.0").text
+    both_decide = client.get("/compare/models/trustedrouter/oev-1.0/vs/trustedrouter/trev-1.0").text
     assert f"Both take the same request on POST {DECIDE_PATH}" in both_decide
     assert "does not take chat requests" not in both_decide
     both_chat = client.get("/compare/models/openai/gpt-oss-20b/vs/openai/gpt-oss-120b").text
