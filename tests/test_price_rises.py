@@ -250,7 +250,7 @@ def test_the_gate_accepts_exactly_the_confirmed_rise() -> None:
     assert check_price_spike.check(before, after)[0]
     assert check_price_spike.check(before, after, confirmed=confirmed)[0] == []
     for other in ((ROUTE, "completion", OLD, NEW), (ROUTE, "prompt", OLD, NEW * 2), (ROUTE + "x", "prompt", OLD, NEW),
-                  (ROUTE, "prompt", NEW, OLD)):
+                  (ROUTE, "prompt", NEW, OLD), (ROUTE, "prompt", Decimal("3E-8"), NEW)):
         assert check_price_spike.check(before, after, confirmed={other})[0]
 
 
