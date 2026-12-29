@@ -35,10 +35,10 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from itertools import product
 from pathlib import Path
 
 from scripts.check_price_spike import CACHED_SUFFIX, Change, SpikingRoute, route_provider
@@ -159,26 +159,33 @@ def _model(model_id: str) -> str:
     return _ALIASES.get(name, name)
 
 
+def _listed_rates(pricing: object) -> Iterator[tuple[str, Decimal]]:
+    """Every rate in OpenRouter's price of an endpoint: of any length, discount and override."""
+    if isinstance(pricing, list):
+        for part in pricing:
+            yield from _listed_rates(part)
+    for name, value in pricing.items() if isinstance(pricing, dict) else ():
+        if isinstance(value, (dict, list)):
+            yield from _listed_rates(value)
+        elif name in ("prompt", "completion", "input_cache_read"):
+            with suppress(ArithmeticError):
+                rate = Decimal(str(value))
+                if rate.is_finite() and rate >= 0:
+                    yield name, rate
+
+
 def _lowest_listed(models: Iterable[object]) -> dict[tuple[str, str | None, str], Decimal]:
     """The lowest rate that OpenRouter lists for a model at a provider, in any
-    region or variant, at any length and with any discount. It can only stop a rise, so one
-    that is not for our route costs an approval at most."""
+    region or variant. It can only stop a rise, so one that is not for our
+    route costs an approval at most."""
     lowest: dict[tuple[str, str | None, str], Decimal] = {}
     for model in models:
         if not isinstance(model, dict) or not isinstance(model.get("id"), str):
             continue
         for endpoint in model.get("endpoints") or []:
-            pricing = endpoint.get("pricing") if isinstance(endpoint, dict) else None
-            if not isinstance(pricing, dict):
-                continue
-            tiers = [*(pricing.get("prompt_tiers") or ()), *(pricing.get("completion_tiers") or ())]
-            for stated, dim in product((pricing, *tiers), ("prompt", "completion", "input_cache_read")):
-                try:
-                    rate = Decimal(str(stated.get(dim)))
-                except ArithmeticError:
-                    continue
-                key = (_model(model["id"]), str(endpoint.get("tr_provider_slug")), dim)
-                if rate.is_finite() and rate >= 0:
+            if isinstance(endpoint, dict):
+                for dim, rate in _listed_rates(endpoint.get("pricing")):
+                    key = (_model(model["id"]), str(endpoint.get("tr_provider_slug")), dim)
                     lowest[key] = min(rate, lowest.get(key, rate))
     return lowest
 

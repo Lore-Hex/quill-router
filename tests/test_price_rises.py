@@ -170,7 +170,8 @@ def test_openrouters_output_and_cached_prices_stop_a_rise_too(
     others = {"prompt": "0", "completion": "0", "input_cache_read": "0"}
     unrelated = {dim: rate for dim, rate in others.items() if dim not in listed}
     for pricing, stops in ((listed, True), (unrelated, False),
-                           ({"prompt_tiers": [unrelated, listed]}, True), ({"completion_tiers": [listed]}, True)):
+                           ({"prompt_tiers": [None, unrelated, listed]}, True), ({"completion_tiers": [listed]}, True),
+                           ({"overrides": [{"min_prompt_tokens": 128_000, **listed}]}, True)):
         waiting = PriceRises(_listed(pricing), tmp_path, START).waits("together", read, route)
         assert waiting is not None and ("OpenRouter lists" in waiting.reasons[-1]) is stops
 
@@ -386,7 +387,7 @@ def test_a_held_provider_publishes_its_whole_list_once_the_rise_has_lasted(
         assert (prices[MODEL], prices["z-ai/glm-5.2"]) == ("0.000000031", "0.000001")
         out = capsys.readouterr().out
         assert "waits about three hours: its price API has said so since 2026-12-29T12:40Z" in out
-        assert "Price rises published" not in out
+        assert "Price rises confirmed" not in out
         assert together.passes_without_confirmation
     prices = together.refreshed(77_000, 1_200_000)
     assert (prices[MODEL], prices["z-ai/glm-5.2"]) == ("0.000000077", "0.0000012")
@@ -421,4 +422,4 @@ def test_one_confirmed_rise_does_not_publish_a_list_with_another(
         prices = together.refreshed(77_000, 3_000_000 + hour)
     assert (prices[MODEL], prices["z-ai/glm-5.2"]) == ("0.000000031", "0.000001")
     out = capsys.readouterr().out
-    assert "Price rises published" not in out and refresh.HELD_FOR_REVIEW_HEADING in out
+    assert "Price rises confirmed" not in out and refresh.HELD_FOR_REVIEW_HEADING in out
