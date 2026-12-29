@@ -2049,9 +2049,9 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._endpoint_for_id_compat", gateway._endpoint_for_id_compat, _GW, "_endpoint_for_id_compat", "bfc3d7d004066dd6"),
     ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "50d4af90a8e47003"),
     # Held chat routes, consulted only for an endpoint already found authorized
-    # and absent: a refund may use one, a settle only with its frozen prices or
-    # when the provider no longer lists the row, whose price then stays as it was.
-    ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "29d0b5a5c8f056fa"),
+    # and absent: a refund may use one, a settle only with its frozen prices.
+    ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "1e385000662bafc6"),
+    ("gateway._was_sold_at_this_price", gateway._was_sold_at_this_price, _GW, "_was_sold_at_this_price", "1c11b7fdfda90832"),
     ("gateway._actual_service_tier_or_error", gateway._actual_service_tier_or_error, _GW, "_actual_service_tier_or_error", "d326d4337e31b884"),
     ("gateway._provider_price_tier_input_tokens", gateway._provider_price_tier_input_tokens, _GW, "_provider_price_tier_input_tokens", "168a2e85e8788cbe"),
     ("gateway._partner_billing_mode_or_error", gateway._partner_billing_mode_or_error, _GW, "_partner_billing_mode_or_error", "30b13eb09a0e9484"),
@@ -2601,7 +2601,7 @@ def test_decision_inventory_source_checks_and_ast_fingerprints() -> None:
             f"AST fingerprint changed for function {label} ({rel_path}::{qualname}): "
             f"expected {expected_fp}, got {actual_fp}; review _DECISION_INVENTORY"
         )
-    assert len(seen_fn_labels) == 44
+    assert len(seen_fn_labels) == 45
 
     # Pin normalized AST fingerprints of the reviewed decision regions in _settle_gateway_authorization.
     gw_rel, gw_qual, _gw_exec, gw_node, _gw_lines = _resolve_function_ast(

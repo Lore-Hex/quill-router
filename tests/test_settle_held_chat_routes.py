@@ -4,18 +4,15 @@ The hourly refresh holds a route (a failed canary, an unserved route) while
 requests on it are running. The held row keeps its tariff, but the refresh can
 also reprice it, so the row may finish old requests without pricing them: a
 refund charges nothing, and a settlement bills only the prices frozen at
-authorization. Without those it stays the retryable 503 it was, unless the
-provider's list no longer has the row: nothing reprices that one, so it bills
-the price it was sold at.
+authorization. Without those it stays the retryable 503 it was.
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,14 +20,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import serve_on_fixture_route
-from tests.patience import HANG
-from tests.pinned_manifests import (
-    USE_PINNED_MANIFESTS,
-    build_manifest_rows,
-    pinned_manifests,
-    serve_committed_route,
-    serve_manifest_rows,
-)
+from tests.pinned_manifests import build_manifest_rows, serve_committed_route, serve_manifest_rows
 from tests.test_settle_endpoint_missing_here import (
     LYCEUM_ENDPOINT,
     LYCEUM_MODEL,
@@ -62,7 +52,6 @@ from trusted_router.provider_manifest_policy import (
     UNSERVED_ROUTE_HOLD_REASON,
 )
 from trusted_router.routes.internal import gateway
-from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.stage_d import (
     NOT_STREAMING_SNAPSHOT_REASON,
     billing_pricing_snapshot,
@@ -79,21 +68,13 @@ MULTI = {
     "routable_reason": "delisted-upstream", "missing_since": "2026-12-18",
     "endpoints": ["responses", "chat/completions", "completions"],
 }
-# Tinfoil's list no longer says that the row's upstream ID serves this revision.
-UNCONFIRMED = {
-    "routable_reason": "upstream-revision-unconfirmed", "missing_since": "2026-12-28",
-    "endpoints": ["chat/completions", "responses"],
-}
-# The mass-prune guard kept the manifest as it was: nothing says since when.
-UNDATED = {**UNCONFIRMED, "missing_since": None}
 REPRICED = {"input_token_price_per_m": 9_000_000, "output_token_price_per_m": 30_000_000}
-HOLDS = [CANARY, MULTI, UNCONFIRMED, UNDATED]
-HOLD_IDS = ["canary-failed", "multi-endpoint", "revision-unconfirmed", "revision-undated"]
+HOLDS = [CANARY, MULTI, {"routable_reason": "upstream-revision-unconfirmed", "missing_since": "2026-12-28"}]
+HOLD_IDS = ["canary-failed", "multi-endpoint", "revision-unconfirmed"]
 
 
 def _parse(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, provider: str = "lyceum",
-    unlisted: set[str] | None = None, **changes: Any
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, provider: str = "lyceum", **changes: Any
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """What the parser archives for the held row: (delisted, held)."""
     manifest = tmp_path / "served_provider_models" / f"{provider}.json"
@@ -104,7 +85,7 @@ def _parse(
     with monkeypatch.context() as patch:
         patch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", manifest.parent)
         models, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints(
-            delisted=delisted, held=held, unlisted=unlisted,
+            delisted=delisted, held=held,
         )
     # Never listed, selectable or offered as BYOK.
     assert not models and not endpoints
@@ -112,18 +93,15 @@ def _parse(
 
 
 def _hold(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **changes: Any) -> None:
-    unlisted: set[str] = set()
-    delisted, held = _parse(monkeypatch, tmp_path, unlisted=unlisted, **changes)
+    delisted, held = _parse(monkeypatch, tmp_path, **changes)
     monkeypatch.setattr(catalog_registry, "DELISTED_CHAT_SETTLEMENT_ROUTES", delisted)
     monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", held)
-    monkeypatch.setattr(catalog_registry, "UNLISTED_CHAT_SETTLEMENT_ENDPOINTS", unlisted)
     monkeypatch.delitem(catalog.MODEL_ENDPOINTS, LYCEUM_ENDPOINT)
 
 
 def _hold_endpoint(monkeypatch: pytest.MonkeyPatch, endpoint_id: str) -> None:
     """Move a served endpoint to the held table, repriced."""
     live = catalog.MODEL_ENDPOINTS[endpoint_id]
-    monkeypatch.setattr(catalog_registry, "UNLISTED_CHAT_SETTLEMENT_ENDPOINTS", set())
     monkeypatch.setattr(catalog_registry, "DELISTED_CHAT_SETTLEMENT_ROUTES", {})
     monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {endpoint_id: (
         catalog.MODELS[live.model_id],
@@ -180,9 +158,7 @@ def test_a_held_route_finishes_prior_requests_at_the_frozen_price(
     assert _billing_state(inference_key, prior) == after
 
 
-@pytest.mark.parametrize(
-    "held", [CANARY, {**CANARY, "missing_since": "2026-12-28"}, UNDATED], ids=["listed", "missed-once", "undated"],
-)
+@pytest.mark.parametrize("held", HOLDS, ids=HOLD_IDS)
 @pytest.mark.parametrize("price", [{}, REPRICED], ids=["same-price", "repriced"])
 def test_a_settle_without_a_frozen_price_is_retried_and_changes_nothing(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -201,113 +177,148 @@ def test_a_settle_without_a_frozen_price_is_retried_and_changes_nothing(
     assert _terminal(client, prior, **ARGS).status_code == 200
 
 
-@pytest.mark.parametrize("held", [MULTI, UNCONFIRMED], ids=["delisted", "unconfirmed"])
-def test_a_route_its_provider_no_longer_lists_settles_at_the_price_it_was_sold_at(
-    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    caplog: pytest.LogCaptureFixture, held: dict[str, Any],
-) -> None:
-    """A request that froze no prices, as one of a gateway whose boot is not
-    accepted yet, crosses a deploy whose catalog holds its route. It had another
-    route to go to, and no heartbeat that says which one served."""
-    serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
-    serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
-    routes = {"model": LYCEUM_MODEL, "models": [LYCEUM_MODEL, SERVED_MODEL]}
-    control = _authorize(client, inference_key, "control", **routes)
-    expected = _terminal(client, control, **ARGS).json()["data"]
-    assert expected["cost_microdollars"] > 0
-    prior = _authorize(client, inference_key, "prior", **routes)
+# Tinfoil's row of the revision that its list names no longer, as it is held.
+TINFOIL_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+TINFOIL_ENDPOINT = f"{TINFOIL_MODEL}@tinfoil/prepaid"
+TINFOIL_ROW = {
+    "id": TINFOIL_MODEL, "upstream_id": "deepseek-v4-1-flash", "model_type": "chat",
+    "endpoints": ["chat/completions", "responses"], "context_length": 1048576,
+    "input_token_price_per_m": 600000, "output_token_price_per_m": 1450000,
+    "cached_input_token_price_per_m": 10000,
+}
+UNCONFIRMED = {
+    "routable": False, "routable_reason": "upstream-revision-unconfirmed", "missing_since": "2026-12-28",
+}
+
+
+def _hold_tinfoil(patch: pytest.MonkeyPatch, directory: Path, **changes: Any) -> None:
+    """The newer release: its manifest holds the row, and its catalog has no such route."""
+    manifest = directory / "tinfoil.json"
+    raw = json.loads((directory / "served_provider_models" / "tinfoil.json").read_text())
+    manifest.write_text(json.dumps({**raw, "models": [{**TINFOIL_ROW, **UNCONFIRMED, **changes}]}))
+    held: dict[str, Any] = {}
+    with patch.context() as reads:
+        reads.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", directory)
+        models, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints(delisted={}, held=held)
+    assert not models and not endpoints and set(held) == {TINFOIL_ENDPOINT}
+    patch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", held)
+    patch.delitem(catalog.MODEL_ENDPOINTS, TINFOIL_ENDPOINT)
+
+
+def _sold(
+    client: TestClient, key: str, name: str, *, created_at: str = "2026-12-29T01:44:33.088732Z", **changes: Any,
+) -> dict[str, Any]:
+    """A request on two routes that froze no prices, since its gateway's boot is
+    not an accepted one, and that Tinfoil's may have served."""
+    prior = _authorize(client, key, name, model=SERVED_MODEL, models=[SERVED_MODEL, TINFOIL_MODEL])
     stored = STORE.get_gateway_authorization(prior["authorization_id"])
     assert stored is not None and stored.pricing_snapshot is None and stored.selected_endpoint_id is None
-    assert {LYCEUM_ENDPOINT, f"{SERVED_MODEL}@mistral/prepaid"} <= gateway._authorized_endpoint_ids(stored)
-    key = STORE.get_key_by_raw(inference_key)
-    assert key is not None
-    money = STORE.credit_money[key.workspace_id]
-    used = money.total_usage_microdollars
-    _hold(monkeypatch, tmp_path, **held)
-
-    caplog.clear()
-    settled = _terminal(client, prior, **ARGS)
-    assert settled.status_code == 200, settled.text
-    data = settled.json()["data"]
-    for field in ("finalization_outcome", "endpoint_id", "cost_microdollars"):
-        assert data[field] == expected[field]
-    assert not _marked(caplog) and not _unsettled(prior)
-    assert money.total_usage_microdollars == used + expected["cost_microdollars"]
-    after = _billing_state(inference_key, prior)
-    assert _terminal(client, prior, **ARGS).json()["data"]["already_settled"]
-    assert _billing_state(inference_key, prior) == after
+    stored.stage_d_reason = "boot_not_accepted"
+    stored.candidate_endpoint_ids = [stored.endpoint_id, TINFOIL_ENDPOINT]
+    stored.candidate_model_ids = [SERVED_MODEL, TINFOIL_MODEL]
+    stored.created_at = created_at
+    for field, value in changes.items():
+        setattr(stored, field, value)
+    return prior
 
 
-def test_a_revision_starts_with_the_routes_that_their_provider_no_longer_lists(tmp_path: Path) -> None:
-    """The registry of a fresh process, built from manifests that hold each kind."""
-    rows = {
-        name: {**LYCEUM_ROW, "routable": False, "id": f"fixture/{name}", **changes}
-        for name, changes in {
-            "canary": CANARY, "delisted": MULTI, "unconfirmed": UNCONFIRMED, "undated": UNDATED,
-        }.items()
-    }
-    program = USE_PINNED_MANIFESTS + (
-        "import json\n"
-        "from trusted_router import catalog_registry as r\n"
-        "ours = lambda ids: sorted(i for i in ids if i.startswith('fixture/'))\n"
-        "print(json.dumps([ours(r.HELD_CHAT_SETTLEMENT_ROUTES), ours(r.UNLISTED_CHAT_SETTLEMENT_ENDPOINTS),\n"
-        "                  ours(r.DELISTED_CHAT_SETTLEMENT_ROUTES)]))\n"
+def _settle_tinfoil(client: TestClient, prior: dict[str, Any], *, cached: int = 0, **named: Any) -> Any:
+    body = _body(prior["authorization_id"], endpoint_id=TINFOIL_ENDPOINT, model_id=TINFOIL_MODEL)
+    return client.post(
+        "/internal/gateway/settle", json={**body, "cache_read_input_tokens": cached, **named},
     )
-    ran = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", program], env=pinned_manifests(tmp_path, [("lyceum", row) for row in rows.values()]),
-        capture_output=True, text=True, timeout=HANG, check=False,
-    )
-    assert ran.returncode == 0, ran.stderr
-    held, unlisted, delisted = json.loads(ran.stdout.splitlines()[-1])
-    route = "fixture/{}@lyceum/prepaid".format
-    assert held == [route("canary"), route("delisted"), route("unconfirmed"), route("undated")]
-    assert unlisted == [route("delisted"), route("unconfirmed")]
-    assert not delisted
 
 
-def test_only_a_request_that_froze_no_prices_has_no_heartbeat_to_wait_for(
+@pytest.mark.parametrize("cached", [0, 20_000])
+@pytest.mark.parametrize("created_at", [
+    "2026-12-28T00:00:00Z", "2026-12-29T01:44:33.088732Z", "2026-12-30T23:59:59.999999Z",
+])
+def test_the_route_sold_at_one_price_settles_at_it_without_frozen_prices(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    created_at: str, cached: int,
 ) -> None:
-    serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
-    prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
-    _freeze_prices(prior)
-    stored = STORE.get_gateway_authorization(prior["authorization_id"])
-    assert stored is not None
-    _hold(monkeypatch, tmp_path, **UNCONFIRMED)
-    other = f"{SERVED_MODEL}@mistral/prepaid"
-    frozen, several = stored.pricing_snapshot, [LYCEUM_ENDPOINT, other]
-    named = GatewaySettleRequest(authorization_id=stored.id, selected_endpoint=LYCEUM_ENDPOINT)
-    unnamed = named.model_copy(update={"selected_endpoint": None, "selected_model": LYCEUM_MODEL})
-    for prices, reason, fee, recorded, candidates, settles in (
-        (None, "boot_not_accepted", 0, None, several, True),
-        (None, "boot_not_accepted", 0, None, [LYCEUM_ENDPOINT], True),
-        (None, "boot_not_accepted", 0, other, several, False),
-        # Prices that this request's fee leaves unused: its heartbeats count.
-        (frozen, "ok", 100, None, several, False),
-        (frozen, "ok", 100, LYCEUM_ENDPOINT, several, True),
-        (frozen, "ok", 100, other, several, False),
-        (frozen, "ok", 100, None, [LYCEUM_ENDPOINT], True),
+    serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
+    serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
+    before = _settle_tinfoil(client, _sold(client, inference_key, "before", created_at=created_at), cached=cached)
+    assert before.status_code == 200, before.text
+    prior = _sold(client, inference_key, "prior", created_at=created_at)
+    refunded = _sold(client, inference_key, "refunded", created_at=created_at)
+    _hold_tinfoil(monkeypatch, tmp_path)
+    after = _settle_tinfoil(client, prior, cached=cached)
+    assert after.status_code == 200, after.text
+    fresh, read = 26_904 - cached, cached
+    price = round(fresh * 0.633) + round(read * 0.01055) + round(64 * 1.52975)
+    for data in (before.json()["data"], after.json()["data"]):
+        assert (data["endpoint_id"], data["cost_microdollars"]) == (TINFOIL_ENDPOINT, price)
+    # Once, whatever is sent again.
+    booked = _billing_state(inference_key, prior)
+    assert _settle_tinfoil(client, prior, cached=cached).json()["data"]["already_settled"]
+    assert _billing_state(inference_key, prior) == booked
+    assert _terminal(
+        client, refunded, endpoint_id=TINFOIL_ENDPOINT, model_id=TINFOIL_MODEL, path="refund",
+    ).json()["data"]["cost_microdollars"] == 0
+
+
+@pytest.mark.parametrize(("row", "request_", "settle"), [
+    # Another price: that of a route listed again since, and held again.
+    ({"input_token_price_per_m": 650000}, {}, {}),
+    ({"output_token_price_per_m": 1460000}, {}, {}),
+    ({"cached_input_token_price_per_m": 20000}, {}, {}),
+    # Sold before the days looked at, or after them.
+    ({}, {"created_at": "2026-12-27T23:59:59.999999Z"}, {}),
+    ({}, {"created_at": "2026-12-31T00:00:00Z"}, {}),
+    # Its prices are not the whole of what it pays, or a heartbeat is to tell its route.
+    ({}, {"pricing_snapshot": "{}"}, {}),
+    ({}, {"pricing_snapshot": "{}", "stage_d_reason": "ok"}, {}),
+    # The route that served is not told.
+    ({}, {}, {"selected_endpoint": None}),
+])
+def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    row: dict[str, Any], request_: dict[str, Any], settle: dict[str, Any],
+) -> None:
+    serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
+    serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
+    prior = _sold(client, inference_key, "prior", **request_)
+    before = _billing_state(inference_key, prior)
+    with monkeypatch.context() as newer:
+        _hold_tinfoil(newer, tmp_path, **row)
+        newer.setattr(gateway, "default_endpoint_for_model", lambda _model: None)
+        refused = _settle_tinfoil(client, prior, **settle)
+        assert refused.status_code == 503 and refused.headers["Retry-After"] == "1", refused.text
+        assert _billing_state(inference_key, prior) == before and _unsettled(prior)
+    # The release that still sells the route settles it.
+    assert _settle_tinfoil(client, prior, **settle).status_code == 200
+
+
+def test_every_part_of_the_price_is_compared() -> None:
+    route = ModelEndpoint(
+        id=TINFOIL_ENDPOINT, model_id=TINFOIL_MODEL, provider="tinfoil", usage_type="Credits",
+        prompt_price_microdollars_per_million_tokens=633_000,
+        completion_price_microdollars_per_million_tokens=1_529_750,
+        price_tiers=_flat_tier(633_000, 1_529_750, 10_550),
+    )
+    sold = SimpleNamespace(pricing_snapshot=None, created_at="2026-12-29T01:44:33Z")
+    assert gateway._was_sold_at_this_price(sold, route)
+    for other in (
+        {"id": LYCEUM_ENDPOINT}, {"id": f"{TINFOIL_MODEL}@tinfoil/byok"}, {"request_price_microdollars": 1},
+        {"prompt_price_microdollars_per_million_tokens": 633_001},
+        {"completion_price_microdollars_per_million_tokens": 1_529_749},
+        {"price_tiers": ()}, {"price_tiers": _flat_tier(633_001, 1_529_750, 10_550)},
+        {"price_tiers": _flat_tier(633_000, 1_529_751, 10_550)}, {"price_tiers": _flat_tier(633_000, 1_529_750, None)},
+        {"price_tiers": (replace(route.price_tiers[0], max_prompt_tokens=200_000), *_flat_tier(900_000, 1_529_750, 10_550))},
     ):
-        seen = replace(
-            stored, pricing_snapshot=prices, stage_d_reason=reason, receipt_fee_basis_points=fee,
-            selected_endpoint_id=recorded, candidate_endpoint_ids=candidates,
-        )
-        assert billing_pricing_snapshot(seen) is None
-        found = gateway._held_settlement_endpoint(seen, named, LYCEUM_ENDPOINT, success=True)
-        assert (found is not None) is settles, (reason, recorded, candidates)
-        # The primary is not necessarily the one, whatever the request.
-        assert gateway._held_settlement_endpoint(seen, unnamed, LYCEUM_ENDPOINT, success=True) is None
+        assert not gateway._was_sold_at_this_price(sold, replace(route, **other)), other
 
 
-@pytest.mark.parametrize("row", [CANARY, UNCONFIRMED], ids=["canary-failed", "unconfirmed"])
 def test_a_held_route_is_not_offered_to_new_requests_replays_or_other_authorizations(
-    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, row: dict[str, Any],
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
     serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
     prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
     unrelated = _authorize(client, inference_key, "other", model=SERVED_MODEL)
-    _hold(monkeypatch, tmp_path, **row)
+    _hold(monkeypatch, tmp_path, **CANARY)
     assert catalog.endpoint_for_id(LYCEUM_ENDPOINT) is None
     assert not any(e.id == LYCEUM_ENDPOINT for e in catalog.endpoints_for_model(LYCEUM_MODEL))
     key = STORE.get_key_by_raw(inference_key)
@@ -373,8 +384,6 @@ def test_a_terminal_naming_only_the_model_takes_a_held_route_last(
     {**CANARY, "endpoints": ["chat/completions", {}]}, {**CANARY, "endpoints": ["chat/completions", " "]},
     {**CANARY, "model_type": None}, {**CANARY, "upstream_id": " "},
     {**CANARY, "missing_since": "not-a-date"}, {**MULTI, "missing_since": None},
-    {**UNCONFIRMED, "missing_since": ""}, {**UNCONFIRMED, "missing_since": "2026-13-01"},
-    {**UNCONFIRMED, "input_token_price_per_m": None},
     {"routable_reason": "awaiting-price"}, {"routable_reason": "operator-hold"}, {},
     {"routable_reason": "provider-model-not-found"},  # accepted only on a listed row
     {"routable_reason": []}, {"routable_reason": {}},

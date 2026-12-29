@@ -1247,13 +1247,6 @@ _HELD_CHAT_REASONS = frozenset({
 })
 
 
-# Of those, the ones for a row that the provider's list no longer has: a
-# delisting, or a stable upstream ID whose listing stopped confirming the dated
-# revision that the row promises. Nothing reprices such a row while missing_since
-# dates it, so its tariff is still the one that it was sold at.
-_UNLISTED_REASONS = frozenset({"delisted-upstream", "upstream-revision-unconfirmed"})
-
-
 # What refreshes write on rows OPERATOR_HELD_PROVIDER_MODELS names, beyond those.
 _LISTED_HOLD_REASONS = _HELD_CHAT_REASONS | {
     "provider-model-not-found", "provider-alias-unavailable", "provider-geographic-restriction",
@@ -1295,10 +1288,9 @@ def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> 
 
     The refresh can reprice a held row, and most carry no missing_since, so
     nothing here says which price an earlier request was authorized at. The
-    caller must not bill from this tariff (see HELD_CHAT_SETTLEMENT_ROUTES),
-    unless the provider's list no longer has the row (_UNLISTED_REASONS, with
-    its date). A delisting always records its date, so one without a valid date
-    is refused; the other holds may record none, and none is assumed.
+    caller must not bill from this tariff (see HELD_CHAT_SETTLEMENT_ROUTES). A
+    delisting always records its date, so one without a valid date is refused;
+    the other holds record none, and none is assumed.
     """
     reason, endpoints, since = row.get("routable_reason"), row.get("endpoints"), row.get("missing_since")
     if not isinstance(endpoints, list):
@@ -1328,7 +1320,6 @@ def _supplemental_provider_models_and_endpoints(
     *, at: datetime | None = None, held_decisions_only: bool = False,
     delisted: dict[str, tuple[Model, ModelEndpoint]] | None = None,
     held: dict[str, tuple[Model, ModelEndpoint]] | None = None,
-    unlisted: set[str] | None = None,
 ) -> tuple[
     dict[str, Model], dict[str, ModelEndpoint]
 ]:
@@ -1846,9 +1837,6 @@ def _supplemental_provider_models_and_endpoints(
                 )
                 if archived_routes is not None:
                     archived_routes[credits_id] = (model, credits)
-                    if (archived_routes is held and unlisted is not None and raw_model.get("missing_since")
-                            and raw_model.get("routable_reason") in _UNLISTED_REASONS):
-                        unlisted.add(credits_id)
                     continue
                 endpoints[credits_id] = credits
 
