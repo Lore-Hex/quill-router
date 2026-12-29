@@ -1471,7 +1471,9 @@ def test_a_named_model_is_offered_only_where_it_can_be_used(
     route its chat model) and was offered in both, which then refused it."""
     serve_on_fixture_route(monkeypatch, "openai/gpt-oss-20b", "deepinfra", author="openai")
     picker = {row["id"]: row for row in client.get("/v1/models/picker").json()["data"]}
-    for model_id in PRESENT_NAMED_IDS:
+    # A name whose hosts are all gone or held is not offered at all.
+    assert not (set(PRESENT_NAMED_IDS) - set(OFFERED_NAMED_IDS)) & set(picker)
+    for model_id in OFFERED_NAMED_IDS:
         assert picker[model_id]["trustedrouter"]["supports_chat"] is False, model_id
         shape = model_to_openrouter_shape(MODELS[model_id])
         # ...and it lists what /v1/decide takes, not the chat model's parameters.
