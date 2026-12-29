@@ -358,6 +358,7 @@ def _account_catalog(client: httpx.Client, url: str) -> tuple[dict[str, Any], di
         if (data.get("success") is not True or data.get("errors") or response.links.get("next")
                 or not isinstance(batch, list) or len(batch) >= 100
                 or meta != {"page": number, "per_page": 100, "total_count": total, "count": len(batch)}
+                or not all(isinstance(r["name"], str) for r in batch)
                 or len({r["name"] for r in batch}) != len(batch)
                 or len({r["id"] for r in batch}) != len(batch)):
             raise ValueError("cloudflare: invalid short account page")

@@ -104,6 +104,7 @@ OTHER = "the account list has another name or kind for a model: @cf/cloudflare/a
     ("extra-scoped", "unexpected rows after short page"),
     ("count", "invalid short account page"),
     ("duplicate", "invalid short account page"),
+    ("no-name", "invalid short account page"),
 ])
 def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatch, tmp_path, case, error):
     manifest = tmp_path / "cloudflare.json"
@@ -149,6 +150,8 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
         if not scoped:
             rows.append({"id": "two", "name": "@cf/embedding", "task": {"name": "Embeddings"}})
             rows.append({**_row("clef-2"), "task": {"name": "text generation"}})
+        if case == "no-name":
+            rows.append({**_row("x"), "name": scoped or 1})
         if case == "duplicate":
             rows.append(rows[0])
         if number == 2 and case != ("extra-scoped" if scoped else "extra"):
