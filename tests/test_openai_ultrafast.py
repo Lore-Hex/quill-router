@@ -263,10 +263,14 @@ def test_the_base_price_outlives_the_base_route(on_sale: None, monkeypatch) -> N
     lowered = authorize_candidates.openai_lowered_ultrafast_endpoint
     assert lowered(ultra, "default") == standard and lowered(ultra, None) is None and lowered(standard, "default") is None
     monkeypatch.setattr(authorize_candidates, "endpoint_for_id", lambda _id: None)
+    archives = {"HELD_PREPAID_SETTLEMENT_ENDPOINTS": standard, "HELD_CHAT_SETTLEMENT_ROUTES": (None, standard),
+                "DELISTED_CHAT_SETTLEMENT_ROUTES": (None, standard)}
+    for table in archives:
+        monkeypatch.setattr(catalog_registry, table, {})
     assert lowered(ultra, "default") is None
-    for table in ("HELD_CHAT_SETTLEMENT_ROUTES", "DELISTED_CHAT_SETTLEMENT_ROUTES"):
+    for table, row in archives.items():
         with monkeypatch.context() as patch:
-            patch.setattr(catalog_registry, table, {standard.id: (None, standard)})
+            patch.setattr(catalog_registry, table, {standard.id: row})
             assert lowered(ultra, "default") == standard
             # The archives hold no row for a caller's own key: it owes the same price.
             own = lowered(replace(ultra, id=f"{ULTRA}@openai/byok", usage_type="BYOK"), "default")

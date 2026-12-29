@@ -746,10 +746,11 @@ def openai_lowered_ultrafast_endpoint(
     # A base route that takes no new requests still has the lower price. The
     # archives keep its prepaid row alone; a caller's own key has the same price.
     prepaid = f"{base.rpartition('/')[0]}/prepaid"
-    archived = (catalog_registry.DELISTED_CHAT_SETTLEMENT_ROUTES.get(prepaid)
-                or catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES.get(prepaid))
+    archived = (catalog_registry.HELD_PREPAID_SETTLEMENT_ENDPOINTS.get(prepaid)
+                or catalog_registry.DELISTED_CHAT_SETTLEMENT_ROUTES.get(prepaid, (None, None))[1]
+                or catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES.get(prepaid, (None, None))[1])
     return endpoint_for_id(base) or (
-        replace(archived[1], id=base, usage_type=endpoint.usage_type) if archived else None)
+        replace(archived, id=base, usage_type=endpoint.usage_type) if archived else None)
 
 
 def endpoint_cost_microdollars(
