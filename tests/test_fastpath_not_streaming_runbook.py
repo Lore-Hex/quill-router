@@ -648,7 +648,7 @@ def test_step_15s_section_has_its_own_floors_and_commands(tmp_path: Path) -> Non
     floors = " ".join(SECTION.split("**The releases do not go back.**", 1)[1].split())
     assert f'"Stopping and release floors" in "{heading}"' in floors
     section = RUNBOOK.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
-    assert "\n- **Stopping and release floors.** " in section
+    assert "**Stopping and release floors.**" in " ".join(section.split())
     commands = [textwrap.dedent(block) for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, flags=re.M | re.S)]
     policy, python, go = ("fastpath/internal/routingsnapshot/edgepolicy.go", "src/trusted_router/stage_d.py",
                           "fastpath/internal/gwauth/stage_d.go")

@@ -111,7 +111,8 @@ def lease_mark(settings: Settings, authorization: GatewayAuthorization) -> str |
     """The mark of an authorization that a lease admitted, or None.
 
     Only a request that froze its prices on its row is marked: a stream that
-    Stage D let in, or a leased request that does not stream (the last paragraph).
+    Stage D let in, or a leased request that froze them without heartbeats (the
+    last paragraph).
     Its settle on the older wire is priced from the row, so that
     a retry can be, after a deploy that retired its endpoint too. One price is
     the code's: a request that OpenAI's own endpoint served at its priority tier

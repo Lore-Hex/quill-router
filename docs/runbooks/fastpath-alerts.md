@@ -593,11 +593,11 @@ many waited to be; a node that is killed first writes no such line. A release fr
 before that line (a9ddb48ee is one) writes the difference only after it has
 looked for the other record, with the members in it.
 
-Any difference, in step 10, 11 or 17, blocks the next size and restarts the
+Any difference, in step 10, 11, 15 or 17, blocks the next size and restarts the
 hold (`docs/design/fast-admission-terminals.md` section 8.1). In step 11 that
 is one of the reference hundredth or one of a workspace that the edge does not
 answer yet, which is compared all the same. From step 17's first size on it can
-be a request that does not stream.
+be a request that does not stream, and from step 15's one of `/v1/messages`.
 
 Read the named authorization row and its lease record by primary key at low
 priority. The row's `stage_d_reason` says which it is: `ok` for a stream,

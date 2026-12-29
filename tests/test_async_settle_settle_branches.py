@@ -66,6 +66,7 @@ from trusted_router.services.async_settle import (
 )
 from trusted_router.speech import SPEECH_MODELS
 from trusted_router.stage_d import (
+    MESSAGES_SNAPSHOT_REASON,
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
     endpoint_pricing_document,
@@ -77,7 +78,7 @@ from trusted_router.types import UsageType
 from trusted_router.web_fetch import FETCH_MODEL_ID
 
 FALSE_ONLY = {"async_eligible": False}
-ASYNC_ROUTES = ("chat.completions", "responses", "decide")
+ASYNC_ROUTES = ("chat.completions", "responses", "messages", "decide")
 
 # How a pricing statement or an input is covered, when not by a requested fact.
 PLAIN = "the plain endpoint formula, or an input every ordinary request has"
@@ -561,7 +562,10 @@ def _authorization(model: str, **changes: Any) -> GatewayAuthorization:
 
 
 def _answer(body: GatewayAuthorizeRequest, auth: GatewayAuthorization, routes: list[ModelEndpoint],
-            *, typed: bool = True, federated: bool = False) -> dict[str, Any]:
+            *, typed: bool = True, federated: bool = False, leased: bool = True) -> dict[str, Any]:
+    if leased and body.route_type == "messages":
+        # Only one that a lease admitted has its prices frozen, and gets a ticket (step 15).
+        auth = replace(auth, stage_d_reason=MESSAGES_SNAPSHOT_REASON)
     return authorize_additions(request=request(RUNTIME), body=body, authorization=auth, endpoints=routes,
                                settings=SETTINGS, typed=typed, federated=federated, replay=False,
                                effective_at=None)
@@ -954,7 +958,6 @@ def test_messages_authorize_additions_and_image_modalities(
     from trusted_router.detached_jws import b64decode
     from trusted_router.services import async_settle as async_settle_mod
     from trusted_router.services.async_settle import modalities_keep_a_ticket
-    from trusted_router.stage_d import MESSAGES_SNAPSHOT_REASON
 
     pinned_now = 1_792_368_000
     monkeypatch.setattr(async_settle_mod.time, "time", lambda: pinned_now)
@@ -964,11 +967,11 @@ def test_messages_authorize_additions_and_image_modalities(
     # Without MESSAGES_SNAPSHOT_REASON, messages gets async_eligible=False only.
     for reason in (None, "route", "not_streaming", "ok", "leased_not_streaming"):
         auth_off = _authorization(model, stage_d_reason=reason)
-        assert _answer(body, auth_off, [ORDINARY]) == FALSE_ONLY, reason
+        assert _answer(body, auth_off, [ORDINARY], leased=False) == FALSE_ONLY, reason
 
     # With MESSAGES_SNAPSHOT_REASON, a ticket is issued with streamed matching the request.
     auth_on = _authorization(model, stage_d_reason=MESSAGES_SNAPSHOT_REASON)
-    ans = _answer(body, auth_on, [ORDINARY])
+    ans = _answer(body, auth_on, [ORDINARY], leased=False)
     assert ans["async_eligible"] is True and "settlement_ticket" in ans
     raw_claims = json.loads(b64decode(ans["settlement_ticket"].split(".")[1]))
     claims = verify_ticket(

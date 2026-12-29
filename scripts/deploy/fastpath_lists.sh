@@ -96,6 +96,9 @@ TR_FASTPATH_NOT_STREAMING_PERCENT="10"
 # asked, and take lease_mark="settle" (step 15 of
 # docs/design/fast-admission-messages.md; services/fastpath_marks.py).
 # Requires TR_FASTPATH_SETTLE_MARK_PERCENT="100". Rendered by rollout.sh and
-# copied by the settle-drain worker. 0 here stops new freezing and marks, and
-# existing marked rows keep theirs until settled.
-TR_FASTPATH_MESSAGES_PERCENT="0"
+# copied by the settle-drain worker. A tenth, the first size, as step 17's above
+# and in the same release: a row says which of the two it is of.
+# docs/runbooks/fastpath-deploy.md, "Claude-style requests (/v1/messages)", has
+# the steps and the floors below which no release goes back from here on. 0 here
+# stops new freezing and marks, and existing marked rows keep theirs until settled.
+TR_FASTPATH_MESSAGES_PERCENT="10"

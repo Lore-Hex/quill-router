@@ -631,6 +631,9 @@ def _authorize(world: World, *, variant: bool) -> Any:
 
 def _settle_body(world: World, *, success: bool) -> dict[str, Any]:
     data = json.loads(world.case["expect"]["response"])["data"]
+    asked = json.loads(world.case["request"]["body"])
+    # A /v1/messages settle says its route, and whether it streamed, as the gateway's does.
+    messages = asked.get("route_type") == "messages"
     return {
         "authorization_id": world.authorization_id,
         "actual_input_tokens": 900,
@@ -638,7 +641,8 @@ def _settle_body(world: World, *, success: bool) -> dict[str, Any]:
         "request_id": f"req-p3-{world.authorization_id}",
         "finish_reason": "stop" if success else "error",
         "status": "success" if success else "error",
-        "streamed": False,
+        "streamed": messages and asked.get("stream") is True,
+        **({"route_type": "messages"} if messages else {}),
         "elapsed_seconds": 1.0,
         "selected_model": data["model"],
         "selected_endpoint": data["endpoint_id"],
