@@ -84,7 +84,11 @@ UNCONFIRMED = {
     "routable_reason": "upstream-revision-unconfirmed", "missing_since": "2026-12-28",
     "endpoints": ["chat/completions", "responses"],
 }
+# The mass-prune guard kept the manifest as it was: nothing says since when.
+UNDATED = {**UNCONFIRMED, "missing_since": None}
 REPRICED = {"input_token_price_per_m": 9_000_000, "output_token_price_per_m": 30_000_000}
+HOLDS = [CANARY, MULTI, UNCONFIRMED, UNDATED]
+HOLD_IDS = ["canary-failed", "multi-endpoint", "revision-unconfirmed", "revision-undated"]
 
 
 def _parse(
@@ -141,7 +145,7 @@ def _freeze_prices(authorization: dict[str, Any], endpoint_id: str = LYCEUM_ENDP
 
 @pytest.mark.parametrize("last_host", [False, True])
 @pytest.mark.parametrize("price", [{}, REPRICED], ids=["same-price", "repriced"])
-@pytest.mark.parametrize("held", [CANARY, MULTI, UNCONFIRMED], ids=["canary-failed", "multi-endpoint", "unconfirmed"])
+@pytest.mark.parametrize("held", HOLDS, ids=HOLD_IDS)
 @pytest.mark.parametrize("path", ["refund", "settle"])
 def test_a_held_route_finishes_prior_requests_at_the_frozen_price(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -176,7 +180,9 @@ def test_a_held_route_finishes_prior_requests_at_the_frozen_price(
     assert _billing_state(inference_key, prior) == after
 
 
-@pytest.mark.parametrize("held", [CANARY, {**CANARY, "missing_since": "2026-12-28"}], ids=["listed", "missed-once"])
+@pytest.mark.parametrize(
+    "held", [CANARY, {**CANARY, "missing_since": "2026-12-28"}, UNDATED], ids=["listed", "missed-once", "undated"],
+)
 @pytest.mark.parametrize("price", [{}, REPRICED], ids=["same-price", "repriced"])
 def test_a_settle_without_a_frozen_price_is_retried_and_changes_nothing(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -236,7 +242,9 @@ def test_a_revision_starts_with_the_routes_that_their_provider_no_longer_lists(t
     """The registry of a fresh process, built from manifests that hold each kind."""
     rows = {
         name: {**LYCEUM_ROW, "routable": False, "id": f"fixture/{name}", **changes}
-        for name, changes in {"canary": CANARY, "delisted": MULTI, "unconfirmed": UNCONFIRMED}.items()
+        for name, changes in {
+            "canary": CANARY, "delisted": MULTI, "unconfirmed": UNCONFIRMED, "undated": UNDATED,
+        }.items()
     }
     program = USE_PINNED_MANIFESTS + (
         "import json\n"
@@ -252,7 +260,7 @@ def test_a_revision_starts_with_the_routes_that_their_provider_no_longer_lists(t
     assert ran.returncode == 0, ran.stderr
     held, unlisted, delisted = json.loads(ran.stdout.splitlines()[-1])
     route = "fixture/{}@lyceum/prepaid".format
-    assert held == [route("canary"), route("delisted"), route("unconfirmed")]
+    assert held == [route("canary"), route("delisted"), route("unconfirmed"), route("undated")]
     assert unlisted == [route("delisted"), route("unconfirmed")]
     assert not delisted
 
@@ -365,7 +373,7 @@ def test_a_terminal_naming_only_the_model_takes_a_held_route_last(
     {**CANARY, "endpoints": ["chat/completions", {}]}, {**CANARY, "endpoints": ["chat/completions", " "]},
     {**CANARY, "model_type": None}, {**CANARY, "upstream_id": " "},
     {**CANARY, "missing_since": "not-a-date"}, {**MULTI, "missing_since": None},
-    {**UNCONFIRMED, "missing_since": None}, {**UNCONFIRMED, "missing_since": "2026-13-01"},
+    {**UNCONFIRMED, "missing_since": ""}, {**UNCONFIRMED, "missing_since": "2026-13-01"},
     {**UNCONFIRMED, "input_token_price_per_m": None},
     {"routable_reason": "awaiting-price"}, {"routable_reason": "operator-hold"}, {},
     {"routable_reason": "provider-model-not-found"},  # accepted only on a listed row

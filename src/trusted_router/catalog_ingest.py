@@ -1243,8 +1243,7 @@ def _retained_chat_tariff(row: dict[str, Any]) -> bool:
 # place. Rows waiting for a price, operator holds and unknown reasons are absent.
 _HELD_CHAT_REASONS = frozenset({
     "provider-canary-failed", "provider-route-unserved", "provider-route-unavailable",
-    "provider-access-unavailable", "awaiting-canary", "delisted-upstream",
-    "upstream-revision-unconfirmed",
+    "provider-access-unavailable", "awaiting-canary", "delisted-upstream", "upstream-revision-unconfirmed",
 })
 
 
@@ -1297,9 +1296,9 @@ def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> 
     The refresh can reprice a held row, and most carry no missing_since, so
     nothing here says which price an earlier request was authorized at. The
     caller must not bill from this tariff (see HELD_CHAT_SETTLEMENT_ROUTES),
-    unless the provider's list no longer has the row (_UNLISTED_REASONS). Such a
-    row always records its date, so one without a valid date is refused; the
-    other holds record none, and none is assumed.
+    unless the provider's list no longer has the row (_UNLISTED_REASONS, with
+    its date). A delisting always records its date, so one without a valid date
+    is refused; the other holds may record none, and none is assumed.
     """
     reason, endpoints, since = row.get("routable_reason"), row.get("endpoints"), row.get("missing_since")
     if not isinstance(endpoints, list):
@@ -1309,7 +1308,7 @@ def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> 
     held = row.get("routable") is False and isinstance(reason, str) and reason in known
     if not (live or held) or not _numbers_are_readable(row):
         return False
-    if since is not None or reason in _UNLISTED_REASONS:
+    if since is not None or reason == "delisted-upstream":
         try:
             if not isinstance(since, str) or date.fromisoformat(since).isoformat() != since:
                 return False
@@ -1847,7 +1846,8 @@ def _supplemental_provider_models_and_endpoints(
                 )
                 if archived_routes is not None:
                     archived_routes[credits_id] = (model, credits)
-                    if archived_routes is held and unlisted is not None and raw_model.get("routable_reason") in _UNLISTED_REASONS:
+                    if (archived_routes is held and unlisted is not None and raw_model.get("missing_since")
+                            and raw_model.get("routable_reason") in _UNLISTED_REASONS):
                         unlisted.add(credits_id)
                     continue
                 endpoints[credits_id] = credits

@@ -100,12 +100,18 @@ def test_missing_or_changed_revision_immediately_holds_existing_dated_route(
     monkeypatch.setattr(
         catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path / "catalog" / "served_provider_models",
     )
-    stale = initial_endpoints[f"{DATED}@tinfoil/prepaid"]
     # A stale shared snapshot cannot revive the revision through either rail.
+    stale = initial_endpoints[f"{DATED}@tinfoil/prepaid"]
     byok = replace(stale, id=f"{DATED}@tinfoil/byok", usage_type="BYOK")
     assert not catalog_ingest._filter_unserved_provider_endpoints(
         {stale.id: stale, byok.id: byok},
     )
+    # Old authorizations need the exact dated identity, not the still-live
+    # alias sharing its upstream id. Only the frozen settlement path may use it.
+    held, delisted = {}, {}
+    catalog_ingest._supplemental_provider_models_and_endpoints(held=held, delisted=delisted)
+    assert not delisted and set(held) == {stale.id}
+    assert held[stale.id][1].model_id == DATED
 
 
 def test_the_held_revision_keeps_the_price_it_was_sold_at_for_requests_already_running(
@@ -147,7 +153,8 @@ def test_the_held_revision_keeps_the_price_it_was_sold_at_for_requests_already_r
         assert (held[route][1].price_tiers, held[route][1].upstream_id) == (sold.price_tiers, sold.upstream_id)
     row, live, held, unlisted = refreshed("0.75", "DeepSeek V4.1 Flash (1017)")
     assert row["input_token_price_per_m"] == 750_000 and "missing_since" not in row
-    assert not held and not unlisted
+    # The hold stays until somebody lifts it, and only frozen prices settle on it.
+    assert set(held) == {route} and not unlisted
 
 
 @pytest.mark.parametrize("change", [
