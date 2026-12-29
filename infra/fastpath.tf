@@ -863,7 +863,20 @@ locals {
   #   ("Taking a pinned release"). The way back is f04ded16c, in the same order; its
   #   edges count twice again, so if the nodes are to stay on it, they answer no
   #   heartbeats (TR_FASTPATH_EDGE_HEARTBEAT_PERCENT at 0).
-  fastpath_release        = "9d3c7fabc0a0f6fe41931c81c5c45c1d2e40b121"
+  # 633d096a6 (#4177): the hourly fleet audit reads the winners of a closed lease
+  #   once and remembers it as checked for as long as the node that owns the audit
+  #   runs, where it read a week of a workspace's records again in every pass, all
+  #   within one ten-second deadline. A workspace with a week of heavy use ran past
+  #   it, so its pass was never complete ("fleet_audit_stale"). Leases are now read
+  #   twenty at a time, those not closed first, each read with a deadline of its
+  #   own. A workspace whose checks fail at every try for three hours is told also
+  #   when it has no lease any more. The first pass of a node that has just come to
+  #   own the audit reads the week once more. Nothing else in a program changes: not
+  #   admission, not the edge's answers, not what a settle books. No flag of the
+  #   unit, policy member, permission or startup attribute is new. The nodes, one at
+  #   a time with the other serving, then the load generator ("Taking a pinned
+  #   release"). The way back is 9d3c7fabc, in the same order.
+  fastpath_release        = "633d096a6f9e22bab9ffe447d03ffe3629953fec"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -888,6 +901,10 @@ locals {
     "f04ded16c3af9befee6cd6bf6823b1fb250b6c77" = {
       fastpath   = "698c2f71686a42eca282b7da625ecc1d1ebfe227e176cc96c6c2afa82a4ba249"
       sha256sums = "0b7b72822bbdc6a623c34736321dbd9323ae81b52c963efed5b6747bc345d1b1"
+    }
+    "633d096a6f9e22bab9ffe447d03ffe3629953fec" = {
+      fastpath   = "2457fb7a0acbf5641d8b09934d656474f914197813ae08d74d2147bb92d7cc18"
+      sha256sums = "6f780699c16288b1c2cee99d1b747aa8768c28625264a0e84f2ac5fa0c04a381"
     }
     "9d3c7fabc0a0f6fe41931c81c5c45c1d2e40b121" = {
       fastpath   = "6d7be5d83c5a55e7eea8ea3ba6cb1d9992d0a9fdc0ad11cae46e609cc0ae0001"
