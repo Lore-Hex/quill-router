@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.pricing.manifest import refresh_refused
 from scripts.pricing.providers import tinfoil
 from tests.pinned_manifests import build_manifest_rows
 from trusted_router import catalog_ingest
@@ -134,7 +135,7 @@ def test_a_held_revision_keeps_its_tariff_through_the_refreshes_that_follow(
     def refresh(name: str) -> tuple[dict, dict, dict]:
         """The dated row, and what a release then sells and holds."""
         note = tinfoil.write_provider_manifest(tinfoil.fetch())
-        assert "guard" not in " ".join(note)
+        assert not refresh_refused(note)
         rows = json.loads(path.read_text())["models"]
         _, endpoints = build_manifest_rows(monkeypatch, tmp_path / name, "tinfoil", rows)
         held: dict = {}

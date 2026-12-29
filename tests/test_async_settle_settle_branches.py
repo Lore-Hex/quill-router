@@ -69,6 +69,7 @@ from trusted_router.stage_d import (
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
     endpoint_pricing_document,
+    tariffs,
 )
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.transcription import TRANSCRIPTION_MODELS
@@ -196,10 +197,11 @@ COVERED: list[tuple[Statement, str]] = [
     (Statement(("selected_endpoint",), ("not (marked_row)",), "_select_authorized_endpoint(authorization, body)"), PLAIN),
     # A route held after authorize. The statement picks which endpoint is booked,
     # never a new price: a settlement on it is charged from the prices frozen at
-    # authorize, or at the only price its route was sold at (_SOLD_AT_ONE_PRICE),
-    # and an async one is charged from its signed snapshot of the frozen ones
-    # without reading the catalog. No requested fact can name it, since
-    # the hold comes after authorize. See test_a_held_route_is_charged_alike.
+    # authorize, or from its row when the authorization's fingerprint of them
+    # shows the same ones (stage_d.was_sold_at), and an async one is charged from
+    # its signed snapshot of the frozen ones without reading the catalog. No
+    # requested fact can name it, since the hold comes after authorize. See
+    # test_a_held_route_is_charged_alike.
     (Statement(("selected_endpoint",), ("selected_endpoint is None", "not marked_row"),
                "_held_settlement_endpoint(authorization, body, missing_here, success=success)"), PLAIN),
     (Statement(("selected_endpoint",),
@@ -402,10 +404,12 @@ FALLBACK = _route("deepseek/billing-v1", "venice", prompt_price_microdollars_per
 
 
 def _hold_after_authorize(
-    env: Any, monkeypatch: pytest.MonkeyPatch, kind: str, *, heartbeat: ModelEndpoint = SERVED,
+    env: Any, monkeypatch: pytest.MonkeyPatch, kind: str, *, heartbeat: ModelEndpoint = SERVED, frozen: bool = True,
 ) -> tuple[dict[str, Any], str]:
     """An async-v1 request served by SERVED, whose two routes are then held and
-    repriced a thousandfold. Both wires have the same prices, frozen at authorize."""
+    repriced a thousandfold. Both wires have the same prices, frozen at authorize.
+    One that is not ``frozen`` has only its row's fingerprint of them, takes no
+    heartbeat, and finds its routes held at the same prices."""
     routes = (SERVED, FALLBACK)
     streamed = billing.Eligibility(streamed=True)
     snapshot = billing.build_snapshot(routes, streamed)
@@ -420,25 +424,31 @@ def _hold_after_authorize(
     }, authorize={
         "pricing_snapshot": canonical_pricing_snapshot(endpoint_pricing_document(routes)), "stage_d_reason": "ok",
         "stage_d_prompt_tokens": 1000, "stage_d_max_output_tokens": 200,
+    } if frozen else {
+        # In the order of the row's candidates, which prepare takes from the snapshot.
+        "candidate_tariffs": tariffs(next(route for route in routes if route.id == each.endpoint_id)
+                                     for each in snapshot.candidates),
+        "stage_d_reason": "boot_not_accepted",
     })
-    now = datetime.now(UTC)
-    accepted = env[0].heartbeat_gateway_typed(
-        authorization_id=auth.id, seq=1, started_at=now, selected_endpoint_id=heartbeat.id,
-        usage={"input_tokens": 1000, "output_tokens": 50, "cache_read_input_tokens": 0,
-               "cache_creation_input_tokens": 0, "price_tier_input_tokens": 0, "reasoning_tokens": 0},
-        heartbeat_hash="held-route", stream=True, grace_seconds=60, now=now,
-    )
-    assert accepted.accepted, accepted
+    if frozen:
+        now = datetime.now(UTC)
+        accepted = env[0].heartbeat_gateway_typed(
+            authorization_id=auth.id, seq=1, started_at=now, selected_endpoint_id=heartbeat.id,
+            usage={"input_tokens": 1000, "output_tokens": 50, "cache_read_input_tokens": 0,
+                   "cache_creation_input_tokens": 0, "price_tier_input_tokens": 0, "reasoning_tokens": 0},
+            heartbeat_hash="held-route", stream=True, grace_seconds=60, now=now,
+        )
+        assert accepted.accepted, accepted
     stored = env[0].get_gateway_authorization(auth.id)
-    assert (stored.heartbeat_seq, stored.selected_endpoint_id) == (1, heartbeat.id)
-    assert billing_pricing_snapshot(stored) is not None
+    assert stored.selected_endpoint_id == (heartbeat.id if frozen else None)
+    assert (billing_pricing_snapshot(stored) is not None) is frozen
     held = {}
     for route in routes:
         monkeypatch.delitem(MODEL_ENDPOINTS, route.id, raising=False)
         monkeypatch.delitem(MODELS, route.model_id, raising=False)
         held[route.id] = (
             Model(id=route.model_id, name="held", provider=route.provider, context_length=1_000_000),
-            replace(
+            route if not frozen else replace(
                 route, price_tiers=(),
                 prompt_price_microdollars_per_million_tokens=route.prompt_price_microdollars_per_million_tokens * 1000,
                 completion_price_microdollars_per_million_tokens=(
@@ -459,14 +469,17 @@ def _settle_older_wire(env: Any, body: dict[str, Any], kind: str, **changes: Any
 
 @pytest.mark.parametrize("kind", ["settle", "refund"])
 @pytest.mark.parametrize("wire", ["async", "older"])
+@pytest.mark.parametrize("frozen", [True, False], ids=["frozen", "fingerprint"])
 def test_a_held_route_is_charged_alike(
-    env: Any, monkeypatch: pytest.MonkeyPatch, wire: str, kind: str,
+    env: Any, monkeypatch: pytest.MonkeyPatch, wire: str, kind: str, frozen: bool,
 ) -> None:
     """What PLAIN rests on for _held_settlement_endpoint: whichever wire the
-    terminal takes, the charge is the frozen one, not the held row's."""
-    body, aid = _hold_after_authorize(env, monkeypatch, kind)
+    terminal takes, the charge is the one the request was sold at."""
+    body, aid = _hold_after_authorize(env, monkeypatch, kind, frozen=frozen)
     expected = body["terminal"]["charge_micro"]
     assert (expected > 0) is (kind == "settle")
+    told = env[0].get_gateway_authorization(aid).candidate_tariffs
+    assert (told is None) is frozen
     if wire == "async":
         assert call(env, body).status_code == 202
         _drain_async()
@@ -474,6 +487,7 @@ def test_a_held_route_is_charged_alike(
         assert _settle_older_wire(env, body, kind)["cost_microdollars"] == expected
     booked = env[0].get_gateway_authorization(aid)
     assert booked.settled and booked.finalized_cost_microdollars == expected
+    assert booked.candidate_tariffs == told
 
 
 def test_neither_wire_settles_a_held_route_at_the_priority_tier(

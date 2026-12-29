@@ -49,7 +49,9 @@ A stream in the pilot's cohort joins only when (§5.1):
   beside the hold", below).
 
 A stream passed over is logged as `fastpath pilot passed over reason=<one of
-those> workspace_id=...`.
+those> workspace_id=...`. So is any authorize that qualifies but has less time
+left than a front door may take, with the reason `time_left`
+(docs/spanner-reliability.md, "A reserve ends when its gateway stops waiting").
 
 ## Gate P (§8.3)
 
