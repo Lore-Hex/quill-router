@@ -242,9 +242,9 @@ def test_an_unknown_model_on_decide_is_called_unknown_not_unchatty() -> None:
         "Unknown model: nope/unknown-model. A decision takes a decision model or a chat model "
         "from GET /v1/models"
     )
-    # Chat keeps its own wording.
+    # Chat says the same about the name, without the advice about decisions.
     assert _decide_refusal("nope/unknown-model", "chat.completions") == (
-        "Model does not support chat completions: nope/unknown-model"
+        "Unknown model: nope/unknown-model. GET /v1/models lists the exact IDs"
     )
 
 

@@ -47,11 +47,13 @@ from trusted_router.catalog import (
     meta_candidate_models,
     request_model,
 )
+from trusted_router.catalog_aliases import canonical_listing_id
 from trusted_router.catalog_capabilities import union_supported_parameters
 from trusted_router.catalog_data import DECIDE_MODEL_ALIASES, PROVIDER_JURISDICTION_CN
 from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slugs
 from trusted_router.config import Settings, get_settings
 from trusted_router.errors import api_error
+from trusted_router.featherless_on_demand import PREFIX as FEATHERLESS_PREFIX
 from trusted_router.gateway_confidential_routes import listing_provider
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
 from trusted_router.model_aliases import canonical_router_model_id, names_router_model
@@ -306,12 +308,8 @@ def chat_route_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = request_model(model_id)
-        if model is None or not model.supports_chat or model.supports_rerank:
-            raise api_error(
-                400,
-                f"Model does not support chat completions: {model_id}",
-                ErrorType.MODEL_NOT_SUPPORTED,
-            )
+        if model is None or not _supports_chat(model):
+            raise _unsupported_model_error(model_id, model, decide=False)
         if model.id not in seen:
             candidates.append(model)
             seen.add(model.id)
@@ -329,8 +327,38 @@ def chat_route_candidates(
     return candidates
 
 
+def _model_id_letters(model_id: str) -> str:
+    """The ID without case and punctuation, which is where most typos are."""
+    return re.sub(r"[^a-z0-9/]", "", model_id.casefold())
+
+
+def _unknown_model_error(model_id: str, supported: Callable[[Model], bool]) -> HTTPException:
+    """Say that no model has this ID, and name the one it was probably meant to be.
+
+    Only a hint: the request is still refused. It names a model only when
+    exactly one that is listed, on sale and able to serve the request differs
+    from the ID in nothing but case and punctuation (v4.1 for v4-1).
+    """
+    letters = _model_id_letters(model_id)
+    meant = {
+        canonical_listing_id(model.id, MODELS)
+        for model in MODELS.values()
+        if _model_id_letters(model.id) == letters
+        and is_publicly_listed(model) and supported(model) and endpoints_for_model(model.id)
+    }
+    hint = f"Did you mean {meant.pop()}?" if len(meant) == 1 else "GET /v1/models lists the exact IDs"
+    return api_error(400, f"Unknown model: {model_id}. {hint}", ErrorType.MODEL_NOT_SUPPORTED)
+
+
+def _supports_chat(model: Model) -> bool:
+    return model.supports_chat and not model.supports_rerank
+
+
 def _unsupported_model_error(model_id: str, model: Model | None, *, decide: bool) -> HTTPException:
     if not decide:
+        # An on-demand Featherless ID can be right and only lack a price now.
+        if model is None and not model_id.startswith(FEATHERLESS_PREFIX):
+            return _unknown_model_error(model_id, _supports_chat)
         return api_error(
             400,
             f"Model does not support chat completions: {model_id}",
@@ -367,7 +395,7 @@ def chat_route_endpoint_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = request_model(model_id)
-        if model is None or not model.supports_chat or model.supports_rerank:
+        if model is None or not _supports_chat(model):
             raise _unsupported_model_error(model_id, model, decide=decide)
         for endpoint in endpoints_for_model(model.id):
             if endpoint.id in seen:
@@ -742,7 +770,9 @@ def embeddings_route_endpoint_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = MODELS.get(model_id)
-        if model is None or not model.supports_embeddings or model.supports_rerank:
+        if model is None:
+            raise _unknown_model_error(model_id, lambda known: known.supports_embeddings)
+        if not model.supports_embeddings or model.supports_rerank:
             raise api_error(
                 400,
                 f"Model does not support embeddings: {model_id}",
@@ -782,7 +812,9 @@ def rerank_route_endpoint_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = MODELS.get(model_id)
-        if model is None or not model.supports_rerank:
+        if model is None:
+            raise _unknown_model_error(model_id, lambda known: known.supports_rerank)
+        if not model.supports_rerank:
             raise api_error(
                 400,
                 f"Model does not support rerank: {model_id}",

@@ -318,19 +318,29 @@ def _reference_context_candidates(candidates: Any, body: GatewayAuthorizeRequest
     return RoutingCandidates(kept, candidates.effective_preferences)
 
 
-def _reference_decide_refusal(exc: HTTPException, body: GatewayAuthorizeRequest) -> HTTPException:
-    """An independent statement of the approved decide wording (#jev-alias).
+# What the resolver under the frozen gateway says of a model chat cannot take.
+CHAT_REFUSAL = re.compile(r"(?:Model does not support chat completions: |Unknown model: )(\S+?)(?:\. (?:GET|Did|A) .*)?")
 
-    On route_type "decide", a model the chat arm cannot take is named for what
-    it is: unknown (with OpenRouter's Jev spelling answered by our id), or
-    known but unable to decide. Chat routes keep the frozen message.
+
+def _reference_refusal(exc: HTTPException, body: GatewayAuthorizeRequest) -> HTTPException:
+    """An independent statement of the approved wording for models chat cannot take.
+
+    A name that is no model is called unknown. On route_type "decide" the
+    answer also says what a decision takes (with OpenRouter's Jev spelling
+    answered by our id), and a known model is named for what it cannot do.
+    Other routes keep the frozen message for a known model.
     """
-    prefix = "Model does not support chat completions: "
     message = exc.detail.get("error", {}).get("message", "") if isinstance(exc.detail, dict) else ""
-    if body.route_type != "decide" or not message.startswith(prefix):
+    match = CHAT_REFUSAL.fullmatch(message)
+    if match is None:
         return exc
-    model = message.removeprefix(prefix)
-    if model in MODELS and MODELS[model].supports_decide:
+    model = match[1]
+    if body.route_type != "decide":
+        if model in MODELS:
+            text = f"Model does not support chat completions: {model}"
+        else:
+            text = f"Unknown model: {model}. GET /v1/models lists the exact IDs"
+    elif model in MODELS and MODELS[model].supports_decide:
         text = f"Decision model {model} takes no variant suffix or fallback models"
     elif model in MODELS:
         text = f"Model does not support decisions: {model}"
@@ -414,7 +424,7 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     ))
                     candidates = old_chat(normalized, *args[1:], **kwargs)
                 except HTTPException as exc:
-                    raise _reference_decide_refusal(exc, body) from None
+                    raise _reference_refusal(exc, body) from None
                 admitted = _reference_private_candidates(_reference_context_candidates(candidates, body))
                 # The frozen provider-only region predicate cannot distinguish
                 # a customer's key from a managed one. Check the raw origin here.

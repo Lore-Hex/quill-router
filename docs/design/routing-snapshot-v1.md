@@ -867,6 +867,8 @@ It passes to Python, with the reason, and never guesses:
   (`canonical_router_model_id` rewrites these to `decisionmodelsio`, which
   `router_prefix_rewrites` does not carry); an empty or non-printable-ASCII
   model string.
+- A model the snapshot does not list. Python refuses it as unknown and names
+  the listed model the ID was probably meant to be, from its whole catalog.
 - `provider` fields and spellings outside the list above: a `max_price`
   spelling **max_price** names, `preferred_max_latency`,
   `preferred_min_throughput` when not null, a
@@ -885,9 +887,9 @@ It passes to Python, with the reason, and never guesses:
   to the extent that a 1,000-token priority request is refused as unavailable.
 - An estimate, or a `sort=price` headline sum, outside int64.
 
-Against `routing_cases_v1.json` (318 cases), Go answers 204 and refuses 84
+Against `routing_cases_v1.json` (319 cases), Go answers 205 and refuses 78
 exactly as Python (candidates and order, estimate, service tier and Stage D
-reason; or status, type, message and param), and passes 30 to Python. The test
+reason; or status, type, message and param), and passes 36 to Python. The test
 lists each passed case with its reason and fails if Go answers one of them or
 passes any other:
 
@@ -895,6 +897,7 @@ passes any other:
 |---|---|---|
 | 14 | `max_price:*` | a `max_price` spelling Go does not read: a seventh place, ten integer digits, three exponents (5e-07, 1e-06 and 1e+300 as repr writes them), a string, a boolean, a list, two negatives, another member, and three of `max_price` not an object |
 | 5 | `*+perf`, `max_price:before_perf` | `provider.preferred_max_latency`: thresholds, and stays on Python |
+| 6 | `nope/unknown-model@*`, `gpt-4.1@*` | a model the snapshot does not list |
 | 1 | `route:images` | the image resolver |
 | 2 | `router_name_then_blank_item`, `router_name_then_null_item` | a malformed provider list |
 | 4 | `*+group_alias` | `google` names `google-vertex`, which the fixture omits |

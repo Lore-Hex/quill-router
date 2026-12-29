@@ -334,7 +334,13 @@ func (s *Snapshot) Evaluate(req Request) Result {
 	seen := map[int]bool{}
 	for _, id := range ids {
 		m := s.models[id]
-		if m == nil || (!hostedDecide && !m.SupportsChat) {
+		if m == nil {
+			// Python refuses it and names the listed model the ID was probably
+			// meant to be, which it takes from its whole catalog. Go does not
+			// compute that, so it does not state the refusal either.
+			return pass("model %q is not in the snapshot", id)
+		}
+		if !hostedDecide && !m.SupportsChat {
 			return refused(400, "model_not_supported", "Model does not support chat completions: "+id)
 		}
 		for _, i := range s.endpointsByModel[id] {
