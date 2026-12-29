@@ -7,6 +7,7 @@ Stage D cohort, heartbeat pricing never consults the mutable live catalog.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -183,6 +184,37 @@ def endpoint_pricing_document(endpoints: Iterable[Any]) -> dict[str, Any]:
 
 def canonical_pricing_snapshot(document: Mapping[str, Any]) -> str:
     return json.dumps(document, sort_keys=True, separators=(",", ":"))
+
+
+TARIFF_DIGITS = 12
+
+
+def _tariff(candidate: Mapping[str, Any]) -> str:
+    return hashlib.sha256(canonical_pricing_snapshot(candidate).encode()).hexdigest()[:TARIFF_DIGITS]
+
+
+def tariffs(endpoints: Iterable[Any]) -> str:
+    """A fingerprint of each effective endpoint's prices, one after the other:
+    all that a frozen candidate holds, in a fraction of its length."""
+    return "".join(_tariff(endpoint_pricing_candidate(endpoint)) for endpoint in endpoints)
+
+
+def was_sold_at(authorization: GatewayAuthorization, endpoint: Any) -> bool:
+    """Whether the request was sold ``endpoint``, given as it was effective at
+    the authorization's time, at exactly the prices that it has here. A frozen
+    price tells it as well as a fingerprint; a row with neither cannot."""
+    if authorization.pricing_snapshot is not None:
+        try:
+            sold = [_tariff(candidate) for candidate in parse_pricing_snapshot(authorization.pricing_snapshot)["candidates"]
+                    if candidate["endpoint_id"] == endpoint.id]
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return False
+    else:
+        ids, texts = authorization.candidate_endpoint_ids, authorization.candidate_tariffs or ""
+        if len(texts) != TARIFF_DIGITS * len(ids):
+            return False
+        sold = [texts[TARIFF_DIGITS * at:][:TARIFF_DIGITS] for at, each in enumerate(ids) if each == endpoint.id]
+    return bool(sold) and set(sold) == {tariffs([endpoint])}
 
 
 _RATES = ("input_micro_per_million", "output_micro_per_million", "cached_input_micro_per_million",

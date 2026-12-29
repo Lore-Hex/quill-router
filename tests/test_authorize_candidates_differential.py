@@ -585,7 +585,7 @@ def _compare(cases: list[dict[str, Any]], backend: str, monkeypatch: pytest.Monk
             except ValidationError:
                 continue
             old = _strip_store_clock(_run(FROZEN_GATEWAY, case, backend, monkeypatch, caplog))
-            new = _strip_store_clock(_run(gateway, case, backend, monkeypatch, caplog))
+            new = _without_fingerprints(_strip_store_clock(_run(gateway, case, backend, monkeypatch, caplog)))
             if old != new:
                 mismatches.append((index, case, old, new))
             outcome = json.loads(new)
@@ -618,6 +618,17 @@ def _strip_store_clock(text: str) -> str:
         for name in ("updated_at", "expires_at", "reservation_expires_at"):
             stored.pop(name, None)
     return json.dumps(_without_durations(outcome), sort_keys=True)
+
+
+def _without_fingerprints(text: str) -> str:
+    """The frozen route tells no fingerprint of its prices. The route of now tells
+    one for each candidate of a request whose prices it does not freeze."""
+    outcome = json.loads(text)
+    if stored := outcome.get("stored"):
+        frozen = stored["pricing_snapshot"] is not None or stored["video_pricing_snapshot"] is not None
+        told, stored["candidate_tariffs"] = stored["candidate_tariffs"], None
+        assert len(told or "") == (0 if frozen else 12 * len(stored["candidate_endpoint_ids"])), stored
+    return json.dumps(outcome, sort_keys=True)
 
 
 def _without_durations(value: Any) -> Any:

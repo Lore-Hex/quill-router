@@ -2,10 +2,10 @@
 
 The hourly refresh holds a route (a failed canary, an unserved route) while
 requests on it are running. The held row keeps its tariff, but the refresh can
-also reprice it, so the row may finish old requests without pricing them: a
-refund charges nothing, and a settlement bills only the prices frozen at
-authorization. Without those it stays the retryable 503 it was, but on the one
-route that is known to have been sold at the held row's price alone.
+also reprice it: a refund charges nothing, and a settlement bills the prices
+frozen at authorization, or the row's own where the request's fingerprint of
+them shows that they are the ones it was sold at. Any other stays the retryable
+503 it was.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import json
 import subprocess
 import sys
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,7 +22,9 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
+from tests.fakes.spanner import _ParamTypes
 from tests.fixture_routes import serve_on_fixture_route
 from tests.patience import HANG
 from tests.pinned_manifests import (
@@ -43,6 +46,7 @@ from tests.test_settle_endpoint_missing_here import (
     _unsettled,
 )
 from tests.test_settle_one_commit import INTERNAL, _money, _settle_body
+from tests.test_settle_one_commit import MODEL as ONE_COMMIT_MODEL
 from tests.test_settle_one_commit import fixed_catalog as fixed_catalog
 from tests.test_settle_one_commit import prod_store as prod_store
 from tests.test_snapshot_billing import authorize as authorize_stream
@@ -57,18 +61,26 @@ from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.catalog_registry import PROVIDERS
 from trusted_router.errors import ExpectedHTTPException
 from trusted_router.pricing import _flat_tier
+from trusted_router.provider_lifecycle import ProviderPrice
 from trusted_router.provider_manifest_policy import (
     UNSERVED_ROUTE_HELD_AT_FIELD,
     UNSERVED_ROUTE_HOLD_REASON,
 )
 from trusted_router.routes.internal import gateway
+from trusted_router.schemas import GatewayAuthorizeRequest
+from trusted_router.services import settle_outbox_drain
+from trusted_router.services.settle_outbox_apply import ApplyOutcome, apply_frozen_settle
 from trusted_router.stage_d import (
     NOT_STREAMING_SNAPSHOT_REASON,
+    TARIFF_DIGITS,
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
     endpoint_pricing_document,
+    tariffs,
+    was_sold_at,
 )
 from trusted_router.storage import STORE
+from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 
 ARGS = {"endpoint_id": LYCEUM_ENDPOINT, "model_id": LYCEUM_MODEL}
 # A model no provider has, so no hold or delisting in the real catalog touches it.
@@ -169,13 +181,18 @@ def test_a_held_route_finishes_prior_requests_at_the_frozen_price(
 
 
 @pytest.mark.parametrize("held", HOLDS, ids=HOLD_IDS)
-@pytest.mark.parametrize("price", [{}, REPRICED], ids=["same-price", "repriced"])
-def test_a_settle_without_a_frozen_price_is_retried_and_changes_nothing(
+@pytest.mark.parametrize(("price", "told"), [({}, False), (REPRICED, True)], ids=["untold", "repriced"])
+def test_a_settle_whose_price_nobody_can_tell_is_retried_and_changes_nothing(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    caplog: pytest.LogCaptureFixture, held: dict[str, Any], price: dict[str, Any],
+    caplog: pytest.LogCaptureFixture, held: dict[str, Any], price: dict[str, Any], told: bool,
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
     prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
+    stored = STORE.get_gateway_authorization(prior["authorization_id"])
+    assert stored is not None and stored.pricing_snapshot is None and stored.candidate_tariffs
+    if not told:
+        # As a release before the fingerprints wrote it.
+        stored.candidate_tariffs = None
     before = _billing_state(inference_key, prior)
     with monkeypatch.context() as newer:
         _hold(newer, tmp_path, **held, **price)
@@ -215,21 +232,33 @@ def _hold_tinfoil(patch: pytest.MonkeyPatch, directory: Path, **changes: Any) ->
     patch.delitem(catalog.MODEL_ENDPOINTS, TINFOIL_ENDPOINT)
 
 
-def _sold(
-    client: TestClient, key: str, name: str, *, created_at: str = "2026-12-29T01:44:33.088732Z", **changes: Any,
-) -> dict[str, Any]:
-    """A request on two routes that froze no prices, since its gateway's boot is
-    not an accepted one, and that Tinfoil's may have served."""
+def _sold(client: TestClient, key: str, name: str, **changes: Any) -> dict[str, Any]:
+    """A request that froze no prices, as one of a gateway whose boot is not an
+    accepted one. Tinfoil's route is one of those that may have served it."""
     prior = _authorize(client, key, name, model=SERVED_MODEL, models=[SERVED_MODEL, TINFOIL_MODEL])
     stored = STORE.get_gateway_authorization(prior["authorization_id"])
     assert stored is not None and stored.pricing_snapshot is None and stored.selected_endpoint_id is None
+    assert TINFOIL_ENDPOINT in stored.candidate_endpoint_ids[1:]
+    assert len(stored.candidate_tariffs or "") == TARIFF_DIGITS * len(stored.candidate_endpoint_ids)
     stored.stage_d_reason = "boot_not_accepted"
-    stored.candidate_endpoint_ids = [stored.endpoint_id, TINFOIL_ENDPOINT]
-    stored.candidate_model_ids = [SERVED_MODEL, TINFOIL_MODEL]
-    stored.created_at = created_at
     for field, value in changes.items():
         setattr(stored, field, value)
     return prior
+
+
+def _freeze_both(prior: dict[str, Any], **changes: Any) -> None:
+    """Freeze its prices as a stream's authorize does. Then make ``changes``,
+    with which they are not the whole of what it pays."""
+    stored = STORE.get_gateway_authorization(prior["authorization_id"])
+    assert stored is not None
+    stored.pricing_snapshot = canonical_pricing_snapshot(
+        endpoint_pricing_document(tuple(catalog.MODEL_ENDPOINTS[each] for each in stored.candidate_endpoint_ids))
+    )
+    stored.candidate_tariffs, stored.stage_d_reason = None, "ok"
+    assert billing_pricing_snapshot(stored) is not None
+    for field, value in changes.items():
+        setattr(stored, field, value)
+    assert billing_pricing_snapshot(stored) is None
 
 
 def _settle_tinfoil(client: TestClient, prior: dict[str, Any], *, cached: int = 0, **named: Any) -> Any:
@@ -240,12 +269,8 @@ def _settle_tinfoil(client: TestClient, prior: dict[str, Any], *, cached: int = 
 
 
 @pytest.mark.parametrize("cached", [0, 20_000])
-@pytest.mark.parametrize("created_at", [
-    "2026-12-28T00:00:00Z", "2026-12-29T01:44:33.088732Z", "2026-12-30T23:59:59.999999Z",
-])
-def test_the_route_sold_at_one_price_settles_at_it_without_frozen_prices(
-    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    created_at: str, cached: int,
+def test_a_request_without_frozen_prices_settles_on_a_held_route_at_the_price_it_was_sold(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cached: int,
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
     serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
@@ -253,10 +278,10 @@ def test_the_route_sold_at_one_price_settles_at_it_without_frozen_prices(
     assert key is not None
     # A key with a limit holds, too.
     key.limit_microdollars = 100_000_000
-    before = _settle_tinfoil(client, _sold(client, inference_key, "before", created_at=created_at), cached=cached)
+    before = _settle_tinfoil(client, _sold(client, inference_key, "before"), cached=cached)
     assert before.status_code == 200, before.text
-    prior = _sold(client, inference_key, "prior", created_at=created_at)
-    refunded = _sold(client, inference_key, "refunded", created_at=created_at)
+    prior = _sold(client, inference_key, "prior")
+    refunded = _sold(client, inference_key, "refunded")
     _hold_tinfoil(monkeypatch, tmp_path)
     fresh, read = 26_904 - cached, cached
     price = round(fresh * 0.633) + round(read * 0.01055) + round(64 * 1.52975)
@@ -282,10 +307,29 @@ def test_the_route_sold_at_one_price_settles_at_it_without_frozen_prices(
     ).json()["data"]["cost_microdollars"] == 0
 
 
-_ALONE: dict[str, Any] = {
-    "endpoint_id": TINFOIL_ENDPOINT, "model_id": TINFOIL_MODEL,
-    "candidate_endpoint_ids": [TINFOIL_ENDPOINT], "candidate_model_ids": [TINFOIL_MODEL],
-}
+_FEE: dict[str, Any] = {"receipt_fee_basis_points": 1000}
+
+
+@pytest.mark.parametrize("changes", [
+    _FEE, {"additional_cost_reservation_microdollars": 5}, {"stage_d_reason": "boot_not_accepted"},
+], ids=["a receipt's fee", "a tool's cost", "no stream's"])
+def test_frozen_prices_that_are_not_all_it_pays_still_show_what_the_route_was_sold_at(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, changes: dict[str, Any],
+) -> None:
+    serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
+    serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
+    before, prior, repriced = (_sold(client, inference_key, name) for name in ("before", "prior", "repriced"))
+    for each in (before, prior, repriced):
+        _freeze_both(each, **changes)
+    charged = _settle_tinfoil(client, before)
+    assert charged.status_code == 200 and charged.json()["data"]["cost_microdollars"] > 0, charged.text
+    with monkeypatch.context() as newer:
+        _hold_tinfoil(newer, tmp_path)
+        after = _settle_tinfoil(client, prior)
+    assert after.status_code == 200, after.text
+    assert after.json()["data"]["cost_microdollars"] == charged.json()["data"]["cost_microdollars"]
+    _hold_tinfoil(monkeypatch, tmp_path, cached_input_token_price_per_m=20000)
+    assert _settle_tinfoil(client, repriced).status_code == 503 and _unsettled(repriced)
 
 
 @pytest.mark.parametrize(("row", "request_", "settle"), [
@@ -293,42 +337,18 @@ _ALONE: dict[str, Any] = {
     ({"input_token_price_per_m": 650000}, {}, {}),
     ({"output_token_price_per_m": 1460000}, {}, {}),
     ({"cached_input_token_price_per_m": 20000}, {}, {}),
-    # Sold before the days looked at, or after them.
-    ({}, {"created_at": "2026-12-27T23:59:59.999999Z"}, {}),
-    ({}, {"created_at": "2026-12-31T00:00:00Z"}, {}),
-    # The same of a request with no other route, whose heartbeat is not asked for.
-    ({"cached_input_token_price_per_m": 20000}, _ALONE, {}),
-    ({}, {**_ALONE, "created_at": "2026-12-31T00:00:00Z"}, {}),
-    # Its prices are frozen, and are not the whole of what it pays.
-    ({}, {"frozen": True, "receipt_fee_basis_points": 1000}, {}),
-    ({}, {"frozen": True, "additional_cost_reservation_microdollars": 5}, {}),
-    # They are, and the request was no stream's.
-    ({}, {"frozen": True, "stage_d_reason": "boot_not_accepted"}, {}),
+    # A heartbeat recorded that the other route served.
+    ({}, {"selected_endpoint_id": f"{SERVED_MODEL}@mistral/prepaid"}, {}),
     # The route that served is not told: it need not be the request's first.
     ({}, {"endpoint_id": TINFOIL_ENDPOINT, "model_id": TINFOIL_MODEL}, {"selected_endpoint": None}),
-])
+], ids=["input", "output", "cached input", "another route's", "unnamed"])
 def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     row: dict[str, Any], request_: dict[str, Any], settle: dict[str, Any],
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
     serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
-    frozen = request_.get("frozen", False)
-    changes = {field: value for field, value in request_.items() if field != "frozen"}
-    prior = _sold(client, inference_key, "prior", **({"stage_d_reason": "ok"} if frozen else changes))
-    if frozen:
-        # As a stream's authorize stores them, and a heartbeat its route. They
-        # would be what it pays, but for what this case changes.
-        stored = STORE.get_gateway_authorization(prior["authorization_id"])
-        assert stored is not None and len(stored.candidate_endpoint_ids) == 2
-        stored.pricing_snapshot = canonical_pricing_snapshot(
-            endpoint_pricing_document(tuple(catalog.MODEL_ENDPOINTS[each] for each in stored.candidate_endpoint_ids))
-        )
-        stored.selected_endpoint_id = TINFOIL_ENDPOINT
-        assert billing_pricing_snapshot(stored) is not None
-        for field, value in changes.items():
-            setattr(stored, field, value)
-        assert billing_pricing_snapshot(stored) is None
+    prior = _sold(client, inference_key, "prior", **request_)
     before = _billing_state(inference_key, prior)
     with monkeypatch.context() as newer:
         _hold_tinfoil(newer, tmp_path, **row)
@@ -339,17 +359,42 @@ def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
     assert _settle_tinfoil(client, prior, **settle).status_code == 200
 
 
-def test_a_release_starts_with_the_held_route_at_that_price(tmp_path: Path) -> None:
+def test_a_price_announced_for_a_day_is_the_one_of_the_requests_own_time(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Sold the day before the new price, and settled the day after: at the old
+    one, as on a route that is still sold."""
+    serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
+    serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
+    announced, begins = catalog.provider_price_microdollars, datetime.now(UTC) + timedelta(days=1)
+
+    def priced(provider: str, model_id: str, *, at: Any = None) -> Any:
+        if model_id != TINFOIL_MODEL:
+            return announced(provider, model_id, at=at)
+        # None is the time of the look itself, which is the day after.
+        old = at is not None and (at if isinstance(at, datetime) else datetime.fromisoformat(at)) < begins
+        return ProviderPrice(1_000_000, 2_000_000, 500_000) if old else ProviderPrice(3_000_000, 4_000_000, 1_000_000)
+
+    monkeypatch.setattr(catalog, "provider_price_microdollars", priced)
+    before, prior = (_sold(client, inference_key, name) for name in ("before", "prior"))
+    charged = _settle_tinfoil(client, before)
+    _hold_tinfoil(monkeypatch, tmp_path)
+    after = _settle_tinfoil(client, prior)
+    for each in (charged, after):
+        assert each.status_code == 200, each.text
+        assert each.json()["data"]["cost_microdollars"] == round(26_904 * 1.055) + round(64 * 2.11)
+
+
+def test_a_release_starts_with_the_held_route_and_reads_the_same_fingerprint(tmp_path: Path) -> None:
     """What the other tests put into the held table is there by itself, read
-    from the manifest as the process starts."""
+    from the manifest as the process starts, and another process's fingerprint
+    of a price is this one's."""
     program = USE_PINNED_MANIFESTS + (
         "import json\n"
-        "from types import SimpleNamespace\n"
         "from trusted_router import catalog_registry as r\n"
-        "from trusted_router.routes.internal import gateway\n"
+        "from trusted_router.stage_d import tariffs\n"
         f"ID = {TINFOIL_ENDPOINT!r}\n"
-        "sold = SimpleNamespace(pricing_snapshot=None, created_at='2026-12-29T01:44:33Z')\n"
-        "print(json.dumps([gateway._was_sold_at_this_price(sold, r.HELD_CHAT_SETTLEMENT_ROUTES[ID][1]),\n"
+        "print(json.dumps([tariffs([r.HELD_CHAT_SETTLEMENT_ROUTES[ID][1]]),\n"
         "                  ID in r.MODEL_ENDPOINTS, ID in r.DELISTED_CHAT_SETTLEMENT_ROUTES]))\n"
     )
     ran = subprocess.run(  # noqa: S603
@@ -358,30 +403,64 @@ def test_a_release_starts_with_the_held_route_at_that_price(tmp_path: Path) -> N
         capture_output=True, text=True, timeout=HANG, check=False,
     )
     assert ran.returncode == 0, ran.stderr
-    assert json.loads(ran.stdout.splitlines()[-1]) == [True, False, False]
+    assert json.loads(ran.stdout.splitlines()[-1]) == [tariffs([_TINFOIL]), False, False]
+
+
+_TINFOIL = ModelEndpoint(
+    id=TINFOIL_ENDPOINT, model_id=TINFOIL_MODEL, provider="tinfoil", usage_type="Credits",
+    prompt_price_microdollars_per_million_tokens=633_000,
+    completion_price_microdollars_per_million_tokens=1_529_750,
+    price_tiers=_flat_tier(633_000, 1_529_750, 10_550),
+)
+
+
+def _row(**fields: Any) -> Any:
+    return SimpleNamespace(**{"pricing_snapshot": None, "candidate_tariffs": None, "candidate_endpoint_ids": [], **fields})
 
 
 def test_every_part_of_the_price_is_compared() -> None:
-    assert gateway._SOLD_AT_ONE_PRICE == {
-        TINFOIL_ENDPOINT: ("2026-12-28", "2026-12-31", _flat_tier(633_000, 1_529_750, 10_550)),
-    }
-    route = ModelEndpoint(
-        id=TINFOIL_ENDPOINT, model_id=TINFOIL_MODEL, provider="tinfoil", usage_type="Credits",
-        prompt_price_microdollars_per_million_tokens=633_000,
-        completion_price_microdollars_per_million_tokens=1_529_750,
-        price_tiers=_flat_tier(633_000, 1_529_750, 10_550),
-    )
-    sold = SimpleNamespace(pricing_snapshot=None, created_at="2026-12-29T01:44:33Z")
-    assert gateway._was_sold_at_this_price(sold, route)
-    for other in (
-        {"id": LYCEUM_ENDPOINT}, {"id": f"{TINFOIL_MODEL}@tinfoil/byok"}, {"request_price_microdollars": 1},
-        {"prompt_price_microdollars_per_million_tokens": 633_001},
-        {"completion_price_microdollars_per_million_tokens": 1_529_749},
-        {"price_tiers": ()}, {"price_tiers": _flat_tier(633_001, 1_529_750, 10_550)},
-        {"price_tiers": _flat_tier(633_000, 1_529_751, 10_550)}, {"price_tiers": _flat_tier(633_000, 1_529_750, None)},
-        {"price_tiers": (replace(route.price_tiers[0], max_prompt_tokens=200_000), *_flat_tier(900_000, 1_529_750, 10_550))},
-    ):
-        assert not gateway._was_sold_at_this_price(sold, replace(route, **other)), other
+    other = replace(_TINFOIL, id="fixture/other@tinfoil/prepaid", model_id="fixture/other")
+    ids, prices = [other.id, TINFOIL_ENDPOINT], (other, _TINFOIL)
+    told = _row(candidate_endpoint_ids=ids, candidate_tariffs=tariffs(prices))
+    frozen = _row(candidate_endpoint_ids=ids, pricing_snapshot=canonical_pricing_snapshot(endpoint_pricing_document(prices)))
+    tier = _TINFOIL.price_tiers[0]
+    changed = [
+        replace(_TINFOIL, **change) for change in (
+            {"request_price_microdollars": 1},
+            {"prompt_price_microdollars_per_million_tokens": 633_001},
+            {"completion_price_microdollars_per_million_tokens": 1_529_749},
+            {"price_tiers": ()}, {"price_tiers": _flat_tier(633_001, 1_529_750, 10_550)},
+            {"price_tiers": _flat_tier(633_000, 1_529_751, 10_550)},
+            {"price_tiers": _flat_tier(633_000, 1_529_750, 10_551)},
+            {"price_tiers": (replace(tier, max_prompt_tokens=200_000),)},
+            {"price_tiers": (replace(tier, max_prompt_tokens=200_000), tier)},
+            # Whose cache writes cost more.
+            {"provider": "anthropic"},
+        )
+    ]
+    for sold in (told, frozen):
+        assert was_sold_at(sold, _TINFOIL) and was_sold_at(sold, other)
+        for route in changed:
+            assert not was_sold_at(sold, route), route
+        assert not was_sold_at(sold, replace(_TINFOIL, id=LYCEUM_ENDPOINT))
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"candidate_tariffs": ""}, {"candidate_tariffs": tariffs([_TINFOIL])[1:]},
+    {"candidate_tariffs": tariffs([_TINFOIL, _TINFOIL])},
+    {"candidate_endpoint_ids": [], "candidate_tariffs": ""},
+    # The route twice, at two prices.
+    {"candidate_endpoint_ids": [TINFOIL_ENDPOINT, TINFOIL_ENDPOINT],
+     "candidate_tariffs": tariffs([_TINFOIL, replace(_TINFOIL, request_price_microdollars=1)])},
+    {"pricing_snapshot": "{}"}, {"pricing_snapshot": "not JSON"}, {"pricing_snapshot": "[]"},
+    {"pricing_snapshot": canonical_pricing_snapshot({**endpoint_pricing_document([]), "candidates": [{}]})},
+    {"pricing_snapshot": canonical_pricing_snapshot({**endpoint_pricing_document([]), "candidates": [1]})},
+    # Frozen prices are what counts of a row that has both.
+    {"pricing_snapshot": canonical_pricing_snapshot(endpoint_pricing_document([replace(_TINFOIL, request_price_microdollars=1)])),
+     "candidate_tariffs": tariffs([_TINFOIL])},
+])
+def test_a_row_that_does_not_tell_its_prices_is_no_evidence(fields: dict[str, Any]) -> None:
+    assert not was_sold_at(_row(**{"candidate_endpoint_ids": [TINFOIL_ENDPOINT], **fields}), _TINFOIL)
 
 
 def test_a_held_route_is_not_offered_to_new_requests_replays_or_other_authorizations(
@@ -539,15 +618,14 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
     assert refused.value.status_code == 503
     assert db.reservations[authorized["credit_reservation_id"]]["settled"] is False
     named = body.model_copy(update={"selected_endpoint": endpoint_id})
-    # The first heartbeat records which route served, and may commit after this
-    # read. Only a recorded endpoint, or a sole authorized one, is settled.
+    # A stream that ends before its first heartbeat has none recorded, and its
+    # settle's name is enough, as on a route that is still sold.
     stored = STORE.get_gateway_authorization(aid)
     assert stored is not None
-    # A request that does not stream has none, so its settle has only the name to go by.
     streams, whole = "ok", NOT_STREAMING_SNAPSHOT_REASON
     for reason, recorded, candidates, settles in (
         (streams, other, [endpoint_id, other], False), (streams, endpoint_id, [endpoint_id, other], True),
-        (streams, None, [endpoint_id, other], False), (streams, None, [endpoint_id], True),
+        (streams, None, [endpoint_id, other], True), (streams, None, [endpoint_id], True),
         (streams, other, [endpoint_id], False),
         (whole, None, [endpoint_id, other], True), (whole, None, [endpoint_id], True),
     ):
@@ -569,13 +647,68 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
 
 
-@pytest.mark.parametrize(("reason", "status"), [(NOT_STREAMING_SNAPSHOT_REASON, 200), ("ok", 503)])
-def test_a_held_fallback_settles_a_request_that_does_not_stream_at_its_own_price(
-    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    reason: str, status: int,
+@pytest.mark.parametrize("path", ["one commit", "inline", "repair", "drain"])
+@pytest.mark.parametrize("frozen", [True, False])
+def test_the_typed_row_tells_its_prices_and_every_settle_path_charges_them_once(
+    prod_store: tuple[Any, Any, Any], monkeypatch: pytest.MonkeyPatch, frozen: bool, path: str,
 ) -> None:
-    """No heartbeat records which route served it, so its settle's name is enough.
-    A stream's settle waits for its heartbeat. (The leased settle of a whole
+    """Frozen or by their fingerprint, never both: the fast path's readers of a
+    frozen row know no other member."""
+    store, db, key = prod_store
+    if frozen:
+        authorized = authorize_stream(key, monkeypatch)
+    else:
+        authorized = gateway._authorize_gateway_sync(
+            Request({"type": "http", "method": "POST", "path": "/", "headers": []}),
+            GatewayAuthorizeRequest(
+                api_key_hash=key.hash, model=ONE_COMMIT_MODEL, estimated_input_tokens=100, max_output_tokens=100,
+                route_type="chat.completions",
+            ),
+            INTERNAL,
+        )["data"]
+    endpoint_id, row = authorized["endpoint_id"], db.gateway_authorizations[authorized["authorization_id"]]
+    live = catalog.MODEL_ENDPOINTS[endpoint_id]
+    assert (row["pricing_snapshot"] is not None) is frozen
+    told = json.loads(row["payload"]).get("candidate_tariffs")
+    assert told == (None if frozen else tariffs([live]))
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {endpoint_id: (catalog.MODELS[live.model_id], live)})
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, endpoint_id)
+    body = _settle_body(authorized).model_copy(update={"route_type": "chat.completions", "selected_endpoint": endpoint_id})
+    if path != "one commit":
+        monkeypatch.setattr(type(store), "typed_settle_one_commit_result", lambda *_a, **_kw: None)
+    with monkeypatch.context() as failing:
+        if path in {"repair", "drain"}:
+            failing.setattr(type(store), "typed_finalize_gateway_authorization_result", _fails)
+        data = gateway._settle_gateway_authorization(body, success=True, settings=INTERNAL)["data"]
+    assert data["cost_microdollars"] == 49  # the price at authorize, as test_snapshot_billing has it
+    if path in {"repair", "drain"}:
+        assert data["disposition"] == "intent_durable" and _money(db, "ws-one-commit", key.hash)[0] == 0
+        # The route is gone from this release by the time the queue is worked off.
+        monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
+        aid = authorized["authorization_id"]
+        if path == "repair":
+            row = SpannerSettleOutbox(db, _ParamTypes).get(aid, "settle")
+            assert row is not None and apply_frozen_settle(row) == ApplyOutcome.SETTLED_NOW
+        else:
+            db.settle_outbox[(aid, "settle")]["next_attempt_at"] = "2000-01-01T00:00:00Z"
+            assert settle_outbox_drain.drain_settle_outbox(1)["outcomes"] == {"settled_now": 1}
+    assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
+    again = gateway._settle_gateway_authorization(body, success=True, settings=INTERNAL)["data"]
+    assert again["already_settled"] is True and again["cost_microdollars"] == 49
+    assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
+
+
+def _fails(*_args: Any, **_kwargs: Any) -> None:
+    raise RuntimeError("a finalize that does not go through")
+
+
+@pytest.mark.parametrize("reason", [NOT_STREAMING_SNAPSHOT_REASON, "ok"])
+def test_a_held_fallback_settles_a_request_without_a_heartbeat_at_its_own_price(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    reason: str,
+) -> None:
+    """A request that does not stream, or a stream that ends before its first:
+    the settle's name of the route is enough. (The leased settle of a whole
     request is in test_fastpath_pilot_route.py.)"""
     streamed = reason != NOT_STREAMING_SNAPSHOT_REASON
     serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
@@ -602,14 +735,10 @@ def test_a_held_fallback_settles_a_request_that_does_not_stream_at_its_own_price
     assert 0 < charges[primary.id] != charges[LYCEUM_ENDPOINT] > 0
 
     _hold(monkeypatch, tmp_path, **CANARY, **REPRICED)
-    before = _billing_state(inference_key, authorized[2])
     held = _terminal(client, authorized[2], **ARGS, streamed=streamed)
-    assert held.status_code == status, held.text
-    if status == 200:
-        data = held.json()["data"]
-        assert (data["endpoint_id"], data["cost_microdollars"]) == (LYCEUM_ENDPOINT, charges[LYCEUM_ENDPOINT])
-    else:
-        assert _billing_state(inference_key, authorized[2]) == before
+    assert held.status_code == 200, held.text
+    data = held.json()["data"]
+    assert (data["endpoint_id"], data["cost_microdollars"]) == (LYCEUM_ENDPOINT, charges[LYCEUM_ENDPOINT])
 
 
 @pytest.mark.parametrize(("tier", "status"), [("priority", 503), ("default", 200), (None, 200)])
@@ -724,7 +853,7 @@ def _list_operator_hold(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
     )
 
 
-@pytest.mark.parametrize("path", ["refund", "settle", "settle-unfrozen", "settle-unnamed"])
+@pytest.mark.parametrize("path", ["refund", "settle", "settle-untold", "settle-unnamed"])
 def test_an_operator_hold_on_a_live_row_lets_prior_requests_finish(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path: str,
 ) -> None:
@@ -736,8 +865,10 @@ def test_an_operator_hold_on_a_live_row_lets_prior_requests_finish(
     money = STORE.credit_money.get(key.workspace_id)
     reserved = money.reserved_microdollars if money else 0
     prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
-    if path != "settle-unfrozen":
-        _freeze_prices(prior)
+    if path == "settle-untold":
+        stored = STORE.get_gateway_authorization(prior["authorization_id"])
+        assert stored is not None
+        stored.candidate_tariffs = None
     _list_operator_hold(monkeypatch, "lyceum")
     _hold(monkeypatch, tmp_path, routable=True)  # asserts the parser serves nothing
     monkeypatch.delitem(catalog.MODELS, LYCEUM_MODEL)

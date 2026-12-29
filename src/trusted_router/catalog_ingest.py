@@ -1288,10 +1288,10 @@ def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> 
 
     The refresh can reprice a held row, and most carry no missing_since, so
     nothing here says which price an earlier request was authorized at. The
-    caller must not bill from this tariff unless it knows that by itself (see
-    HELD_CHAT_SETTLEMENT_ROUTES). A
-    delisting always records its date, so one without a valid date is refused;
-    the other holds may record none, and none is assumed.
+    caller must not bill from this tariff unless the request shows that it was
+    (see HELD_CHAT_SETTLEMENT_ROUTES). A delisting always records its date, so
+    one without a valid date is refused; the other holds may record none, and
+    none is assumed.
     """
     reason, endpoints, since = row.get("routable_reason"), row.get("endpoints"), row.get("missing_since")
     if not isinstance(endpoints, list):
