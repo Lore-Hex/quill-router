@@ -66,6 +66,7 @@ from trusted_router.authorize_candidates import (
     NamedChainRefusal,
     available_from_gateway,
     finish_candidates,
+    openai_lowered_ultrafast_endpoint,
     openai_priority_applies,
     plan_route,
     require_rerank_route,
@@ -160,6 +161,7 @@ from trusted_router.pricing import (
 )
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
+    OPENAI_ULTRAFAST_BASE_MODELS,
     SPONSORED_PROVIDER_MODELS,
     provider_model_has_private_price_tier_basis,
     provider_model_uses_passthrough_retail_price,
@@ -5290,6 +5292,7 @@ def _settle_gateway_authorization(
         except ValueError as exc:
             raise api_error(400, str(exc), ErrorType.BAD_REQUEST) from exc
     billing_snapshot = billing_pricing_snapshot(authorization)
+    lowered_endpoint = openai_lowered_ultrafast_endpoint(selected_endpoint, service_tier)
     priced_by_snapshot = billing_snapshot is not None and not (
         selected_endpoint.id in _authorized_endpoint_ids(authorization)
         and openai_priority_applies(selected_endpoint, service_tier, at=authorization.created_at)
@@ -5308,6 +5311,18 @@ def _settle_gateway_authorization(
             output_tokens=output_tokens,
         )
         if partner_mode is not None
+        else _endpoint_cost_microdollars(
+            lowered_endpoint,
+            uncached_input,
+            output_tokens,
+            cache_read_tokens=cache_read,
+            cache_creation_tokens=cache_creation,
+            cache_creation_1h_tokens=cache_creation_1h,
+            price_tier_input_tokens=price_tier_input_tokens,
+            effective_at=authorization.created_at,
+            service_tier=service_tier,
+        )
+        if lowered_endpoint is not None
         else _endpoint_cost_microdollars_from_document(
             billing_snapshot,
             selected_endpoint.id,
@@ -7787,6 +7802,9 @@ def _native_batch_eligibility(
         and not broadcast_destinations
         and not names_router_model(requested_model_id)
         and endpoint.provider.strip().lower() in _NATIVE_BATCH_BILLED_FRACTION_BPS
+        # OpenAI's Batch API has no Ultrafast tier. The gateway knows the names
+        # alone, not their dated aliases.
+        and endpoint.model_id not in OPENAI_ULTRAFAST_BASE_MODELS
     )
 
 
