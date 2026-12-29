@@ -1,0 +1,39 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://www.sonarsource.com/products/sonarqube/">SonarQube Server</a> can run its AI agents on a model provider you choose. It reaches TrustedRouter through the Custom provider type. Labels follow Sonar's <a href="https://docs.sonarsource.com/sonarqube-server/instance-administration/ai-features/llm-providers/custom">custom provider documentation</a> for version 2026.6, as of <time datetime="2026-12-29">December 29, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why use TrustedRouter with SonarQube</h2>
+<p>SonarQube's agents send your code to the model. TrustedRouter runs <a href="/who-can-see-your-data">open source gateway code that you can verify</a>, and shows which providers can see your prompts. Each agent can use a different model on the same key, with <a href="/docs/spend-controls">spend limits</a> on it.</p>
+</section>
+<section class="content-section" id="config"><h2>Add the provider</h2>
+<p>You need to be an Instance Admin.</p>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>In SonarQube, open <strong>Administration → Configuration → AI capabilities → LLM providers</strong> and choose <strong>Add provider</strong>.</li>
+<li>Name it TrustedRouter and choose the <strong>Custom</strong> type.</li>
+<li>Set the endpoint to <code>{{ api_base_url }}</code>. Leave off <code>/models</code> and <code>/chat/completions</code>.</li>
+<li>Paste the key and choose <strong>Add provider</strong>. SonarQube tests the connection before it saves.</li>
+</ol>
+</section>
+<section class="content-section" id="models"><h2>Choose a model for each agent</h2>
+<p>Open the agent's page under <strong>Administration → Configuration → AI capabilities</strong>, choose the TrustedRouter provider and paste a model ID from the <a href="/models">catalog</a>.</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>z-ai/glm-5.3</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>An open-weight coding model.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-sonnet-5.6</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>A strong general coding model.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to providers with zero data retention (ZDR). It picks the model as well as the provider.</td></tr>
+</tbody></table></div>
+<p>AI CodeFix has its own model settings and doesn't use this provider list.</p>
+</section>
+<section class="content-section" id="check"><h2>Check that SonarQube uses TrustedRouter</h2>
+<p>Run the agent once. The request shows on the TrustedRouter <a href="/console/activity">Observability</a> page.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>The provider won't save:</strong> check that the endpoint ends in <code>/v1</code>, and that your SonarQube server can reach <code>api.trustedrouter.com</code>.</li>
+<li><strong>401 or "Invalid API key" when an agent runs:</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>Model not found:</strong> use the full ID with its vendor prefix, such as <code>z-ai/glm-5.3</code>.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

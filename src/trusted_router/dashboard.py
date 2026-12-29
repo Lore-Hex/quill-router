@@ -370,6 +370,9 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/conductor",
     "/docs/linear",
     "/docs/amp",
+    "/docs/strix",
+    "/docs/coder",
+    "/docs/sonarqube",
     "/docs/claude-desktop",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
@@ -1962,6 +1965,48 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Why does Amp say a Claude model isn't found?",
              "Amp writes claude-opus-5-5 and TrustedRouter writes claude-opus-5.5. Map one to the "
              "other with an arrow, or let Refresh Models List add it."),
+        ),
+    ),
+    "docs/strix": PublicPage(
+        template="public/strix_docs.html",
+        title="Strix with TrustedRouter: AI pentest setup",
+        description="Run Strix security scans on TrustedRouter with three environment variables, open-weight models and a spend limit on the key.",
+        faq_items=(
+            ("How do I use TrustedRouter with Strix?",
+             "Set LLM_API_BASE to https://api.trustedrouter.com/v1, LLM_API_KEY to your TrustedRouter "
+             "key, and STRIX_LLM to openai/ followed by a TrustedRouter model ID, such as "
+             "openai/z-ai/glm-5.3."),
+            ("How do I cap what a Strix scan costs?",
+             "Set a spend limit on the TrustedRouter key. For Strix's own --max-budget to count "
+             "spending on a custom endpoint, also set its input and output price variables."),
+        ),
+    ),
+    "docs/coder": PublicPage(
+        template="public/coder_docs.html",
+        title="Coder Agents with TrustedRouter: setup",
+        description="Add TrustedRouter to self-hosted Coder Agents as an OpenAI Compatible provider, then add models by ID for each organization.",
+        faq_items=(
+            ("How do I use TrustedRouter with Coder Agents?",
+             "A deployment admin adds an OpenAI Compatible provider in Admin settings, AI, Providers, "
+             "with base URL https://api.trustedrouter.com/v1 and a TrustedRouter key, then adds "
+             "models by ID."),
+            ("Do prompts stay inside my network?",
+             "Not with a hosted model. Coder runs the agents on your servers, but prompts go to "
+             "TrustedRouter and the provider that answers. Use a model you host if nothing may leave."),
+        ),
+    ),
+    "docs/sonarqube": PublicPage(
+        template="public/sonarqube_docs.html",
+        title="SonarQube Server with TrustedRouter: setup",
+        description="Connect SonarQube Server's AI agents to TrustedRouter with the Custom LLM provider type, and choose a model for each agent.",
+        faq_items=(
+            ("How do I use TrustedRouter with SonarQube Server?",
+             "An Instance Admin adds a Custom provider under Administration, Configuration, AI "
+             "capabilities, LLM providers, with endpoint https://api.trustedrouter.com/v1 and a "
+             "TrustedRouter key. Then each agent picks a model by ID."),
+            ("Does AI CodeFix use the TrustedRouter provider?",
+             "No. Sonar's docs say AI CodeFix has its own configuration and doesn't use the LLM "
+             "providers list."),
         ),
     ),
     "docs/claude-desktop": PublicPage(
@@ -7798,6 +7843,12 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "custom endpoint setup for the cloud coding agent, for Claude Code and Codex.",
         f"- [Amp with TrustedRouter](https://{domain}/docs/amp): "
         "custom URL connection in Model Routing, model name mapping and metadata overrides.",
+        f"- [Strix with TrustedRouter](https://{domain}/docs/strix): "
+        "environment variables for AI security scans, open-weight models and spend limits.",
+        f"- [Coder Agents with TrustedRouter](https://{domain}/docs/coder): "
+        "OpenAI Compatible provider setup for self-hosted coding agents.",
+        f"- [SonarQube Server with TrustedRouter](https://{domain}/docs/sonarqube): "
+        "Custom LLM provider setup, with a model per agent.",
         f"- [Claude Desktop with TrustedRouter](https://{domain}/docs/claude-desktop): "
         "gateway setup for Chat, Cowork and Code sessions, Claude models and the 1M context window.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "

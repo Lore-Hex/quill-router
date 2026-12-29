@@ -1590,6 +1590,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def amp_docs() -> str:
         return public_page_html(settings, "docs/amp")
 
+    @public_html_route("/docs/strix")
+    def strix_docs() -> str:
+        return public_page_html(settings, "docs/strix")
+
+    @public_html_route("/docs/coder")
+    def coder_docs() -> str:
+        return public_page_html(settings, "docs/coder")
+
+    @public_html_route("/docs/sonarqube")
+    def sonarqube_docs() -> str:
+        return public_page_html(settings, "docs/sonarqube")
+
     @public_html_route("/docs/claude-desktop")
     def claude_desktop_docs() -> str:
         return public_page_html(settings, "docs/claude-desktop")
