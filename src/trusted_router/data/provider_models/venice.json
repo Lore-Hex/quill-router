@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Venice models whose live /v1/models feed is ahead of the shared snapshot. Verified against https://api.venice.ai/api/v1/models on 2026-06-22.",
   "provider": "venice",
   "source": "https://api.venice.ai/api/v1/models?type=text",
-  "generated_at": "2026-12-29T16:09:35Z",
+  "generated_at": "2026-12-29T16:46:31Z",
   "model_count": 62,
   "models": [
     {
@@ -512,7 +512,7 @@
       "routable": true
     },
     {
-      "display_name": "Qwen 3.6 Plus Uncensored",
+      "display_name": "Qwen 3.6 Plus Unrestricted",
       "title": "qwen-3-6-plus",
       "model_type": "chat",
       "input_modalities": [
@@ -1292,7 +1292,7 @@
       "cached_input_token_price_per_m": 15000
     },
     {
-      "display_name": "DeepSeek V4.1 Flash Uncensored",
+      "display_name": "DeepSeek V4.1 Flash Unrestricted",
       "title": "deepseek-v4-1-flash-uncensored",
       "model_type": "chat",
       "input_modalities": [
@@ -1376,7 +1376,7 @@
       "cached_input_token_price_per_m": 375000
     },
     {
-      "display_name": "DeepSeek V4.1 Flash 1017 Uncensored",
+      "display_name": "DeepSeek V4.1 Flash 1017 Unrestricted",
       "title": "deepseek-v4-1-flash-1017-uncensored",
       "model_type": "chat",
       "input_modalities": [
@@ -1459,7 +1459,7 @@
       "cached_input_token_price_per_m": 93750
     },
     {
-      "display_name": "GLM 5.3 Flash Uncensored",
+      "display_name": "GLM 5.3 Flash Unrestricted",
       "title": "glm-5-3-flash-uncensored",
       "model_type": "chat",
       "input_modalities": [
@@ -1596,7 +1596,7 @@
       "cached_input_token_price_per_m": 7500
     },
     {
-      "display_name": "Venice Role Play Uncensored",
+      "display_name": "Venice Role Play Unrestricted",
       "title": "venice-uncensored-role-play",
       "model_type": "chat",
       "input_modalities": [

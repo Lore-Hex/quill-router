@@ -3,7 +3,7 @@
   "source": "https://api.novita.ai/openai/v1/models",
   "price_source": "https://novita.ai/pricing",
   "price_scale_to_microdollars_per_million_tokens": 100,
-  "generated_at": "2026-12-29T16:09:34Z",
+  "generated_at": "2026-12-29T16:46:31Z",
   "model_count": 195,
   "models": [
     {
@@ -1480,8 +1480,9 @@
       "replacement_model_id": "minimax/minimax-m3.1-flash",
       "cached_input_token_price_per_m": 600,
       "pricing_source": "https://api.novita.ai/openai/v1/models",
-      "routable": true,
-      "missing_since": "2026-12-29"
+      "routable": false,
+      "missing_since": "2026-12-29",
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "minimaxai/minimax-m1-80k",
