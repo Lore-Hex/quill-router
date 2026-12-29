@@ -54,7 +54,6 @@ FRIENDLI_DEEPSEEK_V32_RETIREMENT_AT = datetime(2026, 10, 24, 0, 0, tzinfo=UTC)
 CRUSOE_NEMOTRON_3_ULTRA_RETIREMENT_AT = datetime(2026, 7, 28, 18, 0, tzinfo=UTC)
 CRUSOE_SEPTEMBER_2026_RETIREMENT_AT = datetime(2026, 9, 13, 4, 0, tzinfo=UTC)
 WAFER_AUGUST_2026_RETIREMENT_AT = datetime(2026, 8, 17, 0, 0, tzinfo=UTC)
-WAFER_GLM52_RETIREMENT_AT = datetime(2026, 9, 5, 6, 59, tzinfo=UTC)
 WAFER_KIMI_K26_RETIREMENT_AT = datetime(2026, 9, 18, 19, 0, tzinfo=UTC)
 DEEPINFRA_TERMINUS_RETIREMENT_AT = datetime(2026, 8, 17, 0, 0, tzinfo=UTC)
 DEEPINFRA_QWEN3_235B_THINKING_RETIREMENT_AT = datetime(
@@ -2826,16 +2825,8 @@ _RETIREMENTS = (
         ),
         effective_at=WAFER_AUGUST_2026_RETIREMENT_AT,
     ),
-    # Wafer announced that standard GLM 5.2 retires from Serverless on Friday,
-    # 2026-09-04 at 23:59 Pacific. Pacific daylight time is UTC-7 on that date,
-    # so the exact announced cutoff is 2026-09-05 06:59 UTC. Retire only the
-    # Wafer route; equivalent GLM 5.2 routes on other providers are unaffected.
-    _Retirement(
-        provider="wafer",
-        model_ids=frozenset({"z-ai/glm-5.2"}),
-        upstream_ids=frozenset({"GLM-5.2"}),
-        effective_at=WAFER_GLM52_RETIREMENT_AT,
-    ),
+    # Wafer's GLM 5.2 retired on 2026-09-05 and is back on Serverless: its model
+    # API lists and serves it again (checked 2026-12-29), so it has no entry.
     # Wafer Serverless: September 18 at noon PDT (19:00 UTC). No replacement
     # was announced; preserve K2.6 identity on other providers.
     _Retirement(
