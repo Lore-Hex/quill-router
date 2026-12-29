@@ -304,8 +304,9 @@ def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
     serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
-    frozen = request_.pop("frozen", False)
-    prior = _sold(client, inference_key, "prior", **({"stage_d_reason": "ok"} if frozen else request_))
+    frozen = request_.get("frozen", False)
+    changes = {field: value for field, value in request_.items() if field != "frozen"}
+    prior = _sold(client, inference_key, "prior", **({"stage_d_reason": "ok"} if frozen else changes))
     if frozen:
         # As a stream's authorize stores them, and a heartbeat its route. They
         # would be what it pays, but for what this case changes.
@@ -316,7 +317,7 @@ def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
         )
         stored.selected_endpoint_id = TINFOIL_ENDPOINT
         assert billing_pricing_snapshot(stored) is not None
-        for field, value in request_.items():
+        for field, value in changes.items():
             setattr(stored, field, value)
         assert billing_pricing_snapshot(stored) is None
     before = _billing_state(inference_key, prior)
