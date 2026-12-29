@@ -105,8 +105,9 @@ type FleetConfig struct {
 	Within time.Duration
 	// Rate is how many workspaces a second a pass audits at most, and
 	// Deadline bounds each workspace's checks together, but for the winners
-	// check, each of whose reads it bounds by itself. A workspace whose
-	// checks fail is not tried again within the pass.
+	// check, each of whose reads it bounds by itself; what is left of Every
+	// bounds them too. A workspace whose checks fail is not tried again
+	// within the pass.
 	Rate     int
 	Deadline time.Duration
 	// Stale is how long a workspace may go unaudited before it is told
@@ -200,17 +201,22 @@ func (f *Fleet) Run(ctx context.Context) error {
 // due; the tenure forgotten if it does not.
 func (f *Fleet) round(ctx context.Context) {
 	if !f.owns() {
-		f.began = time.Time{}
-		clear(f.tried)
-		clear(f.audited)
-		clear(f.leasedSince)
-		clear(f.failingSince)
-		clear(f.checked)
+		f.forget()
 		return
 	}
 	if now := f.cfg.Clock(); f.began.IsZero() || now.Sub(f.began) >= f.cfg.Every {
 		f.pass(ctx, now)
 	}
+}
+
+// forget ends the tenure: the next pass begins at once, remembering nothing.
+func (f *Fleet) forget() {
+	f.began = time.Time{}
+	clear(f.tried)
+	clear(f.audited)
+	clear(f.leasedSince)
+	clear(f.failingSince)
+	clear(f.checked)
 }
 
 // owns says whether the node owns FleetKey in its latest view of the
@@ -247,13 +253,26 @@ func fleetOrder(due []store.FleetWorkspace, tried map[string]time.Time, changedS
 	return out
 }
 
+// errKeyMoved is a check that stopped because the node no longer owns
+// FleetKey, and errPassOver one that did because its pass's Every had passed.
+var (
+	errKeyMoved = errors.New("auditor: the fleet audit's key moved")
+	errPassOver = fmt.Errorf("auditor: the fleet audit's pass is over: %w", context.DeadlineExceeded)
+)
+
+// budget is how long a read that begins now may take: Deadline, or what is
+// left of the pass that began then, if that is less.
+func (f *Fleet) budget(began time.Time) time.Duration {
+	return min(f.cfg.Deadline, f.cfg.Every-f.cfg.Clock().Sub(began))
+}
+
 // pass reads the workspaces due and audits them in fleetOrder, at most Rate
 // a second, until they are done, Every has passed since it began, or the
 // node no longer owns the key; then it tells of the stale workspaces, unless
-// the key moved, and writes its summary. It writes its line with its counts
-// so far as it begins and at least every Progress as it goes. A read of the
-// workspaces due that fails writes no line, and is tried again at the next
-// round.
+// the key moved, which ends the tenure, and writes its summary. It writes its
+// line with its counts so far as it begins and at least every Progress as it
+// goes. A read of the workspaces due that fails writes no line, and is tried
+// again at the next round.
 func (f *Fleet) pass(ctx context.Context, began time.Time) {
 	since := began.Add(-f.cfg.Within)
 	dctx, cancel := context.WithTimeout(ctx, f.cfg.Deadline)
@@ -289,6 +308,22 @@ func (f *Fleet) pass(ctx context.Context, began time.Time) {
 	}
 	wrote := line(false)
 	moved := false
+	// goOn is asked before each workspace and before each read of its
+	// leases' winners: whether the pass still has its key and its time. It writes the
+	// line that is due.
+	goOn := func() error {
+		if !f.owns() {
+			moved = true
+			return errKeyMoved
+		}
+		if f.budget(began) <= 0 {
+			return errPassOver
+		}
+		if f.cfg.Clock().Sub(wrote) >= f.cfg.Progress {
+			wrote = line(false)
+		}
+		return nil
+	}
 	interval := time.Second / time.Duration(f.cfg.Rate)
 	var last time.Time
 	for _, w := range fleetOrder(due, f.tried, since) {
@@ -297,20 +332,16 @@ func (f *Fleet) pass(ctx context.Context, began time.Time) {
 		if !last.IsZero() && f.cfg.sleep(ctx, last.Add(interval).Sub(f.cfg.Clock())) != nil {
 			break
 		}
-		if ctx.Err() != nil || f.cfg.Clock().Sub(began) >= f.cfg.Every {
+		if ctx.Err() != nil || goOn() != nil {
 			break
-		}
-		if !f.owns() {
-			moved = true
-			break
-		}
-		if f.cfg.Clock().Sub(wrote) >= f.cfg.Progress {
-			wrote = line(false)
 		}
 		last = f.cfg.Clock()
 		f.tried[w.Workspace] = last
-		found, ok := f.audit(ctx, w.Workspace, began)
+		found, ok := f.audit(ctx, w.Workspace, began, goOn)
 		faults += found
+		if moved {
+			break
+		}
 		if !ok {
 			failed++
 			if _, failing := f.failingSince[w.Workspace]; !failing {
@@ -325,6 +356,8 @@ func (f *Fleet) pass(ctx context.Context, began time.Time) {
 			leasedAudited++
 		}
 	}
+	// The key may have moved during the last workspace's checks.
+	moved = moved || !f.owns()
 	if !moved && ctx.Err() == nil {
 		now := f.cfg.Clock()
 		for _, w := range slices.Sorted(maps.Keys(named)) {
@@ -344,6 +377,9 @@ func (f *Fleet) pass(ctx context.Context, began time.Time) {
 		}
 	}
 	line(true)
+	if moved {
+		f.forget()
+	}
 }
 
 // winnersLeases is how many leases the winners check reads the packs of at a
@@ -357,14 +393,18 @@ const winnersLeases = 20
 // is read again only when its row is not the one checked, or when the read it
 // was part of found a problem, so a fault is told at every pass while it
 // lasts. So a pass reads what the workspace booked since the last one, and
-// not the seven days that its leases are kept. Each read has a Deadline of
-// its own, and the pass's hour, from began, ends them all: a workspace whose
-// leases a pass did not get through is not audited, and the next pass goes on
-// from there. The problems found before a read that failed are returned with
-// its error.
-func (f *Fleet) winners(ctx context.Context, workspace string, began time.Time) ([]string, error) {
+// not the seven days that its leases are kept. Each read of winners begins
+// only while goOn says so, and each read has a budget of its own: a workspace
+// whose leases a pass did not get through is not audited, and the next pass
+// goes on from there. The problems found before a read that failed are
+// returned with its error.
+func (f *Fleet) winners(ctx context.Context, workspace string, began time.Time, goOn func() error) ([]string, error) {
 	within := func(read func(context.Context) error) error {
-		ctx, cancel := context.WithTimeout(ctx, f.cfg.Deadline)
+		budget := f.budget(began)
+		if budget <= 0 {
+			return errPassOver
+		}
+		ctx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
 		return read(ctx)
 	}
@@ -390,8 +430,8 @@ func (f *Fleet) winners(ctx context.Context, workspace string, began time.Time) 
 	}
 	var problems []string
 	for batch := range slices.Chunk(append(live, closed...), winnersLeases) {
-		if f.cfg.Clock().Sub(began) >= f.cfg.Every {
-			return problems, fmt.Errorf("auditor: the pass's %v is up: %w", f.cfg.Every, context.DeadlineExceeded)
+		if err := goOn(); err != nil {
+			return problems, err
 		}
 		ids := make([]string, len(batch))
 		for i, l := range batch {
@@ -402,7 +442,7 @@ func (f *Fleet) winners(ctx context.Context, workspace string, began time.Time) 
 			found, err = f.cfg.Store.CheckLeaseWinners(ctx, workspace, ids)
 			return err
 		}); err != nil {
-			return problems, err
+			return append(problems, found...), err
 		}
 		problems = append(problems, found...)
 		for _, l := range batch {
@@ -415,15 +455,15 @@ func (f *Fleet) winners(ctx context.Context, workspace string, began time.Time) 
 }
 
 // audit runs a workspace's checks, the winners check by winners and the
-// others under one Deadline, each one read-only transaction, and tells of
+// others under one budget, each one read-only transaction, and tells of
 // each check whose rows break it. It returns the faults told and whether
 // every check ran: a check that fails is logged by its class alone, as the
 // auditor's other lines are, and not run again within the pass. A check the
 // store refuses on what the rows hold (credit rows that are not shards 0 to
 // n-1, sums past int64) is a fault.
-func (f *Fleet) audit(ctx context.Context, workspace string, began time.Time) (faults int, ok bool) {
+func (f *Fleet) audit(ctx context.Context, workspace string, began time.Time, goOn func() error) (faults int, ok bool) {
 	pass := ctx
-	ctx, cancel := context.WithTimeout(ctx, f.cfg.Deadline)
+	ctx, cancel := context.WithTimeout(ctx, f.budget(began))
 	defer cancel()
 	ok = true
 	checks := []struct {
@@ -436,9 +476,9 @@ func (f *Fleet) audit(ctx context.Context, workspace string, began time.Time) (f
 			_, err := f.cfg.Store.AuditSums(ctx, w)
 			return nil, err
 		}},
-		// The last, since it may take many Deadlines: the others have theirs
+		// The last, since it may take many budgets: the others have theirs
 		// whatever it needs.
-		{CheckWinners, func(_ context.Context, w string) ([]string, error) { return f.winners(pass, w, began) }},
+		{CheckWinners, func(_ context.Context, w string) ([]string, error) { return f.winners(pass, w, began, goOn) }},
 	}
 	for _, c := range checks {
 		problems, err := c.run(ctx, workspace)
@@ -447,7 +487,7 @@ func (f *Fleet) audit(ctx context.Context, workspace string, began time.Time) (f
 		}
 		if err != nil {
 			ok = false
-			if pass.Err() == nil {
+			if pass.Err() == nil && !errors.Is(err, errKeyMoved) {
 				f.j.printf("fleet "+c.name, "auditor: fleet audit: the %s check of a workspace failed: %s", c.name,
 					errorClass(err))
 			}

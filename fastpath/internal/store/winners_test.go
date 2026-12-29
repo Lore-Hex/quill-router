@@ -3,13 +3,19 @@ package store
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/spanner/apiv1/spannerpb"
-	"google.golang.org/protobuf/proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -43,34 +49,46 @@ func TestTheWinnersOfTheLeasesNamed(t *testing.T) {
 	elsewhere := booked(seedWorkspace(t, 1000), 1, 1)
 	execLease(t, closed, closeIt)
 	execLease(t, more, `UPDATE tr_lease SET consumed = consumed + 2 WHERE workspace_id = @w AND lease_id = @l`)
-	twiceProblem := fmt.Sprintf("lease %s decides authorization auth twice: settle in pack 1 and settle in pack 2", twice.LeaseID)
-	moreProblem := fmt.Sprintf("lease %s's retained packs charge 5, and its rows book 7 (7 on the donors and 0 past them)", more.LeaseID)
+	// Each problem by what it must name: its lease, and the authorization
+	// decided twice, or what the packs charge and the row books.
+	twiceProblem, moreProblem := []string{twice.LeaseID, "auth", "1", "2"}, []string{more.LeaseID, "5", "7"}
+	tells := func(got []string, want ...[]string) bool {
+		word := func(text, name string) bool {
+			return regexp.MustCompile(`(^|[^\w-])` + regexp.QuoteMeta(name) + `($|[^\w-])`).MatchString(text)
+		}
+		for _, names := range want {
+			if !slices.ContainsFunc(got, func(text string) bool {
+				return !slices.ContainsFunc(names, func(name string) bool { return !word(text, name) })
+			}) {
+				return false
+			}
+		}
+		return len(got) == len(want)
+	}
 	for _, tc := range []struct {
 		name string
 		of   []string
-		want []string
+		want [][]string
 	}{
 		{"none", nil, nil},
 		{"the open one", []string{open.LeaseID}, nil},
 		{"the closed one", []string{closed.LeaseID}, nil},
 		{"both that agree", []string{closed.LeaseID, open.LeaseID}, nil},
-		{"the one that decides twice", []string{twice.LeaseID}, []string{twiceProblem}},
-		{"the one that books more", []string{more.LeaseID}, []string{moreProblem}},
-		{"it and one that agrees", []string{more.LeaseID, open.LeaseID}, []string{moreProblem}},
+		{"the one that decides twice", []string{twice.LeaseID}, [][]string{twiceProblem}},
+		{"the one that books more", []string{more.LeaseID}, [][]string{moreProblem}},
+		{"it and one that agrees", []string{more.LeaseID, open.LeaseID}, [][]string{moreProblem}},
 		{"one of no lease", []string{NewLeaseID(), closed.LeaseID}, nil},
 		{"another workspace's", []string{elsewhere.LeaseID}, nil},
 		{"all, and that one", []string{more.LeaseID, elsewhere.LeaseID, twice.LeaseID, open.LeaseID, closed.LeaseID},
-			[]string{twiceProblem, moreProblem}},
+			[][]string{twiceProblem, moreProblem}},
 	} {
 		got, err := s.CheckLeaseWinners(ctx, ws, tc.of)
-		if err != nil || !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(tc.want))) {
+		if err != nil || !tells(got, tc.want...) {
 			t.Errorf("%s: %q %v, want %q", tc.name, got, err, tc.want)
 		}
 	}
-	all, err := s.CheckWinners(ctx, ws)
-	if want := []string{twiceProblem, moreProblem}; err != nil ||
-		!slices.Equal(slices.Sorted(slices.Values(all)), slices.Sorted(slices.Values(want))) {
-		t.Errorf("CheckWinners: %q %v, want %q", all, err, want)
+	if all, err := s.CheckWinners(ctx, ws); err != nil || !tells(all, twiceProblem, moreProblem) {
+		t.Errorf("CheckWinners: %q %v, want %q and %q", all, err, twiceProblem, moreProblem)
 	}
 
 	// The rows it is told which leases to name from: the workspace's own,
@@ -93,9 +111,9 @@ func TestTheWinnersOfTheLeasesNamed(t *testing.T) {
 }
 
 // TestTheWinnersOfLeasesNamedAreReadInOneSnapshot, without a database: the
-// packs and the rows are asked for in one read-only transaction, at low
-// priority, each for the workspace and the leases named and those alone; and
-// with none named nothing is asked.
+// packs and the rows are asked for in one strong read-only transaction, at
+// low priority, each for the workspace and the leases named and those alone;
+// and with none named nothing is asked.
 func TestTheWinnersOfLeasesNamedAreReadInOneSnapshot(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
@@ -104,12 +122,26 @@ func TestTheWinnersOfLeasesNamedAreReadInOneSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx := []byte("the snapshot")
+	// began are the options of each transaction begun, by its ID, by a call
+	// of its own or with the first query.
+	var mu sync.Mutex
+	began := map[string]*spannerpb.TransactionOptions{}
+	begin := func(options *spannerpb.TransactionOptions) *spannerpb.Transaction {
+		mu.Lock()
+		defer mu.Unlock()
+		id := fmt.Sprintf("transaction %d", len(began)+1)
+		began[id] = options
+		return &spannerpb.Transaction{Id: []byte(id), ReadTimestamp: timestamppb.New(time.Unix(1, 0))}
+	}
 	fake.SetHandlers(storetest.FakeHandlers{
+		BeginTransaction: func(_ context.Context, req *spannerpb.BeginTransactionRequest) (*spannerpb.Transaction, error) {
+			return begin(req.GetOptions()), nil
+		},
 		ExecuteStreamingSql: func(req *spannerpb.ExecuteSqlRequest, stream spannerpb.Spanner_ExecuteStreamingSqlServer) error {
 			meta := &spannerpb.ResultSetMetadata{RowType: &spannerpb.StructType{}}
-			if req.GetTransaction().GetBegin() != nil {
-				meta.Transaction = &spannerpb.Transaction{Id: tx}
+			if options := req.GetTransaction().GetBegin(); options != nil {
+				meta.Transaction = begin(options)
+				req.Transaction.Selector = &spannerpb.TransactionSelector_Id{Id: meta.Transaction.Id}
 			}
 			return storetest.SendRows(stream, meta, nil, nil)
 		},
@@ -120,30 +152,74 @@ func TestTheWinnersOfLeasesNamedAreReadInOneSnapshot(t *testing.T) {
 	if got, err := s.CheckLeaseWinners(ctx, "ws", []string{"l-2", "l-1"}); err != nil || len(got) != 0 {
 		t.Fatalf("CheckLeaseWinners: %v %v", got, err)
 	}
-	want, err := structpb.NewStruct(map[string]any{"w": "ws", "leases": []any{"l-2", "l-1"}})
+	asked := fake.StreamingSQLs()
+	if len(asked) != 2 || len(began) != 1 {
+		t.Fatalf("%d queries in %d transactions, want the packs' and the rows' in one", len(asked), len(began))
+	}
+	for id, options := range began {
+		if !options.GetReadOnly().GetStrong() {
+			t.Errorf("the transaction %q was begun as %v, want a strong read-only one", id, options)
+		}
+		for i, req := range asked {
+			if string(req.GetTransaction().GetId()) != id {
+				t.Errorf("query %d ran in %v, want %q", i, req.GetTransaction(), id)
+			}
+			if p := req.GetRequestOptions().GetPriority(); p != spannerpb.RequestOptions_PRIORITY_LOW {
+				t.Errorf("query %d has priority %v", i, p)
+			}
+			params := req.GetParams().AsMap()
+			leases, _ := params["leases"].([]any)
+			slices.SortFunc(leases, func(a, b any) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) })
+			if want := map[string]any{"w": "ws", "leases": []any{"l-1", "l-2"}}; !reflect.DeepEqual(params, want) {
+				t.Errorf("query %d has the parameters %v, want %v", i, params, want)
+			}
+		}
+	}
+}
+
+// TestAProblemIsToldThoughTheNextReadFails, without a database: what the
+// packs alone show, an authorization decided twice, is returned with the
+// error of the rows' read, and with that of a later pack that does not
+// decode.
+func TestAProblemIsToldThoughTheNextReadFails(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
+	defer cancel()
+	fake, client := storetest.StartFakeSpanner(t)
+	s, err := New(client, testConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-	asked := fake.StreamingSQLs()
-	if len(asked) != 2 {
-		t.Fatalf("%d queries, want the packs' and the rows'", len(asked))
-	}
-	for i, req := range asked {
-		if !proto.Equal(req.GetParams(), want) {
-			t.Errorf("query %d has the parameters %v, want %v", i, req.GetParams(), want)
+	const pack = `{"v":1,"winners":[{"a":"auth","kind":"settle","charge":5,"record_id":"o1"}]}`
+	for _, tc := range []struct {
+		name  string
+		packs []string
+		rows  error
+	}{
+		{"the rows' read", []string{pack, pack}, status.Error(codes.PermissionDenied, "no")},
+		{"a later pack", []string{pack, pack, "not a pack"}, nil},
+	} {
+		fake.SetHandlers(storetest.FakeHandlers{
+			ExecuteStreamingSql: func(req *spannerpb.ExecuteSqlRequest, stream spannerpb.Spanner_ExecuteStreamingSqlServer) error {
+				if !strings.Contains(req.GetSql(), "tr_lease_winners") {
+					return tc.rows
+				}
+				meta := fake.BeginMetadata(req.GetTransaction(), []*spannerpb.StructType_Field{
+					storetest.Field("lease_id", spannerpb.TypeCode_STRING),
+					storetest.Field("commit_version", spannerpb.TypeCode_INT64),
+					storetest.Field("pack", spannerpb.TypeCode_BYTES),
+					storetest.Field("winner_count", spannerpb.TypeCode_INT64),
+				})
+				var rows [][]*structpb.Value
+				for i, body := range tc.packs {
+					rows = append(rows, []*structpb.Value{storetest.StrVal("l-1"), storetest.Int64Val(int64(i + 1)),
+						storetest.BytesVal([]byte(body)), storetest.Int64Val(1)})
+				}
+				return storetest.SendRows(stream, meta, rows, nil)
+			},
+		})
+		got, err := s.CheckLeaseWinners(ctx, "ws", []string{"l-1"})
+		if err == nil || len(got) != 1 || !strings.Contains(got[0], "l-1") || !strings.Contains(got[0], "auth") {
+			t.Errorf("%s failed: %q %v, want the authorization decided twice and the error", tc.name, got, err)
 		}
-		if p := req.GetRequestOptions().GetPriority(); p != spannerpb.RequestOptions_PRIORITY_LOW {
-			t.Errorf("query %d has priority %v", i, p)
-		}
-	}
-	begin := asked[0].GetTransaction().GetBegin()
-	if begin.GetReadOnly() == nil {
-		// The client may begin it by its own call, and name it in both.
-		if fake.BeginCount() != 1 || len(asked[0].GetTransaction().GetId()) == 0 ||
-			string(asked[0].GetTransaction().GetId()) != string(asked[1].GetTransaction().GetId()) {
-			t.Errorf("the queries ran in %v and %v", asked[0].GetTransaction(), asked[1].GetTransaction())
-		}
-	} else if string(asked[1].GetTransaction().GetId()) != string(tx) {
-		t.Errorf("the rows were read in %v, not in the packs' snapshot", asked[1].GetTransaction())
 	}
 }

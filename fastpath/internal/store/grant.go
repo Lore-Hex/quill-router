@@ -636,7 +636,8 @@ func (s *Store) CheckLeaseWinners(ctx context.Context, workspace string, leases 
 }
 
 // checkWinners is both checks: which is the condition on the leases' IDs,
-// the same on their packs and their rows, whose parameters are params.
+// the same on their packs and their rows, whose parameters are params. The
+// problems found before a read that fails are returned with its error.
 func (s *Store) checkWinners(ctx context.Context, which string, params map[string]any) ([]string, error) {
 	ro := s.client.ReadOnlyTransaction()
 	defer ro.Close()
@@ -679,7 +680,7 @@ func (s *Store) checkWinners(ctx context.Context, which string, params map[strin
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return problems, err
 	}
 	err = ro.QueryWithOptions(ctx, spanner.Statement{
 		SQL:    `SELECT lease_id, consumed, fault_usage FROM tr_lease WHERE workspace_id = @w` + which + ` ORDER BY lease_id`,
@@ -701,7 +702,7 @@ func (s *Store) checkWinners(ctx context.Context, which string, params map[strin
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return problems, err
 	}
 	return problems, nil
 }
