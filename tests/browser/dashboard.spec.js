@@ -698,7 +698,7 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
   const trustedRouteLabels = await picker.locator(".provider-route").allTextContents();
   expect(trustedRouteLabels.length).toBeGreaterThan(0);
   expect(trustedRouteLabels.every((label) =>
-    /^(Tinfoil|Privatemode) · Trusted$/.test(label),
+    /^(Tinfoil|Privatemode|Maple) · Trusted$/.test(label),
   )).toBe(true);
 
   await picker.locator("#privacy").selectOption("2");
@@ -1311,6 +1311,40 @@ for (const width of [390, 1110]) {
     expect(await directory.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
   });
 
+  test(`model picker keeps Jev labeled in a crowded grade at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.route("**/choose/catalog.json", async (route) => {
+      const payload = await (await route.fetch()).json();
+      const jev = payload.decisions.find((d) => d.id === "typesafe-ai/jev");
+      payload.decisions = [jev, ...Array.from({ length: 20 }, (_, i) => ({
+        ...jev, id: `example/neighbor-${i}`, decision_index: null,
+      }))];
+      await route.fulfill({ json: payload });
+    });
+    await page.goto("/static/choose-app.html");
+    const marker = page.locator('#triangle [data-decision-id="typesafe-ai/jev"]');
+    await expect(marker).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const label = marker.locator(".model-caption");
+    await expect(label).toHaveText("Jev");
+    await expect(label).toBeVisible();
+    expect(await label.evaluate((node) => {
+      const chart = node.ownerSVGElement;
+      const a = node.getBoundingClientRect();
+      const bounds = chart.getBoundingClientRect();
+      const obstacles = chart.querySelectorAll(".model-caption, g[role=img] > [fill=transparent]");
+      return a.left >= bounds.left && a.right <= bounds.right && a.top >= bounds.top && a.bottom <= bounds.bottom
+        && [...obstacles].every((other) => {
+          const b = other.getBoundingClientRect();
+          return other === node || a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom;
+        });
+    })).toBe(true);
+    await page.locator("#includeDecisions").uncheck();
+    await expect(marker).toHaveCount(0);
+    await page.locator("#includeDecisions").check();
+    await expect(label).toBeVisible();
+  });
+
   test(`model picker has no horizontal overflow at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/static/choose-app.html");
@@ -1319,6 +1353,7 @@ for (const width of [390, 1110]) {
     await expect(page.locator("#triangle [data-decision-leader]")).toHaveCount(1);
     await page.evaluate(async () => { await document.fonts.ready; });
     const labels = page.locator("#triangle .model-caption");
+    await expect(page.locator('#triangle [data-decision-id="typesafe-ai/jev"] .model-caption')).toBeVisible();
     await expect(labels.first()).toBeVisible();
     const collisions = await labels.evaluateAll((nodes) => {
       const boxes = nodes.map((node) => node.getBoundingClientRect());

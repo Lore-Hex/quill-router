@@ -33,7 +33,7 @@ MUTATIONS = [
          'if not settings.async_settle_admission_enabled or modes not in'),
     ])], 'test_snapshot_dispatch_after_admission_rollback[sync-fresh-rollback]'),
     ('remove-atomic-check', [(STORAGE, [
-        ('    statements.append(async_reservation_admission_statement(pt, row))', ''),
+        ('    statements.append(admission_builder(pt, row))', ''),
         ('[*intent_insert_counts(statements), (1,)]', 'intent_insert_counts(statements)'),
         ('if len(actual) == len(statements) and actual[-1] == 0:', 'if False:'),
     ])], 'test_admission_miss_rolls_back'),
@@ -81,11 +81,9 @@ MUTATIONS = [
         ('started + (2 if synchronous else 0.5)', 'started + 2'),
     ])], 'test_budget_includes_admission_and_retries'),
     ('skip-status-owner-check', [('src/trusted_router/routes/settlements.py', [
-        ('if row is None or row.async_version != 1 or row.workspace_id != principal.workspace.id:',
-         'if row is None or row.async_version != 1:'),
-        ('if (auth is None or auth.workspace_id != principal.workspace.id\n'
-         '                or principal.api_key is None or auth.key_hash != principal.api_key.hash):',
-         'if auth is None:'),
+        ('        if row is not None and row.workspace_id != principal.workspace.id:\n'
+         '            row = None\n', ''),
+        ('if auth is None or (auth.workspace_id, auth.key_hash) != asker:', 'if auth is None:'),
     ])], 'test_drain_and_status_ownership[settle]'),
     ('refresh-fence', [('src/trusted_router/storage_gcp_settle_outbox.py', [
         ('("AND async_version IS NULL " if self._async_fence else "")', '""'),
@@ -94,8 +92,8 @@ MUTATIONS = [
         ('or parsed.aud != key.aud or parsed.aud != "router-settlement"', ''),
     ])], 'test_lookup_ticket_rejects_other_audience'),
     ('status-key', [('src/trusted_router/routes/settlements.py', [
-        ('or principal.api_key is None or auth.key_hash != principal.api_key.hash',
-         'or principal.api_key is None'),
+        ('(auth.workspace_id, auth.key_hash) != asker',
+         'auth.workspace_id != principal.workspace.id or principal.api_key is None'),
     ])], 'test_drain_and_status_ownership[settle]'),
     ('fence-when-protection-off', [('src/trusted_router/storage_gcp_counter_dml.py', [
         ('if outbox_available and async_fence:', 'if outbox_available:'),
@@ -136,7 +134,7 @@ MUTATIONS = [
         ]),
     ], 'test_legacy_retry_preserves_accepted_amount[settle-False-False]'),
     ('second-cleanup-budget', [('src/trusted_router/storage_gcp_io.py', [
-        ('if getattr(transaction, "_tr_async_cleanup_attempted", False):', 'if False:'),
+        ('if getattr(transaction, "_tr_async_cleanup_attempted", False) is True:', 'if False:'),
     ])], 'test_late_batch_cleanup_chain_has_one_budget[True]'),
     ('insert-uniqueness-fake', [('tests/fakes/spanner.py', [
         ('raise FakeAlreadyExists(str(pk))  # duplicate PK', 'pass  # duplicate PK mutant'),

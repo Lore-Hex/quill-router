@@ -168,7 +168,7 @@ def test_maple_authorization_does_not_infer_the_gateways_origin(
         body_region=origin,
     )
     plan = plan_route(request, Settings(environment="test"), region="us-central1")
-    if privacy == "trusted":
+    if privacy == "trusted" and model == "amazon/ergo":
         with pytest.raises(HTTPException) as rejected:
             resolve_candidates(plan, request, region="us-central1", at=datetime(2026, 10, 29, tzinfo=UTC))
         assert rejected.value.status_code == 400

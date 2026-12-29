@@ -1,6 +1,6 @@
 import sqlite3
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -27,6 +27,62 @@ class Object:
         self.data = data
         self.gen += 1
         return SimpleNamespace(status_code=200, json=lambda: {"generation": str(self.gen)})
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    naps = []
+    monkeypatch.setattr(cloud.time, "sleep", naps.append)
+    return naps
+
+
+class Throttled(Object):
+    """Refuses the next `refusals` writes with 429, as Cloud Storage does."""
+
+    def __init__(self, refusals):
+        super().__init__()
+        self.refusals = refusals
+        self.posts = 0
+
+    def post(self, url, params, data, **kwargs):
+        self.posts += 1
+        if self.refusals:
+            self.refusals -= 1
+            return SimpleNamespace(status_code=429)
+        return super().post(url, params, data, **kwargs)
+
+
+def test_ledger_write_retries_429_then_commits(no_sleep):
+    db = worker.ledger(":memory:")
+    http = Throttled(2)
+    store = cloud.LedgerStore("live", http)
+    store.checkpoint(db)
+    assert (http.posts, http.gen, store.generation) == (3, 1, 1)
+    assert no_sleep[:1] == [1] and 2 in no_sleep
+
+
+def test_ledger_write_gives_up_after_bounded_429s():
+    db = worker.ledger(":memory:")
+    http = Throttled(99)
+    store = cloud.LedgerStore("live", http)
+    with pytest.raises(RuntimeError, match="ledger commit 429"):
+        store.checkpoint(db)
+    assert http.posts == len(cloud.RETRY_429) + 1 and http.gen == 0
+
+
+def test_ledger_writes_are_spaced_and_other_errors_stay_fatal(no_sleep, monkeypatch):
+    db = worker.ledger(":memory:")
+    clock = iter([100.0, 100.2, 101.3, 200.0, 200.0])
+    monkeypatch.setattr(cloud.time, "monotonic", lambda: next(clock))
+    http = Object()
+    store = cloud.LedgerStore("live", http)
+    store.checkpoint(db)  # first write: no wait
+    store.checkpoint(db)  # 0.2s after the first: waits the rest of the spacing
+    assert no_sleep == [pytest.approx(cloud.WRITE_SPACING - 0.2)]
+    stale = cloud.LedgerStore("live", http)  # generation 0 is now stale
+    with pytest.raises(RuntimeError, match="ledger commit 412"):
+        stale.checkpoint(db)
+    assert http.gen == 2
 
 
 def replica(http):
@@ -142,7 +198,7 @@ def test_verify_does_not_send_or_enroll(monkeypatch, mode):
     monkeypatch.setattr(cloud, "LedgerStore", lambda key: store)
     for name in ["session", "connect", "reputation_gate", "preflight", "eligible", "validate"]:
         monkeypatch.setattr(cloud, name, Mock())
-    monkeypatch.setattr(cloud, "time", SimpleNamespace(time=lambda: T))
+    monkeypatch.setattr(cloud, "time", SimpleNamespace(time=lambda: T, monotonic=lambda: 0))
     ses = cloud.connect.return_value
     ses.get_message_insights.return_value = {"Insights": [{"Events": [{"Type": "DELIVERY"}]}]}
     monkeypatch.setattr(cloud, "tick", Mock(side_effect=AssertionError))
@@ -151,6 +207,35 @@ def test_verify_does_not_send_or_enroll(monkeypatch, mode):
     ses.get_message_insights.assert_called_once_with(MessageId="confirmed")
     store.checkpoint.assert_called_once()
     assert store.checkpoint.call_args.args[0].serialize() == db.serialize()
+
+
+def test_a_live_run_begins_no_turn_two_minutes_after_it_began(monkeypatch):
+    db = worker.ledger(":memory:")
+    db.commit()
+    store = Mock(generation=17)
+    store.load.side_effect = lambda target: target.deserialize(db.serialize())
+    now, tick = [1000], Mock(return_value=3)
+
+    def slow(answer=None):
+        """What comes before the first turn takes some of the two minutes, whatever it is."""
+
+        def call(*_args, **_kw):
+            now[0] += 10
+            return answer
+
+        return call
+
+    monkeypatch.setenv("CLOUD_RUN_JOB", "trusted-router-welcome")
+    monkeypatch.setenv("WELCOME_LIVE", "welcome-v1")
+    monkeypatch.setattr(cloud, "time", SimpleNamespace(time=lambda: T, monotonic=lambda: now[0]))
+    monkeypatch.setattr(cloud, "CloudReader", slow(MagicMock()))
+    monkeypatch.setattr(cloud, "LedgerStore", slow(store))
+    for name in ["session", "connect", "preflight", "reputation_gate", "refresh", "validate"]:
+        monkeypatch.setattr(cloud, name, slow())
+    monkeypatch.setattr(cloud, "counts", lambda db: {})
+    monkeypatch.setattr(cloud, "tick", tick)
+    cloud.run_job("live")
+    assert tick.call_count == 1 and tick.call_args.kwargs["until"] == 1120
 
 
 def test_verification_requires_real_delivery_history():

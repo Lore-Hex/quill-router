@@ -26,10 +26,12 @@ from trusted_router.storage_models import (
 from trusted_router.trust_tiers import (
     TRUST_PAUSE_CAUSES,
     adverse_event_from_payload,
+    adverse_event_latches,
     adverse_event_payload,
     adverse_restamp_wins,
     adverse_transition_outcome,
     compute_trust_tier,
+    mark_waiting_payload,
     payment_recovery_target,
     validate_adverse_event,
 )
@@ -343,15 +345,9 @@ def absorb_unrecovered_recovery_tx(
         remaining -= take
     # A strong sum after our guarded updates is the authoritative cause-clear
     # predicate, including claims that this credit did not fully absorb.
-    debt_rows = list(
-        transaction.execute_sql(
-            "SELECT COALESCE(SUM(unrecovered_micro),0) FROM tr_trust_event "
-            "WHERE workspace_id=@pk AND kind='payment'",
-            params={"pk": workspace_id},
-            param_types={"pk": param_types.STRING},
-        )
+    still_unrecovered = _has_unrecovered_principal_tx(
+        transaction, param_types, workspace_id=workspace_id
     )
-    still_unrecovered = bool(debt_rows and int(debt_rows[0][0] or 0) > 0)
     _sync_principal_recovery_pause_tx(
         transaction,
         param_types,
@@ -416,6 +412,63 @@ def _debit_available_principal_tx(
     return debited
 
 
+def _latch_for_fraud_tx(
+    transaction: Any,
+    param_types: Any,
+    *,
+    workspace_id: str,
+    now: dt.datetime,
+    read_entity_tx: Callable[..., Any],
+) -> None:
+    """Set the write-once fraud latch on every active shard that lacks it."""
+
+    account = read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
+    if account is None:
+        raise RuntimeError("payment fact has no credit account")
+    shard_count = credit_shard_count(account)
+    rows = list(
+        transaction.execute_sql(
+            "SELECT shard, trust_latched_at FROM tr_credit_balance "
+            "WHERE workspace_id=@pk AND shard>=0 AND shard<@shard_count ORDER BY shard",
+            params={"pk": workspace_id, "shard_count": shard_count},
+            param_types={"pk": param_types.STRING, "shard_count": param_types.INT64},
+        )
+    )
+    if [int(row[0]) for row in rows] != list(range(shard_count)):
+        raise RuntimeError("configured tr_credit_balance shard set is incomplete")
+    if all(row[1] is not None for row in rows):
+        # Providers repeat an observation many times; only the first writes.
+        return
+    latched = transaction.execute_update(
+        "UPDATE tr_credit_balance SET trust_latched_at=COALESCE(trust_latched_at,@now), "
+        "updated_at=@now WHERE workspace_id=@pk AND shard>=0 AND shard<@shard_count",
+        params={"now": now, "pk": workspace_id, "shard_count": shard_count},
+        param_types={
+            "now": param_types.TIMESTAMP,
+            "pk": param_types.STRING,
+            "shard_count": param_types.INT64,
+        },
+    )
+    if int(latched) != shard_count:
+        raise RuntimeError("adverse latch did not cover every active shard")
+
+
+def _has_unrecovered_principal_tx(
+    transaction: Any, param_types: Any, *, workspace_id: str
+) -> bool:
+    """Whether any payment of the workspace still has an unpaid recovery claim."""
+
+    rows = list(
+        transaction.execute_sql(
+            "SELECT COALESCE(SUM(unrecovered_micro),0) FROM tr_trust_event "
+            "WHERE workspace_id=@pk AND kind='payment'",
+            params={"pk": workspace_id},
+            param_types={"pk": param_types.STRING},
+        )
+    )
+    return bool(rows and int(rows[0][0] or 0) > 0)
+
+
 def apply_adverse_trust_event_tx(
     transaction: Any,
     param_types: Any,
@@ -425,7 +478,12 @@ def apply_adverse_trust_event_tx(
     read_entity_tx: Callable[..., Any],
     write_entity_tx: Callable[..., Any],
 ) -> AdverseTrustResult | None:
-    """Apply fact, latch, recovery, and pause in one local transaction."""
+    """Apply fact, fraud latch, recovery, and pause in one local transaction.
+
+    The latch is set by every observation ``adverse_event_latches`` calls
+    evidence of fraud, applied or not; recovery and pause follow every applied
+    one.
+    """
 
     validate_adverse_event(event)
     payment = _read_payment_tx(
@@ -454,6 +512,11 @@ def apply_adverse_trust_event_tx(
     if existing is not None and existing.kind != event.kind:
         return AdverseTrustResult(
             "illegal", workspace_id=workspace_id, provider=event.provider
+        )
+    if adverse_event_latches(event):
+        _latch_for_fraud_tx(
+            transaction, param_types, workspace_id=workspace_id, now=now,
+            read_entity_tx=read_entity_tx,
         )
     transition = adverse_transition_outcome(
         kind=event.kind,
@@ -576,18 +639,6 @@ def apply_adverse_trust_event_tx(
     if account is None:
         raise RuntimeError("payment fact has no credit account")
     shard_count = credit_shard_count(account)
-    latched = transaction.execute_update(
-        "UPDATE tr_credit_balance SET trust_latched_at=COALESCE(trust_latched_at,@now), "
-        "updated_at=@now WHERE workspace_id=@pk AND shard>=0 AND shard<@shard_count",
-        params={"now": now, "pk": workspace_id, "shard_count": shard_count},
-        param_types={
-            "now": param_types.TIMESTAMP,
-            "pk": param_types.STRING,
-            "shard_count": param_types.INT64,
-        },
-    )
-    if int(latched) != shard_count:
-        raise RuntimeError("adverse latch did not cover every active shard")
     adverse_rows = list(
         transaction.execute_sql(
             "SELECT " + ", ".join(TRUST_EVENT_COLUMNS) + " FROM tr_trust_event "  # noqa: S608 - fixed column tuple.
@@ -708,7 +759,12 @@ def apply_adverse_trust_event_tx(
         param_types,
         workspace_id=workspace_id,
         shard_count=shard_count,
-        paused=unrecovered > 0,
+        # The pause is the workspace's, the claim one payment's: a payment
+        # that owes nothing must not lift the pause another payment holds.
+        paused=unrecovered > 0
+        or _has_unrecovered_principal_tx(
+            transaction, param_types, workspace_id=workspace_id
+        ),
         now=now,
         read_entity_tx=read_entity_tx,
         write_entity_tx=write_entity_tx,
@@ -725,9 +781,13 @@ def insert_trust_inbox_tx(
     *,
     received_at: dt.datetime,
 ) -> None:
+    """Keep the first observation until its payment arrives, and mark it when a
+    later one is evidence of fraud."""
+
     from trusted_router.services.provider_trust import provider_inbox_key
 
-    transaction.execute_update(
+    key = provider_inbox_key(event)
+    inserted = transaction.execute_update(
         "INSERT INTO tr_trust_inbox (provider, adverse_ref, payload, received_at) "
         # Same GoogleSQL rule as insert_credit_trust_event above.
         "SELECT @provider, @adverse_ref, @payload, @received_at "
@@ -735,7 +795,7 @@ def insert_trust_inbox_tx(
         "SELECT 1 FROM tr_trust_inbox WHERE provider=@provider AND adverse_ref=@adverse_ref)",
         params={
             "provider": event.provider,
-            "adverse_ref": provider_inbox_key(event),
+            "adverse_ref": key,
             "payload": adverse_event_payload(event),
             "received_at": received_at,
         },
@@ -744,6 +804,26 @@ def insert_trust_inbox_tx(
             "adverse_ref": param_types.STRING,
             "payload": param_types.STRING,
             "received_at": param_types.TIMESTAMP,
+        },
+    )
+    if int(inserted) or not adverse_event_latches(event):
+        return
+    ((waiting,),) = transaction.execute_sql(
+        "SELECT payload FROM tr_trust_inbox WHERE provider=@provider AND adverse_ref=@adverse_ref",
+        params={"provider": event.provider, "adverse_ref": key},
+        param_types={"provider": param_types.STRING, "adverse_ref": param_types.STRING},
+    )
+    marked = mark_waiting_payload(str(waiting), event)
+    if marked is None:
+        return
+    transaction.execute_update(
+        "UPDATE tr_trust_inbox SET payload=@payload "
+        "WHERE provider=@provider AND adverse_ref=@adverse_ref",
+        params={"provider": event.provider, "adverse_ref": key, "payload": marked},
+        param_types={
+            "provider": param_types.STRING,
+            "adverse_ref": param_types.STRING,
+            "payload": param_types.STRING,
         },
     )
 

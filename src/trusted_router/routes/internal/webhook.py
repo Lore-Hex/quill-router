@@ -36,6 +36,7 @@ from trusted_router.errors import api_error
 from trusted_router.money import MICRODOLLARS_PER_CENT
 from trusted_router.routes.helpers import json_body
 from trusted_router.safe_logging import safe_log
+from trusted_router.services import paypal_funnel
 from trusted_router.services.auto_refill import (
     AUTO_REFILL_PAYMENT_METHOD_TYPES,
     recheck_after_owner_saved_card,
@@ -188,6 +189,8 @@ def _handle_stripe_event(
 
     if event_type == "charge.failed":
         record_card_block(obj)
+    if event_type == "charge.succeeded":
+        paypal_funnel.stripe_payment(event, obj)
 
     if event_type in {
         "checkout.session.completed",
@@ -262,6 +265,9 @@ def _handle_stripe_event(
                 lifetime_topup_user_id=_lifetime_topup_user_id(workspace_id, metadata),
             )
             if credited:
+                paypal_funnel.stripe_payment(
+                    event, obj, credited_cents=amount_microdollars // MICRODOLLARS_PER_CENT,
+                )
                 _safe_acquisition(
                     record_credit_purchase,
                     workspace_id,
@@ -702,6 +708,7 @@ def _stripe_adverse_events(
                     occurred_at=occurred_at,
                     provider_ordering_watermark=watermark,
                     payload=raw_payload,
+                    refund_reason=str(refund.get("reason") or ""),
                 )
             )
         return tuple(parsed)

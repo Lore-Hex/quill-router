@@ -64,6 +64,44 @@ def test_peanut_cutover_applies_to_both_windows_and_picker_without_changing_raw_
     assert len(rows) == 8
 
 
+@pytest.mark.parametrize("provider,model", [("hixtube", PEANUT_ID), ("other", "other/chat")])
+def test_public_throughput_separates_short_replies_in_all_windows(provider, model):
+    route = dict(provider=provider, model=model, created_at="2026-12-28T15:28:00Z")
+    # A fast first token and an early stop do not measure sustained output.
+    observations = [(58, 385), (58, 1206), (16, 243), (134, 438), (52, 339), (368, 657)]
+    probes = [sample(**route, source="synthetic_throughput", elapsed_milliseconds=ms, output_tokens=n)
+              for n, ms in observations]
+    rows = [sample(**route, first_token_milliseconds=77), *probes]
+    snapshots = worker.build_snapshots(
+        [], generated_at=route["created_at"], leaderboard_bands={1: rows, 7: [], 30: []},
+    )
+    for board in (public._leaderboard_payload(rows), snapshots["leaderboard"],
+                  snapshots["leaderboard_evidence"], snapshots["leaderboard_month"]):
+        assert board["sample_window_count"] == 7
+        assert board["total_throughput_samples"] == 2
+        for item in (board["models"][0], board["providers"][0]):
+            assert item["throughput_sample_count"] == 2
+            assert item["short_throughput_sample_count"] == 4
+            assert item["p50_tokens_per_second"] == 433.03
+            assert item["sample_count"] == 1 and item["p50_ttft_ms"] == 77
+        assert board["models"][0]["p50_completion_ms"] == 547.5
+
+
+def test_sustained_measurements_require_timing_and_actual_output_not_the_request_cap():
+    def probe(n, ms):
+        return sample(source="synthetic_throughput", output_tokens=n, elapsed_milliseconds=ms,
+                      speed_tokens_per_second=9999.0)
+
+    short = probe(127, 100)
+    only_short = public._leaderboard_payload([short])["models"][0]
+    assert only_short["throughput_sample_count"] == 0
+    assert only_short["short_throughput_sample_count"] == 1
+    assert only_short["p50_tokens_per_second"] is None and only_short["uptime"] is None
+    mixed = public._leaderboard_payload([short, probe(128, 500), probe(512, None), probe(512, 0)])
+    assert mixed["total_throughput_samples"] == 1
+    assert mixed["models"][0]["p50_tokens_per_second"] == 256
+
+
 def test_config_only_routes_remain_visible_without_fake_availability() -> None:
     row = sample(
         status="unsupported", error_type="probe_config_error", first_token_milliseconds=None
@@ -115,7 +153,7 @@ def test_routing_refresh_reads_the_rendered_seven_day_leaderboard() -> None:
 
 def test_every_published_snapshot_can_be_read_by_the_production_adapter() -> None:
     snapshots = worker.build_snapshots(
-        [sample()], evidence_samples=[sample()], generated_at="2026-09-05T00:00:00Z"
+        [sample()], leaderboard_bands={1: [sample()], 7: [], 30: []}, generated_at="2026-09-05T00:00:00Z"
     )
     observed: list[str] = []
 
@@ -135,41 +173,76 @@ def test_every_published_snapshot_can_be_read_by_the_production_adapter() -> Non
     for name, payload in snapshots.items():
         assert reader.public_snapshot(name) == payload
     assert set(observed) == set(snapshots)
+    assert "leaderboard_month" in observed
+    with pytest.raises(ValueError, match="unsupported public analytics snapshot"):
+        reader.public_snapshot("leaderboard_other")
 
 
-def test_evidence_query_is_bounded_balanced_and_does_not_filter_failures(monkeypatch) -> None:
+def test_all_windows_aggregate_before_limits_and_do_not_filter_failures(monkeypatch):
     queries = []
-    monkeypatch.setattr(worker, "_query", lambda password, query: queries.append(query) or "")
-    assert worker._evidence_samples("unused") == []
-    sql = queries[0]
+    monkeypatch.setattr(worker, "_query", lambda password, query, params: queries.append((query, params)) or "")
+    assert worker._leaderboard_bands("unused", datetime(2026, 12, 28, tzinfo=UTC)) == {1: [], 7: [], 30: []}
+    [(sql, params)] = queries
     for fragment in [
-        "INTERVAL 7 DAY",
-        "PARTITION BY provider, model, source",
-        "route_rank <= 30",
-        "provider_rank <= 500",
-        "LIMIT 10000",
-        "max_execution_time = 15",
-        "max_memory_usage = 1073741824",
-        "max_threads = 2",
-        "max_bytes_before_external_sort = 33554432",
-        "max_block_size = 8192",
+        "INTERVAL 30 DAY", "INTERVAL 7 DAY", "INTERVAL 1 DAY", "GROUP BY provider, model, band",
+        "provider_benchmark_samples FINAL", "max_execution_time=15", "max_memory_usage=1073741824",
+        "max_threads=2", "max_result_rows=30000", "result_overflow_mode='throw'",
+        "groupArrayIf(first_token_milliseconds, ordinary)", "NOT ordinary",
     ]:
         assert fragment in sql
-    assert "status =" not in sql
-    assert "error_type =" not in sql
+    assert "LIMIT " not in sql and "workspace_id" not in sql
+    assert params["peanut"] == PEANUT_ID and params["cutover"] == "2026-12-25 16:33:38"
 
 
-def test_evidence_query_ranks_only_keys_before_fetching_complete_rows(monkeypatch) -> None:
-    queries = []
-    monkeypatch.setattr(worker, "_query", lambda password, query: queries.append(query) or "")
-    worker._evidence_samples("unused")
-    sql = queries[0]
-    assert "SELECT provider, model, source, created_at, id, row_number()" in sql
-    assert "SELECT samples.* EXCEPT (ingest_version)" in sql
-    assert "USING (provider, model, created_at, id)" in sql
-    assert sql.count(" FINAL") == 2
-    assert "LIMIT 10000\n) AS selected" in sql
-    assert "ORDER BY selected.provider_rank, samples.created_at DESC, samples.id DESC" in sql
+def test_compacted_observations_equal_full_history_and_do_not_lose_quiet_routes(monkeypatch):
+    now = datetime(2026, 12, 28, 12, tzinfo=UTC)
+    when = "2026-12-28 10:02:03.000"
+    created = "2026-12-28T10:02:03.000Z"
+    # More than 10k ordinary observations must not displace even the oldest probe.
+    starts = [30, 45, 60, 100000] * 2501
+    common = dict(provider="openai", model="openai/gpt-5-mini", newest=when)
+    failure = ["synthetic", "error", "Credits", None, 42, 500, 0, None, "provider_error", 503, None, when]
+    config = ["synthetic", "unsupported", "Credits", None, None, 20, 0, None, "probe_config_error", 400, None, when]
+    def probe(n):
+        return ["synthetic_throughput", "success", "Credits", 77, 44, 1000, n, None, None, None, None, when]
+    rows = [
+        dict(**common, band=1, successes=str(len(starts)+1), ttft=starts, ttfb=[22],
+             details=[failure, config, probe(200)]),
+        dict(**common, band=7, successes="0", ttft=[], ttfb=[], details=[probe(400), probe(900)]),
+        dict(**common, band=30, successes="0", ttft=[], ttfb=[], details=[probe(600)]),
+    ]
+    monkeypatch.setattr(worker, "_query", lambda *a, **kw: "\n".join(map(json.dumps, rows)))
+    bands = worker._leaderboard_bands("unused", now)
+    boards = worker.build_snapshots([], leaderboard_bands=bands, generated_at=now.isoformat())
+    assert boards["leaderboard"]["total_throughput_samples"] == 1
+    assert boards["leaderboard_evidence"]["total_throughput_samples"] == 3
+    assert boards["leaderboard_evidence"]["models"][0]["p50_probe_ttft_ms"] == 77
+    month = boards["leaderboard_month"]
+    assert month["window"] == "30d" and month["total_throughput_samples"] == 4
+    assert month["models"][0]["p50_tokens_per_second"] == 500
+    ordinary = [sample(first_token_milliseconds=t, created_at=created) for t in starts]
+    ordinary.append(sample(first_token_milliseconds=None, ttfb_milliseconds=22, created_at=created))
+    ordinary.extend([
+        sample(status="error", error_type="provider_error", error_status=503,
+               first_token_milliseconds=None, ttfb_milliseconds=42, created_at=created),
+        sample(status="unsupported", error_type="probe_config_error", error_status=400,
+               first_token_milliseconds=None, created_at=created),
+    ])
+    ordinary.extend(sample(source="synthetic_throughput", output_tokens=n, elapsed_milliseconds=1000,
+                           created_at=created) for n in (200, 400, 900, 600))
+    assert month == worker._board(ordinary, now.isoformat(), "30d")
+
+
+def test_monthly_page_uses_only_its_own_snapshot(monkeypatch):
+    names = []
+    monkeypatch.setattr(measured._MONTH_CACHE, "entry", None)
+    def read(name):
+        names.append(name)
+        return {"generated_at": datetime.now(UTC).isoformat(), "total_samples": 123}
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=read))
+    monkeypatch.setattr(public, "public_benchmark_samples", lambda **kw: pytest.fail("raw sample scan"))
+    assert public._leaderboard_snapshot(Settings(environment="local"), window="30d")["total_samples"] == 123
+    assert names == ["leaderboard_month"]
 
 
 def test_monthly_worker_query_uses_stored_months_and_preserves_histograms(monkeypatch) -> None:
@@ -184,11 +257,11 @@ def test_monthly_worker_query_uses_stored_months_and_preserves_histograms(monkey
 
 
 def test_evidence_build_failure_does_not_stop_status_publication(monkeypatch, capsys) -> None:
-    def fail(password):
+    def fail(password, now):
         raise RuntimeError("query resource limit")
     inserted = []
     monkeypatch.setenv("CH_PASSWORD", "test-placeholder")
-    monkeypatch.setattr(worker, "_evidence_samples", fail)
+    monkeypatch.setattr(worker, "_leaderboard_bands", fail)
     monkeypatch.setattr(worker, "_status_inputs", lambda password: ([], []))
     monkeypatch.setattr(worker, "_samples", lambda password: [])
     monkeypatch.setattr(worker, "_video_samples", lambda password: [])
@@ -198,7 +271,7 @@ def test_evidence_build_failure_does_not_stop_status_publication(monkeypatch, ca
     assert worker.main() == 0
     assert "status_inputs" in {row["name"] for row in inserted}
     assert "leaderboard" in {row["name"] for row in inserted}
-    assert "leaderboard_evidence" not in {row["name"] for row in inserted}
+    assert not {"leaderboard_month", "leaderboard_evidence"} & {row["name"] for row in inserted}
     assert "leaderboard_evidence_build_failed" in capsys.readouterr().err
 
 

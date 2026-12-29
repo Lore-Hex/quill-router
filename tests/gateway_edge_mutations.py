@@ -64,7 +64,7 @@ MUTATIONS = [
      "rollback_refuses_stale_map"),
     ("malformed gateway rule discarded", "scripts/deploy/service_surface_url_map.py",
      '    if not rules:\n', '    if rules or not rules:\n',
-     "generator_refuses_partial_gateway_rule"),
+     "generator_refuses_malformed_gateway_rule"),
     ("failover minimum reduced to one", "scripts/deploy/_lib.sh",
      'southamerica-east1=2}', 'southamerica-east1=1}',
      "failover_minimum_is_in_rollout_config"),
@@ -129,10 +129,11 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="gateway-edge-mutations-") as temporary:
         copy_root = Path(temporary) / "repo"
         copy_root.mkdir()
-        for name in ("src", "scripts", "tests", "clickhouse", "docs"):
+        for name in ("src", "scripts", "tests", "clickhouse", "docs", "infra"):
             shutil.copytree(ROOT / name, copy_root / name,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"), symlinks=True)
-        shutil.copy(ROOT / "pyproject.toml", copy_root / "pyproject.toml")
+        for name in ("pyproject.toml", ".python-version"):
+            shutil.copy(ROOT / name, copy_root / name)
         for index, (label, file, old, new, selection) in enumerate(MUTATIONS):
             path = copy_root / file
             original = path.read_text()

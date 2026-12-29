@@ -19,8 +19,8 @@
 locals {
   # Nodes on their way out: drained, out of the backend, removed next.
   # Each node of infra/fastpath.tf has a group here, and those of the regions
-  # below are backends, but for a retiring one's. None is retiring: 21 and 22 serve
-  # in the place of 19 and 20, which are removed ("A flag the unit passes" in
+  # below are backends, but for a retiring one's. None is retiring: 23 and 24 serve in
+  # the place of 21 and 22, which are removed ("A flag the unit passes" in
   # docs/runbooks/fastpath-deploy.md).
   fastpath_edge_retiring = []
   # The regions whose nodes are backends. The second one's are in none until

@@ -119,6 +119,31 @@ test('PayPal phone guidance survives the error redirect with a saved card', asyn
   await expect(page.locator('[data-checkout-submit]')).toBeEnabled();
 });
 
+for (const [cap, fee, total] of [[25, '$1.59', '$26.59'], [50, '$2.72', '$52.72']]) {
+  test(`PayPal cap retry offers $${cap} without placing an order`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 900 });
+    const posts = await load(page, {
+      paypal_retry: true, has_payment_method: true,
+      checkout_presets: [5, cap, 200], checkout_selected_preset: cap,
+      checkout_fee_schedule_json: JSON.stringify({
+        rails: { auto: 'card', card: 'card', paypal: 'card' }, rates: schedule,
+        maximum_cents: { paypal: cap * 100 },
+      }),
+    });
+    await expect(page.getByLabel('Payment method')).toHaveValue('paypal');
+    await expect(preset(page, `$${cap}`)).toBeChecked();
+    await expect(preset(page, '$200')).toBeDisabled();
+    expect(await summary(page)).toEqual([`$${cap}.00`, fee, total]);
+    expect(posts).toHaveLength(0);
+    await page.getByRole('button', { name: 'Continue to PayPal' }).click();
+    await expect.poll(() => posts.length).toBe(1);
+    expect(posts[0].path).toBe('/console/credits/checkout');
+    const data = new URLSearchParams(posts[0].body);
+    expect(data.get('amount')).toBe(String(cap));
+    expect(data.get('payment_method')).toBe('paypal');
+  });
+}
+
 test('PayPal disables $5, bumps to $25 and names the minimum', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   const posts = await load(page);

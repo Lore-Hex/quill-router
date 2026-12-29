@@ -847,3 +847,41 @@ func BenchmarkRead(b *testing.B) {
 		})
 	}
 }
+
+// The edge hands Python a settlement that owes a lowered tier's price, as
+// Python's own async wire does (tests/test_openai_ultrafast.py).
+func TestReadLeavesALoweredUltrafastTierToPython(t *testing.T) {
+	base := vectorNamed(t, "route_chat_completions_plain")
+	read := func(endpoint string, tier any) Reason {
+		var body map[string]any
+		if err := json.Unmarshal(base.rawBody(t), &body); err != nil {
+			t.Fatal(err)
+		}
+		if endpoint != "" {
+			body["terminal"].(map[string]any)["selected_endpoint"] = endpoint
+		}
+		body["observed"].(map[string]any)["service_tier"] = tier
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, reason := Read(raw, base.Rules.toRules(), base.Now)
+		return reason
+	}
+	if got := read("", "default"); got != ReasonNone {
+		t.Fatalf("an ordinary route at default: %q", got)
+	}
+	for _, model := range []string{"gpt-6-astra", "gpt-6.2-astra"} {
+		fast := "openai/" + model + "-ultrafast@openai/prepaid"
+		if got := read(fast, "default"); got != ReasonExcluded {
+			t.Errorf("%s lowered: %q", fast, got)
+		}
+		// Its own tier, and the plain model, reach pricing: this snapshot has neither route.
+		if got := read(fast, nil); got == ReasonExcluded || got == ReasonNone {
+			t.Errorf("%s: %q", fast, got)
+		}
+		if got := read("openai/"+model+"@openai/prepaid", "default"); got == ReasonExcluded || got == ReasonNone {
+			t.Errorf("%s: %q", model, got)
+		}
+	}
+}

@@ -67,7 +67,8 @@ def run() -> None:
             for folder in ('src', 'tests', 'scripts'):
                 shutil.copytree(ROOT / folder, target / folder,
                                 ignore=shutil.ignore_patterns('__pycache__', '.pytest_cache'))
-            shutil.copy2(ROOT / 'pyproject.toml', target / 'pyproject.toml')
+            for file in ('pyproject.toml', '.python-version'):
+                shutil.copy2(ROOT / file, target / file)
             file = target / relative
             text = file.read_text()
             for old, new in edits:

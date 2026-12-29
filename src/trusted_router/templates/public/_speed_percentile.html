@@ -5,6 +5,6 @@
 {%- endmacro %}
 
 {% macro speed_method(window) -%}
-  Speed percentile compares median throughput over the last {{ '7 days' if window == '7d' else '24 hours' }} across providers of the same model ID.
+  Speed percentile compares median throughput over the last {{ {'30d': '30 days', '7d': '7 days'}.get(window, '24 hours') }} across providers of the same model ID.
   P75 means faster than about 75% of peers, counting ties as half. Each provider needs at least two timed samples.
 {%- endmacro %}

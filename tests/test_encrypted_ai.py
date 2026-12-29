@@ -381,7 +381,7 @@ def _run_builder(monkeypatch: pytest.MonkeyPatch, *, age: float | None,
     monkeypatch.setenv("CH_PASSWORD", "test")
     monkeypatch.setattr(snapshot_builder, "_utcnow", lambda: dt.datetime(2026, 11, 3, 22, 7, tzinfo=dt.UTC))
     fakes: dict[str, Any] = {
-        "_status_inputs": ([], []), "_evidence_samples": [], "_samples": [], "_video_samples": [],
+        "_status_inputs": ([], []), "_leaderboard_bands": {1: [], 7: [], 30: []}, "_samples": [], "_video_samples": [],
         "_client_reliability_rows": [], "_client_reliability_signals": {},
     }
     for name, value in fakes.items():

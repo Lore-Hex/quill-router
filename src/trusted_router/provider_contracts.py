@@ -116,6 +116,12 @@ CHUTES_UNAVAILABLE_MODEL_IDS = frozenset({
     # probe since its timed hold lifted, while Chutes still lists it as
     # running (QUILL-ROUTER-PJ, -P2). No other host serves it.
     "dealignai/glm-5.3-flash-uncensored",
+    # December 28, 2026: Chutes has switched this deployment off (its public
+    # /chutes/ID says disabled, with no instances) and still lists the model
+    # with a price, so each timed hold lifted onto a route that answers 404
+    # (QUILL-ROUTER-R7). Other hosts serve it. Lift once that page says it is
+    # enabled with an active instance and a paid canary passes.
+    "moonshotai/kimi-k3",
 })
 NEXTBIT_UNAVAILABLE_MODEL_IDS = frozenset({
     NEXTBIT_UNSLOPNEMO_MODEL_ID,
@@ -615,6 +621,22 @@ CREDENTIAL_GATEWAY_REGIONS = {
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
+# OpenAI sells Ultrafast as a tier of these models. The catalog lists each as a
+# model of its own, at the Ultrafast price, and the gateway asks for the tier
+# (quill-cloud-proxy internal/llm/openai_ultrafast.go holds the same two).
+OPENAI_ULTRAFAST_BASE_MODELS = {
+    "openai/gpt-6-astra-ultrafast": "openai/gpt-6-astra",
+    "openai/gpt-6.2-astra-ultrafast": "openai/gpt-6.2-astra",
+}
+
+
+def openai_lowered_ultrafast(endpoint_id: str, service_tier: str | None) -> bool:
+    """Whether a settlement on this endpoint owes less than its Ultrafast price:
+    it names the tier OpenAI served, which it does only for another tier."""
+    model_id, _, host = endpoint_id.partition("@")
+    return service_tier is not None and model_id in OPENAI_ULTRAFAST_BASE_MODELS and host.startswith("openai/")
+
+
 OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
 ATLAS_IMAGES = {
     f"midjourney/{version}": f"midjourney/{version}/text-to-image"
@@ -647,6 +669,10 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
        for model in MINIMAX_SPEECH_28},
     **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in OPENAI_IMAGE_26},
+    # QCP #1430 turns these names into OpenAI's Ultrafast tier. An older gateway
+    # sends the name itself, which OpenAI does not know.
+    **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in OPENAI_ULTRAFAST_BASE_MODELS},
     ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("tencent", "tencent/hy-image-v3.5"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("tencent", "tencent/seedream-image-v5.0-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
@@ -800,12 +826,13 @@ def provider_model_uses_passthrough_retail_price(
 # the two Azure Foundry deployments on the native Messages wire. Every
 # other provider's input count includes its cached subset. The synchronous
 # settle (settle_outbox_apply.normalized_prompt_accounting), the outbox repair
-# path, the async settle boundary, the frozen async billing snapshot
-# (billing_snapshot's prompt convention) and Stage D's delivered-usage billing
+# path, the async settle boundary and the frozen async billing snapshot
+# (billing_snapshot's prompt convention) all read this one rule, keyed on the
+# provider slug and the router model id, the two fields every one of them has.
+# A heartbeat is NOT on the settle wire: its input count is the whole prompt for
+# every provider, and Stage D's delivered-usage billing never asks this rule
 # (storage_gcp_stage_d.normalized_delivered_prompt: the heartbeat's running
-# charge and cap check, the reaper's snapshot booking and its generation) all
-# read this one rule, keyed on the provider slug and the router model id, the
-# two fields every one of them has.
+# charge and cap check, the reaper's snapshot booking and its generation).
 # tests/test_resold_claude_cache_accounting.py holds it to the enclave's
 # dispatch conditions over the whole catalog.
 CACHE_EXCLUSIVE_INPUT_PROVIDERS = frozenset({"anthropic"})

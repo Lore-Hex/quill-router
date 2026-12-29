@@ -3,7 +3,9 @@
 Plain HTTP on 127.0.0.1: ``plain_http_client_factory`` builds a real
 ``httpx.Client`` on the resolver's own ``DeadlineTransport``, rewriting its
 https:// URLs to http://, so every byte goes through httpx, httpcore and the
-resolver's deadline-aware network backend. The host's ``mode`` decides how it answers a policy document:
+resolver's deadline-aware network backend. A socket's read waits longer than the
+resolver asked only for what the suite's clock leaves out, the runner's stops:
+see ``_steady``. The host's ``mode`` decides how it answers a policy document:
 
 * ``ok``: the document.
 * ``header-drip``: a status line, then a header byte every 20 ms that never
@@ -28,12 +30,14 @@ from __future__ import annotations
 import contextlib
 import socket
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
+import httpcore
 import httpx
 
-from trusted_router.stage_d_policy import DeadlineTransport
+from trusted_router.stage_d_policy import DeadlineTransport, _within_deadline
 
 # A deflate stored block with BFINAL=0 and LEN=0: decodes to nothing.
 EMPTY_STORED_BLOCK = b"\x00\x00\x00\xff\xff"
@@ -138,7 +142,45 @@ class ReleaseHost:
             on_drip()
 
 
+def _steady(read: Callable[..., bytes]) -> Callable[..., bytes]:
+    """A socket's ``read`` on the suite's clock (tests/steady_clock.py), which
+    leaves out the seconds a busy runner stops the process. It does so for
+    Event.wait and Thread.join, but cannot for a socket, and a stop longer than
+    the resolver's 5 s would fail a healthy fetch. So a read that timed out is
+    made again for what is left of its limit on that clock, if the fetch's
+    deadline has not passed meanwhile. Where the clock left nothing out,
+    nothing is left, and the read ends as in production."""
+
+    def steady_read(max_bytes: int, timeout: float | None = None) -> bytes:
+        began, left = time.monotonic(), timeout
+        while True:
+            try:
+                return read(max_bytes, left)
+            except httpcore.ReadTimeout:
+                left = timeout - (time.monotonic() - began)
+                if left <= 0:
+                    raise
+            left = _within_deadline(left, httpcore.ReadTimeout)
+
+    return steady_read
+
+
 class _PlainHTTP(DeadlineTransport):
+    def __init__(self) -> None:
+        super().__init__()
+        # Wrapped below the resolver's own backend: a ReadTimeout from its
+        # deadline has to end the fetch. Only reads wait on the host's threads;
+        # the kernel alone answers a connect or a write to 127.0.0.1.
+        sockets = self._pool._network_backend._backend
+        connect_tcp = sockets.connect_tcp
+
+        def connect(*args: Any, **kwargs: Any) -> Any:
+            stream = connect_tcp(*args, **kwargs)
+            stream.read = _steady(stream.read)
+            return stream
+
+        sockets.connect_tcp = connect
+
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         request.url = request.url.copy_with(scheme="http")
         return super().handle_request(request)

@@ -958,6 +958,10 @@ def test_deferred_storage_faults_hit_intended_reasons(
         if fault.fault_id == "finish_credit_under_hold_payment_claim_after_dispute_won_restore":
             assert rec["status"] == 200 and rec["charge"] == 75
             assert [c["unrecovered_micro"] for c in rec["reservation"]["payment_claims"] if c["event_id"] == "evt_pay_dw_1"] == [4]
+            # Paused once and never lifted: the other payment's dispute being
+            # won does not end this payment's claim.
+            assert rec["reservation"]["billing_pause_causes"] == ["principal_recovery"]
+            assert rec["reservation"]["pause_epoch"] == 1
         if fault.fault_id == "finish_credit_under_hold_multi_shard_exits_debt_and_absorbs_claims":
             assert rec["status"] == 200 and rec["charge"] == 75 and rec["reservation"]["credit_in_debt"] is False
             assert [s["total_credits"] - s["total_usage"] - s["reserved"] for s in rec["reservation"]["credit_shards"]] == [0, 0, 3]
@@ -999,15 +1003,15 @@ def test_deferred_storage_faults_hit_intended_reasons(
             assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 70
             assert rec["generation"]["cached_input_tokens"] == 10 and rec["generation"]["reasoning_tokens"] == 5
         if fault.fault_id == "finish_ordinary_reaper_snapshot_fallback_model_cache_convention":
-            assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 75
+            assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 70
             assert rec["authorization"]["model_id"] == "a-lab/billing-v1"
             assert rec["authorization"]["finalized_model_id"] == "anthropic/billing-v1"
-            assert rec["authorization"]["finalized_input_tokens"] == 110
+            assert rec["authorization"]["finalized_input_tokens"] == 100
             assert rec["generation"]["model"] == "anthropic/billing-v1"
-            assert rec["generation"]["tokens_prompt"] == 110
+            assert rec["generation"]["tokens_prompt"] == 100
             assert rec["generation"]["cached_input_tokens"] == 10
             assert rec["activity_events"][0]["payload"]["model"] == "anthropic/billing-v1"
-            assert rec["activity_events"][0]["payload"]["tokens_prompt"] == 110
+            assert rec["activity_events"][0]["payload"]["tokens_prompt"] == 100
         if fault.fault_id == "finish_paid_settle_preserves_later_midnight_key_window":
             assert rec["status"] == 200 and rec["handoff"] == "sync" and rec["booked_by"] == "request"
             assert rec["settlement_status"] == "settled" and rec["charge"] == 75
@@ -9291,6 +9295,7 @@ from unittest.mock import patch
 from google.api_core.exceptions import Aborted
 from tests import test_settle_outbox_apply as apply_tests
 from tests.fakes.spanner import FakeSpannerDatabase, make_fake_store
+from tests.settle_budget_clock import pinned_settle_handler_budgets
 from tests.terminal_corpus import async_v1, async_v1_answers
 from tests.terminal_corpus._async_v1_test_helpers import seed_open_reservation_for_case
 from trusted_router import storage_gcp_io
@@ -9301,6 +9306,10 @@ from trusted_router.services import async_settle_handler as handler, settle_outb
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_gcp_io import run_in_transaction_with_retry
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+# As conftest does for the tests: no handoff budget is spent by a busy machine.
+budgets = pinned_settle_handler_budgets()
+budgets.__enter__()
 
 typed_fid = "finish_sync_settle_legacy_entity_authorization_typed_zero_fallback"
 leased_fid = "finish_leased_paid_settle_finalizes"

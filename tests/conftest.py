@@ -488,6 +488,8 @@ _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_fastpath_soft_cap_settle.py', 'test_leased_key_usage_sharding.py', 'test_settle_outbox_drain.py',
     'test_fastpath_marked_settle.py', 'test_fastpath_marked_async_settle.py', 'test_fastpath_marked_reads.py',
     'test_settle_outbox_guard.py', 'test_fastpath_marks.py', 'test_fastpath_heartbeat.py', 'test_stage_d_heartbeat.py', 'test_resold_claude_cache_accounting.py',
+    'test_settle_held_chat_routes.py', 'test_async_settle_settle_branches.py', 'test_rerank_billing.py',
+    'test_gateway_authorize_spanner_operations.py',
 })
 
 
@@ -673,11 +675,20 @@ FROZEN_POOL_GRADES: dict[str, tuple[str, ...]] = {
 }
 
 
-@pytest.fixture
-def frozen_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
+def freeze_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.catalog_data import ModelEndpoint
     from trusted_router.token_auction import offerable
 
     monkeypatch.setattr(offerable, "GRADE_MEMBERS", FROZEN_POOL_GRADES)
+    # The confidential route that these tests offer, sold by the catalog or not.
+    route = ModelEndpoint(id="moonshotai/kimi-k3@chutes/prepaid", model_id="moonshotai/kimi-k3",
+                          provider="chutes", usage_type="Credits", upstream_id="moonshotai/Kimi-K3-TEE")
+    monkeypatch.setattr(offerable, "MODEL_ENDPOINTS", {**offerable.MODEL_ENDPOINTS, route.id: route})
+
+
+@pytest.fixture
+def frozen_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_pool_grades(monkeypatch)
 
 
 class _EveryTriple(frozenset):

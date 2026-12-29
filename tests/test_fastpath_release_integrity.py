@@ -205,9 +205,9 @@ def _newest_way_back(tf: str) -> str:
 def test_the_way_back_of_the_newest_pin_keeps_its_digests() -> None:
     """The newest entry above the pin names its way back, the release before
     it. A node refuses a release that the map has no digests for, so that way
-    back holds only while its entry stays beside the pin's. Going back is the
-    pin's line changed to it, with nothing else, and the file as it is then
-    holds to the same rules."""
+    back holds only while its entry stays beside the pin's. In this file, going
+    back is the pin's line changed to it, and nothing else. What has to be so
+    before that is in the pin's own entry and in the deploy runbook."""
     tf = _read(TF)
     back = _newest_way_back(tf)
     assert _digest_problems(tf) == []

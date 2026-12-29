@@ -36,6 +36,7 @@ LISTED = {
     "stripe_webhook_secret": "Stripe",
     "telnyx_api_key": "Telnyx",
     "turnstile_secret_key": "Cloudflare Turnstile",
+    "twenty_api_key": "Twenty",
     "twilio_account_sid": "Twilio",
     "twilio_api_key_secret": "Twilio",
     "twilio_api_key_sid": "Twilio",
@@ -78,6 +79,7 @@ NOT_A_SUBPROCESSOR = {
 # Vendor hosts written into the service layer, by published entry or reason.
 HOSTS = {
     "api.telnyx.com": "Telnyx",
+    "api.twenty.com": "Twenty",
     "api.twilio.com": "Twilio",
     "challenges.cloudflare.com": "Cloudflare Turnstile",
     "checkout-test.adyen.com": "Adyen",
@@ -100,6 +102,7 @@ HOSTS_NOT_A_SUBPROCESSOR = {
 # that switches one on must come with its published entry.
 OFF_UNTIL_LISTED = {
     "TR_ROUTABLE_ENABLED": "Routable",
+    "TR_TWENTY_ENTERPRISE_ENABLED": "Twenty",
     "TR_GOOGLE_DATA_MANAGER_ENABLED": "Google Ads Data Manager",
 }
 
@@ -126,7 +129,7 @@ def test_no_deploy_switches_on_an_unlisted_vendor() -> None:
     scripts = "\n".join(path.read_text() for path in (ROOT / "scripts/deploy").glob("*.sh"))
     for flag, vendor in OFF_UNTIL_LISTED.items():
         assert flag in scripts, flag
-        switched_on = re.search(rf"{flag}=[\"']?(?:true|1)\b", scripts, re.IGNORECASE)
+        switched_on = re.search(rf"{flag}=[\"']?(?:true|1|yes|y|on|t)\b", scripts, re.IGNORECASE)
         assert not switched_on or vendor in PUBLISHED, flag
         setting = flag.removeprefix("TR_").lower()
         assert Settings.model_fields[setting].default is False, setting
@@ -143,4 +146,6 @@ def test_the_new_entries_say_what_they_receive() -> None:
     assert "/v1/notify" in rows["Amazon Web Services SES/SNS"]["data_access"]
     assert "stay with Veriff" in rows["Veriff"]["data_access"]
     assert "callback URL" in rows["Veriff"]["data_access"]
+    for received in ("email address", "which document", "reads its addresses and tags"):
+        assert received in rows["Twenty"]["data_access"]
     assert "PostHog" in subprocessor_packet()["customer_directed_destinations"]

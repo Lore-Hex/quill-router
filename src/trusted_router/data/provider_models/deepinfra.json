@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for DeepInfra models whose live /v1/openai/models feed is ahead of the shared snapshot. Verified against https://api.deepinfra.com/v1/openai/models on 2026-06-20. DeepInfra uses mixed-case upstream author/model IDs, so the enclave preserves upstream_id verbatim for this provider.",
   "provider": "deepinfra",
   "source": "https://api.deepinfra.com/v1/openai/models",
-  "generated_at": "2026-12-28T14:46:28Z",
-  "model_count": 163,
+  "generated_at": "2026-12-29T14:46:29Z",
+  "model_count": 164,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -965,7 +965,10 @@
         "json-mode",
         "reasoning"
       ],
-      "limits_source": "placeholder"
+      "limits_source": "placeholder",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "google/gemma-4-E4B-it",
@@ -1865,7 +1868,10 @@
         "json-mode",
         "reasoning"
       ],
-      "limits_source": "placeholder"
+      "limits_source": "placeholder",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "openai/gpt-oss-20b",
@@ -3787,7 +3793,10 @@
       "limits_source": "placeholder",
       "input_token_price_per_m": 70000,
       "output_token_price_per_m": 281000,
-      "cached_input_token_price_per_m": 3000
+      "cached_input_token_price_per_m": 3000,
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "thinkingmachines/Inkling-2-Mini",
@@ -4294,7 +4303,7 @@
       "supported_features": [],
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 0,
-      "pricing_valid_until": "2026-12-29T12:00:00+00:00",
+      "pricing_valid_until": "2026-12-30T12:00:00+00:00",
       "pricing_source": "https://api.deepinfra.com/models/list"
     },
     {
@@ -4431,7 +4440,7 @@
       "supported_features": [],
       "input_token_price_per_m": 42000,
       "output_token_price_per_m": 0,
-      "pricing_valid_until": "2026-12-29T12:00:00+00:00",
+      "pricing_valid_until": "2026-12-30T12:00:00+00:00",
       "pricing_source": "https://api.deepinfra.com/models/list"
     },
     {
@@ -4549,6 +4558,33 @@
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 900000,
       "cached_input_token_price_per_m": 60000
+    },
+    {
+      "display_name": "salesforce-sovereign-intelligence/SOV-Omni-1-Mini",
+      "title": "salesforce-sovereign-intelligence/SOV-Omni-1-Mini",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "salesforce-sovereign-intelligence/sov-omni-1-mini",
+      "upstream_id": "salesforce-sovereign-intelligence/SOV-Omni-1-Mini",
+      "supported_features": [
+        "tools",
+        "structured-outputs",
+        "json-mode",
+        "reasoning"
+      ],
+      "context_length": 32768,
+      "limits_source": "placeholder",
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 400000
     }
   ],
   "price_scale": "microdollars_per_million"

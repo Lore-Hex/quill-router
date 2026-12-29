@@ -1,5 +1,9 @@
 # October 29 shadow canary 4 takeover contention
 
+> **Closed.** The settlement shadow was removed on 2026-12-25 (#4005), so
+> there is no other opt-in to prepare. What "Follow-up" asks for before one is
+> not needed. This page is kept as a record.
+
 All times are UTC. Alarm thresholds remain unchanged.
 
 ## Evidence

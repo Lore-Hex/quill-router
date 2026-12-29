@@ -28,6 +28,7 @@ var (
 	nativeIdentityPattern = regexp.MustCompile(`^[A-Za-z0-9_./:@+\-]{1,64}$`)
 	noncePattern          = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	digestPattern         = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	ultrafastEndpoint     = regexp.MustCompile(`^openai/[^@]+-ultrafast@openai/`)
 )
 
 // Key is one that signs tickets, as the edge policy has it.
@@ -158,6 +159,11 @@ func Read(body []byte, rules Rules, now int64) (*Settle, Reason) {
 	}
 
 	if err := billingv1.RequireEligible(observed); err != nil {
+		return nil, ReasonExcluded
+	}
+	if observed.ServiceTier != nil && ultrafastEndpoint.MatchString(terminal.SelectedEndpoint) {
+		// provider_contracts.openai_lowered_ultrafast: OpenAI served another tier,
+		// whose price the snapshot does not hold.
 		return nil, ReasonExcluded
 	}
 	if claims.RouteType == "decide" && !rules.Decide {

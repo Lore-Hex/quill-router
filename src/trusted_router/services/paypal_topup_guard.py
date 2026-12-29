@@ -25,8 +25,9 @@ Enforced rules (``ENFORCED_RULES``), refused in ``enforce`` mode:
 * ``disposable_email``: a non-established workspace whose owner or paying
   user is on a disposable email domain (the signup gate's list; accounts
   created before that gate still exist).
-* ``new_workspace_amount_cap``: a non-established workspace asks for more
-  than ``paypal_new_workspace_max_topup_cents`` in one PayPal top-up.
+* ``new_workspace_amount_cap``: $25 for non-established workspaces, $50
+  with a clean credited payment at least 30 days old. This is an amount
+  exception only; it does not confer established status.
 * ``new_workspace_daily_captures`` / ``new_owner_daily_captures``: more
   PayPal captures in a rolling day than the per-workspace / per-owner limit.
 * ``paypal_first_topup``: a non-established workspace with no completed
@@ -80,6 +81,7 @@ from fastapi import HTTPException
 from trusted_router.config import Settings
 from trusted_router.errors import api_error
 from trusted_router.safe_logging import safe_log
+from trusted_router.services import paypal_funnel
 from trusted_router.services.abuse_tripwires import github_account_was_new, parse_time
 from trusted_router.services.email_typos import is_impossible_email
 from trusted_router.services.paused_topup import CHECKOUT_GUARD_BILLING_PAUSED
@@ -133,6 +135,8 @@ _PAYPAL_BLOCKING_PAUSE_CAUSES = frozenset({"abuse", "principal_recovery"})
 _VELOCITY_WINDOW_SECONDS = 86_400
 _WORKSPACE_VELOCITY_NAMESPACE = "paypal_capture_workspace"
 _OWNER_VELOCITY_NAMESPACE = "paypal_capture_owner"
+_HISTORY_LIMIT = 101
+_RETURNING_CAP_CENTS = 5_000
 
 PAYPAL_UNAVAILABLE_MESSAGE = (
     "PayPal is not available for this account right now. Add credits with a card instead."
@@ -161,10 +165,45 @@ ADVERSE_LATCH_LIFECYCLES = frozenset({"succeeded", "lost"})
 
 
 def paypal_amount_cap_message(cap_cents: int) -> str:
+    amount = f"{cap_cents // 100:,}" + (f".{cap_cents % 100:02d}" if cap_cents % 100 else "")
     return (
-        f"New accounts can add up to ${cap_cents // 100:,} per PayPal payment. "
+        f"You can add up to ${amount} per PayPal payment. "
         "Choose a smaller amount or add credits with a card."
     )
+
+
+def paypal_workspace_cap_cents(
+    store: Any, workspace_id: str, settings: Settings, *, now: dt.datetime,
+) -> int:
+    """For capped workspaces only. Never override a custom operator limit."""
+    base = settings.paypal_new_workspace_max_topup_cents
+    if base != 2_500:
+        return base
+    cutoff = now - dt.timedelta(days=30)
+    try:
+        history = store.list_workspace_trust_events(workspace_id, limit=_HISTORY_LIMIT)
+        # A truncated history cannot prove the absence of disputes. A refund
+        # or an abuse event also rules out the higher limit, even if resolved.
+        if len(history) >= _HISTORY_LIMIT or any(
+            row.workspace_id != workspace_id or row.kind not in {"payment", "grant"}
+            for row in history
+        ):
+            return base
+        for row in history:
+            if (
+                row.kind == "payment" and row.provider_subtype != "gift_card"
+                and row.lifecycle_status == "succeeded" and row.original_payment_ref
+                and row.currency == "USD" and (row.credited_micro or 0) > 0
+                and (row.payment_amount_micro or 0) > 0
+                and not (row.cumulative_refunded or row.recovery_target or row.unrecovered_micro)
+                and row.occurred_at <= cutoff and row.recorded_at <= cutoff
+                # Historical payment scans can write facts before the credit.
+                and store.credit_event_recorded(row.event_id)
+            ):
+                return _RETURNING_CAP_CENTS
+    except Exception:
+        safe_log(log, logging.WARNING, "paypal_topup_guard.history_unavailable")
+    return base
 
 
 @dataclasses.dataclass(frozen=True)
@@ -407,7 +446,7 @@ def _report(stage: str, subject: GuardSubject, findings: Sequence[str], enforced
     )
 
 
-def _refusal(enforced: Sequence[str], settings: Settings) -> Exception:
+def _refusal(enforced: Sequence[str], cap_cents: int) -> Exception:
     if RULE_FIRST_TOPUP in enforced and not set(enforced) & _ACCOUNT_STATE_RULES:
         # The one rule the buyer is told about by design: it names the fix.
         return api_error(
@@ -419,9 +458,9 @@ def _refusal(enforced: Sequence[str], settings: Settings) -> Exception:
     if enforced == [RULE_AMOUNT_CAP]:
         return api_error(
             403,
-            paypal_amount_cap_message(settings.paypal_new_workspace_max_topup_cents),
+            paypal_amount_cap_message(cap_cents),
             ErrorType.FORBIDDEN,
-            extra={"checkout_guard": GUARD_CODE_AMOUNT_CAP},
+            extra={"checkout_guard": GUARD_CODE_AMOUNT_CAP, "paypal_max_credit_cents": cap_cents},
         )
     if set(enforced) <= {RULE_WORKSPACE_VELOCITY, RULE_OWNER_VELOCITY}:
         return api_error(
@@ -448,12 +487,27 @@ def checkout_guard_code(exc: Exception) -> str | None:
     return code if code in known else None
 
 
+def _check_amount(
+    store: Any, subject: GuardSubject, settings: Settings, current: dt.datetime,
+    amount: int | None, findings: list[str],
+) -> int:
+    cap = settings.paypal_new_workspace_max_topup_cents
+    if subject.established or amount is None or amount <= cap:
+        return cap
+    if subject.owner and subject.payer and not _enforced(findings, settings):
+        cap = paypal_workspace_cap_cents(store, subject.workspace_id, settings, now=current)
+    if amount > cap:
+        findings.append(RULE_AMOUNT_CAP)
+    return cap
+
+
 def check_paypal_checkout(
     store: Any,
     *,
     workspace_id: str,
     initiating_user_id: str | None,
     credit_amount_cents: int,
+    charge_amount_cents: int | None = None,
     settings: Settings,
     now: dt.datetime | None = None,
 ) -> GuardSubject | None:
@@ -465,12 +519,15 @@ def check_paypal_checkout(
         store, workspace_id, payer_user_id=initiating_user_id, settings=settings, now=current,
     )
     findings = account_findings(subject, settings)
-    if not subject.established and credit_amount_cents > settings.paypal_new_workspace_max_topup_cents:
-        findings.append(RULE_AMOUNT_CAP)
+    cap = _check_amount(store, subject, settings, current, credit_amount_cents, findings)
     enforced = _enforced(findings, settings)
     _report("checkout", subject, findings, enforced)
     if enforced:
-        raise _refusal(enforced, settings)
+        paypal_funnel.refused(
+            "checkout", workspace_id, initiating_user_id, enforced,
+            credit_amount_cents, charge_amount_cents,
+        )
+        raise _refusal(enforced, cap)
     return subject
 
 
@@ -480,6 +537,8 @@ def check_paypal_capture(
     workspace_id: str,
     settings: Settings,
     load_payer: Callable[[], PayPalPayerFacts] | None = None,
+    load_credit_cents: Callable[[], int | None] | None = None,
+    on_refusal: Callable[[Sequence[str]], None] | None = None,
     now: dt.datetime | None = None,
 ) -> GuardSubject | None:
     """Run right before TrustedRouter captures an approved PayPal order.
@@ -505,12 +564,22 @@ def check_paypal_capture(
         facts = _read_payer(load_payer, workspace_id, settings)
         if facts is not None:
             findings.extend(payer_findings(store, subject, facts, settings))
+    amount = None
+    if not subject.established and load_credit_cents is not None and not _enforced(findings, settings):
+        # Eligibility may have changed while the buyer was away at PayPal.
+        amount = load_credit_cents()
+    cap = _check_amount(store, subject, settings, current, amount, findings)
     if not _enforced(findings, settings) and not subject.established:
         findings.extend(_velocity_findings(store, subject, settings))
     enforced = _enforced(findings, settings)
     _report("capture", subject, findings, enforced)
     if enforced:
-        raise _refusal(enforced, settings)
+        if on_refusal is not None:
+            try:
+                on_refusal(enforced)
+            except Exception:  # Diagnostics cannot replace a refusal.
+                safe_log(log, logging.WARNING, "paypal_topup_guard.telemetry_failed")
+        raise _refusal(enforced, cap)
     return subject
 
 

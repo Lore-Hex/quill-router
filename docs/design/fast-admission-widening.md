@@ -976,18 +976,26 @@ on `owner.off`; with it the pass is named and cheaper.
   Workspaces with an open or draining lease first, then those whose switch
   changed, then the rest in rotation, each group by when it was last tried,
   so a workspace whose checks keep failing does not go first in every run.
-- **What.** The checks `fastpathctl audit` makes today, per workspace, each
-  in one read-only transaction by the workspace's keys:
-  `store.CheckIdentity`, `CheckWinners`, `CheckBookedUsage` and
-  `AuditSums`, the synchronous holds counted beside the leases' (#1821).
+- **What.** The checks `fastpathctl audit` makes today but `CheckHolds`, per
+  workspace, in read-only transactions by the workspace's keys: `store.CheckIdentity`,
+  `CheckBookedUsage`, `AuditSums`, the synchronous holds counted beside the
+  leases' (#1821), and the winners check. That one reads every pack that
+  `fastpathctl audit` does, but each closed lease's once: the packs are kept
+  seven days, and nothing is booked on a closed lease again, so a pass that
+  read them all would take longer the more a workspace settles in a week,
+  until it no longer fits its deadline. The owner remembers the closed leases
+  it has found to agree, by their rows, and reads the others, twenty leases a
+  read (`store.LeaseBookings`, `CheckLeaseWinners`).
   `-funded` is dropped: the counter reconciler's combined identity
   (`storage_gcp_counter_reconcile.py`) covers the credit rows across the
   fleet, and nobody can type every workspace's funding.
 - **How fast.** At most 5 workspaces a second, low priority, a 10 s deadline
-  each, no retry within a run. A pass that cannot cover every workspace
-  with a lease within the hour says so in its summary
-  (`audited`/`due`), and a workspace with a lease unaudited for three hours
-  raises `fleet_audit_stale`.
+  each and one for each read of its winners, no retry within a run. A pass
+  that cannot cover every workspace with a lease within the hour says so in
+  its summary (`audited`/`due`), and a workspace with a lease unaudited for
+  three hours raises `fleet_audit_stale`, and so does any workspace whose
+  checks have not all run at any try for as long: one that is leased only now
+  and then would otherwise never be told.
 - **What it raises.** Each fault is a `fleet_audit_fault` line naming the
   workspace and the check, at error severity, with its alert policy in
   `infra/fastpath_alerts.tf` and a row in `docs/runbooks/fastpath-alerts.md`.

@@ -21,6 +21,16 @@ from source import Reader
 from worker import day_two_mode, digest, reputation_gate, tick
 
 BUCKET = "tr-welcome-quill-cloud-proxy"
+# Cloud Storage accepts about one write a second to a single object. A tick that
+# sends several emails writes the ledger twice per email, so space the writes
+# and retry a 429. A 429 is a refusal: nothing was stored, and the generation
+# check still guards the retry. Other failures stay fatal.
+WRITE_SPACING = 1.05
+RETRY_429 = (1, 2, 4, 8)
+# The task is stopped after 270 seconds (infra/main.tf). A send that is cut off by
+# that has to be reconciled by hand, so no member's turn begins later than this into
+# the run: the other 150 seconds are for one turn with every wait it can have.
+TURNS_BEGIN_WITHIN = 120
 ROLE = "arn:aws:iam::330422590279:role/tr-welcome-cloud-run"
 
 
@@ -35,6 +45,7 @@ class LedgerStore:
             http = AuthorizedSession(creds)
         self.http = http
         self.generation = 0
+        self.last_write = None
 
     def load(self, db):
         r = self.http.get(
@@ -50,18 +61,26 @@ class LedgerStore:
 
     def checkpoint(self, db):
         require(not db.in_transaction, "uncommitted ledger")
-        r = self.http.post(
-            f"https://storage.googleapis.com/upload/storage/v1/b/{BUCKET}/o",
-            params={
-                "uploadType": "media",
-                "name": self.name,
-                "ifGenerationMatch": str(self.generation),
-            },
-            data=db.serialize(),
-            headers={"Content-Type": "application/octet-stream"},
-            timeout=25,
-            allow_redirects=False,
-        )
+        body = db.serialize()
+        for backoff in (*RETRY_429, None):
+            if self.last_write is not None:
+                time.sleep(max(0.0, self.last_write + WRITE_SPACING - time.monotonic()))
+            r = self.http.post(
+                f"https://storage.googleapis.com/upload/storage/v1/b/{BUCKET}/o",
+                params={
+                    "uploadType": "media",
+                    "name": self.name,
+                    "ifGenerationMatch": str(self.generation),
+                },
+                data=body,
+                headers={"Content-Type": "application/octet-stream"},
+                timeout=25,
+                allow_redirects=False,
+            )
+            self.last_write = time.monotonic()
+            if r.status_code != 429 or backoff is None:
+                break
+            time.sleep(backoff)
         require(r.status_code in (200, 201), f"ledger commit {r.status_code}")
         new = int(r.json()["generation"])
         require(new > 0 and new != self.generation, "invalid generation")
@@ -139,6 +158,7 @@ def verify_insights(db, ses, now):
 
 
 def run_job(mode):
+    until = time.monotonic() + TURNS_BEGIN_WITHIN
     live = mode == "live"
     require(mode in {"stage", "verify", "canary", "live"}, "invalid phase")
     require(os.getenv("CLOUD_RUN_JOB") == "trusted-router-welcome", "not hosted job")
@@ -194,7 +214,9 @@ def run_job(mode):
                 )
             )
             return
-        sent = tick(db, reader, ses, run, messages(False), now, checkpoint=store.checkpoint)
+        sent = tick(
+            db, reader, ses, run, messages(False), now, checkpoint=store.checkpoint, until=until
+        )
     store.checkpoint(db)
     refresh(db, ses, int(time.time()))
     with db:
