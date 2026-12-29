@@ -2479,7 +2479,9 @@ file, give up that cell first, in the order of section 7 of
 Gone is deleted, not only switched off: a change takes them out of
 `google_compute_instance.fastpath_node` (`infra/fastpath.tf`), and is applied by hand,
 since the workflow refuses a plan that deletes (`infra/README.md`, "Every apply
-re-asserts the whole root").
+re-asserts the whole root"). The same change takes them out of the tests that name the
+fleet, `tests/test_fastpath_edge_decide_cache_wait.py` and
+`tests/test_fastpath_marked_settles_fleet.py`.
 
 ## A flag the unit passes
 
@@ -3847,6 +3849,22 @@ the first node of `us-east4` is made** (a release that omits `loadgen` logs a
 warning and writes no timer; a release whose `loadgen` does not know `-check`
 fails every run).
 
+**The check's workspace has to be on.** It is `fastpath-synthetic`, our own, without an
+API key, and a watch that trips in a load run turns it off and holds it: then every
+check ends as `authorize_failed` with `authorized="off"`. Before the region's first
+node, and whenever that is what a check says, read its state and its hold, and why it
+was stopped. If that is over, audit it, and only if the audit exits 0 turn it on, from
+a serving node (`FUNDED` is all that it was ever granted, in microdollars, as in
+`fastpath-p1.md`):
+
+```bash
+/opt/fastpath/fastpathctl -database $DB -funded $FUNDED audit 8b682b96-d8ef-4631-b0ee-bbf41816f1f8 &&
+  /opt/fastpath/fastpathctl -database $DB enable 8b682b96-d8ef-4631-b0ee-bbf41816f1f8
+```
+
+The first check after it can still say `off` or `busy`, until the nodes have read the
+switch and the workspace has its first lease.
+
 After the first `us-east4` node starts, read its first passing lines:
 
 ```bash
@@ -3880,7 +3898,9 @@ and closes while it runs. On each node of `us-east4`:
 sudo systemctl disable --now fastpath-check.timer
 ```
 
-A check that is under way ends by itself within 45 seconds: wait a minute, and read
+After a start of the machine, wait first until `systemctl show google-startup-scripts
+-p ActiveState --value` prints `inactive`: its script sets the timer up. A check that is
+under way ends by itself within 45 seconds: wait a minute, and read
 no newer line of either kind. The nodes themselves go on, since their auditors and
 stager still book and close what the cell has: none is stopped or taken out before
 its leases are closed and its records staged, in the design's order. Start or
