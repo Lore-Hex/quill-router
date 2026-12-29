@@ -4907,12 +4907,13 @@ before `f2d71bb2e` refuses both the second-mark policy members and
    `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` other than `0`, or a workspace in
    `TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES`, so step 14 is stopped before it, "To
    stop" in "Answering heartbeats") in `scripts/deploy/rollout.sh`, together with
-   the tests that hold
-   them
+   the tests that hold them
    (`test_the_deployed_marks_are_ones_the_settings_start_with` in
-   `tests/test_fastpath_lists.py` and
+   `tests/test_fastpath_lists.py`,
    `test_the_switch_is_a_literal_once_with_its_comment` in
-   `tests/test_fastpath_marked_heartbeats_fleet.py`), deploy `trusted-router`
+   `tests/test_fastpath_marked_heartbeats_fleet.py` and
+   `test_the_stop_names_both_files_that_have_the_size` in
+   `tests/test_fastpath_answering_heartbeats_runbook.py`), deploy `trusted-router`
    to every region, and run the four-region loop from step 3 of the rollout
    prerequisites above (checking for `['false']`), saving its lines to
    `hb-serving.txt` and noting `DEPLOYED` as when the last region's deploy
