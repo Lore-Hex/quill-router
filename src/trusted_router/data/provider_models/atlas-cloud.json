@@ -5849,7 +5849,8 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29"
     },
     {
       "display_name": "GPT 6 Astra Codex",
@@ -7376,6 +7377,6 @@
       ]
     }
   ],
-  "generated_at": "2026-12-29T06:50:15Z",
+  "generated_at": "2026-12-29T07:45:52Z",
   "model_count": 219
 }
