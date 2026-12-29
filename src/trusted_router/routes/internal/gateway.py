@@ -276,7 +276,7 @@ from trusted_router.storage_errors import (
     transient_store_error_types,
 )
 from trusted_router.storage_gcp_authorize import ReapPassResult
-from trusted_router.storage_gcp_io import spanner_rpc_budget
+from trusted_router.storage_gcp_io import spanner_rpc_budget, spanner_rpc_until
 from trusted_router.storage_gcp_request_records import AuthorizationDataError
 from trusted_router.storage_gcp_settle_outbox import (
     ENQ_EXISTS_TERMINAL,
@@ -356,6 +356,14 @@ REQUEST_METADATA_VERSION = 1
 # transaction layer's 20-second retry budget while leaving five seconds for this
 # process to serialize a structured retryable 503 and for network transit.
 _BILLING_PATH_SPANNER_BUDGET_SECONDS = 20.0
+# What an authorize's caller tells of the time it goes on waiting, counted from
+# the moment it sent the request. A gateway waits 28 seconds for all its tries
+# together, so after a first try that took the whole budget the second has some
+# seven seconds left. Past them nobody takes the answer: a hold made then is
+# used by no request and given back by none, and stays until it expires.
+_TIME_LEFT_HEADER = "X-TR-Time-Left-Ms"
+# Kept for the way here, the answer and the way back.
+_ANSWER_MARGIN_SECONDS = 0.5
 _AUTHORIZE_ADMISSION = KeyedConcurrencyAdmission()
 # Process-local harm limitation: this keeps one key from exhausting this
 # instance's Spanner session pool. It cannot stop a fleet-wide settle convoy;
@@ -582,6 +590,15 @@ def _register_gateway_boot_sync(
     return {"data": {"verified": stored.verified}}
 
 
+def _caller_waits_until(request: Request) -> float | None:
+    """When (monotonic) an authorize's work must be done for its caller to get
+    the answer; None from a caller that doesn't say."""
+    told = request.headers.getlist(_TIME_LEFT_HEADER)
+    if len(told) != 1 or re.fullmatch("[0-9]{1,6}", told[0]) is None:
+        return None
+    return time.monotonic() + int(told[0]) / 1000 - _ANSWER_MARGIN_SECONDS
+
+
 @timed_gateway_async
 async def authorize_gateway(
     request: Request,
@@ -635,7 +652,10 @@ async def authorize_gateway(
             # channel. Real routed requests always provide the exact cached bytes.
             raw_body = b""
         continuation = worker_continuation() if settings.speculative_provider_shadow_enabled else None
-        with observe_reserve_pressure(subject) if observe else nullcontext():
+        with (
+            observe_reserve_pressure(subject) if observe else nullcontext(),
+            spanner_rpc_until(_caller_waits_until(request)),
+        ):
             return await run_in_threadpool(
                 cast(Any, _authorize_gateway_sync),  # wrapper consumes the private handoff keyword
                 request,

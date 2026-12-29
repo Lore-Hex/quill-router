@@ -143,6 +143,23 @@ def spanner_rpc_deadline(deadline: float, *, max_rpc_seconds: float | None = Non
         _SPANNER_RPC_MAX_SECONDS.reset(maximum)
 
 
+@contextlib.contextmanager
+def spanner_rpc_until(deadline: float | None) -> Iterator[None]:
+    """Let no Spanner call made inside run past ``deadline`` (monotonic).
+
+    For a caller who said how long it waits. A budget begun inside is cut to
+    it; None, or a deadline later than one already set, changes nothing.
+    """
+    existing = _SPANNER_RPC_DEADLINE.get()
+    if deadline is not None and existing is not None:
+        deadline = min(deadline, existing)
+    token = _SPANNER_RPC_DEADLINE.set(existing if deadline is None else deadline)
+    try:
+        yield
+    finally:
+        _SPANNER_RPC_DEADLINE.reset(token)
+
+
 def spanner_rpc_budget(max_seconds: float) -> Callable[[Callable[P, T]], Callable[P, T]]:
     """Share one Spanner deadline across every transaction in a hot-path call."""
     if max_seconds <= 0:
