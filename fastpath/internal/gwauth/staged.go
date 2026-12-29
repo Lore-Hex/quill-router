@@ -145,7 +145,7 @@ func (s Staged) Input() ComposeInput { return s.in }
 // Admission is what the lease is told that the authorization is admitted with
 // (marks.Admission): "" when the workspace's settles are not marked.
 func (in ComposeInput) Admission() string {
-	if !in.MarksSettles && !LeasedSnapshot(in.LeasedSnapshotReason) {
+	if !in.MarksSettles {
 		return ""
 	}
 	return marks.Admission(in.AuthorizationID, in.ReservationID, in.IdempotencyScope, in.IdempotencyFingerprint, in.Estimate)
