@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import (
     PRIVACY_TIER_CONFIDENTIAL,
+    PRIVACY_TIER_NO_STORE,
     PRIVACY_TIER_ZERO_RETENTION,
     PROVIDERS,
     ModelEndpoint,
@@ -158,6 +159,12 @@ class RouteNotice:
     def headline(self) -> str:
         return f"{self.model} — {self.provider_name} retires at {self.when}."
 
+    def _switch_condition(self) -> str:
+        return (
+            "your provider and credential settings allow them. "
+            f"Requests restricted to {self.provider_label} will fail."
+        )
+
     def consequence(self) -> str:
         """One short sentence: what happens, and what to do if anything."""
         if self.impact.stops_working:
@@ -168,7 +175,7 @@ class RouteNotice:
             return f"It stops working. {switch}"
         sentence = (
             f"{self.impact.provider_count} other providers still serve it; "
-            "requests switch automatically."
+            f"requests switch automatically when {self._switch_condition()}"
         )
         for label in self.impact.privacy_losses:
             short = label.split(" (", 1)[0]
@@ -192,7 +199,8 @@ class RouteNotice:
             return f"<li>{model} stops working on {date}. {switch}</li>"
         body = (
             f"<li>{model} — {html.escape(self.provider_label)} stops serving it on {date}. "
-            f"{self.impact.provider_count} other providers still serve it."
+            f"{self.impact.provider_count} other providers still serve it; "
+            f"requests switch automatically when {html.escape(self._switch_condition())}"
         )
         for label in self.impact.privacy_losses:
             short = html.escape(label.split(" (", 1)[0])
@@ -240,6 +248,7 @@ def route_impact(retirement: _Retirement, model: str, *, now: datetime) -> Route
         for label, tier in (
             ('Verified (provider.min_privacy="confidential")', PRIVACY_TIER_CONFIDENTIAL),
             ('ZDR (provider.min_privacy="zdr")', PRIVACY_TIER_ZERO_RETENTION),
+            ('no-store (provider.min_privacy="no_store")', PRIVACY_TIER_NO_STORE),
         )
         if remaining
         and any(_meets(endpoint, tier) for endpoint in retiring)
@@ -313,11 +322,16 @@ def build_retirement_notice_email(
     )
     action = [notice for notice in notices if notice.impact.needs_action]
     info = [notice for notice in notices if not notice.impact.needs_action]
-    count = len({notice.model for notice in action})
-    subject = (
-        f"Action needed: {count} model{'s' if count != 1 else ''} you use will stop working"
-        if action else "Upcoming TrustedRouter route changes (no action needed)"
-    )
+    stopping = [notice for notice in action if notice.impact.stops_working]
+    count = len({notice.model for notice in stopping or action})
+    plural = "s" if count != 1 else ""
+    if stopping:
+        subject = f"Action needed: {count} model{plural} you use will stop working"
+    elif action:
+        # The model stays; only requests with a privacy requirement lose their route.
+        subject = f"Check your privacy settings: {count} model{plural} you use will lose a private route"
+    else:
+        subject = "Upcoming TrustedRouter route changes (no action needed)"
 
     text = [f"Upcoming model changes for your TrustedRouter workspace {workspace_id}."]
     if action:

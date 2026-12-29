@@ -112,49 +112,58 @@ def test_missing_or_changed_revision_immediately_holds_existing_dated_route(
     catalog_ingest._supplemental_provider_models_and_endpoints(held=held, delisted=delisted)
     assert not delisted and set(held) == {stale.id}
     assert held[stale.id][1].model_id == DATED
+    # At the price that it was sold at, whatever a request froze.
+    assert stale.price_tiers and held[stale.id][1].price_tiers == stale.price_tiers
 
 
-def test_the_held_revision_keeps_the_price_it_was_sold_at_for_requests_already_running(
+def test_a_held_revision_keeps_its_tariff_through_the_refreshes_that_follow(
     monkeypatch, tmp_path: Path, catalog_row: dict,
 ) -> None:
-    """A request authorized before the hold that froze no price settles at the
-    row's. That holds while the row is dated, which the refresh says of a row
-    that the list no longer has, and not once a list names the revision again."""
+    """Beside another route on sale, so that the manifest is rebuilt and not put
+    back by the guard against a mass prune. The alias goes on at other prices."""
     path = tmp_path / "tinfoil.json"
     path.write_text(json.dumps({"models": []}))
+    dedicated = {
+        **catalog_row, "id": NATIVE + "-1214", "name": "DeepSeek V4.1 Flash 1214",
+        "description": "DeepSeek V4.1 Flash (1214)",
+        "hugging_face_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    }
     monkeypatch.setattr(tinfoil, "MANIFEST_PATH", path)
-    others = [{**catalog_row, "id": native, "description": native}
-              for native in ("kimi-k3", "glm-5-1", "glm-5-3", "llama3-3-70b", "gemma4-31b")]
-    monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": [catalog_row, *others]})
-    route = f"{DATED}@tinfoil/prepaid"
+    monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": [catalog_row, dedicated]})
 
-    def refreshed(price: str, description: str) -> tuple[dict, dict, dict, set[str]]:
-        catalog_row.update(description=description, pricing={**catalog_row["pricing"], "inputTokenPricePer1M": price})
-        tinfoil.write_provider_manifest(tinfoil.fetch())
+    def refresh(name: str) -> tuple[dict, dict, dict]:
+        """The dated row, and what a release then sells and holds."""
+        note = tinfoil.write_provider_manifest(tinfoil.fetch())
+        assert "guard" not in " ".join(note)
         rows = json.loads(path.read_text())["models"]
-        delisted: dict = {}
+        _, endpoints = build_manifest_rows(monkeypatch, tmp_path / name, "tinfoil", rows)
         held: dict = {}
-        unlisted: set[str] = set()
-        with monkeypatch.context() as patch:
-            patch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
-            _, live = catalog_ingest._supplemental_provider_models_and_endpoints(
-                delisted=delisted, held=held, unlisted=unlisted,
-            )
-        assert not delisted
-        return next(row for row in rows if row["id"] == DATED), live, held, unlisted
+        with monkeypatch.context() as reads:
+            reads.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path / name / "served_provider_models")
+            catalog_ingest._supplemental_provider_models_and_endpoints(held=held, delisted={})
+        return next(row for row in rows if row["id"] == DATED), endpoints, held
 
-    _, live, held, unlisted = refreshed("0.65", "DeepSeek V4.1 Flash (1017)")
-    sold = live[route]
-    assert not held and not unlisted
-    # At once, and also when the list gives the undated model a new price.
-    for price in ("0.65", "0.75", "0.75"):
-        row, live, held, unlisted = refreshed(price, "DeepSeek V4.1 Flash (1214)")
-        assert row["missing_since"] and route not in live and set(held) == unlisted == {route}
-        assert (held[route][1].price_tiers, held[route][1].upstream_id) == (sold.price_tiers, sold.upstream_id)
-    row, live, held, unlisted = refreshed("0.75", "DeepSeek V4.1 Flash (1017)")
-    assert row["input_token_price_per_m"] == 750_000 and "missing_since" not in row
-    # The hold stays until somebody lifts it, and only frozen prices settle on it.
-    assert set(held) == {route} and not unlisted
+    route = f"{DATED}@tinfoil/prepaid"
+    first, endpoints, held = refresh("sold")
+    sold = endpoints[route]
+    assert first.get("missing_since") is None and not held
+    catalog_row["description"] = "DeepSeek V4.1 Flash"
+    for at, price in enumerate(("0.75", "0.85")):
+        catalog_row["pricing"] = {
+            "inputTokenPricePer1M": price, "cachedInputTokenPricePer1M": "0.20",
+            "outputTokenPricePer1M": "1.95", "requestPrice": 0,
+        }
+        dated, endpoints, held = refresh(f"held-{at}")
+        assert dated["routable_reason"] == "upstream-revision-unconfirmed" and dated["missing_since"]
+        alias = endpoints[f"{BASE}@tinfoil/prepaid"]
+        assert alias.prompt_price_microdollars_per_million_tokens == round(float(price) * 1_055_000)
+        assert route not in endpoints and set(held) == {route}
+        for field in (
+            "price_tiers", "prompt_price_microdollars_per_million_tokens",
+            "completion_price_microdollars_per_million_tokens", "request_price_microdollars",
+        ):
+            assert getattr(held[route][1], field) == getattr(sold, field), field
+    assert sold.price_tiers[0].prompt_cached_price_microdollars_per_million_tokens == 137_150
 
 
 @pytest.mark.parametrize("change", [

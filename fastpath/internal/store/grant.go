@@ -575,6 +575,40 @@ func (s *Store) CheckBookedUsage(ctx context.Context, workspace string) ([]strin
 	return problems, nil
 }
 
+// LeaseBooking is a lease's row as the winners check compares it with the
+// lease's packs: its version, whether it is closed, and what it booked, on
+// its donors and past them. Every commit raises the version, and a closed
+// lease takes none, so one read closed at a version already checked holds
+// nothing the check has not read.
+type LeaseBooking struct {
+	LeaseID                       string
+	Closed                        bool
+	Version, Consumed, FaultUsage int64
+}
+
+// LeaseBookings reads the workspace's leases still there, closed ones too, by
+// their ID.
+func (s *Store) LeaseBookings(ctx context.Context, workspace string) ([]LeaseBooking, error) {
+	ro := s.client.Single()
+	var out []LeaseBooking
+	err := ro.QueryWithOptions(ctx, spanner.Statement{
+		SQL: `SELECT lease_id, state = 'closed', commit_version, consumed, fault_usage FROM tr_lease
+		       WHERE workspace_id = @w ORDER BY lease_id`,
+		Params: map[string]any{"w": workspace}},
+		lowPriority("audit")).Do(func(row *spanner.Row) error {
+		var l LeaseBooking
+		if err := row.Columns(&l.LeaseID, &l.Closed, &l.Version, &l.Consumed, &l.FaultUsage); err != nil {
+			return err
+		}
+		out = append(out, l)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CheckWinners reads every retained pack of the workspace's leases, in one
 // snapshot with the leases' rows, and returns each way they disagree: an
 // authorization a lease decided twice (a terminal's winner is stored once
@@ -584,8 +618,27 @@ func (s *Store) CheckBookedUsage(ctx context.Context, workspace string) ([]strin
 // (internal/auditor/member.go), a drain row's and a reap's alike, and a
 // commit writes the booking and its pack together, so the sums agree for
 // every lease still there: the packs are retained with their lease, seven
-// days past its close.
+// days past its retirement. It reads a week of the workspace's settles, so what
+// it takes grows with them: the fleet audit reads the leases named, by
+// CheckLeaseWinners.
 func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, error) {
+	return s.checkWinners(ctx, "", map[string]any{"w": workspace})
+}
+
+// CheckLeaseWinners is CheckWinners for the workspace's leases named alone,
+// read by their keys: nothing for none, and nothing for a lease that is not
+// there.
+func (s *Store) CheckLeaseWinners(ctx context.Context, workspace string, leases []string) ([]string, error) {
+	if len(leases) == 0 {
+		return nil, nil
+	}
+	return s.checkWinners(ctx, " AND lease_id IN UNNEST(@leases)", map[string]any{"w": workspace, "leases": leases})
+}
+
+// checkWinners is both checks: which is the condition on the leases' IDs,
+// the same on their packs and their rows, whose parameters are params. The
+// problems found before a read that fails are returned with its error.
+func (s *Store) checkWinners(ctx context.Context, which string, params map[string]any) ([]string, error) {
 	ro := s.client.ReadOnlyTransaction()
 	defer ro.Close()
 	type first struct {
@@ -596,8 +649,8 @@ func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, e
 	charged := map[string]*big.Int{}
 	var problems []string
 	err := ro.QueryWithOptions(ctx, spanner.Statement{
-		SQL: `SELECT lease_id, commit_version, pack, winner_count FROM tr_lease_winners WHERE workspace_id = @w
-		       ORDER BY lease_id, commit_version`, Params: map[string]any{"w": workspace}},
+		SQL: `SELECT lease_id, commit_version, pack, winner_count FROM tr_lease_winners WHERE workspace_id = @w` +
+			which + ` ORDER BY lease_id, commit_version`, Params: params},
 		lowPriority("audit")).Do(func(row *spanner.Row) error {
 		var lease string
 		var version, winnerCount int64
@@ -627,11 +680,11 @@ func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, e
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return problems, err
 	}
 	err = ro.QueryWithOptions(ctx, spanner.Statement{
-		SQL:    `SELECT lease_id, consumed, fault_usage FROM tr_lease WHERE workspace_id = @w ORDER BY lease_id`,
-		Params: map[string]any{"w": workspace}},
+		SQL:    `SELECT lease_id, consumed, fault_usage FROM tr_lease WHERE workspace_id = @w` + which + ` ORDER BY lease_id`,
+		Params: params},
 		lowPriority("audit")).Do(func(row *spanner.Row) error {
 		var lease string
 		var consumed, fault int64
@@ -649,7 +702,7 @@ func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, e
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return problems, err
 	}
 	return problems, nil
 }
