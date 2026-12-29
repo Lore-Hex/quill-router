@@ -16,6 +16,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -56,6 +57,7 @@ from trusted_router import (
     catalog_deployment,
     catalog_ingest,
     catalog_registry,
+    pricing,
     provider_contracts,
 )
 from trusted_router.catalog_data import Model, ModelEndpoint
@@ -448,7 +450,7 @@ def _row(**fields: Any) -> Any:
     return SimpleNamespace(**{"pricing_snapshot": None, "candidate_tariffs": None, "candidate_endpoint_ids": [], **fields})
 
 
-def test_every_part_of_the_price_is_compared() -> None:
+def test_every_part_of_the_price_is_compared(monkeypatch: pytest.MonkeyPatch) -> None:
     other = replace(_TINFOIL, id="fixture/other@tinfoil/prepaid", model_id="fixture/other")
     ids, prices = [other.id, TINFOIL_ENDPOINT], (other, _TINFOIL)
     told = _row(candidate_endpoint_ids=ids, candidate_tariffs=tariffs(prices))
@@ -464,7 +466,7 @@ def test_every_part_of_the_price_is_compared() -> None:
             {"price_tiers": _flat_tier(633_000, 1_529_750, 10_551)},
             {"price_tiers": (replace(tier, max_prompt_tokens=200_000),)},
             {"price_tiers": (replace(tier, max_prompt_tokens=200_000), tier)},
-            # Whose cache writes cost more.
+            # Whose cache reads cost less without a tier that says so.
             {"provider": "anthropic"},
         )
     ]
@@ -473,6 +475,8 @@ def test_every_part_of_the_price_is_compared() -> None:
         for route in changed:
             assert not was_sold_at(sold, route), route
         assert not was_sold_at(sold, replace(_TINFOIL, id=LYCEUM_ENDPOINT))
+    monkeypatch.setitem(pricing._CACHE_WRITE_PRICE_MULTIPLIER, "tinfoil", Decimal("1.5"))
+    assert not was_sold_at(told, _TINFOIL) and not was_sold_at(frozen, _TINFOIL)
 
 
 @pytest.mark.parametrize("fields", [

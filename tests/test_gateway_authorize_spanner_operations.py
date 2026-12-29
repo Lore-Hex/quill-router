@@ -173,9 +173,20 @@ def test_typed_authorize_route_does_not_call_typed_pretransaction_probe(
     assert response["data"]["idempotent_replay"] is False
 
 
-def test_typed_authorize_replay_and_mismatch_still_come_from_transaction() -> None:
-    _store, _database, key = _seed_typed_gateway_store()
+def test_typed_authorize_replay_and_mismatch_still_come_from_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, _database, key = _seed_typed_gateway_store()
     settings = Settings(environment="test")
+    returned: list[Any] = []
+    authorize = type(store).authorize_gateway_typed
+
+    def noted(*args: Any, **kwargs: Any) -> Any:
+        outcome, authorization = authorize(*args, **kwargs)
+        returned.append(authorization)
+        return outcome, authorization
+
+    monkeypatch.setattr(type(store), "authorize_gateway_typed", noted)
     first = gateway._authorize_gateway_sync(_request(), _body(key.hash), settings)
 
     replay = gateway._authorize_gateway_sync(_request(), _body(key.hash), settings)
@@ -183,6 +194,10 @@ def test_typed_authorize_replay_and_mismatch_still_come_from_transaction() -> No
     assert replay["data"]["authorization_id"] == first["data"]["authorization_id"]
     assert replay["data"]["credit_reservation_id"] == first["data"]["credit_reservation_id"]
     assert replay["data"]["idempotent_replay"] is True
+    # The replay is given what the row tells of the prices, and not its own.
+    row = store.get_gateway_authorization(first["data"]["authorization_id"])
+    assert len(row.candidate_tariffs) == 12 * len(row.candidate_endpoint_ids) > 0
+    assert [each.candidate_tariffs for each in returned] == [row.candidate_tariffs] * 2
 
     changed = _body(key.hash)
     changed.max_output_tokens += 1

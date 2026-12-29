@@ -627,7 +627,11 @@ def _without_fingerprints(text: str) -> str:
     if stored := outcome.get("stored"):
         frozen = stored["pricing_snapshot"] is not None or stored["video_pricing_snapshot"] is not None
         told, stored["candidate_tariffs"] = stored["candidate_tariffs"], None
-        assert len(told or "") == (0 if frozen else 12 * len(stored["candidate_endpoint_ids"])), stored
+        if frozen:
+            assert told is None, stored
+        else:
+            assert re.fullmatch("([0-9a-f]{12})+", told)
+            assert len(told) == 12 * len(stored["candidate_endpoint_ids"]), stored
     return json.dumps(outcome, sort_keys=True)
 
 
