@@ -976,8 +976,8 @@ on `owner.off`; with it the pass is named and cheaper.
   Workspaces with an open or draining lease first, then those whose switch
   changed, then the rest in rotation, each group by when it was last tried,
   so a workspace whose checks keep failing does not go first in every run.
-- **What.** The checks `fastpathctl audit` makes today, per workspace, in
-  read-only transactions by the workspace's keys: `store.CheckIdentity`,
+- **What.** The checks `fastpathctl audit` makes today but `CheckHolds`, per
+  workspace, in read-only transactions by the workspace's keys: `store.CheckIdentity`,
   `CheckBookedUsage`, `AuditSums`, the synchronous holds counted beside the
   leases' (#1821), and the winners check. That one reads every pack that
   `fastpathctl audit` does, but each closed lease's once: the packs are kept

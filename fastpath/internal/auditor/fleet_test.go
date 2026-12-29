@@ -578,6 +578,29 @@ func TestAWorkspaceWhoseChecksKeepFailingIsTold(t *testing.T) {
 				return nil
 			}
 		}, []string{failing + "3h0m0s", failing + "4h0m0s", failing + "5h0m0s", failing + "6h0m0s", failing + "7h0m0s"}},
+		// And from when that try began, though it took ten minutes to fail.
+		{"slow to fail at first", func(int) bool { return false }, func(f *fleetFixture, pass int) {
+			f.store.onCheck = func(_ context.Context, check, _ string) error {
+				if pass == 0 && check == "identity" {
+					f.clock.advance(10 * time.Minute)
+				}
+				return nil
+			}
+		}, []string{failing + "3h10m0s", failing + "4h10m0s", failing + "5h10m0s", failing + "6h10m0s", failing + "7h10m0s"}},
+		// The fifth pass spends its hour on another workspace, never tried
+		// before, and does not come to this one, which is told all the same.
+		{"its turn not reached once", func(int) bool { return false }, func(f *fleetFixture, pass int) {
+			f.store.due = []store.FleetWorkspace{{Workspace: "w", Enabled: true}}
+			if pass == 4 {
+				f.store.due = append(f.store.due, store.FleetWorkspace{Workspace: "z-new", Enabled: true})
+			}
+			f.store.onCheck = func(_ context.Context, _, workspace string) error {
+				if workspace == "z-new" {
+					f.clock.advance(time.Hour)
+				}
+				return nil
+			}
+		}, []string{failing + "3h0m0s", failing + "5h0m0s", failing + "6h0m0s", failing + "7h0m0s", failing + "8h0m0s"}},
 		{"the key away once", func(int) bool { return false }, func(f *fleetFixture, pass int) {
 			f.members.serving([]string{"node-a"})
 			if pass == 2 {
@@ -598,7 +621,12 @@ func TestAWorkspaceWhoseChecksKeepFailingIsTold(t *testing.T) {
 				if len(f.store.due) > 0 {
 					f.store.due[0].Leased = tc.leased(pass)
 				}
+				before, passes := len(f.told()), len(f.summaries())
 				fl.round(ctx)
+				told := fmt.Sprintf(" stale=%d ", len(f.told())-before)
+				if sums := f.summaries(); len(sums) > passes && !strings.Contains(sums[len(sums)-1], told) {
+					t.Errorf("pass %d: summary %q, want%s", pass, sums[len(sums)-1], told)
+				}
 				f.clock.advance(time.Hour)
 			}
 			if got := f.told(); !slices.Equal(got, tc.want) {
@@ -1031,25 +1059,33 @@ func TestNoReadBeginsOnceItsTimeIsUp(t *testing.T) {
 		asks int // of order
 		ok   bool
 		line string // the check that the journal names
-		// wrong is a lease whose packs do not agree.
-		wrong bool
+		// lease is the workspace's one: "agrees", "wrong" when its packs do
+		// not, "remembered" when it was read by an earlier pass, or "none".
+		lease string
 	}{
-		{"identity", time.Hour, 1, false, CheckBookedUsage, false},
-		{"booked_usage", time.Hour, 2, false, CheckSums, false},
-		{"sums", time.Hour, 3, false, CheckWinners, false},
-		{"bookings", time.Hour, 4, false, CheckWinners, false},
-		{"winners", time.Hour, 5, false, CheckWinners, false},
-		{"winners", time.Hour, 5, false, CheckWinners, true},
-		{"winners", time.Hour - 1, 5, true, "", false},
+		{"identity", time.Hour, 1, false, CheckBookedUsage, "agrees"},
+		{"booked_usage", time.Hour, 2, false, CheckSums, "agrees"},
+		{"sums", time.Hour, 3, false, CheckWinners, "agrees"},
+		{"bookings", time.Hour, 4, false, CheckWinners, "agrees"},
+		{"bookings", time.Hour, 4, false, CheckWinners, "remembered"},
+		{"bookings", time.Hour, 4, false, CheckWinners, "none"},
+		{"winners", time.Hour, 5, false, CheckWinners, "agrees"},
+		{"winners", time.Hour, 5, false, CheckWinners, "wrong"},
+		{"winners", time.Hour - 1, 5, true, "", "agrees"},
+		{"bookings", time.Hour - 1, 4, true, "", "remembered"},
+		{"bookings", time.Hour - 1, 4, true, "", "none"},
 	} {
-		t.Run(fmt.Sprint(tc.last, tc.took, tc.wrong), func(t *testing.T) {
+		t.Run(fmt.Sprint(tc.last, tc.took, tc.lease), func(t *testing.T) {
 			f := newFleetFixture()
 			f.members.serving([]string{"node-a"})
 			f.store.due = []store.FleetWorkspace{{Workspace: "w", Enabled: true}}
 			f.store.leases = map[string][]store.LeaseBooking{"w": bookings("closed", 1)}
 			f.store.problems = map[string][]string{"w": {"a problem"}}
 			told := []string{"fleet_audit_fault w: ", "fleet_audit_stale w: "}
-			if tc.wrong {
+			if tc.lease == "none" {
+				f.store.leases = nil
+			}
+			if tc.lease == "wrong" {
 				f.store.wrong = map[string]string{"closed-00": "its packs charge less"}
 				told = slices.Insert(told, 1, "fleet_audit_fault w: ")
 			}
@@ -1064,6 +1100,9 @@ func TestNoReadBeginsOnceItsTimeIsUp(t *testing.T) {
 			f.store.onRead = func(context.Context, []string) error { ask("winners"); return nil }
 			fl := f.fleet(t, "node-a")
 			fl.failingSince["w"] = f.clock.now().Add(-2 * time.Hour)
+			if tc.lease == "remembered" {
+				fl.checked["w"] = map[string]store.LeaseBooking{"closed-00": f.store.leases["w"][0]}
+			}
 			fl.round(context.Background())
 			if !slices.Equal(asked, order[:tc.asks]) {
 				t.Errorf("asked %q, want %q", asked, order[:tc.asks])
@@ -1092,8 +1131,12 @@ func TestNoReadBeginsOnceItsTimeIsUp(t *testing.T) {
 			f.store.reads()
 			f.clock.advance(time.Hour)
 			fl.round(context.Background())
-			if got := len(f.store.reads()); got != map[bool]int{true: 0, false: 1}[tc.asks == 5 && !tc.wrong] {
-				t.Errorf("%d reads of winners in the next pass", got)
+			again := 1
+			if tc.lease == "none" || tc.lease == "remembered" || tc.asks == 5 && tc.lease == "agrees" {
+				again = 0
+			}
+			if got := len(f.store.reads()); got != again {
+				t.Errorf("%d reads of winners in the next pass, want %d", got, again)
 			}
 		})
 	}
@@ -1113,6 +1156,66 @@ func TestNoReadBeginsOnceItsTimeIsUp(t *testing.T) {
 	f.fleet(t, "node-a").round(context.Background())
 	if got := f.store.reads(); !slices.Equal(asked, []string{"identity", "bookings"}) || len(got) != 1 {
 		t.Errorf("the Deadline over with the identity check: asked %q and read %q", asked, got)
+	}
+}
+
+// TestAReadHasNoMoreThanWhatIsLeft: a node held up on its way to a read, after
+// it looked at the clock, gives the read what is left until its end and not what
+// was left when it looked; and once the end has come, the read does not begin.
+func TestAReadHasNoMoreThanWhatIsLeft(t *testing.T) {
+	const left = 10 * time.Second
+	for _, held := range []time.Duration{0, 4 * time.Second, left - 1, left, left + time.Second} {
+		bubble.Test(t, func(t *testing.T) {
+			f := newFleetFixture()
+			fl := f.fleet(t, "node-a", func(c *FleetConfig) {
+				c.Clock = func() time.Time {
+					now := time.Now()
+					time.Sleep(held)
+					return now
+				}
+			})
+			end := time.Now().Add(left)
+			var until []time.Time
+			err := fl.read(context.Background(), end, func(ctx context.Context) error {
+				at, _ := ctx.Deadline()
+				until = append(until, at)
+				return nil
+			})
+			if held < left && (err != nil || len(until) != 1 || !until[0].Equal(end)) {
+				t.Errorf("held up %v: the reads end at %v, want one that ends at %v (%v)", held, until, end, err)
+			}
+			if held >= left && (!errors.Is(err, errTimeUp) || len(until) != 0) {
+				t.Errorf("held up %v: %d reads and %v, want none", held, len(until), err)
+			}
+		})
+	}
+}
+
+// TestAFaultIsToldThoughItsPassStops: the problems of the leases read are told
+// when the pass's hour ends, or its key leaves, before the next read.
+func TestAFaultIsToldThoughItsPassStops(t *testing.T) {
+	for name, stop := range map[string]func(f *fleetFixture){
+		"the hour ends":  func(f *fleetFixture) { f.clock.advance(time.Hour) },
+		"the key leaves": func(f *fleetFixture) { f.members.serving([]string{"node-a"}, "node-a") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFleetFixture()
+			f.members.serving([]string{"node-a"})
+			f.store.due = []store.FleetWorkspace{{Workspace: "w", Enabled: true}}
+			f.store.leases = map[string][]store.LeaseBooking{"w": bookings("closed", 21)}
+			f.store.wrong = map[string]string{"closed-03": "p3"}
+			f.store.onRead = func(context.Context, []string) error { stop(f); return nil }
+			f.fleet(t, "node-a").round(context.Background())
+			if got := f.store.reads(); len(got) != 1 {
+				t.Fatalf("read %q, want one read", got)
+			}
+			if got := f.told(); !slices.Equal(got, []string{"fleet_audit_fault w: the fleet audit's winners check: p3"}) {
+				t.Errorf("told %q, want the problem found", got)
+			}
+			if sums := f.summaries(); len(sums) != 1 || !strings.Contains(sums[0], "audited=0 ") || !strings.Contains(sums[0], " faults=1 ") {
+				t.Errorf("summary %q", sums)
+			}
+		})
 	}
 }
 
@@ -1448,7 +1551,8 @@ func TestTheFleetAuditFindsSeededFaults(t *testing.T) {
 
 	f := newFleetFixture()
 	f.members.serving([]string{"node-a"})
-	fl := f.fleet(t, "node-a", func(c *FleetConfig) { c.Store, c.Clock, c.sleep = s, time.Now, nil })
+	// The time is the emulator's to take: guard only ends a test that hangs.
+	fl := f.fleet(t, "node-a", func(c *FleetConfig) { c.Store, c.Clock, c.sleep, c.Deadline = s, time.Now, nil, guard })
 	fl.round(ctx)
 	byWorkspace := map[string][]string{}
 	for _, alert := range f.told() {

@@ -45,16 +45,18 @@ func TestTheWinnersOfTheLeasesNamed(t *testing.T) {
 		return ref
 	}
 	open, closed, twice, more := booked(ws, 7), booked(ws, 9), booked(ws, 3, 4), booked(ws, 5)
-	closedMore := booked(ws, 20)
+	closedMore, bare := booked(ws, 20), booked(ws)
 	elsewhere := booked(seedWorkspace(t, 1000), 1, 1)
 	execLease(t, closed, closeIt)
 	execLease(t, closedMore, closeIt)
 	execLease(t, closedMore, `UPDATE tr_lease SET consumed = consumed + 1 WHERE workspace_id = @w AND lease_id = @l`)
 	execLease(t, more, `UPDATE tr_lease SET consumed = consumed + 2 WHERE workspace_id = @w AND lease_id = @l`)
+	// A lease that books, and has no pack at all.
+	execLease(t, bare, `UPDATE tr_lease SET consumed = 3 WHERE workspace_id = @w AND lease_id = @l`)
 	// Each problem by what it must name: its lease, and the authorization
 	// decided twice, or what the packs charge and the row books.
 	twiceProblem, moreProblem := []string{twice.LeaseID, "auth", "1", "2"}, []string{more.LeaseID, "5", "7"}
-	closedMoreProblem := []string{closedMore.LeaseID, "20", "21"}
+	closedMoreProblem, bareProblem := []string{closedMore.LeaseID, "20", "21"}, []string{bare.LeaseID, "0", "3"}
 	tells := func(got []string, want ...[]string) bool {
 		word := func(text, name string) bool {
 			return regexp.MustCompile(`(^|[^\w-])` + regexp.QuoteMeta(name) + `($|[^\w-])`).MatchString(text)
@@ -80,19 +82,20 @@ func TestTheWinnersOfTheLeasesNamed(t *testing.T) {
 		{"the one that decides twice", []string{twice.LeaseID}, [][]string{twiceProblem}},
 		{"the one that books more", []string{more.LeaseID}, [][]string{moreProblem}},
 		{"the closed one that books more", []string{closedMore.LeaseID}, [][]string{closedMoreProblem}},
+		{"the one that books without a pack", []string{bare.LeaseID}, [][]string{bareProblem}},
 		{"it and one that agrees", []string{more.LeaseID, open.LeaseID}, [][]string{moreProblem}},
 		{"one of no lease", []string{NewLeaseID(), closed.LeaseID}, nil},
 		{"another workspace's", []string{elsewhere.LeaseID}, nil},
-		{"all, and that one", []string{more.LeaseID, elsewhere.LeaseID, twice.LeaseID, open.LeaseID, closed.LeaseID, closedMore.LeaseID},
-			[][]string{twiceProblem, moreProblem, closedMoreProblem}},
+		{"all, and that one", []string{more.LeaseID, elsewhere.LeaseID, twice.LeaseID, open.LeaseID, closed.LeaseID, closedMore.LeaseID, bare.LeaseID},
+			[][]string{twiceProblem, moreProblem, closedMoreProblem, bareProblem}},
 	} {
 		got, err := s.CheckLeaseWinners(ctx, ws, tc.of)
 		if err != nil || !tells(got, tc.want...) {
 			t.Errorf("%s: %q %v, want %q", tc.name, got, err, tc.want)
 		}
 	}
-	if all, err := s.CheckWinners(ctx, ws); err != nil || !tells(all, twiceProblem, moreProblem, closedMoreProblem) {
-		t.Errorf("CheckWinners: %q %v, want %q, %q and %q", all, err, twiceProblem, moreProblem, closedMoreProblem)
+	if all, err := s.CheckWinners(ctx, ws); err != nil || !tells(all, twiceProblem, moreProblem, closedMoreProblem, bareProblem) {
+		t.Errorf("CheckWinners: %q %v, want %q, %q, %q and %q", all, err, twiceProblem, moreProblem, closedMoreProblem, bareProblem)
 	}
 
 	// The rows it is told which leases to name from: the workspace's own,
@@ -105,6 +108,7 @@ func TestTheWinnersOfTheLeasesNamed(t *testing.T) {
 		{LeaseID: closedMore.LeaseID, Closed: true, Version: 1, Consumed: 21},
 		{LeaseID: twice.LeaseID, Version: 2, Consumed: 7},
 		{LeaseID: more.LeaseID, Version: 1, Consumed: 7, FaultUsage: 6},
+		{LeaseID: bare.LeaseID, Consumed: 3},
 	}
 	slices.SortFunc(want, func(a, b LeaseBooking) int { return strings.Compare(a.LeaseID, b.LeaseID) })
 	if got, err := s.LeaseBookings(ctx, ws); err != nil || !slices.Equal(got, want) {
@@ -230,6 +234,88 @@ func TestAProblemIsToldThoughTheNextReadFails(t *testing.T) {
 		got, err := s.CheckLeaseWinners(ctx, "ws", []string{"l-1"})
 		if err == nil || len(got) != 1 || !strings.Contains(got[0], "l-1") || !strings.Contains(got[0], "a-77") {
 			t.Errorf("%s failed: %q %v, want the authorization decided twice and the error", tc.name, got, err)
+		}
+	}
+}
+
+// TestALeaseThatBooksWithoutAPackIsAProblem, without a database: a lease kept
+// with nothing but its row is held to the packs it does not have.
+func TestALeaseThatBooksWithoutAPackIsAProblem(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
+	defer cancel()
+	fake, client := storetest.StartFakeSpanner(t)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.SetHandlers(storetest.FakeHandlers{
+		ExecuteStreamingSql: func(req *spannerpb.ExecuteSqlRequest, stream spannerpb.Spanner_ExecuteStreamingSqlServer) error {
+			if strings.Contains(req.GetSql(), "tr_lease_winners") {
+				return storetest.SendRows(stream, fake.BeginMetadata(req.GetTransaction(), nil), nil, nil)
+			}
+			return storetest.SendRows(stream, fake.BeginMetadata(req.GetTransaction(), []*spannerpb.StructType_Field{
+				storetest.Field("lease_id", spannerpb.TypeCode_STRING),
+				storetest.Field("consumed", spannerpb.TypeCode_INT64),
+				storetest.Field("fault_usage", spannerpb.TypeCode_INT64),
+			}), [][]*structpb.Value{
+				{storetest.StrVal("l-idle"), storetest.Int64Val(0), storetest.Int64Val(0)},
+				{storetest.StrVal("l-bare"), storetest.Int64Val(37), storetest.Int64Val(0)},
+			}, nil)
+		},
+	})
+	got, err := s.CheckLeaseWinners(ctx, "ws", []string{"l-idle", "l-bare"})
+	if err != nil || len(got) != 1 || !strings.Contains(got[0], "l-bare") || !strings.Contains(got[0], "37") {
+		t.Errorf("%q %v, want the problem of the lease that books 37", got, err)
+	}
+}
+
+// TestAFailedListOfTheLeasesIsNoList, without a database: the list is asked for
+// at low priority, and one that fails, at once or after a row, is an error.
+func TestAFailedListOfTheLeasesIsNoList(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
+	defer cancel()
+	fake, client := storetest.StartFakeSpanner(t)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := status.Error(codes.PermissionDenied, "no")
+	row := []*structpb.Value{storetest.StrVal("l-1"), structpb.NewBoolValue(true), storetest.Int64Val(4),
+		storetest.Int64Val(5), storetest.Int64Val(6)}
+	for _, tc := range []struct {
+		name string
+		rows [][]*structpb.Value
+		err  error
+		want []LeaseBooking
+	}{
+		{"at once", nil, refused, nil},
+		{"after a row", [][]*structpb.Value{row}, refused, nil},
+		{"not at all", [][]*structpb.Value{row}, nil,
+			[]LeaseBooking{{LeaseID: "l-1", Closed: true, Version: 4, Consumed: 5, FaultUsage: 6}}},
+	} {
+		fake.SetHandlers(storetest.FakeHandlers{
+			ExecuteStreamingSql: func(req *spannerpb.ExecuteSqlRequest, stream spannerpb.Spanner_ExecuteStreamingSqlServer) error {
+				if p := req.GetRequestOptions().GetPriority(); p != spannerpb.RequestOptions_PRIORITY_LOW {
+					t.Errorf("%s: the list has priority %v", tc.name, p)
+				}
+				if tc.rows != nil {
+					// The rows that came are not all there are.
+					if err := stream.Send(&spannerpb.PartialResultSet{Last: tc.err == nil, Values: slices.Concat(tc.rows...), Metadata: fake.BeginMetadata(req.GetTransaction(), []*spannerpb.StructType_Field{
+						storetest.Field("lease_id", spannerpb.TypeCode_STRING),
+						storetest.Field("", spannerpb.TypeCode_BOOL),
+						storetest.Field("commit_version", spannerpb.TypeCode_INT64),
+						storetest.Field("consumed", spannerpb.TypeCode_INT64),
+						storetest.Field("fault_usage", spannerpb.TypeCode_INT64),
+					})}); err != nil {
+						return err
+					}
+				}
+				return tc.err
+			},
+		})
+		got, err := s.LeaseBookings(ctx, "ws")
+		if (err != nil) != (tc.err != nil) || !slices.Equal(got, tc.want) {
+			t.Errorf("fails %s: %+v %v, want %+v", tc.name, got, err, tc.want)
 		}
 	}
 }

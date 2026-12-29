@@ -273,13 +273,16 @@ func (f *Fleet) until(began time.Time) time.Time {
 // up says whether the time that ends then is over.
 func (f *Fleet) up(end time.Time) bool { return !f.cfg.Clock().Before(end) }
 
-// read runs a read that must have ended by then, and none once it is over.
+// read runs a read that must have ended by then, and none once it is over. The
+// time left counts from before Clock is read: a node that is held up on the way
+// to the read has less of it, and never more.
 func (f *Fleet) read(ctx context.Context, end time.Time, read func(context.Context) error) error {
-	if f.up(end) {
+	from := time.Now()
+	ctx, cancel := context.WithDeadline(ctx, from.Add(end.Sub(f.cfg.Clock())))
+	defer cancel()
+	if ctx.Err() != nil {
 		return errTimeUp
 	}
-	ctx, cancel := context.WithTimeout(ctx, end.Sub(f.cfg.Clock()))
-	defer cancel()
 	return read(ctx)
 }
 
