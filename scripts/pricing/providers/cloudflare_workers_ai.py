@@ -372,9 +372,10 @@ def _account_catalog(client: httpx.Client, url: str) -> tuple[dict[str, Any], di
         return json.dumps(value, sort_keys=True)
 
     def fields(row: dict[str, Any]) -> str:
-        """Every field that fetch() reads. A property stated twice counts twice."""
+        """Every field that fetch() reads. Of a property stated twice it reads
+        the last, and the other one counts too."""
         properties = row.get("properties")
-        return text([row["id"], row["task"]["name"], row.get("context_window"),
+        return text([row["id"], row["task"]["name"], row.get("context_window"), _properties(row),
                      sorted(map(text, properties)) if isinstance(properties, list) else properties])
 
     stated = {id(r): fields(r) for r in (*all_rows, *text_rows)}

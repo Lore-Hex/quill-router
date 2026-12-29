@@ -92,6 +92,7 @@ OTHER = "the account list has another name or kind for a model: @cf/cloudflare/a
     ("true-price", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("id", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("two-prices", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
+    ("two-prices-order", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("context", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("task", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("only-in-one", DISAGREE + "none of ours .1 in all.$"),
@@ -126,12 +127,12 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
             rows = [_row("clef", True if scoped else 1)]
         if case == "id" and scoped:
             rows[0]["id"] = "another"
-        if case in ("two-prices", "order"):
+        if case in ("two-prices", "two-prices-order", "order"):
             stated = [{"property_id": name, "value": value} for name, value in rows[0]["properties"].items()]
-            if case == "order" and scoped:
-                stated.reverse()
-            if case == "two-prices" and not scoped:
+            if case == "two-prices-order" or case == "two-prices" and not scoped:
                 stated.insert(0, {"property_id": "price", "value": []})
+            if case != "two-prices" and scoped:
+                stated.reverse()
             rows[0]["properties"] = stated
         if case == "context" and scoped:
             rows[0]["context_window"] = 65536
