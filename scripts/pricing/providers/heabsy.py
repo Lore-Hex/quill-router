@@ -9,7 +9,7 @@ URL = CATALOGS[SLUG]
 MANIFEST_STALE_FALLBACK = True
 MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "heabsy.json"
 CATALOG = OpenEditionCatalog(
-    SLUG, "Qwen3.8 27B Uncensored", 524288, None, MANIFEST_PATH,
+    SLUG, "Heabsy Qwen3.8 27B Uncensored", 524288, None, MANIFEST_PATH,
 )
 UPSTREAM_ID_MAP = CATALOG.upstream_id_map
 fetch = CATALOG.fetch

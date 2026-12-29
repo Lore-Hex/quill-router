@@ -145,11 +145,17 @@ PROVIDER_JURISDICTION_SE = "SE"
 
 PROVIDER_JURISDICTION_SG = "SG"
 
+PROVIDER_JURISDICTION_SK = "SK"
+
 # Providers whose operating entity TrustedRouter checked and could not pin down.
 # The value records what was read and why it was not enough, so the next audit
 # starts where this one stopped instead of repeating it. Keys must be provider
 # slugs whose provider_headquarters_country is None.
 PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
+    "openuncensored": (
+        "Checked openuncensored.com/terms and /privacy on 2026-12-29. The terms specify "
+        "governing law, not the legal home of the operator. Excluded from country filters."
+    ),
     "general-reasoning": (
         "Checked platform.gr.inc and www.gr.inc/releases/relic on 2026-12-17. Both name General Reasoning "
         "but neither identifies the API operator's legal headquarters. Excluded from country filters."
@@ -2215,6 +2221,8 @@ PROVIDERS: dict[str, Provider] = {
     ),
     "heabsy": Provider(
         slug="heabsy", name="Heabsy", supports_prepaid=True, supports_byok=False,
+        # FEYA, s.r.o., Bratislava, Slovakia: https://heabsy.com/terms
+        provider_headquarters_country=PROVIDER_JURISDICTION_SK,
         stores_content=True, provider_zero_data_retention=False,
         provider_confidential_compute=False, provider_e2ee=False,
         provider_policy="Heabsy lists this model on its own infrastructure. No retention or confidential compute guarantee on this route.",
@@ -2222,6 +2230,8 @@ PROVIDERS: dict[str, Provider] = {
     ),
     "lebrel": Provider(
         slug="lebrel", name="Lebrel", supports_prepaid=True, supports_byok=False,
+        # Lebrel AI, Delaware LLC: https://lebrel.ai/terms
+        provider_headquarters_country=PROVIDER_JURISDICTION_US,
         stores_content=True, provider_zero_data_retention=False,
         provider_confidential_compute=False, provider_e2ee=False,
         provider_policy="This uses Lebrel's standard API at published list rates. TrustedRouter does not verify the serving hardware or weights on this route.",
@@ -2236,6 +2246,8 @@ PROVIDERS: dict[str, Provider] = {
     ),
     "refuseless": Provider(
         slug="refuseless", name="Refuseless", supports_prepaid=True, supports_byok=False,
+        # DPLS Systems LLC, Wyoming: https://refuseless.com/terms
+        provider_headquarters_country=PROVIDER_JURISDICTION_US,
         stores_content=True, provider_zero_data_retention=False,
         provider_confidential_compute=False, provider_e2ee=False,
         provider_policy="Refuseless can send requests to partner providers at peak load. This route does not carry a verified privacy guarantee.",
@@ -5029,18 +5041,22 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
     "heabsy": ModelOrigin(
         country=None, lab_name="Heabsy (API model namespace)",
         source_url="https://api.heabsy.com/v1/models",
+        note="Heabsy's API lists serving IDs, not a verified country of development for these editions.",
     ),
     "lebrel": ModelOrigin(
         country=None, lab_name="Lebrel (API model namespace)",
         source_url="https://attested.lebrel.ai/v1/models",
+        note="Lebrel's API lists serving IDs, not a verified country of development for these editions.",
     ),
     "openuncensored": ModelOrigin(
         country=None, lab_name="OpenUncensored (API model namespace)",
         source_url="https://api.openuncensored.com/v1/models",
+        note="OpenUncensored's API lists serving IDs, not a verified country of development for these editions.",
     ),
     "refuseless": ModelOrigin(
         country=None, lab_name="Refuseless (API model namespace)",
         source_url="https://api.refuseless.com/v1/models",
+        note="Refuseless's API lists serving IDs, not a verified country of development for these editions.",
     ),
     "lyber": ModelOrigin(
         country=None, lab_name="Lyber (API model namespace)",

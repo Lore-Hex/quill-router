@@ -274,7 +274,7 @@
       "routable_reason": "awaiting-gateway-support"
     },
     {
-      "display_name": "DeepSeek V4.1 Flash 1214 Uncensored",
+      "display_name": "OpenUncensored DeepSeek V4.1 Flash 1214 Uncensored",
       "title": "deepseek-v4.1-flash-1214-uncensored",
       "model_type": "chat",
       "input_modalities": [

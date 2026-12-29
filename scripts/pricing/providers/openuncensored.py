@@ -9,7 +9,7 @@ URL = CATALOGS[SLUG]
 MANIFEST_STALE_FALLBACK = True
 MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "openuncensored.json"
 CATALOG = OpenEditionCatalog(
-    SLUG, "DeepSeek V4.1 Flash 1214 Uncensored", 1000000, None, MANIFEST_PATH,
+    SLUG, "OpenUncensored DeepSeek V4.1 Flash 1214 Uncensored", 1000000, None, MANIFEST_PATH,
 )
 UPSTREAM_ID_MAP = CATALOG.upstream_id_map
 fetch = CATALOG.fetch

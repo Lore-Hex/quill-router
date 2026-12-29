@@ -9,7 +9,7 @@ URL = CATALOGS[SLUG]
 MANIFEST_STALE_FALLBACK = True
 MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "lebrel.json"
 CATALOG = OpenEditionCatalog(
-    SLUG, "DeepSeek V4.1 Flash 1214 Uncensored", 1048544, 393216, MANIFEST_PATH,
+    SLUG, "Lebrel DeepSeek V4.1 Flash Uncensored", 1048544, 393216, MANIFEST_PATH,
 )
 UPSTREAM_ID_MAP = CATALOG.upstream_id_map
 fetch = CATALOG.fetch

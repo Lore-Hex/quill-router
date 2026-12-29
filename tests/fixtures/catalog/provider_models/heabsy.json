@@ -1300,7 +1300,7 @@
       "routable_reason": "awaiting-gateway-support"
     },
     {
-      "display_name": "Qwen3.8 27B Uncensored",
+      "display_name": "Heabsy Qwen3.8 27B Uncensored",
       "title": "qwen38-unc",
       "model_type": "chat",
       "input_modalities": [
