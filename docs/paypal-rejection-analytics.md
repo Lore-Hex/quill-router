@@ -46,3 +46,18 @@ plane only. Other clouds have independent billing. It is **not** a ledger.
   include recent buyers. Subsequent credits measure observed behavior, not
   causation, profitability, spendability of held credits or absence of a later
   chargeback. Compare mature dispute outcomes separately before changing rules.
+
+## Interpreting amount-cap refusals
+
+For workspaces still subject to a cap, the default is $25 in credits before
+fees. A workspace with a successful, credited non-gift payment at least 30 days
+old and no dispute, refund or abuse history can add up to $50 per payment. The
+exception requires both the payment and its recorded fact to be old enough.
+Missing credit evidence, unavailable history or more than 100 events leave the
+base cap in place. An explicit non-default cap takes precedence.
+
+The amount exception does not make a workspace established or waive first
+payment, phone, payer or velocity checks. Checkout and capture both enforce it.
+An amount-only refusal still counts as an attempt; the console preselects the
+allowed amount and PayPal for a new, buyer-confirmed checkout. Look at subsequent
+PayPal credits as well as card credits before treating blocked dollars as lost.
