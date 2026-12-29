@@ -22,7 +22,7 @@ It is off, and stays off until every step below is done.
 4. Put `TWENTY_API_KEY=` in the private deployment key file and run the
    reviewed secret sync. Do not commit the value.
 5. Set `TR_TWENTY_ENTERPRISE_ENABLED=true` in `scripts/deploy/rollout.sh` and
-   deploy.
+   deploy. Until then no process is given the key.
 6. Ask for both documents with an address of your own and check that one
    person in Twenty has both tags.
 
@@ -33,11 +33,12 @@ To stop, set the switch back to `false` and deploy.
 - The CRM is called once the document is sent, so a slow or broken Twenty costs
   neither the visitor's document nor the lead. There is no queue behind it: a
   call that fails, or that a restart or the visitor hanging up cuts off, is not
-  repeated. The inbox has every request, so the entry can be made by hand.
+  repeated, except once at the time when the contact changed under it. The inbox has every request, so the entry can be made by hand.
 - The call runs after the response, so the service that answers the form needs CPU
   between requests (`--no-cpu-throttling`, as `trusted-router` has).
 - A failure logs `enterprise_brief.crm_unavailable` with a reason and never the
   address. `http_401` or `http_403` is the key or its role, `rejected` usually
-  the field or its options, `several_contacts` two people with that address.
+  the field or its options, `several_contacts` two people with that address,
+  `busy` four calls already waiting for a slow Twenty.
 - An existing person is only ever given the tag. Other fields and tags stay, also
   when someone edits the person at the same moment.

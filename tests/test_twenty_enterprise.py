@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -146,12 +147,36 @@ def test_a_failure_is_logged_without_the_address_or_the_key(
     twenty.fail = [httpx.Response(status, json=body) for _ in range(2)]
     with caplog.at_level(logging.DEBUG):
         assert not twenty.tag()
-    assert "create" not in twenty.calls and len(twenty.calls) <= 2
+    # Only a conflict is worth a second look.
+    assert twenty.calls == ["find"] * (2 if reason == "rejected" else 1)
     [record] = [r for r in caplog.records if r.name == crm.log.name]
     assert record.levelno == logging.ERROR
     assert record.getMessage() == f"enterprise_brief.crm_unavailable reason={reason}"
     assert not record.exc_info
     assert EMAIL not in caplog.text and "example-key" not in caplog.text
+
+
+def test_a_slow_crm_holds_only_its_own_few_threads() -> None:
+    twenty = Twenty()
+    nested: list[bool] = []
+
+    def during() -> None:
+        # Every call that is waiting for Twenty when the next one starts.
+        if len(twenty.calls) < 10:
+            twenty.before["find"] = during
+            nested.append(twenty.tag())
+
+    twenty.before["find"] = during
+    assert twenty.tag()
+    assert twenty.calls.count("find") == 4 and nested == [False, True, True, True]
+    assert twenty.tag("security"), "a slot was not given back"
+
+
+def test_a_key_stored_with_a_newline_still_works() -> None:
+    twenty = Twenty()
+    assert crm.record_enterprise_request(
+        EMAIL, "brochure", api_key="example-key\n", transport=httpx.MockTransport(twenty))
+    assert twenty.headers[0]["authorization"] == "Bearer example-key"
 
 
 @pytest.fixture
@@ -219,9 +244,34 @@ def test_nothing_goes_to_the_crm_while_off_or_without_a_delivered_document(
     assert calls == []
 
 
-def test_it_cannot_be_switched_on_without_a_key() -> None:
+@pytest.mark.parametrize("key", [None, "", " \n"])
+def test_it_cannot_be_switched_on_without_a_key(key: str | None) -> None:
     with pytest.raises(ValueError, match="TR_TWENTY_API_KEY"):
-        Settings(environment="test", twenty_enterprise_enabled=True, twenty_api_key=None)
+        Settings(environment="test", twenty_enterprise_enabled=True, twenty_api_key=key)
+
+
+def test_the_key_is_not_in_a_printed_configuration() -> None:
+    assert "example-key" not in repr(Settings(environment="test", twenty_api_key="example-key"))
+
+
+@pytest.mark.parametrize("switch", ["false", "true"])
+def test_a_deploy_gives_out_the_key_only_while_the_crm_is_on(switch: str) -> None:
+    rollout = (Path(__file__).parents[1] / "scripts/deploy/rollout.sh").read_text()
+    start = rollout.index("TR_TWENTY_ENTERPRISE_ENABLED=false\n")
+    block = rollout[start:rollout.index("\nfi\n", start) + 4].replace("=false", f"={switch}", 1)
+    script = f"""
+SECRET_ENVS=(); REMOVE_SECRET_ENVS=()
+add_secret_env_if_exists() {{ SECRET_ENVS+=("$1=$2"); }}
+{block}
+echo "bound: ${{SECRET_ENVS[*]-}} removed: ${{REMOVE_SECRET_ENVS[*]-}}"
+"""
+    done = subprocess.run(  # noqa: S603 - the deploy script's own lines
+        ["/bin/bash", "-euc", script], capture_output=True, text=True, check=True)
+    assert done.stdout.strip() == {
+        "false": "bound:  removed: TR_TWENTY_API_KEY",
+        "true": "bound: TR_TWENTY_API_KEY=trustedrouter-twenty-api-key removed:",
+    }[switch]
+    assert '"TR_TWENTY_ENTERPRISE_ENABLED=${TR_TWENTY_ENTERPRISE_ENABLED}"' in rollout
 
 
 def test_the_runbook_names_what_the_code_uses() -> None:

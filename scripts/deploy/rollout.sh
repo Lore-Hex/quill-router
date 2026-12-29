@@ -346,7 +346,14 @@ add_secret_env_if_exists "TR_AWS_SECRET_ACCESS_KEY" "trustedrouter-aws-secret-ac
 add_secret_env_if_exists "TR_PAYPAL_CLIENT_ID" "trustedrouter-paypal-client-id"
 add_secret_env_if_exists "TR_PAYPAL_CLIENT_SECRET" "trustedrouter-paypal-client-secret"
 add_secret_env_if_exists "TR_PAYPAL_WEBHOOK_ID" "trustedrouter-paypal-webhook-id"
-add_secret_env_if_exists "TR_TWENTY_API_KEY" "trustedrouter-twenty-api-key"
+# Enterprise requests to the Twenty CRM: docs/enterprise-requests-crm.md. No
+# process holds the key while this is false.
+TR_TWENTY_ENTERPRISE_ENABLED=false
+if [ "$TR_TWENTY_ENTERPRISE_ENABLED" = "true" ]; then
+  add_secret_env_if_exists "TR_TWENTY_API_KEY" "trustedrouter-twenty-api-key"
+else
+  REMOVE_SECRET_ENVS+=("TR_TWENTY_API_KEY")
+fi
 add_secret_env_if_exists "TR_ROUTABLE_API_TOKEN" "trustedrouter-routable-api-token"
 add_secret_env_if_exists \
   "TR_ROUTABLE_WEBHOOK_SECRET" "trustedrouter-routable-webhook-secret"
@@ -735,8 +742,7 @@ ENV_VARS=(
   # signed webhook, and production canary are all configured. The optional
   # secrets above make activation a reviewed one-line release.
   "TR_ROUTABLE_ENABLED=false"
-  # Enterprise requests to the Twenty CRM: docs/enterprise-requests-crm.md.
-  "TR_TWENTY_ENTERPRISE_ENABLED=false"
+  "TR_TWENTY_ENTERPRISE_ENABLED=${TR_TWENTY_ENTERPRISE_ENABLED}"
   "TR_ROUTABLE_API_BASE_URL=https://api.routable.com"
   "TR_CHECKOUT_CARD_FEE_MINIMUM_CENTS=80"
   # Stripe Link on/off checkout test (plain Stripe PaymentMethodConfiguration

@@ -1257,7 +1257,7 @@ class Settings(BaseSettings):
     # Adds enterprise visitors who ask for a document to the Twenty CRM. Off until
     # Twenty is on /legal/subprocessors: it would receive their addresses.
     twenty_enterprise_enabled: bool = False
-    twenty_api_key: str | None = None
+    twenty_api_key: str | None = Field(default=None, repr=False)
     veriff_enabled: bool = False
     veriff_api_key: str | None = None
     veriff_shared_secret_key: str | None = None
@@ -3197,7 +3197,7 @@ class Settings(BaseSettings):
             ]
             if missing_veriff:
                 raise ValueError("TR_VERIFF_ENABLED requires " + ", ".join(missing_veriff))
-        if self.twenty_enterprise_enabled and not self.twenty_api_key:
+        if self.twenty_enterprise_enabled and not (self.twenty_api_key or "").strip():
             raise ValueError("TR_TWENTY_ENTERPRISE_ENABLED requires TR_TWENTY_API_KEY")
         if self.routable_enabled:
             missing_routable = [

@@ -8,6 +8,7 @@ failure is logged, without the address, and the entry can be made by hand.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any
 
 import httpx
@@ -31,6 +32,14 @@ CREATE = """mutation Add($data: PersonCreateInput!) {
 UPDATE = """mutation Tag($filter: PersonFilterInput!, $data: PersonUpdateInput!) {
   updatePeople(filter: $filter, data: $data) { id nyteEnterpriseRequestTags }
 }"""
+
+
+#: Calls run on the threads that also send mail and serve files. However slow
+#: Twenty is, it holds this many of them at most.
+_SLOTS = threading.BoundedSemaphore(4)
+#: What a request for the other document, or an edit, made at the same moment
+#: looks like: the contact exists by now, or has changed. Worth a second look.
+_CONFLICTS = frozenset({"rejected", "contact_changed"})
 
 
 class CrmError(RuntimeError):
@@ -87,16 +96,21 @@ def record_enterprise_request(
     """Tag the visitor in Twenty. Never raises, and never logs the address."""
 
     try:
-        with httpx.Client(
-            headers={"Authorization": f"Bearer {api_key}"},
-            follow_redirects=False, trust_env=False, timeout=10, transport=transport,
-        ) as client:
-            try:
-                _tag_contact(client, email, TAGS[resource])
-            except CrmError:
-                # The two documents are often asked for together, and the other
-                # request may have made or changed the contact just now.
-                _tag_contact(client, email, TAGS[resource])
+        if not _SLOTS.acquire(blocking=False):
+            raise CrmError("busy")
+        try:
+            with httpx.Client(
+                headers={"Authorization": f"Bearer {api_key.strip()}"},
+                follow_redirects=False, trust_env=False, timeout=10, transport=transport,
+            ) as client:
+                try:
+                    _tag_contact(client, email, TAGS[resource])
+                except CrmError as exc:
+                    if str(exc) not in _CONFLICTS:
+                        raise
+                    _tag_contact(client, email, TAGS[resource])
+        finally:
+            _SLOTS.release()
         return True
     except Exception as exc:  # noqa: BLE001 - a background task; the inbox has the request
         reason = str(exc) if isinstance(exc, CrmError) else type(exc).__name__

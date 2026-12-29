@@ -129,7 +129,7 @@ def test_no_deploy_switches_on_an_unlisted_vendor() -> None:
     scripts = "\n".join(path.read_text() for path in (ROOT / "scripts/deploy").glob("*.sh"))
     for flag, vendor in OFF_UNTIL_LISTED.items():
         assert flag in scripts, flag
-        switched_on = re.search(rf"{flag}=[\"']?(?:true|1)\b", scripts, re.IGNORECASE)
+        switched_on = re.search(rf"{flag}=[\"']?(?:true|1|yes|y|on|t)\b", scripts, re.IGNORECASE)
         assert not switched_on or vendor in PUBLISHED, flag
         setting = flag.removeprefix("TR_").lower()
         assert Settings.model_fields[setting].default is False, setting

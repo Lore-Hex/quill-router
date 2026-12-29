@@ -1806,8 +1806,10 @@ def test_rollout_lists_optional_secrets_once_without_missing_secret_probes(
             assert f"{env_name}={secret_name}:latest" in updated
             assert env_name not in removed
         for env_name, secret_name in optional_bindings:
-            assert (f"{env_name}={secret_name}:latest" in updated) == optional_secrets_exist
-            assert (env_name in removed) != optional_secrets_exist
+            # The CRM's key is given out only while its switch is on, and it is off.
+            bound = optional_secrets_exist and env_name != "TR_TWENTY_API_KEY"
+            assert (f"{env_name}={secret_name}:latest" in updated) == bound
+            assert (env_name in removed) != bound
 
 
 def test_rollout_fails_closed_when_optional_secret_inventory_is_unavailable(
