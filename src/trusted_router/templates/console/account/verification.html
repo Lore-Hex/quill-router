@@ -2,7 +2,8 @@
 {% block body %}
 {% if veriff_done %}<p class="notice">Identity submitted — the decision arrives automatically.</p>{% endif %}
 {% if dev_approved %}<p class="notice ok">Development verification approved.</p>{% endif %}
-{% if error == 'insufficient' %}<p class="notice bad">You need {{ identity_fee_display }} in available credits to start identity verification. <a href="/console/credits?purpose=identity_verification">Add credits</a></p>
+{% if error == 'insufficient' and paused_notice %}<p class="notice bad">Identity verification costs {{ identity_fee_display }}, and a paused workspace can't add credits. <a href="/support">Contact support</a> to continue.</p>
+{% elif error == 'insufficient' %}<p class="notice bad">You need {{ identity_fee_display }} in available credits to start identity verification. <a href="/console/credits?purpose=identity_verification">Add credits</a></p>
 {% elif error == 'veriff_unavailable' %}<p class="notice bad">Identity verification is temporarily unavailable. Try again later.</p>
 {% elif error == 'prereqs' %}<p class="notice bad">Complete email and funding requirements before starting identity verification.</p>{% endif %}
 
@@ -19,19 +20,22 @@
     </div>
   </li>
 
-  <li class="verification-step {{ 'complete' if lifetime_topup >= lifetime_topup_required else '' }}" data-step="funding" data-step-state="{{ 'complete' if lifetime_topup >= lifetime_topup_required else 'incomplete' }}">
-    <div class="verification-step-marker" aria-hidden="true">{{ '✓' if lifetime_topup >= lifetime_topup_required else '2' }}</div>
+  <li class="verification-step {{ 'complete' if funding_complete else '' }}" data-step="funding" data-step-state="{{ 'complete' if funding_complete else 'incomplete' }}">
+    <div class="verification-step-marker" aria-hidden="true">{{ '✓' if funding_complete else '2' }}</div>
     <div class="verification-step-content">
       <div class="verification-step-head">
         <div><span class="verification-kicker">Step 2</span><h2>Fund your account</h2></div>
-        {% if lifetime_topup >= lifetime_topup_required %}<span class="pill good">complete</span>{% elif phone_funding_unlocked %}<span class="pill warn">in progress</span>{% else %}<span class="pill">not started</span>{% endif %}
+        {% if funding_complete %}<span class="pill good">complete</span>{% elif phone_funding_unlocked %}<span class="pill warn">in progress</span>{% else %}<span class="pill">not started</span>{% endif %}
       </div>
       <p>$1+ unlocks direct phone verification for US, Canadian, and most European numbers; $25 total unlocks identity verification. <a href="https://github.com/Lore-Hex/quill-router/blob/main/src/trusted_router/phone_verification.py">Exact phone-region rule</a>.</p>
+      {% if lifetime_topup >= lifetime_topup_required or funding_remaining > 0 %}
       <div class="verification-funding-progress">
         <div class="verification-progress-copy"><strong>{{ lifetime_topup_display }}</strong><span>of {{ lifetime_topup_required_display }} cumulative funding</span></div>
         <div class="verification-progress-track" role="progressbar" aria-label="Lifetime funding progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ lifetime_progress }}"><span style="width: {{ lifetime_progress }}%"></span></div>
       </div>
-      {% if lifetime_topup < lifetime_topup_required %}<a class="btn" href="/console/credits?purpose=identity_verification">Add credits</a>{% endif %}
+      {% endif %}
+      {% if funding_minimum_waived %}<p class="muted" data-funding-waived>Not needed for identity verification while this workspace is paused.</p>
+      {% elif not funding_complete %}<a class="btn" href="/console/credits?purpose=identity_verification">Add credits</a>{% endif %}
     </div>
   </li>
 

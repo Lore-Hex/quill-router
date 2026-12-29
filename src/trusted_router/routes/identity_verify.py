@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import datetime as dt
 import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 
 from trusted_router.auth import ManagementPrincipal, SettingsDep
@@ -18,9 +17,14 @@ from trusted_router.services.veriff import (
     create_veriff_session,
 )
 from trusted_router.storage import STORE
-from trusted_router.storage_models import User, utcnow
+from trusted_router.storage_models import User
+from trusted_router.typed_balance import live_credit_summary
 from trusted_router.types import ErrorType
-from trusted_router.verification_gates import missing_identity_verification_requirements
+from trusted_router.verification_gates import (
+    funding_minimum_waived,
+    missing_identity_verification_requirements,
+    reusable_identity_session,
+)
 
 
 def register_identity_verify_routes(router: APIRouter) -> None:
@@ -61,7 +65,10 @@ def start_identity_session(
             ErrorType.SERVICE_UNAVAILABLE,
         )
 
-    missing_requirements = missing_identity_verification_requirements(user, settings)
+    workspace = STORE.get_workspace(workspace_id)
+    missing_requirements = missing_identity_verification_requirements(
+        user, settings, workspace=workspace
+    )
     if missing_requirements:
         raise api_error(
             403,
@@ -78,11 +85,18 @@ def start_identity_session(
             "Identity is already verified",
             ErrorType.CONFLICT,
         )
-    if _reusable_session(user, settings.identity_session_stale_after_days):
+    if reusable_identity_session(user, settings):
         return IdentitySessionResult(
             url=user.veriff_session_url or "",
             status=user.identity_status,
         )
+
+    if funding_minimum_waived(user, workspace):
+        # No top-up stands behind this owner, so look before asking the provider
+        # for a session that the debit below would only throw away.
+        balance = live_credit_summary(workspace_id)
+        if balance is None or balance["available"] < VERIFF_ATTEMPT_FEE_MICRODOLLARS:
+            raise _insufficient_for_fee()
 
     if dev_fallback:
         session = VeriffSession(
@@ -107,11 +121,7 @@ def start_identity_session(
         kind="verification_fee",
     )
     if debit == "insufficient":
-        raise api_error(
-            402,
-            "Insufficient credits for identity verification",
-            ErrorType.INSUFFICIENT_CREDITS,
-        )
+        raise _insufficient_for_fee()
 
     updated = STORE.set_user_identity_status(
         user.id,
@@ -133,6 +143,14 @@ def start_identity_session(
     return IdentitySessionResult(url=session.url, status=updated.identity_status)
 
 
+def _insufficient_for_fee() -> HTTPException:
+    return api_error(
+        402,
+        "Insufficient credits for identity verification",
+        ErrorType.INSUFFICIENT_CREDITS,
+    )
+
+
 def _principal_user(principal: Any) -> User:
     if principal.user is not None:
         return principal.user
@@ -152,19 +170,3 @@ def _dev_fallback_enabled(settings: Settings) -> bool:
         settings.environment.lower() in {"local", "test"}
         and not settings.veriff_configured
     )
-
-
-def _reusable_session(user: User, stale_after_days: int) -> bool:
-    if user.identity_status not in {"pending", "resubmission_requested"}:
-        return False
-    if not user.veriff_session_url or not user.veriff_session_created_at:
-        return False
-    try:
-        created = dt.datetime.fromisoformat(
-            user.veriff_session_created_at.replace("Z", "+00:00")
-        )
-    except ValueError:
-        return False
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=dt.UTC)
-    return utcnow() - created < dt.timedelta(days=stale_after_days)

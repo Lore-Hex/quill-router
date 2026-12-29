@@ -23,7 +23,7 @@ from trusted_router.billing_policy import (
 from trusted_router.config import Settings
 from trusted_router.domains import request_control_origin
 from trusted_router.errors import api_error, deprecated
-from trusted_router.money import VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS, money_pair
+from trusted_router.money import money_pair
 from trusted_router.routes.helpers import json_body
 from trusted_router.schemas import (
     CheckoutRequest,
@@ -53,6 +53,7 @@ from trusted_router.services.x402_billing import (
 from trusted_router.storage import STORE
 from trusted_router.typed_balance import live_credit_summary, remaining_credit_summary
 from trusted_router.types import ErrorType
+from trusted_router.verification_gates import identity_funding_remaining
 
 log = logging.getLogger(__name__)
 
@@ -141,7 +142,12 @@ def register_billing_routes(router: APIRouter) -> None:
             checkout_data.update(
                 money_pair(
                     "verification_topup_remaining",
-                    max(0, VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS - lifetime_topup),
+                    identity_funding_remaining(
+                        principal.user or STORE.get_user(initiating_user_id),
+                        principal.workspace,
+                        settings,
+                        lifetime_topup,
+                    ),
                 )
             )
         return JSONResponse(
