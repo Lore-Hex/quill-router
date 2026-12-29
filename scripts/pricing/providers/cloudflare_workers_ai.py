@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from datetime import UTC, datetime
@@ -37,6 +38,8 @@ from trusted_router.provider_contracts import (
 )
 from trusted_router.provider_manifest_policy import provider_manifest_row_price_is_valid
 from trusted_router.unserved_route_hold_plan import lift_expired_unserved_holds
+
+log = logging.getLogger("pricing")
 
 SLUG = "cloudflare-workers-ai"
 ACCOUNT_API = "https://api.cloudflare.com/client/v4/accounts/{account_id}"
@@ -328,6 +331,10 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_
     )
 
 
+# How many models may leave the account catalog between two refreshes.
+_MAX_WITHDRAWN = 3
+
+
 def _account_catalog(client: httpx.Client, url: str) -> dict[str, Any]:
     first = client.get(url)
     first.raise_for_status()
@@ -342,8 +349,8 @@ def _account_catalog(client: httpx.Client, url: str) -> dict[str, Any]:
         return combined
 
     # Workers AI reports a global total even for task-filtered account results.
-    # Only accept a short first page if both queries terminate, agree on every
-    # text model and tariff, and would not delist any existing account row.
+    # Only accept a short first page if both queries terminate and agree on every
+    # text model and tariff, and at most a few of the rows we know are gone.
     def page(response: httpx.Response, number: int) -> list[dict[str, Any]]:
         response.raise_for_status()
         data = response.json()
@@ -365,8 +372,18 @@ def _account_catalog(client: httpx.Client, url: str) -> dict[str, Any]:
     filtered = {r["name"]: (r["id"], _properties(r)) for r in text_rows}
     known = {r["upstream_id"] for r in json.loads(MANIFEST_PATH.read_text())["models"]
              if r["id"] not in _EARLY_ACCESS_MODELS and r.get("routable_reason") != "delisted-upstream"}
-    if not full or full != filtered or not known.issubset(full):
-        raise ValueError("cloudflare: account catalog could not be reconciled")
+    # Name the models: "could not be reconciled" alone said nothing for 14 hours.
+    if differing := sorted(name for name in full.keys() | filtered.keys() if full.get(name) != filtered.get(name)):
+        raise ValueError(f"cloudflare: the two account queries disagree on {', '.join(differing[:5])}")
+    # Both queries leave these out, so Cloudflare no longer sells them here. The
+    # manifest takes a row off sale at its second miss; a list that lost many
+    # rows at once is more likely a partial answer, and changes nothing.
+    withdrawn = sorted(known - full.keys())
+    if not full or len(withdrawn) > _MAX_WITHDRAWN:
+        raise ValueError(f"cloudflare: {len(withdrawn)} known models are not in the account catalog: "
+                         f"{', '.join(withdrawn[:5])}")
+    if withdrawn:
+        log.warning("pricing.cloudflare_withdrawn models=%s", ",".join(withdrawn))
     return {"result": all_rows}
 
 
