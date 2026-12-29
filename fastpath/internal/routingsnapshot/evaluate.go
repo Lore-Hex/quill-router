@@ -336,9 +336,9 @@ func (s *Snapshot) Evaluate(req Request) Result {
 		m := s.models[id]
 		if m == nil {
 			// Python may know the name (an alias, or a model of another kind)
-			// and answers from its whole catalog. A name it does not know either
-			// it refuses as unknown, with a near miss named. Go has no such
-			// catalog, so it does not answer.
+			// and answers from its whole catalog. What it says of a name it does
+			// not know either can depend on that catalog too (a near miss to
+			// name). Go has no such catalog, so it does not answer.
 			return pass("model %q is not in the snapshot", id)
 		}
 		if !hostedDecide && !m.SupportsChat {

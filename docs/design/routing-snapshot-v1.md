@@ -868,8 +868,10 @@ It passes to Python, with the reason, and never guesses:
   `router_prefix_rewrites` does not carry); an empty or non-printable-ASCII
   model string.
 - A model the snapshot does not list. Python may know the name (an alias, or a
-  model of another kind) and answers from its whole catalog; a name it does not
-  know either it refuses as unknown, with a near miss named.
+  model of another kind) and answers from its whole catalog. A name it does not
+  know either it refuses as unknown, and names the one model whose ID differs
+  only in case or separators, if there is one, or else points to the list. An
+  on-demand `featherless/` ID without a price keeps the older refusal.
 - `provider` fields and spellings outside the list above: a `max_price`
   spelling **max_price** names, `preferred_max_latency`,
   `preferred_min_throughput` when not null, a

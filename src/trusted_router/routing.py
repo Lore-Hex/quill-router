@@ -361,6 +361,8 @@ def _unknown_model_error(model_id: str) -> HTTPException:
     differs only in case and separators. Whether that model fits the request is for the next
     request to find out, which gets its own answer. Two such IDs are not
     chosen between. Every model ID is ASCII, so no other spelling is near one.
+    A renamed publisher (system1models/) has its new name here, which is the
+    name the hint should give.
     """
     spelling = _loose_spelling(model_id) if model_id.isascii() else None
     meant = [model.id for model in MODELS.values() if _loose_spelling(model.id) == spelling and _has_own_route(model)]
