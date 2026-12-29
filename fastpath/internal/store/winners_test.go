@@ -194,7 +194,8 @@ func TestTheWinnersOfLeasesNamedAreReadInOneSnapshot(t *testing.T) {
 // TestAProblemIsToldThoughTheNextReadFails, without a database: what the
 // packs alone show, an authorization decided twice, is returned with the
 // error of the rows' read, and with that of a later pack that does not
-// decode.
+// decode. A read that fails is an error too when the packs show nothing: they
+// were held to no row.
 func TestAProblemIsToldThoughTheNextReadFails(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
@@ -208,9 +209,12 @@ func TestAProblemIsToldThoughTheNextReadFails(t *testing.T) {
 		name  string
 		packs []string
 		rows  error
+		want  int
 	}{
-		{"the rows' read", []string{pack, pack}, status.Error(codes.PermissionDenied, "no")},
-		{"a later pack", []string{pack, pack, "not a pack"}, nil},
+		{"the rows' read", []string{pack, pack}, status.Error(codes.PermissionDenied, "no"), 1},
+		{"a later pack", []string{pack, pack, "not a pack"}, nil, 1},
+		{"the rows' read, the packs with nothing wrong,", []string{pack}, status.Error(codes.PermissionDenied, "no"), 0},
+		{"a later pack, the first with nothing wrong,", []string{pack, "not a pack"}, nil, 0},
 	} {
 		fake.SetHandlers(storetest.FakeHandlers{
 			ExecuteStreamingSql: func(req *spannerpb.ExecuteSqlRequest, stream spannerpb.Spanner_ExecuteStreamingSqlServer) error {
@@ -232,8 +236,8 @@ func TestAProblemIsToldThoughTheNextReadFails(t *testing.T) {
 			},
 		})
 		got, err := s.CheckLeaseWinners(ctx, "ws", []string{"l-1"})
-		if err == nil || len(got) != 1 || !strings.Contains(got[0], "l-1") || !strings.Contains(got[0], "a-77") {
-			t.Errorf("%s failed: %q %v, want the authorization decided twice and the error", tc.name, got, err)
+		if err == nil || len(got) != tc.want || tc.want > 0 && (!strings.Contains(got[0], "l-1") || !strings.Contains(got[0], "a-77")) {
+			t.Errorf("%s failed: %q %v, want the error and %d authorizations decided twice", tc.name, got, err, tc.want)
 		}
 	}
 }
