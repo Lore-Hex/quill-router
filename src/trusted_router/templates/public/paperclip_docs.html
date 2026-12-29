@@ -1,0 +1,47 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+{% macro cell(label, key=false) %}<td{% if key %} class="reference-key"{% endif %}><span class="reference-cell-label" aria-hidden="true">{{ label }}</span>{{ caller() }}</td>{% endmacro %}
+<div class="content-document" data-content-toc>
+<p><a href="https://github.com/paperclipai/paperclip">Paperclip</a> is an open-source app for running a team of AI agents. It connects to TrustedRouter through its custom API connections, so one TrustedRouter key can serve its Codex, Claude Code, OpenCode and Hermes agents. Setting names follow <a href="https://github.com/paperclipai/paperclip/blob/master/doc/connections/AI-CONNECTIONS.md">Paperclip's connection docs</a> as of <time datetime="2026-12-29">December 29, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why run Paperclip on TrustedRouter</h2>
+<p>Agents in Paperclip run for a long time without you. One TrustedRouter key gives them {{ public_catalog_claim() }}, on one bill, with <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a> on the key. You also choose <a href="/who-can-see-your-data">which providers may see a prompt</a>, including zero data retention and end-to-end encrypted routes.</p>
+</section>
+<section class="content-section" id="connection"><h2>Pick the connection for your agent</h2>
+<p>Each kind of agent speaks one API format, and Paperclip has a connection for each format. The base URL is different for Claude Code.</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Agent</th><th scope="col">Connection</th><th scope="col">Base URL</th></tr></thead><tbody>
+<tr>{% call cell("Agent", true) %}Claude Code{% endcall %}{% call cell("Connection") %}Messages API{% endcall %}{% call cell("Base URL") %}<span class="mono">https://api.trustedrouter.com</span>{% endcall %}</tr>
+<tr>{% call cell("Agent", true) %}Codex{% endcall %}{% call cell("Connection") %}Responses API{% endcall %}{% call cell("Base URL") %}<span class="mono">{{ api_base_url }}</span>{% endcall %}</tr>
+<tr>{% call cell("Agent", true) %}OpenCode or Hermes{% endcall %}{% call cell("Connection") %}Chat Completions API{% endcall %}{% call cell("Base URL") %}<span class="mono">{{ api_base_url }}</span>{% endcall %}</tr>
+</tbody></table></div>
+<p>The Claude Code URL has no <code>/v1</code>, because Claude Code adds <code>/v1/messages</code> itself. Paperclip's Pi, Gemini CLI and Grok agents do not take custom connections.</p>
+</section>
+<section class="content-section" id="setup"><h2>Add the connection</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>. Set a spend limit on it, since agents run unattended.</li>
+<li>In Paperclip, open <strong>Connectors</strong>, find the connection from the table above, and choose <strong>Connect</strong>.</li>
+<li>Enter the base URL and paste your TrustedRouter key.</li>
+<li>Under <strong>Model IDs</strong>, list the models you want to offer, separated by commas. Paperclip does not load the model list from a custom connection, so copy the IDs from the <a href="/models">catalog</a>.</li>
+<li>Open <strong>Agents</strong>, choose the agent, then <strong>Harness / Runtime</strong>. Pick the new connection and a model.</li>
+<li>Choose <strong>Run test</strong>. Saving a connection does not check the key, so this is the first real request.</li>
+</ol>
+<p>To use more than one kind of agent, add one connection for each API format. They can share the same key.</p>
+</section>
+<section class="content-section" id="models"><h2>Which model to choose</h2>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr>{% call cell("Model ID", true) %}<code>trustedrouter/auto</code>{% endcall %}{% call cell("What it does") %}TrustedRouter picks a model and provider for each request.{% endcall %}</tr>
+<tr>{% call cell("Model ID", true) %}<code>trustedrouter/zdr</code>{% endcall %}{% call cell("What it does") %}Routes only to providers with zero data retention.{% endcall %}</tr>
+<tr>{% call cell("Model ID", true) %}<code>trustedrouter/e2e</code>{% endcall %}{% call cell("What it does") %}Routes only to end-to-end encrypted providers.{% endcall %}</tr>
+</tbody></table></div>
+<p>These routes can change models between requests. For an agent that should behave the same way each day, name one model from the <a href="/models">catalog</a>. Claude Code agents need a Claude model, such as <code>anthropic/claude-sonnet-5.5</code>.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401:</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>404 from a Claude Code agent:</strong> remove <code>/v1</code> from the end of the base URL.</li>
+<li><strong>The connection is missing from the agent's list:</strong> its API format does not match the agent. Check the first table.</li>
+<li><strong>Wrong URL saved:</strong> reconnecting only replaces the key. Add a new connection with the right URL.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

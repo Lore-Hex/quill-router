@@ -1566,6 +1566,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def open_multi_agent_docs() -> str:
         return public_page_html(settings, "docs/open-multi-agent")
 
+    @public_html_route("/docs/paperclip")
+    def paperclip_docs() -> str:
+        return public_page_html(settings, "docs/paperclip")
+
     @public_html_route("/docs/capy")
     def capy_docs() -> str:
         return public_page_html(settings, "docs/capy")
