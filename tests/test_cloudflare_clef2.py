@@ -88,6 +88,9 @@ OTHER = "the account list has another name or kind for a model: @cf/cloudflare/a
     ("empty", "too many models|the two account"),
     ("price", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("price-and-missing", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
+    ("true-price", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
+    ("context", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
+    ("task", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("only-in-one", DISAGREE + "none of ours .1 in all.$"),
     ("respelled", OTHER),
     ("publisher", OTHER),
@@ -114,6 +117,12 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
         scoped = req.url.params.get("task") == "Text Generation"
         number = int(req.url.params.get("page", "1"))
         rows = [] if case == "empty" else [_row("clef", 0.15 if case.startswith("price") and scoped else 0.24)]
+        if case == "true-price":
+            rows = [_row("clef", True if scoped else 1)]
+        if case == "context" and scoped:
+            rows[0]["context_window"] = 65536
+        if case == "task" and scoped:
+            rows[0]["task"] = {"name": "Embeddings"}
         if case == "only-in-one" and scoped:
             rows.append({**_row("x"), "name": "@cf/acme/secret-launch"})
         if case.startswith("respelled"):
@@ -150,9 +159,10 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
 
 
 SCOUT = "@cf/meta/llama-4-scout-17b-16e-instruct"  # Ours is meta-llama/…
+GRANITE = "@cf/ibm-granite/granite-4.0-h-micro"  # Its price comes from the public table.
 
 
-@pytest.mark.parametrize("gone", ["@cf/cloudflare/clef-2", "@cf/cloudflare/clairic-flash", SCOUT])
+@pytest.mark.parametrize("gone", ["@cf/cloudflare/clef-2", "@cf/cloudflare/clairic-flash", SCOUT, GRANITE])
 def test_a_missing_cloudflare_model_leaves_sale_only_when_it_stops_answering(monkeypatch, tmp_path, gone):
     # From 2026-12-29 01:02Z on the account list no longer matched the
     # committed rows, and every Workers AI price stayed as it was.
@@ -165,23 +175,26 @@ def test_a_missing_cloudflare_model_leaves_sale_only_when_it_stops_answering(mon
     monkeypatch.setattr(cf, "UPSTREAM_ID_MAP", {})
     refusing, tested = set(), []
 
-    def answers(name):
+    def answers(name, right_test):
+        assert right_test, name
         tested.append(name)
         return name not in refusing
 
-    for own_test in ("_clef_canary", "_clairic_canary"):
-        monkeypatch.setattr(cf, own_test, lambda _client, _url, model_id: answers("@cf/" + model_id))
-    # An answer without usage or a message is none.
-    monkeypatch.setattr(cf, "probe_openai_chat", lambda **kw: (
-        "@cf/cloudflare/" not in kw["model"] and kw["require_usage"] and kw["require_message"] and answers(kw["model"])))
+    monkeypatch.setattr(cf, "_clef_canary", lambda _client, _url, name: answers("@cf/" + name, name in cf.CLEF_MODELS))
+    monkeypatch.setattr(cf, "_clairic_canary", lambda _client, _url, name: answers("@cf/" + name, "clairic" in name))
+    monkeypatch.setattr(cf, "probe_openai_chat", lambda **kw: answers(kw["model"], (
+        "@cf/cloudflare/" not in kw["model"] and kw["require_usage"] and kw["require_message"]
+        and kw["require_model_match"] is kw["require_visible_content"] is (kw["model"] == GRANITE))))
+    monkeypatch.setattr(cf, "fetch_html", lambda _url: "")
+    monkeypatch.setattr(cf, "_table_chat_prices", lambda _html: {GRANITE: cf.ModelPrice(270_000, 850_000)})
     listed = {"@cf/cloudflare/clef": 0.24, "@cf/cloudflare/clef-2": 0.24, "@cf/cloudflare/clef-omni": 0.15,
-              "@cf/cloudflare/clairic-flash": 0.1, SCOUT: 0.27}
+              "@cf/cloudflare/clairic-flash": 0.1, SCOUT: 0.27, GRANITE: 0.27}
 
     def handle(req):
         rows = []
         for name, price in listed.items():
             rows.append({**_row("any", price), "id": name, "name": name})
-            if name == SCOUT:
+            if name in (SCOUT, GRANITE):
                 rows[-1]["properties"]["price"].append({"unit": "per M output tokens", "price": 0.85, "currency": "USD"})
         number = int(req.url.params.get("page", "1"))
         return _short_page(rows if number == 1 else [], number)

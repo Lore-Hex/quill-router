@@ -368,8 +368,11 @@ def _account_catalog(client: httpx.Client, url: str) -> tuple[dict[str, Any], di
     text_rows = page(client.get(scoped), 1)
     if page(client.get(url + "&page=2"), 2) or page(client.get(scoped + "&page=2"), 2):
         raise ValueError("cloudflare: unexpected rows after short page")
-    full = {r["name"]: (r["id"], _properties(r)) for r in all_rows if r["task"]["name"] == "Text Generation"}
-    filtered = {r["name"]: (r["id"], _properties(r)) for r in text_rows}
+    # Every field that fetch() reads, as text: to Python, true is 1.
+    stated = {id(r): json.dumps([r["id"], r["task"]["name"], _properties(r), r.get("context_window")], sort_keys=True)
+              for r in (*all_rows, *text_rows)}
+    full = {r["name"]: stated[id(r)] for r in all_rows if r["task"]["name"] == "Text Generation"}
+    filtered = {r["name"]: stated[id(r)] for r in text_rows}
     ours = {r["upstream_id"]: r for r in json.loads(MANIFEST_PATH.read_text())["models"]
             if r["id"] not in _EARLY_ACCESS_MODELS}
 
