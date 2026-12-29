@@ -54,6 +54,7 @@ from starlette.requests import Request
 from tests.gateway_origin_contract import CREDENTIAL_REGIONS, reviewed_regions
 from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
+from tests.settle_budget_clock import pin_settle_handler_budgets
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
 from trusted_router import config
 from trusted_router.catalog import META_MODEL_IDS, MODELS, NAMED_DECISION_MODEL_PROVIDERS
@@ -575,6 +576,8 @@ def _compare(cases: list[dict[str, Any]], backend: str, monkeypatch: pytest.Monk
     clock = _fixed_clock()
     monkeypatch.setattr(gateway, "dt", clock)
     monkeypatch.setattr(FROZEN_GATEWAY, "dt", clock)
+    # The typed store's budget is spent by no real time.
+    pin_settle_handler_budgets(monkeypatch)
     statuses: dict[int, int] = {}
     messages: set[str] = set()
     mismatches = []
