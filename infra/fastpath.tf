@@ -876,7 +876,20 @@ locals {
   #   unit, policy member, permission or startup attribute is new. The nodes, one at
   #   a time with the other serving, then the load generator ("Taking a pinned
   #   release"). The way back is 9d3c7fabc, in the same order.
-  fastpath_release        = "633d096a6f9e22bab9ffe447d03ffe3629953fec"
+  # 6f6359a7b (#4201): the nodes know Claude-style requests (/v1/messages) on the
+  #   fast path, all of it switched off: the two policy members that turn it on
+  #   (fastpath_messages_percent, fastpath_edge_settle_messages), the row's reason
+  #   leased_messages in the settles, the heartbeats and the audit, and counts of
+  #   their own in the edge's totals. Without the members nothing is admitted or
+  #   answered in another way. Two things change at once.
+  #   The settle of an Ultrafast request that OpenAI served at another tier goes to
+  #   Python, since the row does not hold that tier's price (#4185). And a request
+  #   for a model that the routing snapshot lacks is passed to Python, which may
+  #   know the name or name a near miss, where it was refused (#4194). No flag of the
+  #   unit, permission or startup attribute is new. The nodes, one at a time with
+  #   the other serving, then the load generator ("Taking a pinned release"). The
+  #   way back is 633d096a6, in the same order, until step 15's percent was above 0.
+  fastpath_release        = "6f6359a7bd4a9cbc9ea6b0699031e29f12a728b9"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -901,6 +914,10 @@ locals {
     "f04ded16c3af9befee6cd6bf6823b1fb250b6c77" = {
       fastpath   = "698c2f71686a42eca282b7da625ecc1d1ebfe227e176cc96c6c2afa82a4ba249"
       sha256sums = "0b7b72822bbdc6a623c34736321dbd9323ae81b52c963efed5b6747bc345d1b1"
+    }
+    "6f6359a7bd4a9cbc9ea6b0699031e29f12a728b9" = {
+      fastpath   = "e5013f2a399aa90c9dd3a40526b6bc708a36be29d505386652c1b39253064f17"
+      sha256sums = "31527eb8aa235bc999196a1f0ed0d8314767fa6f0b7167b8cde42bc0efc53cd0"
     }
     "633d096a6f9e22bab9ffe447d03ffe3629953fec" = {
       fastpath   = "2457fb7a0acbf5641d8b09934d656474f914197813ae08d74d2147bb92d7cc18"
