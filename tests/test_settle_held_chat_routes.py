@@ -282,6 +282,12 @@ def test_the_route_sold_at_one_price_settles_at_it_without_frozen_prices(
     ).json()["data"]["cost_microdollars"] == 0
 
 
+_ALONE: dict[str, Any] = {
+    "endpoint_id": TINFOIL_ENDPOINT, "model_id": TINFOIL_MODEL,
+    "candidate_endpoint_ids": [TINFOIL_ENDPOINT], "candidate_model_ids": [TINFOIL_MODEL],
+}
+
+
 @pytest.mark.parametrize(("row", "request_", "settle"), [
     # Another price: that of a route listed again since, and held again.
     ({"input_token_price_per_m": 650000}, {}, {}),
@@ -290,6 +296,9 @@ def test_the_route_sold_at_one_price_settles_at_it_without_frozen_prices(
     # Sold before the days looked at, or after them.
     ({}, {"created_at": "2026-12-27T23:59:59.999999Z"}, {}),
     ({}, {"created_at": "2026-12-31T00:00:00Z"}, {}),
+    # The same of a request with no other route, whose heartbeat is not asked for.
+    ({"cached_input_token_price_per_m": 20000}, _ALONE, {}),
+    ({}, {**_ALONE, "created_at": "2026-12-31T00:00:00Z"}, {}),
     # Its prices are frozen, and are not the whole of what it pays.
     ({}, {"frozen": True, "receipt_fee_basis_points": 1000}, {}),
     ({}, {"frozen": True, "additional_cost_reservation_microdollars": 5}, {}),

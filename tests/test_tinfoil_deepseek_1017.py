@@ -112,6 +112,8 @@ def test_missing_or_changed_revision_immediately_holds_existing_dated_route(
     catalog_ingest._supplemental_provider_models_and_endpoints(held=held, delisted=delisted)
     assert not delisted and set(held) == {stale.id}
     assert held[stale.id][1].model_id == DATED
+    # At the price that it was sold at, whatever a request froze.
+    assert stale.price_tiers and held[stale.id][1].price_tiers == stale.price_tiers
 
 
 @pytest.mark.parametrize("change", [

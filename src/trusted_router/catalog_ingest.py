@@ -1291,7 +1291,7 @@ def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> 
     caller must not bill from this tariff unless it knows that by itself (see
     HELD_CHAT_SETTLEMENT_ROUTES). A
     delisting always records its date, so one without a valid date is refused;
-    the other holds record none, and none is assumed.
+    the other holds may record none, and none is assumed.
     """
     reason, endpoints, since = row.get("routable_reason"), row.get("endpoints"), row.get("missing_since")
     if not isinstance(endpoints, list):
