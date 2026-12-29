@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -174,6 +175,140 @@ def test_a_settle_without_a_frozen_price_is_retried_and_changes_nothing(
         assert _billing_state(inference_key, prior) == before and _unsettled(prior)
     # The revision that still serves the route settles the same authorization.
     assert _terminal(client, prior, **ARGS).status_code == 200
+
+
+# Tinfoil's row of the revision that its list names no longer, as it is held.
+TINFOIL_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+TINFOIL_ENDPOINT = f"{TINFOIL_MODEL}@tinfoil/prepaid"
+TINFOIL_ROW = {
+    "id": TINFOIL_MODEL, "upstream_id": "deepseek-v4-1-flash", "model_type": "chat",
+    "endpoints": ["chat/completions", "responses"], "context_length": 1048576,
+    "input_token_price_per_m": 600000, "output_token_price_per_m": 1450000,
+    "cached_input_token_price_per_m": 10000,
+}
+UNCONFIRMED = {
+    "routable": False, "routable_reason": "upstream-revision-unconfirmed", "missing_since": "2026-12-28",
+}
+
+
+def _hold_tinfoil(patch: pytest.MonkeyPatch, directory: Path, **changes: Any) -> None:
+    """The newer release: its manifest holds the row, and its catalog has no such route."""
+    manifest = directory / "tinfoil.json"
+    raw = json.loads((directory / "served_provider_models" / "tinfoil.json").read_text())
+    manifest.write_text(json.dumps({**raw, "models": [{**TINFOIL_ROW, **UNCONFIRMED, **changes}]}))
+    held: dict[str, Any] = {}
+    with patch.context() as reads:
+        reads.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", directory)
+        models, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints(delisted={}, held=held)
+    assert not models and not endpoints and set(held) == {TINFOIL_ENDPOINT}
+    patch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", held)
+    patch.delitem(catalog.MODEL_ENDPOINTS, TINFOIL_ENDPOINT)
+
+
+def _sold(
+    client: TestClient, key: str, name: str, *, created_at: str = "2026-12-29T01:44:33.088732Z", **changes: Any,
+) -> dict[str, Any]:
+    """A request on two routes that froze no prices, since its gateway's boot is
+    not an accepted one, and that Tinfoil's may have served."""
+    prior = _authorize(client, key, name, model=SERVED_MODEL, models=[SERVED_MODEL, TINFOIL_MODEL])
+    stored = STORE.get_gateway_authorization(prior["authorization_id"])
+    assert stored is not None and stored.pricing_snapshot is None and stored.selected_endpoint_id is None
+    stored.stage_d_reason = "boot_not_accepted"
+    stored.candidate_endpoint_ids = [stored.endpoint_id, TINFOIL_ENDPOINT]
+    stored.candidate_model_ids = [SERVED_MODEL, TINFOIL_MODEL]
+    stored.created_at = created_at
+    for field, value in changes.items():
+        setattr(stored, field, value)
+    return prior
+
+
+def _settle_tinfoil(client: TestClient, prior: dict[str, Any], *, cached: int = 0, **named: Any) -> Any:
+    body = _body(prior["authorization_id"], endpoint_id=TINFOIL_ENDPOINT, model_id=TINFOIL_MODEL)
+    return client.post(
+        "/internal/gateway/settle", json={**body, "cache_read_input_tokens": cached, **named},
+    )
+
+
+@pytest.mark.parametrize("cached", [0, 20_000])
+@pytest.mark.parametrize("created_at", [
+    "2026-12-28T00:00:00Z", "2026-12-29T01:44:33.088732Z", "2026-12-30T23:59:59.999999Z",
+])
+def test_the_route_sold_at_one_price_settles_at_it_without_frozen_prices(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    created_at: str, cached: int,
+) -> None:
+    serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
+    serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
+    before = _settle_tinfoil(client, _sold(client, inference_key, "before", created_at=created_at), cached=cached)
+    assert before.status_code == 200, before.text
+    prior = _sold(client, inference_key, "prior", created_at=created_at)
+    refunded = _sold(client, inference_key, "refunded", created_at=created_at)
+    _hold_tinfoil(monkeypatch, tmp_path)
+    after = _settle_tinfoil(client, prior, cached=cached)
+    assert after.status_code == 200, after.text
+    fresh, read = 26_904 - cached, cached
+    price = round(fresh * 0.633) + round(read * 0.01055) + round(64 * 1.52975)
+    for data in (before.json()["data"], after.json()["data"]):
+        assert (data["endpoint_id"], data["cost_microdollars"]) == (TINFOIL_ENDPOINT, price)
+    # Once, whatever is sent again.
+    booked = _billing_state(inference_key, prior)
+    assert _settle_tinfoil(client, prior, cached=cached).json()["data"]["already_settled"]
+    assert _billing_state(inference_key, prior) == booked
+    assert _terminal(
+        client, refunded, endpoint_id=TINFOIL_ENDPOINT, model_id=TINFOIL_MODEL, path="refund",
+    ).json()["data"]["cost_microdollars"] == 0
+
+
+@pytest.mark.parametrize(("row", "request_", "settle"), [
+    # Another price: that of a route listed again since, and held again.
+    ({"input_token_price_per_m": 650000}, {}, {}),
+    ({"output_token_price_per_m": 1460000}, {}, {}),
+    ({"cached_input_token_price_per_m": 20000}, {}, {}),
+    # Sold before the days looked at, or after them.
+    ({}, {"created_at": "2026-12-27T23:59:59.999999Z"}, {}),
+    ({}, {"created_at": "2026-12-31T00:00:00Z"}, {}),
+    # Its prices are not the whole of what it pays, or a heartbeat is to tell its route.
+    ({}, {"pricing_snapshot": "{}"}, {}),
+    ({}, {"pricing_snapshot": "{}", "stage_d_reason": "ok"}, {}),
+    # The route that served is not told.
+    ({}, {}, {"selected_endpoint": None}),
+])
+def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    row: dict[str, Any], request_: dict[str, Any], settle: dict[str, Any],
+) -> None:
+    serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
+    serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
+    prior = _sold(client, inference_key, "prior", **request_)
+    before = _billing_state(inference_key, prior)
+    with monkeypatch.context() as newer:
+        _hold_tinfoil(newer, tmp_path, **row)
+        newer.setattr(gateway, "default_endpoint_for_model", lambda _model: None)
+        refused = _settle_tinfoil(client, prior, **settle)
+        assert refused.status_code == 503 and refused.headers["Retry-After"] == "1", refused.text
+        assert _billing_state(inference_key, prior) == before and _unsettled(prior)
+    # The release that still sells the route settles it.
+    assert _settle_tinfoil(client, prior, **settle).status_code == 200
+
+
+def test_every_part_of_the_price_is_compared() -> None:
+    route = ModelEndpoint(
+        id=TINFOIL_ENDPOINT, model_id=TINFOIL_MODEL, provider="tinfoil", usage_type="Credits",
+        prompt_price_microdollars_per_million_tokens=633_000,
+        completion_price_microdollars_per_million_tokens=1_529_750,
+        price_tiers=_flat_tier(633_000, 1_529_750, 10_550),
+    )
+    sold = SimpleNamespace(pricing_snapshot=None, created_at="2026-12-29T01:44:33Z")
+    assert gateway._was_sold_at_this_price(sold, route)
+    for other in (
+        {"id": LYCEUM_ENDPOINT}, {"id": f"{TINFOIL_MODEL}@tinfoil/byok"}, {"request_price_microdollars": 1},
+        {"prompt_price_microdollars_per_million_tokens": 633_001},
+        {"completion_price_microdollars_per_million_tokens": 1_529_749},
+        {"price_tiers": ()}, {"price_tiers": _flat_tier(633_001, 1_529_750, 10_550)},
+        {"price_tiers": _flat_tier(633_000, 1_529_751, 10_550)}, {"price_tiers": _flat_tier(633_000, 1_529_750, None)},
+        {"price_tiers": (replace(route.price_tiers[0], max_prompt_tokens=200_000), *_flat_tier(900_000, 1_529_750, 10_550))},
+    ):
+        assert not gateway._was_sold_at_this_price(sold, replace(route, **other)), other
 
 
 def test_a_held_route_is_not_offered_to_new_requests_replays_or_other_authorizations(
