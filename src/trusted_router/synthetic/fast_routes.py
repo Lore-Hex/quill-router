@@ -12,6 +12,7 @@ from trusted_router.synthetic import long_output as bench
 Route = tuple[str, str]
 ACTIVE_LIMIT = 30
 TRIAL_SAMPLES = 3
+MAX_CALL_COST = 2_000_000  # USD 2: a dearer route could never run, and would hold the trial slot.
 MIN_RATE = 150
 EXCLUDED = {"venice", "openrouter", "trustedrouter", "stealth"}
 
@@ -52,7 +53,8 @@ def eligible(routes: Iterable[Route]) -> dict[Route, str]:
         if provider in EXCLUDED or (provider in bench.PRIVACY_FLOORS and (provider, model) not in bench.ROUTES):
             continue
         endpoint = MODEL_ENDPOINTS.get(f"{model}@{provider}/prepaid")
-        if endpoint and endpoint.upstream_id and bench.projected_cost(provider, model):
+        cost = bench.projected_cost(provider, model)
+        if endpoint and endpoint.upstream_id and cost and cost <= MAX_CALL_COST:
             pool[provider, model] = endpoint.upstream_id
     return pool
 

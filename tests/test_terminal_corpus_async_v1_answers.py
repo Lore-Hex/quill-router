@@ -958,6 +958,10 @@ def test_deferred_storage_faults_hit_intended_reasons(
         if fault.fault_id == "finish_credit_under_hold_payment_claim_after_dispute_won_restore":
             assert rec["status"] == 200 and rec["charge"] == 75
             assert [c["unrecovered_micro"] for c in rec["reservation"]["payment_claims"] if c["event_id"] == "evt_pay_dw_1"] == [4]
+            # Paused once and never lifted: the other payment's dispute being
+            # won does not end this payment's claim.
+            assert rec["reservation"]["billing_pause_causes"] == ["principal_recovery"]
+            assert rec["reservation"]["pause_epoch"] == 1
         if fault.fault_id == "finish_credit_under_hold_multi_shard_exits_debt_and_absorbs_claims":
             assert rec["status"] == 200 and rec["charge"] == 75 and rec["reservation"]["credit_in_debt"] is False
             assert [s["total_credits"] - s["total_usage"] - s["reserved"] for s in rec["reservation"]["credit_shards"]] == [0, 0, 3]
@@ -999,15 +1003,15 @@ def test_deferred_storage_faults_hit_intended_reasons(
             assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 70
             assert rec["generation"]["cached_input_tokens"] == 10 and rec["generation"]["reasoning_tokens"] == 5
         if fault.fault_id == "finish_ordinary_reaper_snapshot_fallback_model_cache_convention":
-            assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 75
+            assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 70
             assert rec["authorization"]["model_id"] == "a-lab/billing-v1"
             assert rec["authorization"]["finalized_model_id"] == "anthropic/billing-v1"
-            assert rec["authorization"]["finalized_input_tokens"] == 110
+            assert rec["authorization"]["finalized_input_tokens"] == 100
             assert rec["generation"]["model"] == "anthropic/billing-v1"
-            assert rec["generation"]["tokens_prompt"] == 110
+            assert rec["generation"]["tokens_prompt"] == 100
             assert rec["generation"]["cached_input_tokens"] == 10
             assert rec["activity_events"][0]["payload"]["model"] == "anthropic/billing-v1"
-            assert rec["activity_events"][0]["payload"]["tokens_prompt"] == 110
+            assert rec["activity_events"][0]["payload"]["tokens_prompt"] == 100
         if fault.fault_id == "finish_paid_settle_preserves_later_midnight_key_window":
             assert rec["status"] == 200 and rec["handoff"] == "sync" and rec["booked_by"] == "request"
             assert rec["settlement_status"] == "settled" and rec["charge"] == 75
@@ -1682,7 +1686,14 @@ def test_answers_detect_storage_and_followup_regressions(
 ) -> None:
     """Verify mutations to stored intents, outbox resolution, and follow-up notes fail the answers check."""
     by_tag = {c.tag: c for c in corpus}
-    subset = [by_tag[t] for t in ("baseline", "single:raw:reasoning_tokens:1", "pair:3", "boundary:memory_cap:over:outbox")]
+    # A pair that is settled at once and bills reasoning tokens. Which number has
+    # one follows from the values that the pairs are made of.
+    paired = next(
+        tag for tag, answer in async_v1_answers.load_answers().items()
+        if tag.startswith("pair:") and answer["handoff"] == "sync"
+        and (answer.get("generation") or {}).get("reasoning_tokens")
+    )
+    subset = [by_tag[t] for t in ("baseline", "single:raw:reasoning_tokens:1", paired, "boundary:memory_cap:over:outbox")]
     record_file = async_v1_answers.write_answers(_collect(subset), tmp_path / "subset_answers.jsonl")
     state_file = async_v1_answers.write_answers(_collect(states=True), tmp_path / "state_answers.jsonl")
 
@@ -1697,7 +1708,7 @@ def test_answers_detect_storage_and_followup_regressions(
 
     msg = _expect_patched_mismatch(monkeypatch, [(handler, "intent", _zero_reasoning_intent)], record_file, cases=subset)
     assert "single:raw:reasoning_tokens:1" in msg and "memory_intent" in msg
-    assert "pair:3" in msg and "authorization" in msg and "generation" in msg
+    assert paired in msg and "authorization" in msg and "generation" in msg
 
     # 2. Zeroed snapshot_hash in intent() alters memory_intent and outbox_row.
     def _zero_snapshot_hash_intent(*args: Any, **kwargs: Any) -> Any:
@@ -1722,11 +1733,11 @@ def test_answers_detect_storage_and_followup_regressions(
 
     # 4. Removing note_followups() drops settle follow-up notes on accepted settles.
     msg = _expect_patched_mismatch(monkeypatch, [(handler, "note_followups", lambda *_a, **_kw: None)], record_file, cases=subset)
-    assert "baseline" in msg and "pair:3" in msg and "followups" in msg
+    assert "baseline" in msg and paired in msg and "followups" in msg
 
     # 5. Dropping record_benchmark() loses benchmark_events on synchronous settles.
     msg = _expect_patched_mismatch(monkeypatch, [(SpannerGenerations, "record_benchmark", lambda _s, _x: None)], record_file, cases=subset)
-    assert "pair:3" in msg and "benchmark_events" in msg
+    assert paired in msg and "benchmark_events" in msg
 
     # 6. Contradictory typed generation columns (workspace_id, key_hash, wrong-type and wrong-instant created_at) fail extraction.
     real_gen_stmt = storage_gcp_generation_records.generation_insert_statement
@@ -1824,7 +1835,7 @@ def test_answers_detect_storage_and_followup_regressions(
         monkeypatch, [(storage_gcp_counter_dml, "release_key_statement", _zero_window_release)],
         record_file, cases=subset,
     )
-    assert "pair:3" in msg and "reservation.key_day_usage" in msg
+    assert paired in msg and "reservation.key_day_usage" in msg
     assert "reservation.key_week_usage" in msg and "reservation.key_month_usage" in msg
 
     # Reading from the reservation's actual shards and validating UTC window floors directly.
@@ -9291,6 +9302,7 @@ from unittest.mock import patch
 from google.api_core.exceptions import Aborted
 from tests import test_settle_outbox_apply as apply_tests
 from tests.fakes.spanner import FakeSpannerDatabase, make_fake_store
+from tests.settle_budget_clock import pinned_settle_handler_budgets
 from tests.terminal_corpus import async_v1, async_v1_answers
 from tests.terminal_corpus._async_v1_test_helpers import seed_open_reservation_for_case
 from trusted_router import storage_gcp_io
@@ -9301,6 +9313,10 @@ from trusted_router.services import async_settle_handler as handler, settle_outb
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_gcp_io import run_in_transaction_with_retry
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+# As conftest does for the tests: no handoff budget is spent by a busy machine.
+budgets = pinned_settle_handler_budgets()
+budgets.__enter__()
 
 typed_fid = "finish_sync_settle_legacy_entity_authorization_typed_zero_fallback"
 leased_fid = "finish_leased_paid_settle_finalizes"

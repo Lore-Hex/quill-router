@@ -21,9 +21,9 @@
       "supports_tools": true,
       "supports_reasoning": true,
       "routable": true,
-      "input_token_price_per_m": 224595,
-      "output_token_price_per_m": 729934,
-      "cached_input_token_price_per_m": 44919
+      "input_token_price_per_m": 223902,
+      "output_token_price_per_m": 727682,
+      "cached_input_token_price_per_m": 44781
     },
     {
       "display_name": "GLM-5.3",
@@ -45,9 +45,9 @@
       "supports_tools": true,
       "supports_reasoning": true,
       "routable": true,
-      "input_token_price_per_m": 1740612,
-      "output_token_price_per_m": 6445877,
-      "cached_input_token_price_per_m": 168447
+      "input_token_price_per_m": 1735241,
+      "output_token_price_per_m": 6425988,
+      "cached_input_token_price_per_m": 167927
     },
     {
       "display_name": "GLM-5.3-Flash",
@@ -70,9 +70,9 @@
       "supports_tools": true,
       "supports_reasoning": true,
       "routable": true,
-      "input_token_price_per_m": 224595,
-      "output_token_price_per_m": 729934,
-      "cached_input_token_price_per_m": 56149
+      "input_token_price_per_m": 223902,
+      "output_token_price_per_m": 727682,
+      "cached_input_token_price_per_m": 55976
     },
     {
       "display_name": "DeepSeek OCR 2",
@@ -95,9 +95,9 @@
       "supports_tools": false,
       "supports_reasoning": false,
       "routable": true,
-      "input_token_price_per_m": 864691,
-      "output_token_price_per_m": 1426179,
-      "cached_input_token_price_per_m": 89838
+      "input_token_price_per_m": 862023,
+      "output_token_price_per_m": 1421778,
+      "cached_input_token_price_per_m": 89561
     },
     {
       "display_name": "Qwen3-Embedding 4B",
@@ -119,7 +119,7 @@
       "supports_tools": false,
       "supports_reasoning": false,
       "routable": true,
-      "input_token_price_per_m": 145987,
+      "input_token_price_per_m": 145537,
       "output_token_price_per_m": 0
     },
     {
@@ -142,7 +142,7 @@
       "supports_reasoning": false,
       "routable": true,
       "billing_unit": "audio_minute",
-      "audio_minute_price_microdollars": 4492
+      "audio_minute_price_microdollars": 4479
     },
     {
       "display_name": "Whisper large-v3",
@@ -164,12 +164,12 @@
       "supports_reasoning": false,
       "routable": true,
       "billing_unit": "audio_minute",
-      "audio_minute_price_microdollars": 15722
+      "audio_minute_price_microdollars": 15674
     }
   ],
   "source": "https://docs.privatemode.ai/models/overview/",
   "pricing_source": "https://docs.privatemode.ai/pricing/",
-  "generated_at": "2026-12-28T14:46:28Z",
+  "generated_at": "2026-12-29T18:46:56Z",
   "price_scale": "microdollars_per_million",
   "model_count": 7
 }

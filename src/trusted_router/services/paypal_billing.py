@@ -6,10 +6,11 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from functools import cache
 from typing import Any
 
 import httpx
@@ -19,12 +20,14 @@ from trusted_router.acquisition import record_checkout_started, record_credit_pu
 from trusted_router.config import Settings
 from trusted_router.errors import api_error
 from trusted_router.money import (
+    MICRODOLLARS_PER_CENT,
     MICRODOLLARS_PER_DOLLAR,
     dollars_to_cents,
     dollars_to_microdollars,
     money_pair,
 )
 from trusted_router.schemas import CheckoutRequest
+from trusted_router.services import paypal_funnel
 from trusted_router.services.checkout_fees import rail_processing_fee
 from trusted_router.services.checkout_returns import default_checkout_returns
 from trusted_router.services.paused_topup import (
@@ -32,6 +35,8 @@ from trusted_router.services.paused_topup import (
     refuse_topup_if_abuse_paused,
 )
 from trusted_router.services.paypal_topup_guard import (
+    RULE_DISPOSABLE_EMAIL,
+    RULE_WORKSPACE_PAUSED,
     PayPalPayerFacts,
     check_paypal_capture,
     check_paypal_checkout,
@@ -100,15 +105,29 @@ def create_paypal_checkout_session(
     customer_email: str | None,
     settings: Settings,
 ) -> dict[str, Any]:
-    require_non_disposable_billing_email(customer_email)
     credit_amount_cents = dollars_to_cents(body.amount)
+    try:
+        require_non_disposable_billing_email(customer_email)
+    except HTTPException:
+        paypal_funnel.refused(
+            "checkout", workspace_id, initiating_user_id, [RULE_DISPOSABLE_EMAIL], credit_amount_cents,
+            precheck=True,
+        )
+        raise
     amount_microdollars = dollars_to_microdollars(body.amount)
     # PayPal purchases are priced on the card schedule.
     fee = rail_processing_fee(settings, "card", credit_amount_cents)
     workspace = STORE.get_workspace(workspace_id)
     if workspace is None:
         raise api_error(404, "Workspace not found", ErrorType.NOT_FOUND)
-    refuse_topup_if_abuse_paused(workspace)
+    try:
+        refuse_topup_if_abuse_paused(workspace)
+    except HTTPException:
+        paypal_funnel.refused(
+            "checkout", workspace_id, initiating_user_id, [RULE_WORKSPACE_PAUSED],
+            credit_amount_cents, fee.charge_amount_cents, precheck=True,
+        )
+        raise
     # Before any order exists, so a refusal leaves nothing for the buyer to
     # approve. Runs in mock mode too, so local and test exercise the guard.
     check_paypal_checkout(
@@ -116,6 +135,7 @@ def create_paypal_checkout_session(
         workspace_id=workspace_id,
         initiating_user_id=initiating_user_id,
         credit_amount_cents=credit_amount_cents,
+        charge_amount_cents=fee.charge_amount_cents,
         settings=settings,
     )
 
@@ -205,13 +225,21 @@ def capture_paypal_order_for_workspace(
     *,
     order_id: str,
     workspace_id: str,
+    capture_user_id: str | None = None,
     settings: Settings,
 ) -> PayPalCaptureResult:
     if not settings.paypal_enabled:
         raise api_error(400, "PayPal checkout is not configured", ErrorType.BAD_REQUEST)
     # Capturing is the moment money moves. Refusing here leaves the approved
     # order uncaptured: PayPal never charges the buyer and it expires.
-    refuse_topup_if_abuse_paused(STORE.get_workspace(workspace_id))
+    workspace = STORE.get_workspace(workspace_id)
+    try:
+        refuse_topup_if_abuse_paused(workspace)
+    except HTTPException:
+        paypal_funnel.refused(
+            "capture", workspace_id, capture_user_id, [RULE_WORKSPACE_PAUSED], None, precheck=True,
+        )
+        raise
     # Keep local refusals ahead of network I/O. The payer rules can skip the
     # read, but ownership is mandatory even for established buyers and guard-off.
     approved: dict[str, Any] | None = None
@@ -221,15 +249,37 @@ def capture_paypal_order_for_workspace(
         approved = fetch_paypal_order(settings, order_id)
         return paypal_payer_facts(approved)
 
+    @cache
+    def approved_reference() -> _PayPalCreditReference:
+        nonlocal approved
+        if approved is None:
+            approved = fetch_paypal_order(settings, order_id)
+        return _require_paypal_order_owner(approved, order_id=order_id, workspace_id=workspace_id)
+
+    def report_refusal(reasons: Sequence[str]) -> None:
+        # Never fetch an order for analytics or trust another workspace's reference.
+        if approved is not None:
+            try:
+                reference = approved_reference()
+            except HTTPException:
+                pass
+            else:
+                paypal_funnel.refused(
+                    "capture", workspace_id, reference.initiating_user_id or capture_user_id,
+                    reasons, reference.credit_amount_cents, reference.charge_amount_cents,
+                )
+                return
+        paypal_funnel.refused("capture", workspace_id, capture_user_id, reasons, None)
+
     check_paypal_capture(
         STORE,
         workspace_id=workspace_id,
         settings=settings,
         load_payer=load_payer,
+        load_credit_cents=lambda: approved_reference().credit_amount_cents,
+        on_refusal=report_refusal,
     )
-    if approved is None:
-        approved = fetch_paypal_order(settings, order_id)
-    _require_paypal_order_owner(approved, order_id=order_id, workspace_id=workspace_id)
+    approved_reference()
     order = _paypal_post(
         settings,
         f"/v2/checkout/orders/{order_id}/capture",
@@ -321,7 +371,7 @@ def fetch_paypal_order(settings: Settings, order_id: str) -> dict[str, Any]:
 
 def _require_paypal_order_owner(
     order: Mapping[str, Any], *, order_id: str, workspace_id: str,
-) -> None:
+) -> _PayPalCreditReference:
     # Our checkout always sets both fields. A second unit would be charged
     # by the same capture but would not be included in the credit calculation.
     units = order.get("purchase_units")
@@ -333,8 +383,12 @@ def _require_paypal_order_owner(
     ):
         raise api_error(400, "Invalid PayPal order", ErrorType.BAD_REQUEST)
     unit = units[0]
-    if unit.get("reference_id") != workspace_id or _paypal_credit_reference(unit).workspace_id != workspace_id:
+    if unit.get("reference_id") != workspace_id:
         raise api_error(403, "PayPal order belongs to a different workspace", ErrorType.FORBIDDEN)
+    reference = _paypal_credit_reference(unit)
+    if reference.workspace_id != workspace_id:
+        raise api_error(403, "PayPal order belongs to a different workspace", ErrorType.FORBIDDEN)
+    return reference
 
 
 def record_paypal_payer_email_match(order: Mapping[str, Any], *, workspace_id: str) -> bool | None:
@@ -419,6 +473,11 @@ def credit_paypal_capture(
     )
     held = False
     if credited:
+        paypal_funnel.paypal_credit(
+            workspace_id, parsed["initiating_user_id"], capture_id,
+            amount_microdollars // MICRODOLLARS_PER_CENT,
+            charge_amount_microdollars // MICRODOLLARS_PER_CENT,
+        )
         record_credit_purchase(
             workspace_id,
             amount_microdollars=amount_microdollars,

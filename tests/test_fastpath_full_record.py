@@ -130,6 +130,8 @@ EXPECTED_VECTOR_SHAS = {
     "a_fallback_to_the_customers_key": "9487518bef422ff193476a6187756464b4903a793d6fa40991d0035aac671a68",  # gitleaks:allow (a test vector's digest)
     "drain_of_a_fallback_to_the_customers_key": "9487518bef422ff193476a6187756464b4903a793d6fa40991d0035aac671a68",  # gitleaks:allow (a test vector's digest)
     "leased_not_streaming": "17493ab8fd8f9ea2183ec8e8264f3cf88f6801593adae8119bf36d0c2f4f71c7",
+    "leased_messages_non_stream": "6b7c28b56019f2a041ff7a7521edbdd37aa594f993bc71f1df2641270824569a",
+    "leased_messages_stream": "a2a4e1427dc082d48d3862744918c283ceffe27ceb870c3b0764867ac20d3f79",
 }
 
 EXPECTED_OLDER_RECORD = {
@@ -1757,6 +1759,16 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     assert json.loads(not_streaming["authorization"]["payload"])["stage_d_reason"] == "leased_not_streaming"
     assert json.loads(not_streaming["generation"]["payload"])["streamed"] is False
     assert json.loads(not_streaming["benchmark"]["payload"])["streamed"] is False
+    msg_non_stream = json.loads(by_name["leased_messages_non_stream"]["record"])
+    assert json.loads(msg_non_stream["authorization"]["payload"])["stage_d_reason"] == "leased_messages"
+    assert json.loads(msg_non_stream["generation"]["payload"])["route_type"] == "messages"
+    assert json.loads(msg_non_stream["generation"]["payload"])["streamed"] is False
+    assert json.loads(msg_non_stream["benchmark"]["payload"])["streamed"] is False
+    msg_stream = json.loads(by_name["leased_messages_stream"]["record"])
+    assert json.loads(msg_stream["authorization"]["payload"])["stage_d_reason"] == "leased_messages"
+    assert json.loads(msg_stream["generation"]["payload"])["route_type"] == "messages"
+    assert json.loads(msg_stream["generation"]["payload"])["streamed"] is True
+    assert json.loads(msg_stream["benchmark"]["payload"])["streamed"] is True
     assert dt.datetime.fromisoformat(minimal["finished_at"].replace("Z", "+00:00")) == dt.datetime(
         2026, 10, 14, 12, 0, 0, tzinfo=dt.UTC,
     )
@@ -1764,7 +1776,7 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
 
 def test_each_golden_settle_is_made_again_from_the_inputs_beside_it() -> None:
     cases = [case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8")) if case["wire"] == "older"]
-    assert len(cases) == 18
+    assert len(cases) == 20
     for case in cases:
         body = dict(case["inputs"]["settle_body"])
         auth = GatewayAuthorization(**case["inputs"]["authorization"])

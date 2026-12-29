@@ -3,10 +3,13 @@
 Status: the first index is changed. `scripts/deploy/migrate_generation_records.sh` makes
 `tr_generation_by_end`, `clickhouse/verify_spanner_delivery.py` reads it, and
 `scripts/deploy/retire_generation_time_index.sh` drops `tr_generation_by_terminal_at` at
-the end of a deploy, once Spanner's counts show no read of it for some hours. Sections 1
-and 3 say how it was before. The others are not built, and today's load needs none of
-them. Each change below is one to production's schema and is asked for by itself. The
-limit is described in `fast-admission-load-20000.md`, section 2.
+the end of a deploy, once Spanner's counts show no read of it for some hours. The second
+index is under way, at step 1 of section 4: `scripts/deploy/migrate_typed_counters.sh`
+adds `open_shard` and `open_expires_at`, makes `tr_reservation_open_by_expiry`, and
+waits for it. Nothing reads it yet, and `tr_reservation_by_expiry` is still written.
+Sections 1 and 3 say how it was before. The remaining three are not built, and today's
+load needs none of them. Each change below is one to production's schema and is asked for
+by itself. The limit is described in `fast-admission-load-20000.md`, section 2.
 
 ## 1. The limit
 
@@ -88,9 +91,10 @@ change that saves most: each generation then writes its payload once and not
 twice, today as well as at a high rate. It does so from step 4 on, once every
 ClickHouse node's delivery check reads the new index.
 
-**2. `tr_reservation_by_expiry`** becomes an index of open reservations alone, by
-shard and expiry, with both columns empty once the row is settled, and null
-filtered. The settle then takes a row out and writes none.
+**2. `tr_reservation_by_expiry`** becomes `tr_reservation_open_by_expiry`, a null
+filtered index of open reservations alone on `(open_shard, open_expires_at)` with
+nothing stored, both computed columns empty once the row is settled. The settle then
+takes a row out and writes none (from step 4 on, once the old index is dropped).
 
 - `expires_at` can be empty, and today's index has such rows too, which
   `fastpathctl lease-id-backfill` walks first. The computed expiry of an open row
@@ -100,7 +104,7 @@ filtered. The settle then takes a row out and writes none.
   (`storage_gcp_authorize.py`), the four of the backfill
   (`fastpath/internal/store/backfill.go`), the identity check's
   (`fastpath/internal/store/identity.go`), `scripts/consolidate_starter_credit.py`,
-  and the queries in `docs/runbook.md` and `fast-admission-messages.md`.
+  and the queries in `docs/runbook.md`.
 - **Those that do not name it, and need it all the same.** They ask for
   `settled = false` of a workspace, a key or everyone, and this is the one index
   that spares them the whole table: the counts of open holds and the repairs in

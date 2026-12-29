@@ -121,11 +121,17 @@ type settles struct {
 	// for their id (step 11's held-back hundredth). They stay in totals too.
 	heldBack map[string]int64
 	// notStreaming counts the ends of marked settles whose ticket did not
-	// stream (step 17). They stay in totals too, and the member is omitted
-	// from the totals line while empty.
+	// stream and whose route is not messages (step 17). They stay in totals
+	// too, and the member is omitted from the totals line while empty. The end
+	// of one that is also in heldBack is counted once more, as
+	// "held_back.<word>": each step's gate reads its own hundredth.
 	notStreaming map[string]int64
-	pending      []pendingRecordDiff
-	retrying     int
+	// messages counts the ends of marked /v1/messages settles, streamed or not
+	// (step 15), as notStreaming does. They stay in totals too, never in
+	// notStreaming, and the member is omitted from the totals line while empty.
+	messages map[string]int64
+	pending  []pendingRecordDiff
+	retrying int
 
 	// ended, if set, is told of each settle's end, by its number: a test's.
 	ended func(number int64, authID, end string)
@@ -182,6 +188,7 @@ func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...a
 		totals:          map[string]int64{},
 		heldBack:        map[string]int64{},
 		notStreaming:    map[string]int64{},
+		messages:        map[string]int64{},
 	}
 	s.apartIdle = sync.NewCond(&s.apartMu)
 	return s, nil
@@ -193,6 +200,7 @@ type settleReq struct {
 	number       int64
 	heldBack     bool
 	notStreaming bool
+	messages     bool
 	once         sync.Once
 }
 
@@ -214,7 +222,7 @@ func (r *settleReq) finish(authID, end string) {
 		if authID == "" {
 			authID = "-"
 		}
-		r.s.recordEnd(authID, end, r.heldBack, r.notStreaming)
+		r.s.recordEnd(authID, end, r.heldBack, r.notStreaming, r.messages)
 		if r.s.ended != nil {
 			r.s.ended(r.number, authID, end)
 		}
@@ -283,7 +291,7 @@ func (s *settles) countWire(wire string, noRules bool) {
 // while holding mu (lock order: mu before apartMu) so no other finish takes a
 // number between numbering and queueing. Lines enter apartQueue in their
 // numbers' order, and a full queue leaves out the highest number.
-func (s *settles) recordEnd(authID, end string, heldBack, notStreaming bool) {
+func (s *settles) recordEnd(authID, end string, heldBack, notStreaming, messages bool) {
 	head, rest, hasDot := strings.Cut(end, ".")
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -307,8 +315,17 @@ func (s *settles) recordEnd(authID, end string, heldBack, notStreaming bool) {
 	if heldBack {
 		s.heldBack[word]++
 	}
-	if notStreaming {
-		s.notStreaming[word]++
+	for _, subset := range []struct {
+		in     bool
+		counts map[string]int64
+	}{{notStreaming, s.notStreaming}, {messages, s.messages}} {
+		if !subset.in {
+			continue
+		}
+		subset.counts[word]++
+		if heldBack {
+			subset.counts["held_back."+word]++
+		}
 	}
 	if settleApart(word) {
 		if s.beforeApart != nil {
@@ -413,6 +430,10 @@ func (s *settles) flush(last bool) {
 	if len(s.notStreaming) > 0 {
 		notStreaming = " not_streaming=" + jsonOf(s.notStreaming)
 	}
+	messages := ""
+	if len(s.messages) > 0 {
+		messages = " messages=" + jsonOf(s.messages)
+	}
 	s.mu.Unlock()
 	s.logf("fastpath edge settles: arrived=%d answered=%d wires=%s ends=%s reasons=%s",
 		p.arrived, p.answered, jsonOf(p.wires), jsonOf(p.ends), jsonOf(p.reasons))
@@ -421,8 +442,15 @@ func (s *settles) flush(last bool) {
 		ended = 1
 		s.flushedLast = true
 	}
-	s.logf(settlesTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back=%s%s",
-		s.process, ended, at, totals, heldBack, notStreaming)
+	s.logf(settlesTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back=%s%s%s",
+		s.process, ended, at, totals, heldBack, notStreaming, messages)
+}
+
+func settlesAnsweredByEdge(parsed *asyncsettle.Settle, pol *routingsnapshot.EdgePolicy) bool {
+	if parsed.RouteType == "messages" {
+		return pol.AnswersMessagesSettles()
+	}
+	return parsed.Streamed || pol.AnswersNotStreamingSettles()
 }
 
 func settleWire(h http.Header) string {
@@ -587,19 +615,25 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request, pass *passTr
 			e.forwardSettle(w, r, body, nil, pass)
 			return true
 		}
-		// The edge answers streams for covered workspaces, and non-streaming
-		// settles only when fastpath_edge_settle_not_streaming is also on
-		// (docs/design/fast-admission-not-streaming.md). Without the flag,
-		// non-streaming settles pass to Python and are compared where marked.
-		// The hundredth is held back by its id alone, before its row is read, so
-		// it has unmarked settles too, which end passed.not_marked.
+		// The edge answers streams of chat/responses for covered workspaces,
+		// non-streaming settles of those routes when
+		// fastpath_edge_settle_not_streaming is also on (step 17), and
+		// messages settles (streamed or not) only when
+		// fastpath_edge_settle_messages is also on (step 15). Without the
+		// route's flag, those settles pass to Python and are compared where
+		// marked. The hundredth is held back by its id alone, before its row
+		// is read, so it has unmarked settles too, which end passed.not_marked.
 		if parsed != nil && pol.AnswersSettles(parsed.WorkspaceID) {
 			held := marks.HeldBack(parsed.AuthorizationID, marks.StepAnswers)
 			req.heldBack = held
-			if !held && (parsed.Streamed || pol.AnswersNotStreamingSettles()) {
+			if !held && settlesAnsweredByEdge(parsed, pol) {
 				won, end, marked := s.answer(r.Context(), parsed, pol, snap, admitter)
-				if !parsed.Streamed && marked {
-					req.notStreaming = true
+				if marked {
+					if parsed.RouteType == "messages" {
+						req.messages = true
+					} else if !parsed.Streamed {
+						req.notStreaming = true
+					}
 				}
 				if won != nil {
 					slot.release()

@@ -271,6 +271,7 @@ var asyncShapes = map[string]string{"none": AsyncNone, "A": AsyncFalseOnly, "B":
 var p6Reasons = map[string]string{
 	"undeclared_member":      AsyncReasonUndeclared,
 	"route_type":             AsyncReasonRouteType,
+	"messages":               AsyncReasonRouteType, // of a /v1/messages request without a lease
 	"input_modalities":       AsyncReasonInputModalities,
 	"requested_parameter":    AsyncReasonRequestedParameter,
 	"typed_records_false":    AsyncReasonUntyped,
@@ -342,13 +343,19 @@ func membersBytes(t *testing.T, members pyjson.Object) string {
 // accounted for.
 func TestEveryAsyncCaseIsPythonsBytes(t *testing.T) {
 	g := loadAsyncGoldens(t)
-	equal, membersOnly, admission, leftOut, excluded, leased, unleased := 0, 0, 0, 0, 0, 0, 0
+	equal, membersOnly, admission, leftOut, excluded, leased, unleased, withoutLease := 0, 0, 0, 0, 0, 0, 0, 0
 	shapes, reasons := map[string]int{}, map[string]int{}
 	for _, c := range g.cases {
 		if c.target == nil {
 			t.Fatalf("%s: no Python answer to hold the compose to", c.Name)
 		}
 		in, _ := asyncInputOf(t, g, c)
+		if c.reason == "key.key_cap" && in.LeasedSnapshotReason == StageDLeasedMessages {
+			// Python's pilot leased none under the key's cap, and only a
+			// lease freezes the prices of a /v1/messages request.
+			in.LeasedSnapshotReason = ""
+			withoutLease++
+		}
 		if leasedAnswer(c, in.WorkspaceID) {
 			// Admission covers the workspace, and Python answers a leased
 			// authorization of it as with admission off: composed and
@@ -462,6 +469,9 @@ func TestEveryAsyncCaseIsPythonsBytes(t *testing.T) {
 		admission, unleased, shapes, reasons)
 	if equal+membersOnly+admission+unleased != len(g.cases) {
 		t.Fatalf("%d of %d cases accounted for", equal+membersOnly+admission+unleased, len(g.cases))
+	}
+	if withoutLease != 2 { // one with stream and one without
+		t.Fatalf("%d messages requests without a lease", withoutLease)
 	}
 	// Positive control: the file is the one this test was written against,
 	// every shape and every reason P6 can show reached.
@@ -787,11 +797,31 @@ func TestEachAsyncRefusalHasItsReason(t *testing.T) {
 		{"header not exact", req(func(r *AsyncRequest) { r.V1 = false }), AsyncNone, ""},
 		{"undeclared member", req(func(r *AsyncRequest) { r.Undeclared = true }), AsyncFalseOnly, AsyncReasonUndeclared},
 		{"route type absent", req(func(r *AsyncRequest) { r.RouteType = nil }), AsyncFalseOnly, AsyncReasonRouteType},
-		{"route type messages", req(func(r *AsyncRequest) { r.RouteType = ptr("messages") }), AsyncFalseOnly, AsyncReasonRouteType},
+		{"route type messages without step 15", req(func(r *AsyncRequest) { r.RouteType = ptr("messages") }), AsyncFalseOnly, AsyncReasonRouteType},
+		{"route type messages with step 17 reason alone", func(in *ComposeInput) {
+			req(func(r *AsyncRequest) { r.RouteType = ptr("messages") })(in)
+			in.LeasedSnapshotReason = StageDLeasedNotStreaming
+		}, AsyncFalseOnly, AsyncReasonRouteType},
+		{"route type messages with step 15", func(in *ComposeInput) {
+			req(func(r *AsyncRequest) { r.RouteType = ptr("messages") })(in)
+			in.LeasedSnapshotReason = StageDLeasedMessages
+		}, AsyncSnapshot, ""},
 		{"input modalities", req(func(r *AsyncRequest) { r.InputModalities = true }), AsyncFalseOnly, AsyncReasonInputModalities},
 		{"text and images, the member absent", images("chat.completions", true, nil), AsyncFalseOnly, AsyncReasonInputModalities},
 		{"text and images", images("chat.completions", true, ptr(true)), AsyncSnapshot, ""},
 		{"text and images on responses", images("responses", true, ptr(true)), AsyncSnapshot, ""},
+		{"text and images on messages with step 15", func(in *ComposeInput) {
+			images("messages", true, ptr(true))(in)
+			in.LeasedSnapshotReason = StageDLeasedMessages
+		}, AsyncSnapshot, ""},
+		{"text and images on messages without image_input", func(in *ComposeInput) {
+			images("messages", true, nil)(in)
+			in.LeasedSnapshotReason = StageDLeasedMessages
+		}, AsyncFalseOnly, AsyncReasonInputModalities},
+		{"more than text and images on messages", func(in *ComposeInput) {
+			images("messages", false, ptr(true))(in)
+			in.LeasedSnapshotReason = StageDLeasedMessages
+		}, AsyncFalseOnly, AsyncReasonInputModalities},
 		{"text and images on decide", images("decide", true, ptr(true)), AsyncFalseOnly, AsyncReasonInputModalities},
 		{"more than text and images", images("chat.completions", false, ptr(true)), AsyncFalseOnly, AsyncReasonInputModalities},
 		{"a non-ordinary parameter", req(func(r *AsyncRequest) { r.RequestedParameters = []string{"temperature", "tools", "web_search_options"} }),
@@ -907,7 +937,7 @@ func TestEachAsyncRefusalHasItsReason(t *testing.T) {
 	// The candidate count: none, and 65 distinct (the builder directly:
 	// Stage refuses no candidates itself).
 	a := base.Async
-	if got, err := asyncAdditions(a, nil, base.At.Unix()); err != nil || got.Reason != AsyncReasonCandidateSet {
+	if got, err := asyncAdditions(a, nil, base.At.Unix(), false); err != nil || got.Reason != AsyncReasonCandidateSet {
 		t.Errorf("no candidates: %+v %v", got, err)
 	}
 	var lots []Candidate
@@ -917,10 +947,10 @@ func TestEachAsyncRefusalHasItsReason(t *testing.T) {
 		c.Epochs[0].Price.EndpointID = c.EndpointID
 		lots = append(lots, c)
 	}
-	if got, err := asyncAdditions(a, lots, base.At.Unix()); err != nil || got.Reason != AsyncReasonCandidateSet {
+	if got, err := asyncAdditions(a, lots, base.At.Unix(), false); err != nil || got.Reason != AsyncReasonCandidateSet {
 		t.Errorf("65 candidates: %+v %v", got, err)
 	}
-	if got, err := asyncAdditions(a, lots[:64], base.At.Unix()); err != nil || got.Shape != AsyncSnapshot {
+	if got, err := asyncAdditions(a, lots[:64], base.At.Unix(), false); err != nil || got.Shape != AsyncSnapshot {
 		t.Errorf("64 candidates: %+v %v", got, err)
 	}
 }
@@ -1146,8 +1176,9 @@ func FuzzAsyncAdditions(f *testing.F) {
 			perturbCandidate(&candidates[int(perturb[i+1])%len(candidates)], perturb[i], int64(int8(perturb[i+1])))
 		}
 		at := atUS / 1_000_000
-		got, err := asyncAdditions(in, candidates, at)
-		again, err2 := asyncAdditions(in, candidates, at)
+		messagesFrozen := bits&32 != 0
+		got, err := asyncAdditions(in, candidates, at, messagesFrozen)
+		again, err2 := asyncAdditions(in, candidates, at, messagesFrozen)
 		if !reflect.DeepEqual(got, again) || (err == nil) != (err2 == nil) {
 			t.Fatal("not deterministic")
 		}
@@ -1165,14 +1196,14 @@ func FuzzAsyncAdditions(f *testing.F) {
 		}
 		switch got.Shape {
 		case AsyncFalseOnly:
-			if !reasonHolds(got.Reason, in, candidates, at) {
+			if !reasonHolds(got.Reason, in, candidates, at, messagesFrozen) {
 				t.Fatalf("reason %s does not hold of the input", got.Reason)
 			}
 		case AsyncSnapshot:
 			checkSnapshot(t, got, in, candidates)
 			rev := slices.Clone(candidates)
 			slices.Reverse(rev)
-			if back, err := asyncAdditions(in, rev, at); err != nil || !reflect.DeepEqual(back, got) {
+			if back, err := asyncAdditions(in, rev, at, messagesFrozen); err != nil || !reflect.DeepEqual(back, got) {
 				t.Fatal("the route order changed shape B")
 			}
 		}
@@ -1218,7 +1249,7 @@ func perturbCandidate(c *Candidate, op byte, arg int64) {
 }
 
 // reasonHolds is a shape-A reason's fact, read from the input directly.
-func reasonHolds(reason string, in *AsyncInput, candidates []Candidate, at int64) bool {
+func reasonHolds(reason string, in *AsyncInput, candidates []Candidate, at int64, messagesFrozen bool) bool {
 	r := in.Request
 	anyCandidate := func(f func(Candidate, routingsnapshot.Epoch) bool) bool {
 		for _, c := range candidates {
@@ -1232,7 +1263,7 @@ func reasonHolds(reason string, in *AsyncInput, candidates []Candidate, at int64
 	case AsyncReasonUndeclared:
 		return r.Undeclared
 	case AsyncReasonRouteType:
-		return r.RouteType == nil || (*r.RouteType != "chat.completions" && *r.RouteType != "responses")
+		return r.RouteType == nil || (*r.RouteType != "chat.completions" && *r.RouteType != "responses" && !(*r.RouteType == "messages" && messagesFrozen))
 	case AsyncReasonInputModalities:
 		return r.InputModalities && !(r.TextAndImages && in.Policy.TakesImages())
 	case AsyncReasonRequestedParameter:

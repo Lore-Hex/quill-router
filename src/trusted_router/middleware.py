@@ -39,6 +39,7 @@ from trusted_router.acquisition import (
 )
 from trusted_router.auth import get_authorization_bearer
 from trusted_router.authorize_refusal_log import AuthorizeRefusalLog
+from trusted_router.authorize_time_left import AuthorizeArrival
 from trusted_router.config import Settings, parse_settlement_inbound_tokens
 from trusted_router.domains import (
     canonical_public_url,
@@ -489,9 +490,10 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
                 )
         return response
 
-    # Registered last but one, therefore outermost in Starlette but for the
-    # authorize refusal log, which only watches. It never rejects or
-    # admits a request itself: the source limiter still counts framing errors.
+    # Outermost in Starlette but for the two registered after it, which only
+    # watch an authorize: when it arrived, and why it was refused. It never
+    # rejects or admits a request itself: the source limiter still counts
+    # framing errors.
     # It only prevents early auth/rate/read-only/404 responses from leaving an
     # unread request body on a reusable HTTP/1 backend connection, or from being
     # lost to the reset that closing over one sends.
@@ -500,6 +502,7 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
     # layer replaced (a 413 or 408 from the body limit) is not logged as the
     # 400 the application had built. Only where the authorize route is served.
     if settings.service_surface in {"combined", "internal"}:
+        app.add_middleware(AuthorizeArrival)
         app.add_middleware(AuthorizeRefusalLog)
 
 

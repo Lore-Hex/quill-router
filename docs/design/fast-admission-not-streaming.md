@@ -70,7 +70,7 @@ is let in too, whatever the switch for its streams says.
 **Images.** `input_modalities` with nothing but `text` and `image` no longer keeps
 a ticket from a request. Audio, video and `null` do, as today.
 
-**What stays out**: `/v1/messages` (step 15), decide, embeddings, speech,
+**What stays out**: `/v1/messages` (step 15 has the same rule for it), decide, embeddings, speech,
 transcription, fetch, video, and streams of strict keys. Abliterate's estimated usage
 and Featherless's quote stay out too: each has frozen prices and a reason of its own,
 which the settle and the answer to authorize go by.
@@ -146,7 +146,8 @@ edge's totals.
 - The hundredth is by step 17's number, for the workspace's share and for the
   authorization's, and Python counts it as `step=17`.
 - The edge adds to its line of totals `not_streaming={...}`, the ends of those
-  settles, which stay in `totals` too, as `held_back` is written.
+  settles, which stay in `totals` too, as `held_back` is written. One that is in both
+  is counted there once more, as `held_back.<word>`.
 - `close_off.py held-back` takes `--not-streaming`, and then reads step 17's
   hundredth, of which ten have to have been compared.
 - `comparison_day.py --of settle --size` takes `--not-streaming`, with a word for

@@ -21,6 +21,17 @@ infrastructure apply again (workflow dispatch) and check the backend's
 health reports it; until then the balancer sends the enclave's calls to
 the other node only.
 
+While the new node and the old ones serve together, the hourly gates of a route
+weight, the settles' and the heartbeats', are given all of them, in `NODES`, their
+names with a comma between. The hour in which the new node starts cannot be
+read, with it or without it, nor can a pool that has that hour in it. So the new node's start is a prescribed restart, and
+both reads begin afresh at the first hour boundary at least five minutes after its
+systemd start line: the pool with `--start` at that hour, the first hourly read
+too without `--previous-end`, and both with the `--restart-journal` that has that
+line ("Raising the settle route weight", `comparison`). The passes counted before
+are lost, so make the node when a weight has all of its own, before the next. What
+that section says of a node that is removed holds later, when an old one goes.
+
 1. Start the new node, at an address of its own, and check that the fleet
    can use it:
 
@@ -1212,7 +1223,7 @@ the pair that serves now:
     --start "$hour" --end "$hour_end" \
     --previous-end "$prev_end" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope hour --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --scope hour --nodes "${NODES:-tr-fastpath-23,tr-fastpath-24}" \
     --edge-lb "${hour}=$HOME/.tr-settle-weight/edge_lb_${tag}.json" \
     --other-lb "${hour}=$HOME/.tr-settle-weight/other_lb_${tag}.json" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" \
@@ -1268,7 +1279,7 @@ on exit `0`):
     --handoff "$handoff" \
     --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --scope pool --nodes "${NODES:-tr-fastpath-23,tr-fastpath-24}" \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" > "$work/report.json" || rc=$?
@@ -1350,7 +1361,7 @@ commit that pinned the release the roll took) in place of `--applied`):
     --handoff "$handoff" \
     --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --scope pool --nodes "${NODES:-tr-fastpath-23,tr-fastpath-24}" \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" || exit $?
@@ -2454,6 +2465,24 @@ For each node, one at a time, the other serving:
    before the balancer sees the edge serving, and leaving the other node
    then would leave the balancer no edge to send to.
 
+**A node of `us-east4` while its cell is on trial** is behind no balancer, which
+says nothing of it. Leave out the waits for `UNHEALTHY`, for `HEALTHY` and of 24 s,
+do all else as above, and read a new passing line of its minute check instead ("The
+second region's check") before going on. It is marked and stopped like the others:
+its own check gives it leases.
+
+**While `us-east4` has a node, the pinned release takes the command of that check**:
+its `fastpath/testdata/cell_check_command_v1.json` is the unit's
+(`tests/test_fastpath_cell_check.py` holds it). To go back to a release without that
+file, give up that cell first, in the order of section 7 of
+`docs/design/fast-admission-regions.md`: its nodes are gone before the pin changes.
+Gone is deleted, not only switched off: a change takes them out of
+`google_compute_instance.fastpath_node` (`infra/fastpath.tf`), and is applied by hand,
+since the workflow refuses a plan that deletes (`infra/README.md`, "Every apply
+re-asserts the whole root"). The same change takes them out of the tests that name the
+fleet, `tests/test_fastpath_edge_decide_cache_wait.py` and
+`tests/test_fastpath_marked_settles_fleet.py`.
+
 ## A flag the unit passes
 
 The unit starts the pinned release's command with the flags in
@@ -2595,7 +2624,7 @@ which no rule here is about, so that a job whose network is not up yet does not
 look like a closed port:
 
 ```bash
-NODE="$(gcloud compute instances describe tr-fastpath-21 --project=quill-cloud-proxy --zone=us-central1-a --format='value(networkInterfaces[0].networkIP)')"
+NODE="$(gcloud compute instances describe tr-fastpath-23 --project=quill-cloud-proxy --zone=us-central1-c --format='value(networkInterfaces[0].networkIP)')"
 IMAGE="$(gcloud run services describe trusted-router --region=us-central1 --project=quill-cloud-proxy --format='value(spec.template.spec.containers[0].image)')"
 PROBE='import time, urllib.error, urllib.request
 def ask(url, tries):
@@ -2637,8 +2666,9 @@ is what does. In order:
 
 1. Apply the pin with `local.fastpath_record_compare = true`. The policy is on
    from here and sees nothing yet.
-2. Restart every node onto the release ("Taking a pinned release"), and read from
-   each one's process that `-compare-records=false` is not in its arguments.
+2. Restart every us-central1 node onto the release ("Taking a pinned release"), and
+   read from each one's process that `-compare-records=false` is not in its arguments
+   (a node of another region has it on purpose).
 3. **Gate: a line from the owner, counted after the policy was changed.** A node
    that takes the key begins to read the hour before within a minute or two, and
    writes a window's line once it has read it, at most 200 packs and settles a
@@ -2998,8 +3028,8 @@ with S the start and E the end:
    It exits 0 and prints T (`at`) and the sample: the first after E that is
    less than the time since E, to the fraction of a second. It fails while
    there is none, and refuses an answer that is not whole or is of another
-   project or subscription. This is us-central1's settle log, the only one that
-   nodes write today. Each region with nodes has its own: another's is read in
+   project or subscription. This is us-central1's settle log. Each region with
+   nodes has its own, also one whose nodes serve no customer: another's is read in
    the same way, with `auditor-REGION` in the query and `--region REGION`, and
    each has to pass. No `gap` page is
    open, and none of `a record the auditor
@@ -3150,13 +3180,14 @@ is not a day that counts:
 
 To stop, set `TR_FASTPATH_SETTLE_MARK_WORKSPACES` and
 `TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES` to `""`, and
-`TR_FASTPATH_SETTLE_MARK_PERCENT`, `TR_FASTPATH_HEARTBEAT_MARK_PERCENT` and
-`TR_FASTPATH_NOT_STREAMING_PERCENT` to `"0"`, in
+`TR_FASTPATH_SETTLE_MARK_PERCENT`, `TR_FASTPATH_HEARTBEAT_MARK_PERCENT`,
+`TR_FASTPATH_MESSAGES_PERCENT` and `TR_FASTPATH_NOT_STREAMING_PERCENT` to `"0"`, in
 `scripts/deploy/fastpath_lists.sh`. In the same change
-`TR_ASYNC_SETTLE_IMAGE_INPUT` goes to `false`, and
-`TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` goes to `false`, in
-`scripts/deploy/rollout.sh` (the second where `tests/test_fastpath_lists.py` has it
-too), whichever of the two is `true` there. Then deploy every region: a router does
+`TR_ASYNC_SETTLE_IMAGE_INPUT` goes to `false`,
+`TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` goes to `false`, and
+`TR_FASTPATH_EDGE_SETTLE_MESSAGES` goes to `false`, in
+`scripts/deploy/rollout.sh` (the last two where `tests/test_fastpath_lists.py` has them
+too), whichever of the three is `true` there. Then deploy every region: a router does
 not start with a heartbeat's mark, or with step 17's ("Requests that do not
 stream"), where settles have none, but it does start with step 17's answers and image
 tickets on. The answers are for marked requests alone. The tickets are not: a
@@ -3217,7 +3248,7 @@ and in this order:
    way back of its own section. Nor does it start with `TR_FASTPATH_EDGE_SETTLES`
    off and `TR_FASTPATH_EDGE_SETTLE_PERCENT` other than `0`, or a workspace in
    `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`, or with
-   `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` on: step 11 is stopped before that ("To stop"
+   `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` or `TR_FASTPATH_EDGE_SETTLE_MESSAGES` on: step 11 is stopped before that ("To stop"
    in "Answering settles"), as step 14 is before the third goes off
    (`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT`, `TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES`;
    "To stop" in "Answering heartbeats"). Then set `TR_FASTPATH_MARKED_SETTLES` to false
@@ -3554,18 +3585,20 @@ weight"). Then, with the deploy lock still held by the run that ended:
    was for is over ("Holding regional traffic during an incident" of
    `docs/runbook.md`), and deploy again, this size or the stop.
 
-**To stop**, one change gives `ENV_VARS` in `scripts/deploy/rollout.sh` these two
+**To stop**, one change gives `ENV_VARS` in `scripts/deploy/rollout.sh` these three
 values, and `tests/test_fastpath_lists.py` the same, since CI refuses the one without
 the other:
 
 ```text
   "TR_FASTPATH_EDGE_SETTLE_PERCENT=0"
   "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=false"
+  "TR_FASTPATH_EDGE_SETTLE_MESSAGES=false"
 ```
 
 The second has that value already unless step 17's answers are on ("Requests that do
-not stream"). A router does not start with it on and the percent below `100`, so the
-two are never two deploys. Deploy every region, until the look at the routers
+not stream"), and the third unless step 15's are ("Claude-style requests
+(/v1/messages)"). A router does not start with either of them on and the percent below
+`100`, so the three are never more than one deploy. Deploy every region, until the look at the routers
 above prints `[[], ['true'], [], ['0']]` of each: a list of workspaces, the third,
 would go on being answered. A deploy
 whose billing gate rolls it back, since the edge itself answers with a 5xx, is no
@@ -3591,7 +3624,7 @@ The fleet audit (`docs/design/fast-admission-widening.md` §7,
 `fastpath-alerts.md`, "The fleet audit") runs on a node started with
 `-fleet-audit`, which the startup script passes when the instance attribute
 `fastpath-fleet-audit` is `true`. One literal, `local.fastpath_fleet_audit`
-in `infra/fastpath.tf`, sets the attribute on every node and enables the
+in `infra/fastpath.tf`, sets the attribute on every us-central1 node and enables the
 policy on the audit's lines' absence, so the two move together.
 
 Who owns the ring key `fleet-audit` ignores the flag: the ring picks the
@@ -3605,7 +3638,7 @@ by itself; the gate below is what does. In order:
 1. Pin a release whose command takes `-fleet-audit` ("A flag the unit
    passes"; `tests/test_fastpath_fleet_audit.py` refuses the literal `true`
    under a pin that does not).
-2. Bring the startup script that reads the attribute to every node, through
+2. Bring the startup script that reads the attribute to each of them, through
    nodes added under new names, as for the decide attribute: a node keeps
    the script it was created with.
 3. Set the literal `true` and apply. A node takes the flag only when its
@@ -3616,7 +3649,7 @@ by itself; the gate below is what does. In order:
    running command line from the process (`-fleet-audit` in it). A reset is
    not enough.
 4. **Gate: every node rewritten, then a line from the owner.** The step is
-   not done until every node's running command line carries `-fleet-audit`
+   not done until each of these nodes' running command line carries `-fleet-audit`
    and a line of the audit has been seen from the node that owns the key,
    within a minute or two of the last rewrite (a new owner begins within a
    minute; its first line is written as its pass begins):
@@ -3819,7 +3852,44 @@ the first node of `us-east4` is made** (a release that omits `loadgen` logs a
 warning and writes no timer; a release whose `loadgen` does not know `-check`
 fails every run).
 
-After the first `us-east4` node starts, read its first passing lines:
+**The check's workspace has to be on.** It is `fastpath-synthetic`, our own, without an
+API key, and a watch that trips in a load run turns it off and holds it: then every
+check ends as `authorize_failed` with `authorized="off"`. Before the region's first
+node, and whenever that is what a check says, read its state and its hold, and why it
+was stopped:
+
+```bash
+gcloud spanner databases execute-sql trusted-router \
+  --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low \
+  --sql="SELECT s.enabled, s.changed_at, h.reason, h.detail, h.held_at,
+                (SELECT f.held_at FROM tr_fastpath_workspace_hold f
+                 WHERE f.workspace_id = '*') AS all_stopped_at,
+                EXISTS (SELECT 1 FROM tr_fastpath_kill k
+                        WHERE k.kill_at = s.changed_at) AS off_by_disable_all
+         FROM tr_fastpath_workspace s
+         LEFT JOIN tr_fastpath_workspace_hold h ON h.workspace_id = s.workspace_id
+         WHERE s.workspace_id = '8b682b96-d8ef-4631-b0ee-bbf41816f1f8'"
+```
+
+With `all_stopped_at` set, `disable-all` has stopped every workspace; with
+`off_by_disable_all` true, this one was on until then. In either case leave it off, and
+go on in `fastpath-turn-off.md`. Without a `reason` it has no hold of its own. If what
+stopped it is over, audit it, and only if the audit exits 0 turn it on, from a serving
+node (`FUNDED` is all that it was ever granted, in microdollars, as in `fastpath-p1.md`):
+
+```bash
+/opt/fastpath/fastpathctl -database $DB -funded $FUNDED audit 8b682b96-d8ef-4631-b0ee-bbf41816f1f8 &&
+  /opt/fastpath/fastpathctl -database $DB enable 8b682b96-d8ef-4631-b0ee-bbf41816f1f8
+```
+
+The first check after it can still say `off` or `busy`, until the nodes have read the
+switch and the workspace has its first lease. Later, too, one `busy` is no
+fault. The workspace's lease ends every hour, and a check that comes in the second
+before the next one is granted says `busy`. So can a node's check as another joins
+the region or leaves it, while the owner of the workspace changes.
+
+After each new `us-east4` node starts, read its first passing lines. Look for the new
+node's own name: the lines of another node, and the policy below, say nothing of it:
 
 ```bash
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-east4-" AND labels.unit="fastpath-check.service" AND jsonPayload.MESSAGE=~"^fastpath cell check: ok=true "' \
@@ -3846,7 +3916,14 @@ curl -sG -H "Authorization: Bearer $(gcloud auth print-access-token)" \
 
 **To stop the check**, as when the cell is given up (`docs/design/fast-admission-regions.md`
 section 7): its requests ask for a lease every minute, so no owner's lease goes idle
-and closes while it runs. On each node of `us-east4`:
+and closes while it runs. On each node of `us-east4`, first wait until this prints
+`inactive`, since the script that runs at a start of the machine sets the timer up:
+
+```bash
+systemctl show google-startup-scripts -p ActiveState --value
+```
+
+Then stop the timer:
 
 ```bash
 sudo systemctl disable --now fastpath-check.timer
@@ -3859,6 +3936,17 @@ its leases are closed and its records staged, in the design's order. Start or
 restart none of them meanwhile. A start sets the timer up again; if one happens,
 stop its timer again. The silence policy pages a quarter of an hour later. Snooze
 it first.
+
+**The last node of the region** may leave messages that nothing reads then, though
+every lease is closed and every record staged. One is the last message of a lease in
+`auditor-us-east4`, which is acknowledged only after the lease's close has committed.
+Another is in `stager-us-east4`: for as long as it runs, the node also finishes work of
+the other region's leases, and publishes each outcome to its own region's record topic.
+No charge is lost by either, but each subscription's lag pages. So five minutes after
+the last node has stopped, read in Monitoring the `oldest_unacked_message_age` of both,
+in points from after the stop. If one is not 0, start the node again and give the cell
+up once more, in the same order: its start sets the timer up, and a check may have
+asked for a lease before the timer is stopped. Then stop the node, and read both again.
 
 The check does not wait until its leases are booked and closed. That is watched
 by the policies that are there already (`infra/fastpath_alerts.tf`): the ones on
@@ -4848,12 +4936,13 @@ before `f2d71bb2e` refuses both the second-mark policy members and
    `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` other than `0`, or a workspace in
    `TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES`, so step 14 is stopped before it, "To
    stop" in "Answering heartbeats") in `scripts/deploy/rollout.sh`, together with
-   the tests that hold
-   them
+   the tests that hold them
    (`test_the_deployed_marks_are_ones_the_settings_start_with` in
-   `tests/test_fastpath_lists.py` and
+   `tests/test_fastpath_lists.py`,
    `test_the_switch_is_a_literal_once_with_its_comment` in
-   `tests/test_fastpath_marked_heartbeats_fleet.py`), deploy `trusted-router`
+   `tests/test_fastpath_marked_heartbeats_fleet.py` and
+   `test_the_stop_names_both_files_that_have_the_size` in
+   `tests/test_fastpath_answering_heartbeats_runbook.py`), deploy `trusted-router`
    to every region, and run the four-region loop from step 3 of the rollout
    prerequisites above (checking for `['false']`), saving its lines to
    `hb-serving.txt` and noting `DEPLOYED` as when the last region's deploy
@@ -5230,9 +5319,11 @@ python3 scripts/fastpath/comparison_day.py --of settle --size --not-streaming an
   --served served.txt --passes passes.log --apart apart.txt settles.log
 ```
 
-A `compared_beside_the_hundredth` in `wrong` is of settles that the edge compared
-though they are not of the hundredth: some router or node still has the setting off,
-and the window begins again, with a new S, once none has. And in what it printed, the
+A `compared_beside_the_hundredth` in `wrong` is of settles of these that the edge
+compared though they are not of the hundredth, by its own count of those that are
+(`held_back.same` in `not_streaming_ends`): some router or node still has the setting
+off, and the window begins again, with a new S, once none has. Those of
+`/v1/messages`, which step 15 answers or not by a setting of its own, are not in it. And in what it printed, the
 `asked.<reason>` of `not_streaming_ends` together are no more than one in a hundred of
 its `answered`.
 
@@ -5298,7 +5389,81 @@ release"), between a floor's From and its To.
    node of it refuses the whole policy, and answers nobody. A stop of the settles'
    answers, or of the heartbeats', leaves this step's percent on, and so this floor.
 
-A fault in what reads the rows is mended by a newer release.
+A fault in what reads the rows is mended by a newer release. Step 15 has two floors of
+the same kind, by its own rows and settings: "Stopping and release floors" in
+"Claude-style requests (/v1/messages)".
+
+## Claude-style requests (/v1/messages)
+
+Step 15 (`docs/design/fast-admission-messages.md`): a leased `/v1/messages`
+request, whether it streams or not, has its candidates' prices frozen on its row
+with reason `leased_messages` and is marked `settle`, never `settle,hb`. The
+lease is told `Stream` false and no `Ceiling`, and the edge gives a ticket with a
+request that it leases when the gateway asks for one (`X-TR-Settlement-Mode`). One
+that Python leases itself, since the edge passed it on, is frozen and marked too and
+gets no ticket, as with chat: it settles on the older wire and is in none of the
+edge's counts. Two settings do it, one after the other (section 5 of the design):
+
+1. `TR_FASTPATH_MESSAGES_PERCENT`, in `scripts/deploy/fastpath_lists.sh`: the
+   share of workspaces at step 15 whose leased `/v1/messages` requests freeze
+   their prices and are marked (all but step 15's hundredth), and get tickets
+   from the edge. Requires
+   `TR_FASTPATH_SETTLE_MARK_PERCENT="100"`. Copied by the settle drain worker.
+2. `TR_FASTPATH_EDGE_SETTLE_MESSAGES`, in `scripts/deploy/rollout.sh`: the edge
+   answers their marked settles, streams and non-streams alike. Requires
+   `TR_FASTPATH_EDGE_SETTLES=true` and `TR_FASTPATH_EDGE_SETTLE_PERCENT=100`.
+
+Everything else follows "Requests that do not stream" above, with these
+differences:
+
+- **Images stay as they are.** Images on `/v1/messages` follow
+  `TR_ASYNC_SETTLE_IMAGE_INPUT`, the one setting for all three routes. It is step
+  17's to turn on, and no size of step 15 waits for it or changes it. So the
+  five-service look, before the first size and after every deploy of step 15, wants
+  in its last place what it showed there before step 15's first deploy, whether that
+  is `[]`, `['false']` or `['true']`. "Then images" is no part of step 15, and "images
+  are live" no condition of its answers: while they are off, a request with an image
+  settles on the older wire.
+- **Gateway tickets.** The gateway asks for tickets on `/v1/messages` with
+  `X-TR-Settlement-Mode: async-v1`. That release may go out before or after the
+  router and node release; while the percent is `0`, authorize answers
+  `async_eligible: false`.
+- **Node policy check.** Before raising either setting, verify that every node
+  and the pinned release read `fastpath_messages_percent` and
+  `fastpath_edge_settle_messages` in
+  `fastpath/internal/routingsnapshot/edgepolicy.go`:
+
+  ```bash
+  git grep -l --all-match -e 'json:"fastpath_messages_percent[,"]' -e 'json:"fastpath_edge_settle_messages[,"]' HEAD -- fastpath/internal/routingsnapshot/edgepolicy.go
+  ```
+
+- **Router and settle drain check.** Check `TR_FASTPATH_MESSAGES_PERCENT` and
+  `TR_FASTPATH_EDGE_SETTLE_MESSAGES` in place of step 17's two settings in the
+  five-service look of "Requests that do not stream".
+- **Gate commands.** Pass `--messages` in place of `--not-streaming` to
+  `comparison_day.py --of settle --size` (`compared` for the percent sizes,
+  `answered` for the edge answer size) and to `close_off.py held-back`. The edge
+  counts these settles in `messages={...}` (never in `not_streaming={...}`), and
+  Python counts step 15's hundredth as `step=15`. In `comparison_day.py` output,
+  check `messages_ends` and `wrong` (`messages.answered`,
+  `messages.asked.<reason>`, `compared_beside_the_hundredth`).
+- **Stopping and release floors.** Stopping sets
+  `TR_FASTPATH_EDGE_SETTLE_MESSAGES=false` in `scripts/deploy/rollout.sh` and in
+  `tests/test_fastpath_lists.py`, and, for a fault in the marks or in what reads
+  them, `TR_FASTPATH_MESSAGES_PERCENT="0"` in
+  `scripts/deploy/fastpath_lists.sh` in the same change. The stop of step 11
+  ("To stop" in "Answering settles") takes the first off too, and leaves the
+  percent. Once
+  `TR_FASTPATH_MESSAGES_PERCENT` has been above `0`, neither routers, nodes nor
+  the settle drain go back below a release that reads `leased_messages`:
+
+  ```bash
+  git grep -qw leased_messages HEAD -- src/trusted_router/stage_d.py \
+    && git grep -qw leased_messages HEAD -- fastpath/internal/gwauth/stage_d.go
+  ```
+
+  While either setting is on, no node goes back below a release that passes the
+  policy check above.
 
 ## Holds: the backfill, the arm, the pause and rolling back below them
 

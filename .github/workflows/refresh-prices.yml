@@ -375,6 +375,8 @@ jobs:
         # "Keep the active provider quarantine" saves only if this run's
         # snapshot is published.
         # A state that cannot be read quarantines nothing.
+        # The artifact also carries the price rises that wait to be confirmed
+        # (scripts/pricing/price_rises.py); without them the wait starts again.
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -382,6 +384,7 @@ jobs:
           set -euo pipefail
           echo "TR_PRICE_QUARANTINE=/tmp/price-quarantine.json" >> "$GITHUB_ENV"
           echo "TR_PRICE_QUARANTINE_LIFTED=/tmp/price-quarantine-lifted.json" >> "$GITHUB_ENV"
+          echo "TR_PRICE_RISES=/tmp/price-rises" >> "$GITHUB_ENV"
           # One evaluation time for the whole run: every step holds the same set.
           echo "TR_PRICE_QUARANTINE_AT=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" >> "$GITHUB_ENV"
           printf '{"quarantined": []}\n' > /tmp/price-quarantine.json
@@ -419,6 +422,12 @@ jobs:
               sleep $((attempt * 30))
             done
             cp /tmp/price-quarantine-previous/price-quarantine.json /tmp/price-quarantine.json
+            mkdir -p /tmp/price-rises
+            # A second attempt at this run may follow a first one that read
+            # another price, which its own artifact would say.
+            if [ "${GITHUB_RUN_ATTEMPT}" = 1 ] && [ -f /tmp/price-quarantine-previous/price-rises.json ]; then
+              cp /tmp/price-quarantine-previous/price-rises.json /tmp/price-rises/pending.json
+            fi
             echo "Loaded the provider quarantine saved by run ${run}"
           fi
           {
@@ -437,6 +446,7 @@ jobs:
             /tmp/before-provider-models/
 
       - name: Refresh provider-direct prices (with self-heal)
+        id: provider_prices
         # `set -o pipefail` so the script's exit code propagates through
         # the `| tee` and an exit-1 from refresh.py (too many providers
         # failed entirely) actually fails the step. Without pipefail
@@ -491,12 +501,13 @@ jobs:
             /tmp/before.json src/trusted_router/data/openrouter_snapshot.json \
             --before-provider-manifests /tmp/before-provider-models \
             --after-provider-manifests src/trusted_router/data/provider_models \
+            --confirmed-rises /tmp/price-rises/confirmed.json \
             --summary | tee /tmp/spike-summary.txt
           rc=${PIPESTATUS[0]}
           # Surface the actual per-model deltas in the Actions run summary so
           # ANY price change is visible at a glance (not just buried in the
-          # snapshot diff). Still gates: exits 1 on a literal-2x spike or
-          # both-prices-to-zero.
+          # snapshot diff). Still gates: exits 1 on a literal-2x spike the
+          # refresh did not confirm, or both-prices-to-zero.
           {
             echo "### Price changes this run"
             echo '```'
@@ -1684,6 +1695,7 @@ jobs:
           PUBLISHED: ${{ steps.publication.outputs.validated }}
           ACCEPTED_SHA: ${{ steps.publication.outputs.accepted_sha }}
           ACCEPTED_CI: ${{ steps.accepted_ci.outcome }}
+          REFRESHED: ${{ steps.provider_prices.outcome }}
         run: |
           set -euo pipefail
           state=/tmp/price-quarantine.json
@@ -1697,6 +1709,10 @@ jobs:
           # "${lifted[@]}" unbound under set -u.
           uv run python -m scripts.pricing.quarantine prune "${state}" /tmp/price-quarantine-save/price-quarantine.json \
             ${lifted[@]+"${lifted[@]}"}
+          # A refresh that failed may have read another price than the last one.
+          if [ "${REFRESHED}" = success ] && [ -f /tmp/price-rises/pending.json ]; then
+            cp /tmp/price-rises/pending.json /tmp/price-quarantine-save/price-rises.json
+          fi
 
       - name: Save the provider quarantine for the next run
         if: always()
@@ -1704,7 +1720,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: price-quarantine
-          path: /tmp/price-quarantine-save/price-quarantine.json
+          path: |
+            /tmp/price-quarantine-save/price-quarantine.json
+            /tmp/price-quarantine-save/price-rises.json
           retention-days: 3
           if-no-files-found: ignore
 
@@ -1832,7 +1850,7 @@ jobs:
             {
               echo "These providers had a price spike (2x or more), a price cut to 1/100 or less (the signature of a misread unit) a refresh failure, or a quarantine (\"refresh failed: quarantined\": their fresh data failed a snapshot's exact-SHA CI, scripts/pricing/quarantine.py; it lifts by itself after 12 hours, or sooner once the provider's fresh data passes the failed tests, and returns if the data still fails). The hourly refresh kept their committed manifests and prices (or kept them absent), while other providers refreshed. A majority of providers failing aborts publication for the whole run."
               echo
-              echo "Repair fetch, parser, or manifest failures using the reasons below. If a price change is real, verify it against the provider's own price source and add the exact transition to APPROVED_ENDPOINT_PRICE_TRANSITIONS in scripts/check_price_spike.py, then close this issue. Manifest expiry and canary gates still apply; holding a provider does not renew its freshness."
+              echo "Repair fetch, parser, or manifest failures using the reasons below. A rise marked \"waits about three hours\" needs no approval once every refresh for that long, at most 100 minutes apart, has read it from the provider's price API (scripts/pricing/price_rises.py); the provider's list publishes when nothing else in it is held. If another price change is real, verify it against the provider's own price source and add the exact transition to APPROVED_ENDPOINT_PRICE_TRANSITIONS in scripts/check_price_spike.py, then close this issue. (Speech and transcription prices have their own check in scripts/pricing/speech.py and transcription.py.) Manifest expiry and canary gates still apply; holding a provider does not renew its freshness."
               echo
               echo "Latest run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
               echo

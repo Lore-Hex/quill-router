@@ -936,8 +936,8 @@ const (
 // by the code's own rates all the same (openai_service_tiers.py), though only at an
 // endpoint it was let in to.
 func (c *settleCompare) frozen() bool {
-	reason := c.admission["stage_d_reason"]
-	return (reason == gwauth.StageDOK || reason == gwauth.StageDLeasedNotStreaming) &&
+	reason, _ := c.admission["stage_d_reason"].(string)
+	return (reason == gwauth.StageDOK || gwauth.LeasedSnapshot(reason)) &&
 		c.admission["receipt_fee_basis_points"] != number(receiptFee)
 }
 
@@ -979,7 +979,7 @@ func (c *settleCompare) holdCandidates(prefix string) {
 	}
 	diffs.when(!named, prefix+"candidate_endpoint_ids")
 
-	if reason := auth["stage_d_reason"]; reason == gwauth.StageDOK || reason == gwauth.StageDLeasedNotStreaming {
+	if reason, _ := auth["stage_d_reason"].(string); reason == gwauth.StageDOK || gwauth.LeasedSnapshot(reason) {
 		prices, _ := auth["pricing_snapshot"].(string)
 		diffs.when(!slices.Equal(gwauth.FrozenEndpoints(prices), ids), prefix+"pricing_snapshot")
 		// One that is empty too keeps Python from billing by the frozen prices.

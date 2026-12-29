@@ -108,7 +108,7 @@ def register_ses_notification_routes(router: APIRouter, settings: Settings) -> N
 
         if msg_type == "SubscriptionConfirmation":
             subscribe_url = envelope.get("SubscribeURL")
-            if not isinstance(subscribe_url, str):
+            if not isinstance(subscribe_url, str) or parse_url(subscribe_url) is None:
                 raise api_error(400, "missing SubscribeURL", ErrorType.BAD_REQUEST)
             if not _SNS_CONFIRM_SLOTS.acquire(blocking=False):
                 raise api_error(
@@ -122,7 +122,11 @@ def register_ses_notification_routes(router: APIRouter, settings: Settings) -> N
                     await run_in_threadpool(_confirm_subscription, subscribe_url)
                 finally:
                     _SNS_CONFIRM_SLOTS.release()
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
+                # httpx raises InvalidURL for some URLs that urllib parses, and the
+                # resolver UnicodeError for an empty or overlong host label. Neither
+                # is an HTTPError. A broken redirect raises them for a good URL too,
+                # so this is a 502, which SNS retries; it never retries a 400.
                 log.exception("ses_notification.subscribe_failed url=%s", subscribe_url)
                 raise api_error(502, "failed to confirm SNS subscription", ErrorType.INTERNAL_ERROR) from exc
             log.info("ses_notification.subscribed topic=%s", envelope.get("TopicArn"))

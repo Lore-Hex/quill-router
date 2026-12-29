@@ -3,8 +3,8 @@
 -- statement (docs/design/fast-admission-production-rollout.md, W4; a test
 -- holds the two equal), and copies of the production tables and indexes it
 -- shares (tr_credit_balance, tr_key_limit, tr_reservation and its indexes
--- by expiry, by idempotency scope and by authorization, tr_entities,
--- tr_gateway_authorization, tr_generation and its index by end,
+-- by expiry, open by expiry, by idempotency scope and by authorization,
+-- tr_entities, tr_gateway_authorization, tr_generation and its index by end,
 -- tr_settle_outbox and the two analytics outboxes), which the migration
 -- leaves alone. The emulator's databases in CI are made from it whole.
 --
@@ -92,6 +92,8 @@ CREATE TABLE tr_reservation (
     created_at TIMESTAMP OPTIONS (allow_commit_timestamp=true),
     expires_at TIMESTAMP,
     terminal_at TIMESTAMP,
+    open_shard INT64 AS (IF(settled, NULL, MOD(MOD(FARM_FINGERPRINT(reservation_id), 16) + 16, 16))),
+    open_expires_at TIMESTAMP AS (IF(settled, NULL, COALESCE(expires_at, TIMESTAMP '9999-12-31T23:59:59.999999999Z'))),
   ) PRIMARY KEY (reservation_id);
 
 CREATE INDEX tr_reservation_by_expiry ON tr_reservation (settled, expires_at);
@@ -111,6 +113,13 @@ CREATE UNIQUE NULL_FILTERED INDEX tr_reservation_by_idemp
 -- the migration leaves it alone.
 CREATE NULL_FILTERED INDEX tr_reservation_by_authorization
     ON tr_reservation (authorization_id);
+
+-- Production's sharded index of open reservations by expiry
+-- (docs/design/fast-admission-time-ordered-indexes.md, index 2), as
+-- scripts/deploy/migrate_typed_counters.sh makes it, word for word; a test
+-- holds the two equal, and the migration leaves it alone.
+CREATE NULL_FILTERED INDEX tr_reservation_open_by_expiry
+    ON tr_reservation (open_shard, open_expires_at);
 
 -- Production's authorizations, as scripts/deploy/migrate_request_retention.sh
 -- makes the table, word for word, with every column

@@ -541,9 +541,11 @@ def word_cases() -> list[AsyncV1Case]:
             for tag, obs in (
                 ("word:route:chat.completions", {"route_type": "chat.completions"}),
                 ("word:route:responses", {"route_type": "responses"}),
+                ("word:route:messages", {"route_type": "messages"}),
                 ("word:route:decide", {"route_type": "decide"}),
                 ("word:stream:t:chat", {"streamed": True}),
                 ("word:stream:t:responses", {"route_type": "responses", "streamed": True}),
+                ("word:stream:t:messages", {"route_type": "messages", "streamed": True}),
             )
         ),
         # All five charge size classes reached through real prices on settle.

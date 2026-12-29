@@ -241,6 +241,10 @@ model IDs use `https://api.nytokenexchange.com/v1/models`, which is CORS-readabl
 from the NYTE origin. Both model/provider fields accept free text if fetching
 fails; a provider preference is subject to model availability on the call.
 
+`/buy` is built with that day's index prices, and takes the date and all four grade
+prices from `/token-exchange/reserve/quote` when the server has a different index day.
+A new index day therefore needs no republish of `/buy`.
+
 Run `node sites/token-exchange/verify-buy.cjs http://127.0.0.1:8089` against the
 local build (set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to use system Chrome). It intercepts external services, covers each buyer path and no-JS
 fallback, and writes screenshots to `/private/tmp/nyte-buy-shots/`. Calendly in

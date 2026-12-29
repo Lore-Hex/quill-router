@@ -30,7 +30,7 @@ from pydantic import TypeAdapter, ValidationError
 from trusted_router.client_context import parse_gateway_request_id
 from trusted_router.partner_billing import NATIVE_BATCH_IDEMPOTENCY_PREFIX, partner_billing_mode
 from trusted_router.stage_d import (
-    NOT_STREAMING_SNAPSHOT_REASON,
+    LEASED_SNAPSHOT_REASONS,
     billing_pricing_snapshot,
     frozen_pricing_text,
 )
@@ -457,12 +457,12 @@ def not_admitted_so(row: GatewayAuthorization) -> list[str]:
     except ValueError:
         partners = True
     held = {
-        "pricing_snapshot": row.stage_d_reason in {"ok", NOT_STREAMING_SNAPSHOT_REASON}
+        "pricing_snapshot": row.stage_d_reason in {"ok", *LEASED_SNAPSHOT_REASONS}
         and prices is not None
         and frozen_pricing_text(prices) == row.pricing_snapshot,
-        # A non-streaming hold never takes heartbeats or the second mark.
+        # A leased hold without heartbeats never takes the second mark.
         "lease_mark": not (
-            row.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+            row.stage_d_reason in LEASED_SNAPSHOT_REASONS
             and row.lease_mark == "settle,hb"
         ),
         "stage_d_prompt_tokens": prompt is not None and prompt >= 0,
@@ -470,6 +470,8 @@ def not_admitted_so(row: GatewayAuthorization) -> list[str]:
         "gateway_request_id": row.gateway_request_id is None
         or parse_gateway_request_id(row.gateway_request_id) is not None,
         "stage_d_boot_kid": bool(row.stage_d_boot_kid),
+        # Its prices are frozen, and the nodes take no row that has this too.
+        "candidate_tariffs": row.candidate_tariffs is None,
         "fastpath_end_of_life": _is_end_of_life(row.fastpath_end_of_life or ""),
         "idempotency_key": not partners and not (row.idempotency_key or "").startswith(NATIVE_BATCH_IDEMPOTENCY_PREFIX),
         # Beside what billing_pricing_snapshot takes no row with (admittedAtNone).

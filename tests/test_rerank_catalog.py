@@ -443,6 +443,20 @@ def test_rerank_catalog_public_and_routing_differential(
             f"/models/{model_id}", f"/models/{model_id}/pricing",
             f"/v1/models/{model_id}/endpoints",
         ))
+        # A rerank model is unknown to chat and embeddings until the catalog has
+        # it, and refused for what it cannot do from then on.
+        for resolver, kind in (("chat_route_endpoint_candidates", "chat completions"),
+                               ("embeddings_route_endpoint_candidates", "embeddings")):
+            for model_id in rerank_ids:
+                refusals = []
+                for outputs in (before, after):
+                    status, detail = outputs.pop((resolver, model_id))
+                    assert (status, detail["error"]["type"]) == (400, "model_not_supported")
+                    refusals.append(detail["error"]["message"])
+                assert refusals == [
+                    f"Unknown model: {model_id}. GET /v1/models lists the exact IDs",
+                    f"Model does not support {kind}: {model_id}",
+                ]
         actual_changes = {key for key in before if before[key] != after[key]}
         assert actual_changes == public_changes, (actual_changes - public_changes, public_changes - actual_changes)
         for path in ("/v1/models", "/v1/models?include=endpoints", "/v1/models/picker"):

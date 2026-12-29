@@ -796,9 +796,26 @@ func (sh *fullShadow) safeCompareCapped(d Decided, a pyAnswer, w *windowRead, c 
 		r.strict, r.softCap = strict, softCap
 		return r
 	}
+	d, unleased := messagesUnleased(d, a)
 	r = inFlightAgreed(compareCapped(compareWindowed(d, a, w), d, a, c), a, decidePass)
-	r.strict, r.softCap = strict, softCap
+	r.strict, r.softCap, r.unleased = strict, softCap, unleased
 	return r
+}
+
+// messagesUnleased is Go's decision as it would be without a lease, and true,
+// when Python answered an async-v1 /v1/messages request that Go decides under
+// one with async_eligible false alone: so it answers one that its pilot did not
+// lease (a capped key while fastpath_pilot_soft_caps is shadow, say, or an owner
+// that was busy), since only a lease freezes such a request's prices. The rest of
+// the 200 is still compared byte for byte. The answer doesn't say whether it was
+// leased: a row that was says so once it is read (readRows).
+func messagesUnleased(d Decided, a pyAnswer) (Decided, bool) {
+	dec := d.ForShadow()
+	if dec == nil || dec.Staged.Async().Shape != gwauth.AsyncSnapshot || a.status != http.StatusOK || a.why != "" ||
+		pythonAsyncMembers(a.body).shape() != gwauth.AsyncFalseOnly {
+		return d, false
+	}
+	return d.withoutLease()
 }
 
 // leasedUnleased is Python's answer as Python would have given it without
@@ -964,6 +981,9 @@ type fullResult struct {
 	capNote        string
 	capRace        *capRaceCandidate
 	nearCapRefused bool
+	// unleased: the 200 was compared as one that no lease admitted
+	// (messagesUnleased), which the row must bear out.
+	unleased bool
 	// key is the request's lookup hash (Decided.LookupHash), for
 	// distinct_keys; never logged.
 	key string
@@ -1548,6 +1568,19 @@ func (sh *fullShadow) readRows(d *Decision, r *fullResult, latency time.Duration
 		return
 	}
 	r.rowsOf, r.fields = compareRows(d, stored, r.fields, latency)
+	if r.unleased && r.rowsOf != "python_not_leased" && stored.Authorization.LeaseID.Valid {
+		// Leased after all: its answer owed the snapshot that its lease froze.
+		r.rowsOf, r.fields = rowsDiffer(rowMoved(stored.Authorization)), append(r.fields, FieldAsyncShape)
+	}
+}
+
+// rowsDiffer is the rows tally's word for a difference, of a row that Python's
+// settle, refund or heartbeat reached first or of one as the authorize left it.
+func rowsDiffer(moved bool) string {
+	if moved {
+		return "moved_on_differ"
+	}
+	return "differ"
 }
 
 // mintedKeyForm is str(uuid4()), the form of a key Go mints (and Python).
@@ -1623,10 +1656,8 @@ func compareRows(d *Decision, stored store.AuthorizationForCompare, fields []str
 	exactExpiry := marks.HasHeartbeats(composed.Authorization.LeaseMark)
 	fields = append(fields, reservationDifferences(composed.Reservation, stored.Reservation, latency, moved, exactExpiry)...)
 	switch {
-	case len(fields) > before && moved:
-		return "moved_on_differ", fields
 	case len(fields) > before:
-		return "differ", fields
+		return rowsDiffer(moved), fields
 	case moved:
 		return "moved_on", fields
 	}
@@ -1755,7 +1786,8 @@ func authorizationDifferences(g gwauth.AuthorizationRow, p store.StoredAuthoriza
 func frozenByLease(g gwauth.AuthorizationRow) bool {
 	tree, _ := pyjson.Decode([]byte(g.Payload))
 	payload, _ := tree.(pyjson.Object)
-	return memberOf(payload, "stage_d_reason") == gwauth.StageDLeasedNotStreaming
+	reason, _ := memberOf(payload, "stage_d_reason").(string)
+	return gwauth.LeasedSnapshot(reason)
 }
 
 // settleStable are the columns of either row that settle, refund and
@@ -1770,8 +1802,9 @@ var settleStable = map[string]bool{
 	"ws_shard":   true, "credit_shard": true, "key_shard": true, "hold_usage_type": true, "idempotency_scope": true,
 }
 
-// reservationDifferences: every column of tr_reservation; for a second-marked
-// row (exactExpiry), expires_at must match Go's exactly because both sides
+// reservationDifferences: every stored column of tr_reservation (Spanner computes
+// open_shard and open_expires_at from settled, reservation_id and expires_at); for a
+// second-marked row (exactExpiry), expires_at must match Go's exactly because both sides
 // derive it from the same end_of_life timestamp; for other rows, Python's is
 // at least Go's (Python reads its clock again for it, §5) and at most the
 // request's latency and rowSkew later. created_at is the commit's timestamp on

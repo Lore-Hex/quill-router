@@ -37,7 +37,7 @@ HOUR2_END_MS = gate.parse_utc_ms(HOUR2_END_ISO)
 MINUTE = 60_000
 HOUR = 60 * MINUTE
 # The pair the runbook's commands name when NODES is not set.
-NODES = ("tr-fastpath-21", "tr-fastpath-22")
+NODES = ("tr-fastpath-23", "tr-fastpath-24")
 SETTLE_URL = "https://trustedrouter.com/internal/gateway/settle"
 EXPECTED_GATES = frozenset({"hard", "comparison", "added", "count"})
 DEFAULT_NOW_NS = gate.parse_utc_ns("2099-01-01T00:00:00Z")
@@ -17041,9 +17041,9 @@ def test_every_read_of_a_routes_steps_takes_its_own_regions_nodes_alone(tmp_path
         journals = asked.read_text(encoding="utf-8").split("\0")[:-1]
         assert len(journals) == 5
         for read in journals:
-            said = [_journal_filter_takes(read, zone) for zone in (f"{region}-a", f"{region}-b", f"{region}-f")]
-            assert said[0] and said[0] == said[1] == said[2], read
-            for zone in ("us-east4-a", "europe-west4-b", "southamerica-east1-c"):
+            said = [_journal_filter_takes(read, f"{region}-{zone}") for zone in "abcf"]
+            assert said[0] and all(one == said[0] for one in said), read
+            for zone in ("us-east4-a", "us-east4-b", "us-east4-c", "europe-west4-b", "southamerica-east1-c"):
                 assert not _journal_filter_takes(read, zone), read
 
 
@@ -17154,8 +17154,58 @@ def test_each_route_reads_the_lines_that_the_edge_writes(name: str) -> None:
         assert bad_match is not None
         with pytest.raises(gate.Refused, match="not_streaming"):
             gate._parse_settle_line("node-1", bad_match, "a" * 32)
+        with_msg = (
+            f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+            f'totals={{"arrived":4,"answered":2,"same":2}} held_back={{}} '
+            f'not_streaming={{"answered":1,"same":1}} messages={{"answered":1,"same":1}}'
+        )
+        match_msg = route.compared_total.search(with_msg)
+        assert match_msg is not None
+        parsed_msg = gate._parse_settle_line("node-1", match_msg, "a" * 32)
+        assert parsed_msg.totals == {"arrived": 4, "answered": 2, "same": 2}
+        bad_msg = (
+            f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+            f'totals={{"arrived":1,"same":1}} held_back={{}} messages={{"same":-1}}'
+        )
+        bad_msg_match = route.compared_total.search(bad_msg)
+        assert bad_msg_match is not None
+        with pytest.raises(gate.Refused, match="messages"):
+            gate._parse_settle_line("node-1", bad_msg_match, "a" * 32)
+        over_msg = (
+            f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+            f'totals={{"arrived":2,"same":2}} held_back={{}} '
+            f'not_streaming={{"same":1}} messages={{"same":2}}'
+        )
+        over_msg_match = route.compared_total.search(over_msg)
+        assert over_msg_match is not None
+        with pytest.raises(gate.Refused, match="messages"):
+            gate._parse_settle_line("node-1", over_msg_match, "a" * 32)
+        # What is of the edge's hundredth too is counted there once more, and is a part of that.
+        for held_back, part, refused in (
+            ('{"same":1}', 'messages={"same":2,"held_back.same":1}', False),
+            ('{"same":2}', 'not_streaming={"same":1,"held_back.same":1} messages={"same":1,"held_back.same":1}', False),
+            ('{"same":1}', 'messages={"same":2,"held_back.same":2}', True),
+            ("{}", 'not_streaming={"same":2,"held_back.same":1}', True),
+            ('{"same":2}', 'messages={"same":2,"held_back.same":2}', False),
+            ('{"same":2}', 'messages={"same":1,"held_back.same":2}', True),
+            ('{"same":1}', 'not_streaming={"same":1,"held_back.same":1} messages={"same":1,"held_back.same":1}', True),
+        ):
+            held = route.compared_total.search(
+                f'2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 totals={{"arrived":2,"same":2}} held_back={held_back} {part}'
+            )
+            assert held is not None
+            if refused:
+                with pytest.raises(gate.Refused, match="held_back.same exceeds? (totals|its own ends)"):
+                    gate._parse_settle_line("node-1", held, "a" * 32)
+            else:
+                assert gate._parse_settle_line("node-1", held, "a" * 32).totals == {"arrived": 2, "same": 2}
     else:
         assert match_ns is None
+        with_msg_hb = (
+            f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+            f'totals={{"arrived":2,"answered":1,"same":1}} held_back={{}} messages={{"answered":1,"same":1}}'
+        )
+        assert route.compared_total.search(with_msg_hb) is None
     assert route.differs.search(f"{differs}gwa-1")
     # Another line can be given the name in an id.
     assert not route.differs.search(f"fastpath.other authorization_id=fastpath.{name}_differs")

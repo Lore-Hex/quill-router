@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Collection
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
@@ -328,7 +329,13 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_
     )
 
 
-def _account_catalog(client: httpx.Client, url: str) -> dict[str, Any]:
+# How many of our models may be missing from the account's list at once.
+_MAX_MISSING = 3
+
+
+def _account_catalog(client: httpx.Client, url: str) -> tuple[dict[str, Any], dict[str, str]]:
+    """The account's list, and the models we list that a short one leaves out
+    (the native name by model)."""
     first = client.get(url)
     first.raise_for_status()
     payload = first.json()
@@ -339,18 +346,22 @@ def _account_catalog(client: httpx.Client, url: str) -> dict[str, Any]:
         combined, _ = collect_catalog(url, first, lambda target: client.get(target, follow_redirects=False))
         if not isinstance(combined, dict):
             raise ValueError("cloudflare: invalid model catalog")
-        return combined
+        return combined, {}
 
     # Workers AI reports a global total even for task-filtered account results.
     # Only accept a short first page if both queries terminate, agree on every
-    # text model and tariff, and would not delist any existing account row.
+    # text model and tariff, and at most a few of our models are missing.
     def page(response: httpx.Response, number: int) -> list[dict[str, Any]]:
         response.raise_for_status()
         data = response.json()
         meta, batch = data["result_info"], data["result"]
-        if (data.get("success") is not True or data.get("errors") or response.links.get("next")
+        # Any word of a next page, wherever it stands, ends the exception.
+        if (response.status_code != 200 or "next" in response.headers.get("link", "").lower()
+                or not data.keys() <= {"result", "result_info", "success", "errors", "messages"}
+                or data.get("success") is not True or data.get("errors")
                 or not isinstance(batch, list) or len(batch) >= 100
                 or meta != {"page": number, "per_page": 100, "total_count": total, "count": len(batch)}
+                or not all(isinstance(r["name"], str) for r in batch)
                 or len({r["name"] for r in batch}) != len(batch)
                 or len({r["id"] for r in batch}) != len(batch)):
             raise ValueError("cloudflare: invalid short account page")
@@ -361,13 +372,50 @@ def _account_catalog(client: httpx.Client, url: str) -> dict[str, Any]:
     text_rows = page(client.get(scoped), 1)
     if page(client.get(url + "&page=2"), 2) or page(client.get(scoped + "&page=2"), 2):
         raise ValueError("cloudflare: unexpected rows after short page")
-    full = {r["name"]: (r["id"], _properties(r)) for r in all_rows if r["task"]["name"] == "Text Generation"}
-    filtered = {r["name"]: (r["id"], _properties(r)) for r in text_rows}
-    known = {r["upstream_id"] for r in json.loads(MANIFEST_PATH.read_text())["models"]
-             if r["id"] not in _EARLY_ACCESS_MODELS and r.get("routable_reason") != "delisted-upstream"}
-    if not full or full != filtered or not known.issubset(full):
-        raise ValueError("cloudflare: account catalog could not be reconciled")
-    return {"result": all_rows}
+    def text(value: object) -> str:  # To Python, true is 1.
+        return json.dumps(value, sort_keys=True)
+
+    def fields(row: dict[str, Any]) -> str:
+        """Every field that fetch() reads. Of a property stated twice it reads
+        the last, and the other one counts too."""
+        properties = row.get("properties")
+        return text([row["id"], row["task"]["name"], row.get("context_window"), _properties(row),
+                     sorted(map(text, properties)) if isinstance(properties, list) else properties])
+
+    stated = {id(r): fields(r) for r in (*all_rows, *text_rows)}
+    full = {r["name"]: stated[id(r)] for r in all_rows if r["task"]["name"] == "Text Generation"}
+    filtered = {r["name"]: stated[id(r)] for r in text_rows}
+    ours = {r["upstream_id"]: r for r in json.loads(MANIFEST_PATH.read_text())["models"]
+            if r["id"] not in _EARLY_ACCESS_MODELS}
+
+    def odd(what: str, names: Collection[str]) -> ValueError:
+        # Name them: "could not be reconciled" alone said nothing for 14 hours.
+        # But only ours, as the log is public and the account may have others.
+        named = sorted(ours.keys() & names)
+        return ValueError(f"cloudflare: {what}: {', '.join(named[:5]) or 'none of ours'} ({len(names)} in all)")
+
+    if full != filtered:
+        raise odd("the two account queries disagree", {
+            name for name in full.keys() | filtered.keys() if full.get(name) != filtered.get(name)})
+    missing = ours.keys() - full.keys()
+    offered = {_canonical_model_id(str(r["name"]).lower()) for r in (*all_rows, *text_rows)}
+    if other := {name for name in missing if _canonical_model_id(name.lower()) in offered}:
+        raise odd("the account list has another name or kind for a model", other)
+    missing = {name for name in missing if ours[name].get("routable_reason") != "delisted-upstream"}
+    if not full or len(missing) > _MAX_MISSING:
+        raise odd("too many models are missing from the account list", missing)
+    return {"result": [r for r in all_rows if r["name"] in full]}, {ours[name]["id"]: name for name in missing}
+
+
+def _answers(base_url: str, token: str, native_id: str) -> bool:
+    """Whether a chat model answers. Only the models of the price table have
+    shown that they repeat their name and give visible text within 16 tokens."""
+    strict = native_id in _TABLE_CHAT
+    return probe_openai_chat(
+        base_url=base_url + "/ai/v1", api_key=token, model=native_id,
+        extra_headers=_NATIVE_HEADERS, max_tokens=16, require_usage=True, require_message=True,
+        require_visible_content=strict, require_model_match=strict,
+    )
 
 
 def fetch() -> ProviderPricingResult:
@@ -393,17 +441,22 @@ def fetch() -> ProviderPricingResult:
             "User-Agent": PROVIDER_FETCH_UA,
         },
     ) as client:
-        payload = _account_catalog(client, url)
+        payload, missing = _account_catalog(client, url)
         # A native extraction canary, never a chat PONG request. Price refresh
         # also catches loss of entitlement or a changed usage contract.
         rows = payload.get("result", []) if isinstance(payload, dict) else []
         native_health: dict[str, bool] = {}
+        on_sale = published_prices(MANIFEST_PATH, on_sale=True)
+        # One missing model must not hold the prices of all the others, and an
+        # absence alone must not end its sale. Its own answers decide: it keeps
+        # its price, and leaves sale when its test keeps failing.
+        absent = {model_id: name for model_id, name in sorted(missing.items()) if model_id in on_sale}
         if os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1" and isinstance(rows, list):
             for mid in sorted(CLOUDFLARE_CLAIRIC_MODELS):
-                if any(isinstance(r, dict) and r.get("name") == "@cf/" + mid for r in rows):
+                if mid in absent or any(isinstance(r, dict) and r.get("name") == "@cf/" + mid for r in rows):
                     native_health[mid] = _clairic_canary(client, base_url, mid)
             for mid in CLEF_MODELS:
-                if any(isinstance(r, dict) and r.get("name") == "@cf/" + mid for r in rows):
+                if mid in absent or any(isinstance(r, dict) and r.get("name") == "@cf/" + mid for r in rows):
                     native_health[mid] = _clef_canary(client, base_url, mid)
 
     source_rows = payload.get("result") if isinstance(payload, dict) else None
@@ -412,7 +465,6 @@ def fetch() -> ProviderPricingResult:
     account_enabled = os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1"
     discovered = {model_id: dict(row) for model_id, row in _EARLY_ACCESS_MODELS.items()}
     holds: dict[str, str] = {}
-    on_sale = published_prices(MANIFEST_PATH, on_sale=True)
     prices = dict(_EARLY_ACCESS_PRICES)
     table: dict[str, ModelPrice] | None = None
     for source in source_rows:
@@ -483,16 +535,19 @@ def fetch() -> ProviderPricingResult:
                 if model_id not in holds:
                     row["pricing_source"] = "Workers AI account API"
             native_health[model_id] = bool(
-                account_enabled and price and context and probe_openai_chat(
-                    base_url=base_url + "/ai/v1", api_key=token, model=native_id,
-                    extra_headers=_NATIVE_HEADERS, max_tokens=16, require_usage=True,
-                    require_message=True, require_visible_content=True, require_model_match=True,
-                )
-            )
+                account_enabled and price and context and _answers(base_url, token, native_id))
         if price is not None:
             prices[model_id] = price
 
-    quoted = prices.keys() - _EARLY_ACCESS_PRICES.keys()
+    for model_id, native_id in absent.items():
+        remember_upstream_id(UPSTREAM_ID_MAP, model_id, native_id)
+        discovered[model_id] = {"id": model_id, "upstream_id": native_id}
+        prices[model_id] = on_sale[model_id]
+        holds[model_id] = f"kept the price of {model_id}: Cloudflare's account list no longer has this model"
+        if account_enabled and model_id not in native_health:
+            native_health[model_id] = _answers(base_url, token, native_id)
+
+    quoted = prices.keys() - _EARLY_ACCESS_PRICES.keys() - absent.keys()
     kept_prices = holds.keys() & quoted
     if kept_prices and len(kept_prices) * 2 >= len(quoted):
         # Not one odd quote: the account API is not what this reader knows.

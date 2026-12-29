@@ -12,7 +12,11 @@ from itertools import zip_longest
 from typing import Any
 
 from trusted_router import refreshed_data
-from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MODEL_ID
+from trusted_router.provider_contracts import (
+    DEEPSEEK_FLASH_1214,
+    MAPLE_UNCENSORED_1214_MODEL_ID,
+    OPENAI_ULTRAFAST_BASE_MODELS,
+)
 from trusted_router.synthetic import fast_routes, peanut
 from trusted_router.synthetic.probes import rotation_candidates
 
@@ -114,7 +118,9 @@ def _text_routes() -> dict[str, list[str]]:
     for provider, models in candidates.items():
         for model in models:
             item = MODELS.get(model)
+            # Each Ultrafast call costs up to $0.60. Uptime checks still cover them.
             if (item and offers_chat(item) and not item.hidden_public_metadata
+                    and model not in OPENAI_ULTRAFAST_BASE_MODELS
                     and item.output_modalities == ("text",)):
                 pool.setdefault(provider, []).append(model)
     return pool

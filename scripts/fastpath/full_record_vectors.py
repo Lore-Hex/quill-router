@@ -877,6 +877,10 @@ def _frozen_cases() -> list[dict[str, Any]]:
         ("a_quote", QUOTE, featherless_on_demand.SNAPSHOT_REASON, {"featherless": terms}, tokens),
         ("leased_not_streaming", ENDPOINT_CREDITS, stage_d.NOT_STREAMING_SNAPSHOT_REASON, {},
          {**tokens, "streamed": False}),
+        ("leased_messages_non_stream", ENDPOINT_CREDITS, stage_d.MESSAGES_SNAPSHOT_REASON, {},
+         {**tokens, "route_type": "messages", "streamed": False}),
+        ("leased_messages_stream", ENDPOINT_CREDITS, stage_d.MESSAGES_SNAPSHOT_REASON, {},
+         {**tokens, "route_type": "messages", "streamed": True}),
     ):
         prices = canonical_pricing_snapshot({**endpoint_pricing_document([endpoint]), **own})
         case, _ = _older_case(name, _authorization(
@@ -884,7 +888,7 @@ def _frozen_cases() -> list[dict[str, Any]]:
             requested_model_id=endpoint.model_id, candidate_model_ids=[endpoint.model_id], endpoint_id=endpoint.id,
             candidate_endpoint_ids=[endpoint.id], stage_d_reason=reason, pricing_snapshot=prices,
             **({"heartbeat_seq": 0, "stage_d_prompt_tokens": 40, "stage_d_max_output_tokens": 30}
-               if reason == stage_d.NOT_STREAMING_SNAPSHOT_REASON else {}),
+               if reason in stage_d.LEASED_SNAPSHOT_REASONS else {}),
             # A fetch is let in for what it costs, at the most too.
             **({"estimated_microdollars": 792} if endpoint is FETCH else {}),
         ), {

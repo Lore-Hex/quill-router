@@ -7,8 +7,8 @@ credit row and boot Go reads) and settings (the case's edge policy):
 
 - ``go``: the case's ``tr_gateway_authorization`` row (payload and typed
   columns) and ``tr_reservation`` row are loaded into the Spanner fake as raw
-  rows, exactly the columns §5 says Go writes, every other column NULL, as an
-  edge decision would leave them. Python never authorizes.
+  rows, exactly the columns §5 says Go writes, every other stored column NULL
+  (`settled` false), as an edge decision would leave them. Python never authorizes.
 - ``python``: the case's request is sent through the app, which leases it and
   writes its own rows (the route's leased insert; for ``unknown_landed`` the
   insert's answer is lost and the route reads the row back).
@@ -31,7 +31,7 @@ What this proves, and what it does not: Python handles rows shaped as the
 golden says Go writes them (§5) exactly as it handles its own. It does not
 prove Go writes them; that is G10's row comparison, which must hold every
 column of both rows (all 25 of tr_gateway_authorization, typed columns
-included, and all 18 of tr_reservation) to the golden. Behaviour alone
+included, and all 18 that are stored of tr_reservation) to the golden. Behaviour alone
 cannot: Python falls back to the payload for a NULL typed column, and some
 facts are read by nothing these routes do. A NULL typed invocation_nonce,
 idempotency_fingerprint or stage_d_boot_kid, a wrong typed model_id,
@@ -84,6 +84,7 @@ from trusted_router.services import (
     settle_outbox_apply,
     settle_outbox_drain,
 )
+from trusted_router.services.fastpath_shares import STEP_MESSAGES, STEP_NOT_STREAMING, share
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_codec import workspace_key_id
 from trusted_router.storage_gcp_counters import (
@@ -102,10 +103,12 @@ FRONT_DOOR = "10.0.0.1:8080"
 EPOCH = real_dt.datetime(1970, 1, 1, tzinfo=real_dt.UTC)
 TTL = real_dt.timedelta(seconds=7_200)
 
-# §5: the columns Go's two inserts name. Every other column of either table
-# is NULL on a row Go writes (a column a Spanner insert does not name).
-# `settled` is among them: G9 names settled=false explicitly rather than
-# relying on a column default. pricing_snapshot and heartbeat_seq hold a
+# §5: the columns Go's two inserts name. Every other stored column of either
+# table is NULL on a row Go writes (a column a Spanner insert does not name),
+# but the reservation's `settled`, which takes its default, false
+# (RESERVATION_DEFAULTS). Spanner computes the reservation's open_shard and
+# open_expires_at itself. The authorization's `settled` is among those named: G9
+# writes false and relies on no default. pricing_snapshot and heartbeat_seq hold a
 # value only on a stream's row (docs/design/fast-admission-streams.md
 # section 8.4), NULL on any other; gateway_request_id only when the body
 # sends the enclave's request-log id. With the lease's id goes lease_mark, NULL
@@ -137,7 +140,7 @@ GO_RESERVATION_COLUMNS = (
     "credit_reserved_micro", "key_reserved_micro", "hold_usage_type", "authorization_id",
     "idempotency_scope", "idempotency_fingerprint", "expires_at", "created_at",
 )
-# tr_reservation's other columns and their defaults: settled false, the rest NULL.
+# tr_reservation's other stored columns and their defaults: settled false, the rest NULL.
 RESERVATION_DEFAULTS = {"settled": False, "settled_usage_type": None, "actual_micro": None, "terminal_at": None}
 AUTHORIZATION_TIMESTAMPS = ("created_at", "terminal_at", "started_at", "heartbeat_at")
 # The reservation's created_at is the commit's timestamp (§5): the golden
@@ -355,19 +358,26 @@ def _settings(case: dict[str, Any]) -> Settings:
         fastpath_heartbeat_mark_workspaces=",".join(policy.get("fastpath_heartbeat_mark_workspaces", ())),
         fastpath_heartbeat_mark_percent=policy.get("fastpath_heartbeat_mark_percent", 0),
         fastpath_not_streaming_percent=policy.get("fastpath_not_streaming_percent", 0),
+        fastpath_messages_percent=policy.get("fastpath_messages_percent", 0),
         fastpath_heartbeat_fields=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
         fastpath_heartbeat_rules=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
         fastpath_marked_heartbeats=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
         fastpath_full_record=any(
-            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_"))
+            name.startswith(
+                ("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_", "fastpath_messages_")
+            )
             for name in policy
         ),
         fastpath_marked_settles=any(
-            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_"))
+            name.startswith(
+                ("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_", "fastpath_messages_")
+            )
             for name in policy
         ),
         fastpath_settle_followups=any(
-            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_"))
+            name.startswith(
+                ("fastpath_settle_mark_", "fastpath_heartbeat_mark_", "fastpath_not_streaming_", "fastpath_messages_")
+            )
             for name in policy
         ),
     )
@@ -481,7 +491,7 @@ def _seed(case: dict[str, Any]) -> tuple[Any, Any]:
 
 def go_rows(case: dict[str, Any], *, lease_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """The two rows exactly as §5 has Go write them, from the golden: Go's
-    columns, every other column NULL (the reservation's settled false).
+    columns, every other stored column NULL (the reservation's settled false).
     When lease_id is supplied, models the updated column set that includes
     lease_id."""
     def stored(golden: dict[str, Any]) -> dict[str, Any]:
@@ -1137,11 +1147,18 @@ def test_go_rows_with_lease_id_are_the_rows_python_writes(case_name: str) -> Non
         go_view = dataclasses.asdict(go_world.store.get_gateway_authorization(go_world.authorization_id))
     assert set(python_authorization) == set(AUTHORIZATION_COLUMNS_WITH_LEASE), case_name
     assert python_authorization["lease_id"] == POPULATED_LEASE_ID
-    # The mark a case is named for is there to compare, along with its expiry.
+    # The mark a case is named for is there to compare, along with its expiry. A
+    # percent that is the workspace's own share leaves it out.
+    case_workspace = python_authorization["workspace_id"]
     if case_name not in MARK_CASES:
         expected_mark: str | None = None
     elif case_name.startswith("answer:mark:ns:"):
-        if any(part in case_name for part in ("held_back_step17", "percent:11:", "route_messages")):
+        if any(part in case_name for part in ("held_back_step17", f"percent:{share(case_workspace, STEP_NOT_STREAMING)}:", "route_messages")):
+            expected_mark = None
+        else:
+            expected_mark = "settle"
+    elif case_name.startswith("answer:mark:msg:"):
+        if any(part in case_name for part in ("held_back_step15", f"percent:{share(case_workspace, STEP_MESSAGES)}:", "route_chat")):
             expected_mark = None
         else:
             expected_mark = "settle"

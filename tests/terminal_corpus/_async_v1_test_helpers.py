@@ -689,7 +689,7 @@ def _independent_exclusion_reason(obs: billing.Eligibility) -> str | None:
         return "non_credits"
     if obs.authority != "local":
         return "settlement_authority"
-    if obs.route_type not in ("chat.completions", "responses") and not (
+    if obs.route_type not in ("chat.completions", "responses", "messages") and not (
         obs.route_type == "decide" and not obs.streamed
     ):
         return "unsupported_route"

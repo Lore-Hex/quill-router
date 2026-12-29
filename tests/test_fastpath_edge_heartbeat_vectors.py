@@ -37,7 +37,6 @@ from trusted_router.storage_gcp_stage_d import (
     delivered_usage_charge_microdollars,
     evaluate_heartbeat_pure,
     normalized_delivered_prompt,
-    selected_endpoint_identity,
     stage_d_ceiling_microdollars,
 )
 from trusted_router.storage_models import GatewayAuthorization
@@ -125,21 +124,21 @@ REQUIRED_VERDICT_CASES: frozenset[str] = frozenset({
     "refuse_token_budget_prompt_overrun_output_over_by_one",
     "accept_zero_prompt_limit_output_at_limit",
     "refuse_zero_prompt_limit_output_over",
-    "accept_anthropic_cache_exclusive_at_budget",
-    "refuse_anthropic_cache_exclusive_over_budget",
+    "accept_anthropic_cached_input_at_budget",
+    "refuse_anthropic_cached_input_over_budget",
     "accept_fallback_bedrock_claude_catalog",
-    "accept_fallback_bedrock_meta_cache_inclusive",
+    "accept_fallback_bedrock_meta_cached_input",
     "accept_fallback_vertex_claude_retired_id_shape",
     "refuse_fallback_vertex_claude_retired_over_budget",
-    "accept_fallback_vertex_gemini_retired_cache_inclusive",
+    "accept_fallback_vertex_gemini_retired_cached_input",
     "accept_retired_model_containing_at_sign",
-    "accept_azure_claude_opus_5_6_cache_exclusive_at_budget",
-    "refuse_azure_claude_opus_5_6_cache_exclusive_over_budget",
+    "accept_azure_claude_opus_5_6_cached_input_at_budget",
+    "refuse_azure_claude_opus_5_6_cached_input_over_budget",
     "accept_azure_claude_sonnet_5_6_retired_id_at_budget",
     "refuse_azure_claude_sonnet_5_6_retired_id_over_budget",
-    "accept_azure_non_5_6_claude_cache_inclusive",
-    "accept_azure_openai_cache_inclusive",
-    "accept_cache_inclusive_cached_exceeds_input_clamps_uncached",
+    "accept_azure_non_5_6_claude_cached_input",
+    "accept_azure_openai_cached_input",
+    "accept_cached_exceeds_input_clamps_uncached",
     "refuse_endpoint_not_in_pricing_snapshot",
     "accept_rounding_half_up_below_half_floor_to_one",
     "accept_rounding_half_up_exact_half",
@@ -147,9 +146,13 @@ REQUIRED_VERDICT_CASES: frozenset[str] = frozenset({
     "accept_request_fee_with_zero_tokens",
     "accept_tiered_at_boundary_100",
     "accept_tiered_above_boundary_101_ignores_price_tier_basis",
+    "accept_tiered_claude_cached_input_at_boundary_100",
+    "accept_tiered_claude_cached_input_above_boundary_101",
+    "accept_tiered_cached_exceeds_input_clamps_uncached",
     "accept_fugu_honors_price_tier_basis_in_catalog",
     "accept_fugu_honors_price_tier_basis_retired_id_fallback",
     "accept_fugu_ignores_price_tier_basis_above_total_prompt",
+    "accept_fallback_fugu_retired_honors_price_tier_basis",
     "accept_under_cap_unclamped",
     "accept_prompt_overrun_clamped_to_cap",
     "refuse_prompt_overrun_exceeds_ceiling_by_one_output",
@@ -161,8 +164,9 @@ REQUIRED_VERDICT_CASES: frozenset[str] = frozenset({
 })
 
 REQUIRED_PURE_CASES: frozenset[str] = frozenset({
-    "catalog_precedes_id_shape_cache_exclusive",
-    "legacy_fallback_row_provider_anthropic",
+    "catalog_precedes_id_shape_private_price_tier",
+    "row_identity_without_id_shape_private_price_tier",
+    "legacy_claude_cached_input",
     "legacy_receipt_and_app_fees",
     "legacy_receipt_and_app_fees_prompt_overrun",
     "legacy_non_billing_snapshot_honors_price_tier_basis",
@@ -177,6 +181,7 @@ REQUIRED_PURE_CASES: frozenset[str] = frozenset({
     "speech_snapshot_gemini_3_1_flash_tts_preview_strips_price_tier_basis",
     "speech_snapshot_unlisted_preview_tts_keeps_price_tier_basis",
     "leased_not_streaming_refused",
+    "leased_messages_refused",
 })
 
 REQUIRED_ROW_CASES: frozenset[str] = frozenset({
@@ -217,6 +222,9 @@ REQUIRED_ROW_CASES: frozenset[str] = frozenset({
     "open_not_marked_leased_not_streaming",
     "open_unreadable_leased_not_streaming_second_mark",
     "settled_unreadable_leased_not_streaming_second_mark",
+    "open_not_marked_leased_messages",
+    "open_unreadable_leased_messages_second_mark",
+    "settled_unreadable_leased_messages_second_mark",
 })
 
 REQUIRED_PASS_CASES: frozenset[str] = frozenset({
@@ -225,13 +233,13 @@ REQUIRED_PASS_CASES: frozenset[str] = frozenset({
     "pass_usage_overflow_unleased",
 })
 
-STREAM_CONVENTIONS: dict[str, tuple[str, str, str]] = {
-    # convention_name -> (provider, model_id, endpoint_id)
-    "openai": ("openai", "openai/gpt-made-up", "openai/gpt-made-up@openai/prepaid"),
-    "anthropic": ("anthropic", "anthropic/claude-made-up", "anthropic/claude-made-up@anthropic/prepaid"),
-    "azure_claude_5_6": ("azure", "anthropic/claude-opus-5.6", "anthropic/claude-opus-5.6@azure/prepaid"),
-    "bedrock_claude": ("amazon-bedrock", "anthropic/claude-bedrock-made-up", "anthropic/claude-bedrock-made-up@amazon-bedrock/prepaid"),
-    "vertex_claude": ("google-vertex", "anthropic/claude-vertex-made-up", "anthropic/claude-vertex-made-up@google-vertex/prepaid"),
+STREAM_CONVENTIONS: dict[str, str] = {
+    # convention_name -> endpoint_id
+    "openai": "openai/gpt-made-up@openai/prepaid",
+    "anthropic": "anthropic/claude-made-up@anthropic/prepaid",
+    "azure_claude_5_6": "anthropic/claude-opus-5.6@azure/prepaid",
+    "bedrock_claude": "anthropic/claude-bedrock-made-up@amazon-bedrock/prepaid",
+    "vertex_claude": "anthropic/claude-vertex-made-up@google-vertex/prepaid",
 }
 
 STREAM_SCENARIOS: tuple[str, ...] = (
@@ -246,6 +254,7 @@ REQUIRED_STREAM_CASES: frozenset[str] = frozenset({
     *(f"stream_{conv}_{scenario}" for conv in STREAM_CONVENTIONS for scenario in STREAM_SCENARIOS),
     "stream_first_heartbeat_gap_seq_2",
     "stream_usage_regression",
+    "stream_claude_late_cache_count",
 })
 
 
@@ -534,15 +543,8 @@ def _eval_usage_metrics(
     by_id = _catalog_map(cat_eps)
     with mock.patch.object(catalog, "MODEL_ENDPOINTS", by_id):
         provider = _selected_provider(auth, selected_endpoint_id)
-        ep = by_id.get(selected_endpoint_id)
-        if ep is not None:
-            model_id = ep.model_id
-        elif "@" in selected_endpoint_id and "/" in selected_endpoint_id.rsplit("@", 1)[1]:
-            model_id = selected_endpoint_id.rsplit("@", 1)[0]
-        else:
-            model_id = auth.model_id
-        _uncached, total_prompt = normalized_delivered_prompt(provider, usage, model_id=model_id)
-        token_over = _usage_exceeds_authorized_tokens(auth, usage, selected_endpoint_id)
+        _uncached, total_prompt = normalized_delivered_prompt(usage)
+        token_over = _usage_exceeds_authorized_tokens(auth, usage)
         used_tokens: int | None = None
         token_budget: int | None = None
         if auth.stage_d_prompt_tokens is not None and auth.stage_d_max_output_tokens is not None:
@@ -564,7 +566,6 @@ def _eval_usage_metrics(
 
 def _flat_rate_parts(
     auth: GatewayAuthorization,
-    cat_eps: list[dict[str, Any]],
     selected_endpoint_id: str,
     usage: dict[str, int],
 ) -> list[int]:
@@ -572,11 +573,7 @@ def _flat_rate_parts(
     before its half-up rounding, as stage_d.endpoint_cost_microdollars_from_candidate
     splits it. Only a flat-rate candidate is read: one with tiers is refused (a
     prompt-tier count only picks a tier, so without tiers it changes nothing)."""
-    by_id = _catalog_map(cat_eps)
-    with mock.patch.object(catalog, "MODEL_ENDPOINTS", by_id):
-        # The provider and model the usage is billed in, as the charge reads them.
-        provider, model_id = selected_endpoint_identity(auth, selected_endpoint_id)
-        uncached, _total_prompt = normalized_delivered_prompt(provider, usage, model_id=model_id)
+    uncached, _total_prompt = normalized_delivered_prompt(usage)
     assert auth.pricing_snapshot is not None, "a priced row"
     # The charge prices from the billing snapshot when there is one (storage_gcp_stage_d).
     document = billing_pricing_snapshot(auth) or parse_pricing_snapshot(auth.pricing_snapshot)
@@ -795,7 +792,7 @@ def _assert_label_invariants(data: dict[str, Any]) -> None:
             )
         if "exact_half" in leaf:
             assert auth is not None, label
-            remainders = [part % 1_000_000 for part in _flat_rate_parts(auth, cat_eps, sel_ep, usage)]
+            remainders = [part % 1_000_000 for part in _flat_rate_parts(auth, sel_ep, usage)]
             assert 500_000 in remainders, (f"{label}: no part of the charge is an exact half", remainders)
         if "at_boundary_100" in leaf:
             assert total_prompt == 100, (label, total_prompt)
@@ -831,7 +828,11 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
         assert sc["row"]["settled"] is False, sc["name"]
         assert sc["row"]["lease_mark"] == "settle,hb", sc["name"]
 
-    for conv_name, (provider, model_id, endpoint_id) in STREAM_CONVENTIONS.items():
+    # 100 uncached and 10 output; then 20 uncached, 80 cached at half the rate and 15 output.
+    late = [step["expect"] for step in by_name["stream_claude_late_cache_count"]["steps"]]
+    assert [(exp["accepted"], exp["running_micro"]) for exp in late] == [(True, 120), (True, 90), (True, 90)]
+
+    for conv_name, endpoint_id in STREAM_CONVENTIONS.items():
         for scenario in STREAM_SCENARIOS:
             name = f"stream_{conv_name}_{scenario}"
             assert name in by_name, f"missing stream case {name}"
@@ -857,7 +858,7 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
                     assert exp["accepted"] is True, (name, step["name"])
                     assert req["selected_endpoint_id"] == endpoint_id, (name, step["name"])
                     u = _usage_dict(req)
-                    _uncached, total_prompt = normalized_delivered_prompt(provider, u, model_id=model_id)
+                    _uncached, total_prompt = normalized_delivered_prompt(u)
                     assert total_prompt < prompt_limit, (name, step["name"], total_prompt, prompt_limit)
                     assert exp["running_micro"] < exp["cap_micro"], (name, step["name"])
                     assert exp["clamped_running"] == exp["running_micro"], (name, step["name"])
@@ -976,7 +977,7 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
                         saw_stale = True
                     else:
                         assert exp["refusal_by"] == "python" and exp["reason"] == "usage_exceeds_cap", (name, step["name"])
-                        _uncached, total_prompt = normalized_delivered_prompt(provider, u, model_id=model_id)
+                        _uncached, total_prompt = normalized_delivered_prompt(u)
                         assert min(total_prompt, prompt_limit) + u["output_tokens"] > prompt_limit + output_limit, (
                             name, step["name"],
                         )
@@ -1285,32 +1286,21 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
     with pytest.raises(AssertionError, match="flat rates only"):
         _assert_label_invariants(_with_verdict_case(half, _tiered))
 
-    # A fallback the catalog no longer lists is billed in its own provider and
-    # model, not the primary's: a Vertex Claude endpoint's input count excludes
-    # its cache counts, so one creation token leaves 1,500,000 input on the half.
+    # The input that is priced is the uncached one: with a cached token in the prompt
+    # the half is one input token further on.
     half_case = next(v for v in data["verdict_cases"] if v["name"] == half)
-    retired = "anthropic/claude-made-up@google-vertex/prepaid"
-    assert retired not in {ep["id"] for ep in half_case["catalog_endpoints"]}
-    retired_payload = json.loads(half_case["row"]["payload"])
-    retired_snapshot = json.loads(retired_payload["pricing_snapshot"])
-    retired_snapshot["candidates"].append({**retired_snapshot["candidates"][0], "endpoint_id": retired})
-    retired_payload["pricing_snapshot"] = json.dumps(retired_snapshot, separators=(",", ":"))
-    retired_payload["candidate_endpoint_ids"] = [*retired_payload["candidate_endpoint_ids"], retired]
-    retired_payload["candidate_model_ids"] = [*retired_payload["candidate_model_ids"], "anthropic/claude-made-up"]
-    retired_auth = _auth_from_row_vector({"payload": json.dumps(retired_payload)})
-    # The fallback is priced from the billing snapshot, as the charge prices it.
-    assert billing_pricing_snapshot(retired_auth) is not None
+    half_auth = _auth_from_row_vector(half_case["row"])
 
-    def _retired_remainders(input_tokens: int) -> list[int]:
+    def _one_cached(input_tokens: int) -> list[int]:
         usage = {
             "input_tokens": input_tokens, "output_tokens": 499_999, "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 1, "price_tier_input_tokens": 0, "reasoning_tokens": 0,
         }
-        parts = _flat_rate_parts(retired_auth, half_case["catalog_endpoints"], retired, usage)
+        parts = _flat_rate_parts(half_auth, json.loads(half_case["request_body"])["selected_endpoint_id"], usage)
         return [part % 1_000_000 for part in parts]
 
-    assert 500_000 in _retired_remainders(1_500_000)
-    assert 500_000 not in _retired_remainders(1_500_001)
+    assert 500_000 in _one_cached(1_500_001)
+    assert 500_000 not in _one_cached(1_500_000)
 
     # Null counts are zero, as Python's and Go's readers take them.
     def _null_counts(req: dict[str, Any], _vc: dict[str, Any]) -> None:

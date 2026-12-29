@@ -9,10 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	"cloud.google.com/go/spanner"
+
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/keycap"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -133,8 +136,8 @@ func TestTheLeasedAnswerGate(t *testing.T) {
 	}
 	t.Logf("%d leased answers, %d overlap passes, %d outside admission, %d without the header", leased, overlap,
 		outside, plain)
-	// 74 answered async-v1 goldens and the one without the header.
-	if leased != 4*74 || overlap != 2*74 || outside != 2*74 || plain != 8 {
+	// 76 answered async-v1 goldens and the one without the header.
+	if leased != 4*76 || overlap != 2*76 || outside != 2*76 || plain != 8 {
 		t.Fatalf("leased %d, overlap %d, outside %d, plain %d: not the goldens' counts", leased, overlap, outside, plain)
 	}
 }
@@ -635,4 +638,98 @@ func TestLeasedBytesIsTheOnlyChange(t *testing.T) {
 	if _, ok := leasedBytes([]byte(spaced)); ok {
 		t.Fatal("a body that is not its own encoding was re-encoded")
 	}
+}
+
+// TestTheShadowComparesAnUnleasedMessagesAnswer (messagesUnleased): only a lease
+// freezes a /v1/messages request's prices, so where Python answered one without,
+// its 200 carries no snapshot, though Go decides it under a lease. Such an answer
+// is compared with Go's own as it is without a lease: Python's to a capped key,
+// under fastpath_pilot_soft_caps shadow, agrees, whether streamed or not, and
+// whether its row is read as the authorize left it or settled. Anything else in
+// the 200 that differs is named, and not the async shape. A row that a lease did
+// admit shows that its answer owed the snapshot. Nor does a chat request's answer
+// go without one, whoever admits it.
+func TestTheShadowComparesAnUnleasedMessagesAnswer(t *testing.T) {
+	f := asyncAuthorizeGoldens(t)
+	estimate := func(o pyjson.Object) pyjson.Object {
+		est, _ := memberOf(o, "estimated_cost_microdollars").(int64)
+		return setMember(o, "estimated_cost_microdollars", est+1)
+	}
+	falseOnly := func(o pyjson.Object) pyjson.Object {
+		if memberOf(o, "billing_snapshot") == nil || memberOf(o, "async_eligible") != false {
+			t.Fatal("not an answer with a snapshot and no ticket")
+		}
+		return slices.DeleteFunc(o, func(m pyjson.Member) bool {
+			return m.Key == "billing_snapshot" || m.Key == "billing_snapshot_hash"
+		})
+	}
+	unleased := AsyncPlain + "." + gwauth.AsyncFalseOnly + "." + gwauth.AsyncReasonRouteType
+	snapshot := AsyncPlain + "." + gwauth.AsyncSnapshot
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		for _, stream := range []string{"", ":stream"} {
+			capped := withSoftCapsMode(asyncCaseNamed(t, "pass:key.key_cap:async.A:messages"+stream), routingsnapshot.SoftCapsShadow)
+			if capped.Expect.Shadow == nil || capped.Expect.Python.Leased {
+				t.Fatal("no unleased answer recorded for the shadow")
+			}
+			capped.Expect = *capped.Expect.Shadow
+			leased := asyncCaseNamed(t, "answer:async.B:messages"+stream)
+			chat := asyncCaseNamed(t, "answer:async.B:single:openai/gpt-4.1")
+			for _, v := range []struct {
+				name    string
+				c       authorizeCase
+				change  func(pyjson.Object) pyjson.Object // of Python's 200, nil for none
+				lease   bool                              // the row read has a lease
+				settled bool                              // and was settled before it was read
+				class   string
+				rows    string
+				fields  []string
+				shape   string
+				async   []string // the async members that differ
+			}{
+				{"unleased", capped, nil, false, false, ClassAgreeFull, "python_not_leased", nil, unleased, nil},
+				{"unleased and settled", capped, nil, false, true, ClassAgreeFull, "moved_on", nil, unleased, nil},
+				{"another estimate", capped, estimate, false, false, ClassDifferAny, "python_not_leased",
+					[]string{"differ.estimate"}, unleased, nil},
+				{"leased", leased, nil, true, false, ClassAgreeFull, "agree", nil, snapshot, nil},
+				{"leased, its snapshot left out", leased, falseOnly, true, false, ClassAgreeFull, "differ",
+					[]string{FieldAsyncShape}, unleased, nil},
+				{"leased, its snapshot left out, and settled", leased, falseOnly, true, true, ClassAgreeFull, "moved_on_differ",
+					[]string{FieldAsyncShape}, unleased, nil},
+				{"chat, its snapshot left out", chat, falseOnly, true, false, ClassDifferAny, "agree",
+					[]string{FieldAsyncShape}, snapshot, []string{FieldAsyncShape}},
+			} {
+				caps := &fakeCaps{read: func(context.Context) ([]keycap.Row, error) { return capRowsOf(v.c), nil }}
+				h := newFullEdge(t, f, v.c, py, func(cfg *DecideShadowConfig) { cfg.Caps = caps })
+				body := []byte(v.c.Expect.Response)
+				if v.change != nil {
+					body = mutated(t, v.c.Expect.Response, v.change)
+				}
+				id, _ := v.c.Expect.AuthorizationRow["authorization_id"].(string)
+				row := storedRows(t, v.c)
+				if !v.lease {
+					row.Authorization.LeaseID = spanner.NullString{}
+				}
+				row.Authorization.Settled = v.settled
+				h.rows.by[id] = row
+				h.answer(answerWith(http.StatusOK, body))
+				h.send(t, v.c)
+				got := h.edge.DecideShadowCounts()
+				fields, async := map[string]int{}, map[string]int{}
+				for _, field := range v.fields {
+					fields[field] = 1
+				}
+				compared := AsyncPlain + ".agree"
+				for _, field := range v.async {
+					async[AsyncPlain+"."+field], compared = 1, AsyncPlain+".differ"
+				}
+				if !maps.Equal(got.Classes, map[string]int{v.class: 1}) || !maps.Equal(got.Rows, map[string]int{v.rows: 1}) ||
+					!maps.Equal(got.Fields, fields) || !asyncCountsEqual(got.Async, asyncCountsOf(map[string]int{AsyncPlain: 1},
+					map[string]int{compared: 1}, async, map[string]int{v.shape: 1}, nil)) {
+					t.Errorf("messages%s, %s: classes %v, rows %v, fields %v, async %v", stream, v.name, got.Classes, got.Rows,
+						got.Fields, got.Async)
+				}
+			}
+		}
+	})
 }

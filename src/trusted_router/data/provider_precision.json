@@ -5,7 +5,10 @@
     "upstream_id": "deepseek-v4-1-flash-1017-uncensored",
     "quantization": "fp8",
     "label": "FP8 + FP4 experts",
-    "weight_formats": ["fp8", "fp4"],
+    "weight_formats": [
+      "fp8",
+      "fp4"
+    ],
     "kv_cache_dtype": "fp8_ds_mla",
     "model_repository": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8",
     "model_revision": "c19ca5ca4eaeb79d29fdf08aea8327da95b1116a",
@@ -153,7 +156,9 @@
     "upstream_id": "MiniMaxAI/MiniMax-M3.1-Flash",
     "quantization": "fp4",
     "label": "FP4 (provider-declared)",
-    "weight_formats": ["fp4"],
+    "weight_formats": [
+      "fp4"
+    ],
     "kv_cache_dtype": null,
     "model_repository": null,
     "model_revision": null,
@@ -479,26 +484,57 @@
       "fp8",
       "fp4"
     ],
-    "kv_cache_dtype": null,
-    "model_repository": "deepseek-ai/DeepSeek-V4.1-Flash",
-    "model_revision": "dba1be0a40aa45a94ad051997016db3960a90277",
-    "reviewed_on": "2026-09-27",
+    "kv_cache_dtype": "fp8_ds_mla",
+    "model_repository": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "model_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    "reviewed_on": "2026-12-29",
     "sources": [
       {
         "title": "Published serving configuration",
-        "url": "https://github.com/tinfoilsh/confidential-deepseek-v4-1-flash/blob/c195341d2352c174220f85ebdfc8e4146c22e0e7/tinfoil-config.yml",
-        "sha256": "53382e1fa073dd2ac1b6b6cbbd777240a8175942412cf5166a320c0c201be5d6"
+        "url": "https://github.com/tinfoilsh/inference/blob/f637575ae56f3a011fba08fcacb560136e88cb58/model-configs/deepseek-v4-1-flash-1214.json",
+        "sha256": "039f5f16bbdb0b0dcb5bfe021164ab2d314b13af0679972fce161e6b1e49717d"
       },
       {
         "title": "Published model router",
-        "url": "https://github.com/tinfoilsh/confidential-model-router/blob/d6439903d66531e96e81666798fd954f94ca7c36/config.yml"
+        "url": "https://github.com/tinfoilsh/confidential-model-router/blob/34fa95b3b24c639ccd0d34bd74f33fb788a40e75/config.yml"
       },
       {
         "title": "Pinned weight configuration",
-        "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/resolve/dba1be0a40aa45a94ad051997016db3960a90277/config.json"
+        "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/config.json"
       }
     ],
-    "notes": "Pinned quantization config declares FP8 with FP4 expert weights. BF16 default dtype does not describe the quantized weights."
+    "notes": "Tinfoil serves its undated and 1214 names from one deployment, which pins the 1214 checkpoint and fp8_ds_mla KV cache. The checkpoint uses FP8 block weights with FP4 experts, not uniform FP8. Source review is not proof of a particular request's deployed image or weight revision."
+  },
+  {
+    "provider": "tinfoil",
+    "model_id": "deepseek/deepseek-v4.1-flash-1214",
+    "upstream_id": "deepseek-v4-1-flash-1214",
+    "quantization": "fp8",
+    "label": "FP8 + FP4 experts",
+    "weight_formats": [
+      "fp8",
+      "fp4"
+    ],
+    "kv_cache_dtype": "fp8_ds_mla",
+    "model_repository": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "model_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    "reviewed_on": "2026-12-29",
+    "sources": [
+      {
+        "title": "Published serving configuration",
+        "url": "https://github.com/tinfoilsh/inference/blob/f637575ae56f3a011fba08fcacb560136e88cb58/model-configs/deepseek-v4-1-flash-1214.json",
+        "sha256": "039f5f16bbdb0b0dcb5bfe021164ab2d314b13af0679972fce161e6b1e49717d"
+      },
+      {
+        "title": "Published model router",
+        "url": "https://github.com/tinfoilsh/confidential-model-router/blob/34fa95b3b24c639ccd0d34bd74f33fb788a40e75/config.yml"
+      },
+      {
+        "title": "Pinned weight configuration",
+        "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/config.json"
+      }
+    ],
+    "notes": "Tinfoil serves its undated and 1214 names from one deployment, which pins the 1214 checkpoint and fp8_ds_mla KV cache. The checkpoint uses FP8 block weights with FP4 experts, not uniform FP8. Source review is not proof of a particular request's deployed image or weight revision."
   },
   {
     "provider": "tinfoil",

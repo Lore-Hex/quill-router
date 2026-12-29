@@ -194,7 +194,7 @@ func TestEveryAsyncGoldenThroughThePipeline(t *testing.T) {
 	})
 	t.Logf("%d answered cases Python's bytes (by shape %v), %d pass cases with their reason (%d streams composed "+
 		"for the shadow)", answered, shapes, passes, shadowStreams)
-	if answered != 77 || shapes["C"] != 12 || shapes["A"] != 24 || shapes["B"] != 40 || shapes["none"] != 1 || passes != 31 ||
+	if answered != 79 || shapes["C"] != 12 || shapes["A"] != 24 || shapes["B"] != 42 || shapes["none"] != 1 || passes != 33 ||
 		shadowStreams != 2 {
 		t.Fatalf("answered %d (%v), passes %d, shadow streams %d: not the goldens' counts", answered, shapes, passes,
 			shadowStreams)
@@ -278,7 +278,7 @@ func TestEdgeDecideFalseNeverAdmitsAnAsyncRequest(t *testing.T) {
 		}
 	})
 	t.Logf("%d async-v1 requests passed with edge_decide false, %d answered with it true", dark, answered)
-	if dark != 78 || answered != dark {
+	if dark != 80 || answered != dark {
 		t.Fatalf("dark %d, answered %d: not the goldens' counts", dark, answered)
 	}
 }
@@ -439,9 +439,9 @@ func TestTheAdmissionGateReadsTheKeysWorkspace(t *testing.T) {
 		}
 	}
 	t.Logf("%d requests covered by admission, %d composed as with admission off", covered, composed)
-	// 74 answered async-v1 goldens and the one without the header, which
+	// 76 answered async-v1 goldens and the one without the header, which
 	// every variant decides.
-	if covered != 4*74 || composed != 3*74+7 {
+	if covered != 4*76 || composed != 3*76+7 {
 		t.Fatalf("covered %d, composed %d: not the goldens' counts", covered, composed)
 	}
 }
@@ -974,4 +974,91 @@ func TestTheShadowComparesAnAsyncStream(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestAsyncMessagesStreamAndNonStreamThroughDecide verifies step 15's async
+// additions and edge ticket request on the decide path for both streaming and
+// non-streaming /v1/messages requests.
+func TestAsyncMessagesStreamAndNonStreamThroughDecide(t *testing.T) {
+	f := asyncAuthorizeGoldens(t)
+	base := asyncCaseNamed(t, "answer:async.A:route_type:messages")
+	for _, tc := range []struct {
+		name         string
+		percent      int64
+		stream       bool
+		wantPass     string
+		wantShape    string
+		wantReason   string
+		wantStreamed bool
+	}{
+		{"plain_percent_0_shape_A", 0, false, "", gwauth.AsyncFalseOnly, "", false},
+		{"stream_percent_0_passes_route", 0, true, PassStreamStageD + "route", "", "", true},
+		{"plain_percent_100_shape_B", 100, false, "", gwauth.AsyncSnapshot, gwauth.StageDLeasedMessages, false},
+		{"stream_percent_100_shape_B", 100, true, "", gwauth.AsyncSnapshot, gwauth.StageDLeasedMessages, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, _ := caseInputs(t, f, base)
+			in = withBody(t, in, map[string]any{"route_type": "messages", "stream": tc.stream, "invocation_nonce": "nonce-msg-1"})
+			pol := *in.Policy
+			on := true
+			pol.FastpathEdgeStreams = &on
+			if tc.percent > 0 {
+				settlePct := int64(100)
+				pct := tc.percent
+				pol.FastpathSettleMarkPercent = &settlePct
+				pol.FastpathMessagesPercent = &pct
+			} else {
+				pol.FastpathMessagesPercent = nil
+			}
+			in.Policy = &pol
+
+			d := Decide(in)
+			if tc.wantPass != "" {
+				if d.Pass != tc.wantPass || d.ForShadow() != nil {
+					t.Fatalf("Pass=%q ForShadow=%v, want %q", d.Pass, d.ForShadow() != nil, tc.wantPass)
+				}
+				return
+			}
+			dec, ok := d.Admit()
+			if d.Pass != "" || !ok {
+				t.Fatalf("Pass=%q Admit=%v", d.Pass, ok)
+			}
+			if dec.Stream || dec.Ceiling != 0 {
+				t.Fatalf("Stream=%v Ceiling=%d, want false and 0", dec.Stream, dec.Ceiling)
+			}
+			if dec.Input.LeasedSnapshotReason != tc.wantReason {
+				t.Fatalf("LeasedSnapshotReason=%q, want %q", dec.Input.LeasedSnapshotReason, tc.wantReason)
+			}
+			if got := dec.Staged.Async().Shape; got != tc.wantShape {
+				t.Fatalf("Async.Shape=%q, want %q", got, tc.wantShape)
+			}
+			// With admission and edge_tickets enabled, ticketRequestOf builds
+			// the ticket request with route_type="messages" and request's streamed bool.
+			if tc.wantShape == gwauth.AsyncSnapshot {
+				polTicket := pol
+				as := *pol.AsyncSettle
+				as.AdmissionEnabled = true
+				as.EdgeTickets = &on
+				as.AdmissionExcludedWorkspaces = nil
+				polTicket.AsyncSettle = &as
+				inTicket := in
+				inTicket.Policy = &polTicket
+				dTicket := Decide(inTicket)
+				decTicket, okTicket := dTicket.Admit()
+				if dTicket.Pass != "" || !okTicket {
+					t.Fatalf("with edge_tickets: Pass=%q Admit=%v", dTicket.Pass, okTicket)
+				}
+				if decTicket.Stream || decTicket.Ceiling != 0 {
+					t.Fatalf("with edge_tickets: Stream=%v Ceiling=%d, want false and 0", decTicket.Stream, decTicket.Ceiling)
+				}
+				req, wantTicket := ticketRequestOf(decTicket)
+				if !wantTicket {
+					t.Fatal("expected ticketRequestOf to want a ticket for covered messages request")
+				}
+				if req.RouteType != "messages" || req.Streamed != tc.wantStreamed {
+					t.Fatalf("ticketRequest route=%q streamed=%v, want messages/%v", req.RouteType, req.Streamed, tc.wantStreamed)
+				}
+			}
+		})
+	}
 }

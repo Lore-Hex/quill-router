@@ -522,7 +522,7 @@ model is a private proxy: Python's `response_model` would not be null),
 an id, region or inference location Go cannot write as Python would).
 The requested models are checked for `candidates.private_proxy` and
 `candidates.estimated_usage` before the evaluator runs (it passes a
-private proxy's decision chain and refuses a model its catalog lacks), and
+private proxy's decision chain and a model its catalog lacks), and
 the candidates' models again after it answers.
 
 **Boot** (E1's check and decision 8, where Python answers without the

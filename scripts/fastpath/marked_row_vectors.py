@@ -35,6 +35,7 @@ from google.cloud.spanner_v1 import param_types
 
 from trusted_router.services import fastpath_marked, fastpath_settle
 from trusted_router.stage_d import (
+    MESSAGES_SNAPSHOT_REASON,
     NOT_STREAMING_SNAPSHOT_REASON,
     canonical_pricing_snapshot,
     endpoint_pricing_document,
@@ -237,6 +238,17 @@ def _not_streaming_intent(authorization: GatewayAuthorization) -> SettleOutboxRo
     return intent
 
 
+def _messages_intent(authorization: GatewayAuthorization, *, streamed: bool) -> SettleOutboxRow:
+    """The settle of a marked messages row, streamed or not."""
+    label = "marked_messages_stream" if streamed else "marked_messages_non_stream"
+    _case, intent = full._older_case(label, dataclasses.replace(authorization, lease_mark=None), {
+        "actual_input_tokens": 40, "actual_output_tokens": 30, "request_id": "req-vec-marked", "streamed": streamed,
+        "route_type": "messages", "elapsed_seconds": 2.25, "selected_model": full.MODEL_ID,
+        "selected_endpoint": full.ENDPOINT_CREDITS_ID,
+    })
+    return intent
+
+
 def cases() -> list[dict[str, Any]]:
     """The rows that Python takes, each as its payload and the record sent for it."""
     good = json.loads(_authorization_payload_json(BASE))
@@ -270,6 +282,27 @@ def cases() -> list[dict[str, Any]]:
         assert _record(_row(json_body(second_marked), second_marked), ns_intent) is None, (
             "expected Python to refuse leased_not_streaming with the second mark"
         )
+    for label, streamed in (("leased messages non-stream", False), ("leased messages stream", True)):
+        messages_row = dataclasses.replace(
+            BASE, stage_d_reason=MESSAGES_SNAPSHOT_REASON, fastpath_envelope="ENVELOPE",
+        )
+        msg_good = json.loads(_authorization_payload_json(messages_row))
+        msg_written = json_body(msg_good)
+        msg_intent = _messages_intent(messages_row, streamed=streamed)
+        with full._patched_env(messages_row, full._settings()), mock.patch.object(fastpath_settle.logger, "error"):
+            msg_record = _record(_row(msg_written, msg_good), msg_intent)
+            assert msg_record is not None, f"expected Python to take {label} marked settle"
+            taken.append({
+                "name": label,
+                "payload": msg_written,
+                "columns": _columns(_row(msg_written, msg_good)),
+                "record": msg_record.decode(),
+                "admission": SEALED["Admission"],
+            })
+            msg_second_marked = {**msg_good, "lease_mark": "settle,hb"}
+            assert _record(_row(json_body(msg_second_marked), msg_second_marked), msg_intent) is None, (
+                f"expected Python to refuse {label} with the second mark"
+            )
     return taken
 
 

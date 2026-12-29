@@ -346,6 +346,13 @@ add_secret_env_if_exists "TR_AWS_SECRET_ACCESS_KEY" "trustedrouter-aws-secret-ac
 add_secret_env_if_exists "TR_PAYPAL_CLIENT_ID" "trustedrouter-paypal-client-id"
 add_secret_env_if_exists "TR_PAYPAL_CLIENT_SECRET" "trustedrouter-paypal-client-secret"
 add_secret_env_if_exists "TR_PAYPAL_WEBHOOK_ID" "trustedrouter-paypal-webhook-id"
+# Enterprise requests to the Twenty CRM: docs/enterprise-requests-crm.md. No
+# process holds the key while this is false.
+TR_TWENTY_ENTERPRISE_ENABLED=false
+case "$TR_TWENTY_ENTERPRISE_ENABLED" in
+  true) add_secret_env_if_exists "TR_TWENTY_API_KEY" "trustedrouter-twenty-api-key" ;;
+  *) REMOVE_SECRET_ENVS+=("TR_TWENTY_API_KEY") ;;
+esac
 add_secret_env_if_exists "TR_ROUTABLE_API_TOKEN" "trustedrouter-routable-api-token"
 add_secret_env_if_exists \
   "TR_ROUTABLE_WEBHOOK_SECRET" "trustedrouter-routable-webhook-secret"
@@ -734,6 +741,7 @@ ENV_VARS=(
   # signed webhook, and production canary are all configured. The optional
   # secrets above make activation a reviewed one-line release.
   "TR_ROUTABLE_ENABLED=false"
+  "TR_TWENTY_ENTERPRISE_ENABLED=${TR_TWENTY_ENTERPRISE_ENABLED}"
   "TR_ROUTABLE_API_BASE_URL=https://api.routable.com"
   "TR_CHECKOUT_CARD_FEE_MINIMUM_CENTS=80"
   # Stripe Link on/off checkout test (plain Stripe PaymentMethodConfiguration
@@ -1008,13 +1016,13 @@ ENV_VARS=(
   # the edge policy, and SettleOf.Endpoint on /v1/settle; f2d71bb2e, #3802, or
   # later), for TR_FASTPATH_HEARTBEAT_RULES above, and for
   # TR_FASTPATH_MARKED_SETTLES above. Only trusted-router reads these three
-  # settings. Way back: empty the second-mark list and set the percent to 0
-  # first, wait for every live second-marked stream to finish (up to 2 h 20
-  # min), then set this literal and TR_FASTPATH_EDGE_HEARTBEATS below, which
-  # needs it, to false here and in the tests that hold them
-  # (tests/test_fastpath_lists.py, tests/test_fastpath_marked_heartbeats_fleet.py)
-  # together, and deploy every region before any node goes back below that
-  # release. While nobody has been second-marked, the wait is none.
+  # settings. The way back is a runbook's (docs/runbooks/fastpath-deploy.md,
+  # "Stopping heartbeat marks, and going back"): the marks go first, then the
+  # lease census and the wait for every second-marked stream (up to 2 h 20 min);
+  # then step 14's percent below is 0 and the heartbeat route at weight 0, before
+  # this literal and TR_FASTPATH_EDGE_HEARTBEATS below, which needs it, are false,
+  # here and in the tests that hold them. A router refuses to start with one of
+  # them off and what needs it still on.
   "TR_FASTPATH_MARKED_HEARTBEATS=true"
   "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES=${TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES}"
   "TR_FASTPATH_HEARTBEAT_MARK_PERCENT=${TR_FASTPATH_HEARTBEAT_MARK_PERCENT}"
@@ -1023,6 +1031,12 @@ ENV_VARS=(
   # candidates' prices on the row and take lease_mark="settle" (all but step
   # 17's hundredth). Requires TR_FASTPATH_SETTLE_MARK_PERCENT=100; off at 0.
   "TR_FASTPATH_NOT_STREAMING_PERCENT=${TR_FASTPATH_NOT_STREAMING_PERCENT}"
+  # Step 15 (docs/design/fast-admission-messages.md): leased /v1/messages
+  # requests (streaming and non-streaming) of this share of workspaces freeze
+  # their candidates' prices on the row, get tickets when asked, and take
+  # lease_mark="settle" (all but step 15's hundredth). Requires
+  # TR_FASTPATH_SETTLE_MARK_PERCENT=100; off at 0.
+  "TR_FASTPATH_MESSAGES_PERCENT=${TR_FASTPATH_MESSAGES_PERCENT}"
   # Step 10 of the same design: the routers publish fastpath_edge_settles in the
   # signed edge policy, so the edge prices a marked async-v1 settle beside Python
   # and compares the two. On once every node and the load generator run f2d71bb2e
@@ -1046,17 +1060,24 @@ ENV_VARS=(
   # TR_FASTPATH_EDGE_SETTLES=true and TR_FASTPATH_EDGE_SETTLE_PERCENT=100). Off
   # while false, so the edge passes them to Python and compares.
   "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=false"
+  # Step 15 (docs/design/fast-admission-messages.md): when true, the edge
+  # answers marked /v1/messages settles (streaming and non-streaming) where
+  # step 11 answers streams (requires TR_FASTPATH_EDGE_SETTLES=true and
+  # TR_FASTPATH_EDGE_SETTLE_PERCENT=100). Off while false, so the edge passes
+  # them to Python and compares.
+  "TR_FASTPATH_EDGE_SETTLE_MESSAGES=false"
   # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
   # the signed edge policy, so the edge checks and prices a second-marked
   # heartbeat beside Python and compares the two. It is sent none until the
-  # heartbeat route has a weight. Every node and the load generator run
-  # 867e92209 (#3884), whose policy reader knows the member and whose lines the
-  # gate reads; one from before 91fa09273 refuses the whole policy. Way back,
-  # before any node goes back past that one (docs/runbooks/fastpath-deploy.md,
-  # "Raising the heartbeat route weight", step 5): step 14's percent below at 0
-  # first, then the route at weight 0, then false here and in
-  # tests/test_fastpath_lists.py together, deployed in every region until no
-  # older revision is left.
+  # heartbeat route has a weight. Every node has to run a release whose policy
+  # reader knows the member and whose lines the gate reads, as the one that
+  # infra/fastpath.tf pins is; one from before 91fa09273 refuses the whole
+  # policy. Way back, before any node goes back past that one
+  # (docs/runbooks/fastpath-deploy.md, "Raising the heartbeat route weight", step
+  # 5): step 14's percent below at 0 first, then the route at weight 0, then false
+  # here, in tests/test_fastpath_lists.py and in
+  # tests/test_fastpath_answering_heartbeats_runbook.py together, deployed in
+  # every region until no older revision is left.
   "TR_FASTPATH_EDGE_HEARTBEATS=true"
   # Step 14: of this share of the workspaces the edge answers a second-marked
   # heartbeat by itself, once the lease's owner has given its verdict. The
@@ -1065,7 +1086,7 @@ ENV_VARS=(
   # together. The way back is "0", deployed to every region; should the edge's
   # own 5xx roll that deploy back, the heartbeat route goes to weight 0 first
   # (docs/runbooks/fastpath-deploy.md, "Answering heartbeats", "To stop").
-  "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT=10"
+  "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT=100"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
   # the spend-lease pilot's removal (2026-09); Settings keeps it False so only

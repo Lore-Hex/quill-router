@@ -484,6 +484,8 @@ SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "github_alias_credentials_json": frozenset({"control"}),
     "x402_enabled": frozenset({"control"}),
     "notify_enabled": frozenset({"control"}),
+    "twenty_enterprise_enabled": frozenset({"actions"}),
+    "twenty_api_key": frozenset({"actions"}),
     "veriff_enabled": frozenset({"control"}),
     "veriff_api_key": frozenset({"control"}),
     "veriff_shared_secret_key": frozenset({"control"}),
@@ -1252,6 +1254,10 @@ class Settings(BaseSettings):
     # so this must never default on ahead of that. Registration, probing and
     # the public section work regardless; only serving is gated.
     user_models_dispatch_enabled: bool = False
+    # Adds enterprise visitors who ask for a document to the Twenty CRM. Off until
+    # Twenty is on /legal/subprocessors: it would receive their addresses.
+    twenty_enterprise_enabled: bool = False
+    twenty_api_key: str | None = Field(default=None, repr=False)
     veriff_enabled: bool = False
     veriff_api_key: str | None = None
     veriff_shared_secret_key: str | None = None
@@ -1699,6 +1705,15 @@ class Settings(BaseSettings):
     # fastpath_settle_mark_percent of 100, and moves only once every node runs
     # the release that reads the policy member.
     fastpath_not_streaming_percent: int = Field(default=0, ge=0, le=100)
+    # Whose leased /v1/messages requests (streaming and non-streaming) freeze
+    # their candidates' prices at admission, get tickets and have their settles
+    # marked (docs/design/fast-admission-messages.md section 4, step 15): a
+    # percent of all workspaces, by a hash of the id at step 15. Read at
+    # admission only, by this process and, through the edge policy, by the Go
+    # edge: a row keeps what it was admitted with. Above 0 requires
+    # fastpath_settle_mark_percent of 100, and moves only once every node runs
+    # the release that reads the policy member.
+    fastpath_messages_percent: int = Field(default=0, ge=0, le=100)
     # Whether the Go edge works marked async-v1 settles out beside Python, and
     # whose settles it also answers itself (docs/design/
     # fast-admission-terminals.md section 5.1, steps 10 and 11). Published in
@@ -1716,6 +1731,13 @@ class Settings(BaseSettings):
     # such settles beside Python and compares. Requires fastpath_edge_settles
     # and fastpath_edge_settle_percent of 100.
     fastpath_edge_settle_not_streaming: bool = False
+    # Whether the Go edge also answers marked async-v1 settles of /v1/messages
+    # requests (streaming and non-streaming) (docs/design/
+    # fast-admission-messages.md section 4). Published in the edge policy only
+    # as true beside fastpath_edge_settles with answer_percent 100. Off, the
+    # edge still prices such settles beside Python and compares. Requires
+    # fastpath_edge_settles and fastpath_edge_settle_percent of 100.
+    fastpath_edge_settle_messages: bool = False
     # Whether the Go edge checks and prices heartbeats beside Python, and whose
     # second-marked heartbeats it would answer (docs/design/
     # fast-admission-terminals.md section 5.2, steps 13 and 14). Published in
@@ -2283,6 +2305,8 @@ class Settings(BaseSettings):
                 raise ValueError("fast path heartbeat mark percent requires fastpath_settle_mark_percent of 100")
         if self.fastpath_not_streaming_percent and self.fastpath_settle_mark_percent != 100:
             raise ValueError("fast path not-streaming percent requires fastpath_settle_mark_percent of 100")
+        if self.fastpath_messages_percent and self.fastpath_settle_mark_percent != 100:
+            raise ValueError("fast path messages percent requires fastpath_settle_mark_percent of 100")
         self._fastpath_heartbeat_mark_workspace_ids = heartbeat_marked
         return self
 
@@ -2337,6 +2361,14 @@ class Settings(BaseSettings):
         from trusted_router.services.fastpath_shares import freezes_not_streaming_of
 
         return freezes_not_streaming_of(workspace_id, percent=self.fastpath_not_streaming_percent)
+
+    def fastpath_freezes_messages_of(self, workspace_id: str) -> bool:
+        """Whether a leased messages request of the workspace freezes its prices
+        and has its settle marked (services/fastpath_shares), as the edge's
+        EdgePolicy.FreezesMessages."""
+        from trusted_router.services.fastpath_shares import freezes_messages_of
+
+        return freezes_messages_of(workspace_id, percent=self.fastpath_messages_percent)
 
     def fastpath_marks_heartbeats_of(self, workspace_id: str) -> bool:
         """Whether a leased stream of the workspace is to get the second mark
@@ -2643,6 +2675,13 @@ class Settings(BaseSettings):
         ):
             raise ValueError(
                 "fastpath_edge_settle_not_streaming requires fastpath_edge_settles "
+                "and fastpath_edge_settle_percent of 100"
+            )
+        if self.fastpath_edge_settle_messages and (
+            not self.fastpath_edge_settles or self.fastpath_edge_settle_percent != 100
+        ):
+            raise ValueError(
+                "fastpath_edge_settle_messages requires fastpath_edge_settles "
                 "and fastpath_edge_settle_percent of 100"
             )
         if self.fastpath_edge_settles:
@@ -3191,6 +3230,8 @@ class Settings(BaseSettings):
             ]
             if missing_veriff:
                 raise ValueError("TR_VERIFF_ENABLED requires " + ", ".join(missing_veriff))
+        if self.twenty_enterprise_enabled and not (self.twenty_api_key or "").strip():
+            raise ValueError("TR_TWENTY_ENTERPRISE_ENABLED requires TR_TWENTY_API_KEY")
         if self.routable_enabled:
             missing_routable = [
                 name

@@ -205,7 +205,6 @@ def _of_a_marked_workspace(*, held: bool = True, **changes: Any) -> Any:
 def test_a_settle_of_the_hundredth_is_counted_beside_its_settle() -> None:
     """Step 8 leaves a hundredth of what it would mark with Python, and a size's gate
     counts those (section 8.1): nothing else says whose a settle was."""
-    assert leased_wire.HELD_BACK_STEP == "step=8"
     for count in (1, 2):
         leased_wire.settled(
             _of_a_marked_workspace(), wire=leased_wire.WIRE_ASYNC, settings=marks._settings(), arrived_at=_after(1))
@@ -1007,8 +1006,7 @@ def test_step_17_held_back_settle_logs_step_17_and_is_not_counted_as_step_8() ->
     expected_name = "step=17 admitted=2026-12-12T10"
     assert shape_counts.HELD_BACK.totals() == {expected_name: 1}
     name = close_off.HELD_BACK_NAME.fullmatch(expected_name)
-    assert name and name[1] == leased_wire.HELD_BACK_NOT_STREAMING_STEP == close_off.HELD_BACK_NOT_STREAMING_STEP
-    assert leased_wire.HELD_BACK_STEP == close_off.HELD_BACK_STEP
+    assert name and name[1] == close_off.HELD_BACK_NOT_STREAMING_STEP
 
     # Closed, marked, non-held-back, or step-17-off settles are not added.
     leased_wire.settled(row, wire=leased_wire.WIRE_ASYNC, settings=cfg, arrived_at=_after(1), closed=True)
@@ -1028,6 +1026,50 @@ def test_step_17_held_back_settle_logs_step_17_and_is_not_counted_as_step_8() ->
     )
     leased_wire.settled(
         row, wire=leased_wire.WIRE_ASYNC, settings=marks._not_streaming_settings(fastpath_not_streaming_percent=0),
+        arrived_at=_after(1),
+    )
+    assert shape_counts.HELD_BACK.totals() == {expected_name: 1}
+
+
+def test_step_15_held_back_settle_logs_step_15_and_is_not_counted_as_step_8_or_17() -> None:
+    """A settle of step 15's hundredth logs under step=15 admitted=... on
+    HELD_BACK, never under step=8 or step=17, and close_off reads it as step 15's alone."""
+    from scripts.fastpath import close_off
+    from trusted_router.stage_d import MESSAGES_SNAPSHOT_REASON
+
+    cfg = marks._messages_settings()
+    held15 = marks._first_of_share(zero=True, step=15)
+    not_held15 = marks._first_of_share(zero=False, step=15)
+    row = marks._authorization(
+        held15,
+        stage_d_reason=MESSAGES_SNAPSHOT_REASON,
+        fastpath_envelope="sealed",
+        created_at=CREATED,
+    )
+    leased_wire.settled(row, wire=leased_wire.WIRE_ASYNC, settings=cfg, arrived_at=_after(1))
+    expected_name = "step=15 admitted=2026-12-12T10"
+    assert shape_counts.HELD_BACK.totals() == {expected_name: 1}
+    name = close_off.HELD_BACK_NAME.fullmatch(expected_name)
+    assert name and name[1] == close_off.HELD_BACK_MESSAGES_STEP
+
+    # Closed, marked, non-held-back, or step-15-off settles are not added.
+    leased_wire.settled(row, wire=leased_wire.WIRE_ASYNC, settings=cfg, arrived_at=_after(1), closed=True)
+    leased_wire.settled(
+        marks._authorization(
+            held15, stage_d_reason=MESSAGES_SNAPSHOT_REASON, lease_mark="settle",
+            fastpath_envelope="sealed", created_at=CREATED,
+        ),
+        wire=leased_wire.WIRE_ASYNC, settings=cfg, arrived_at=_after(1),
+    )
+    leased_wire.settled(
+        marks._authorization(
+            not_held15, stage_d_reason=MESSAGES_SNAPSHOT_REASON,
+            fastpath_envelope="sealed", created_at=CREATED,
+        ),
+        wire=leased_wire.WIRE_ASYNC, settings=cfg, arrived_at=_after(1),
+    )
+    leased_wire.settled(
+        row, wire=leased_wire.WIRE_ASYNC, settings=marks._messages_settings(fastpath_messages_percent=0),
         arrived_at=_after(1),
     )
     assert shape_counts.HELD_BACK.totals() == {expected_name: 1}

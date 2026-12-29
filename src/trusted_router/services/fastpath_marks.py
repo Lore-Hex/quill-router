@@ -21,11 +21,12 @@ from typing import TYPE_CHECKING, Any
 
 from trusted_router.services.fastpath_shares import (
     STEP_HEARTBEATS,
+    STEP_MESSAGES,
     STEP_NOT_STREAMING,
     STEP_SETTLES,
     held_back,
 )
-from trusted_router.stage_d import NOT_STREAMING_SNAPSHOT_REASON
+from trusted_router.stage_d import MESSAGES_SNAPSHOT_REASON, NOT_STREAMING_SNAPSHOT_REASON
 from trusted_router.storage_gcp_keys import _gateway_authorization_idempotency_index_id
 from trusted_router.storage_gcp_request_records import not_admitted_so
 
@@ -98,6 +99,14 @@ def admission(
     return hashlib.sha256(said.encode(errors="replace")).hexdigest()
 
 
+# Leased-snapshot reasons without heartbeats: each maps to its step number
+# (services/fastpath_shares) and its Settings coverage method.
+_LEASED_SNAPSHOT_STEPS: dict[str, tuple[int, str]] = {
+    NOT_STREAMING_SNAPSHOT_REASON: (STEP_NOT_STREAMING, "fastpath_freezes_not_streaming_of"),
+    MESSAGES_SNAPSHOT_REASON: (STEP_MESSAGES, "fastpath_freezes_messages_of"),
+}
+
+
 def lease_mark(settings: Settings, authorization: GatewayAuthorization) -> str | None:
     """The mark of an authorization that a lease admitted, or None.
 
@@ -117,10 +126,11 @@ def lease_mark(settings: Settings, authorization: GatewayAuthorization) -> str |
     A stream gets the second mark only beside the first, when its workspace is
     marked for heartbeats and the authorization is not held back at step 12.
 
-    A leased request that does not stream and froze its prices
-    (NOT_STREAMING_SNAPSHOT_REASON, step 17) gets SETTLES alone, never the
-    second mark, when its workspace is covered at step 17 and its id is not
-    held back at step 17 (it does not ask step 8's hundredth).
+    A leased request that froze its prices without heartbeats
+    (NOT_STREAMING_SNAPSHOT_REASON at step 17, MESSAGES_SNAPSHOT_REASON at
+    step 15) gets SETTLES alone, never the second mark, when its workspace is
+    covered at that step and its id is not held back at that step (it does not
+    ask step 8's hundredth).
     """
     if authorization.stage_d_reason == "ok":
         if not settings.fastpath_marks_settles_of(authorization.workspace_id):
@@ -132,41 +142,38 @@ def lease_mark(settings: Settings, authorization: GatewayAuthorization) -> str |
         ):
             return SETTLES_AND_HEARTBEATS
         return SETTLES
-    if authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON:
-        if not settings.fastpath_freezes_not_streaming_of(authorization.workspace_id):
+    if authorization.stage_d_reason in _LEASED_SNAPSHOT_STEPS:
+        step, covers = _LEASED_SNAPSHOT_STEPS[authorization.stage_d_reason]
+        if not getattr(settings, covers)(authorization.workspace_id):
             return None
-        if held_back(authorization.id, STEP_NOT_STREAMING) or not_admitted_so(authorization):
+        if held_back(authorization.id, step) or not_admitted_so(authorization):
             return None
         return SETTLES
     return None
 
 
-def held_back_of(settings: Settings, authorization: GatewayAuthorization) -> bool:
-    """Whether an authorization is of the hundredth that the step leaves with this
-    process (section 8.1, "The hundredth"): one that lease_mark would mark but
-    for its id. It is asked when the row's settle is written, by the settings of
-    then, so a row that was admitted before its workspace was marked, and settles
-    after, is one too. It is Python's the same."""
-    return (
-        authorization.stage_d_reason == "ok"
-        and settings.fastpath_marks_settles_of(authorization.workspace_id)
-        and held_back(authorization.id, STEP_SETTLES)
+def held_back_of(settings: Settings, authorization: GatewayAuthorization) -> int | None:
+    """The step whose hundredth an authorization is of, which that step leaves with
+    this process (section 8.1, "The hundredth"): one that lease_mark would mark but
+    for its id. None for any other. It is asked when the row's settle is written, by
+    the settings of then, so a row that was admitted before its workspace was marked,
+    and settles after, is one too. It is Python's the same."""
+    reason = authorization.stage_d_reason
+    if reason == "ok":
+        step, covered = STEP_SETTLES, settings.fastpath_marks_settles_of(authorization.workspace_id)
+    elif reason in _LEASED_SNAPSHOT_STEPS:
+        step, covers = _LEASED_SNAPSHOT_STEPS[reason]
+        covered = getattr(settings, covers)(authorization.workspace_id)
+    else:
+        return None
+    if (
+        covered
+        and held_back(authorization.id, step)
         and authorization.lease_mark is None
         and not not_admitted_so(authorization)
-    )
-
-
-def not_streaming_held_back_of(settings: Settings, authorization: GatewayAuthorization) -> bool:
-    """Whether a leased non-streaming authorization is of the hundredth that
-    step 17 leaves with this process: one that lease_mark would mark but for
-    its id."""
-    return (
-        authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
-        and settings.fastpath_freezes_not_streaming_of(authorization.workspace_id)
-        and held_back(authorization.id, STEP_NOT_STREAMING)
-        and authorization.lease_mark is None
-        and not not_admitted_so(authorization)
-    )
+    ):
+        return step
+    return None
 
 
 _ADMITTED_AT = re.compile(

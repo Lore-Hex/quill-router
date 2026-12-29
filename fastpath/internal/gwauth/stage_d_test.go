@@ -66,6 +66,37 @@ func TestStageDReasonIsPythonsOrder(t *testing.T) {
 	}
 }
 
+func TestLeasedSnapshotAndIsMessagesRoute(t *testing.T) {
+	if !LeasedSnapshot(StageDLeasedNotStreaming) || !LeasedSnapshot(StageDLeasedMessages) {
+		t.Fatal("LeasedSnapshot must accept both leased snapshot reasons")
+	}
+	for _, other := range []string{"", StageDOK, "not_streaming", "route", "other"} {
+		if LeasedSnapshot(other) {
+			t.Errorf("LeasedSnapshot(%q) = true, want false", other)
+		}
+	}
+	if StageDLeasedMessages != "leased_messages" {
+		t.Fatalf("StageDLeasedMessages = %q, want leased_messages", StageDLeasedMessages)
+	}
+	for _, tc := range []struct {
+		rt   *string
+		want bool
+	}{
+		{nil, false},
+		{strPtr(""), false},
+		{strPtr("chat.completions"), false},
+		{strPtr("responses"), false},
+		{strPtr("messages"), true},
+		{strPtr(" messages "), true},
+	} {
+		if got := IsMessagesRoute(tc.rt); got != tc.want {
+			t.Errorf("IsMessagesRoute(%v) = %v, want %v", tc.rt, got, tc.want)
+		}
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
 func priced(id string, starts int64, p routingsnapshot.Price) Candidate {
 	p.EndpointID = id
 	return Candidate{EndpointID: id, Epochs: []routingsnapshot.Epoch{{StartsAt: starts, Price: p}}}

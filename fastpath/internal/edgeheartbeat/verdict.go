@@ -14,9 +14,6 @@ const (
 	standardPriceMarkupBps int64 = 550
 	sakanaProvider               = "sakana"
 	sakanaFuguModelID            = "sakana-ai/fugu-ultra-v1.1"
-	azureProvider                = "azure"
-	azureClaudeOpus56            = "anthropic/claude-opus-5.6"
-	azureClaudeSonnet56          = "anthropic/claude-sonnet-5.6"
 )
 
 var (
@@ -124,48 +121,28 @@ func SelectedEndpointIdentity(lookup EndpointLookup, rowProvider, rowModelID, en
 	return rowProvider, rowModelID
 }
 
-// ProviderInputExcludesCache matches provider_contracts.provider_input_excludes_cache.
-func ProviderInputExcludesCache(providerSlug, modelID string) bool {
-	if providerSlug == "anthropic" {
-		return true
-	}
-	if providerSlug == azureProvider && (modelID == azureClaudeOpus56 || modelID == azureClaudeSonnet56) {
-		return true
-	}
-	return (providerSlug == "amazon-bedrock" || providerSlug == "google-vertex") &&
-		strings.HasPrefix(modelID, "anthropic/")
-}
-
 // NormalizedDeliveredPrompt matches storage_gcp_stage_d.normalized_delivered_prompt:
-// returns (uncached_input, total_prompt) using exact integer arithmetic.
-func NormalizedDeliveredPrompt(provider, modelID string, usage IntCounts) (uncached, totalPrompt *big.Int) {
-	reported := big.NewInt(usage.InputTokens)
-	cached := big.NewInt(usage.CacheReadInputTokens)
-	created := big.NewInt(usage.CacheCreationInputTokens)
-	if cached.Sign() != 0 || created.Sign() != 0 {
-		if ProviderInputExcludesCache(provider, modelID) {
-			total := new(big.Int).Add(reported, cached)
-			total.Add(total, created)
-			return reported, total
-		}
-		rem := new(big.Int).Sub(reported, cached)
-		rem.Sub(rem, created)
-		if rem.Sign() < 0 {
-			rem = big.NewInt(0)
-		}
-		return rem, reported
+// returns (uncached_input, total_prompt) using exact integer arithmetic. A
+// heartbeat's input is the whole prompt, its cached tokens included, whatever the
+// provider (the settle's rule by provider, gwauth's inputExcludesCache, is not for
+// heartbeats).
+func NormalizedDeliveredPrompt(usage IntCounts) (uncached, totalPrompt *big.Int) {
+	totalPrompt = big.NewInt(usage.InputTokens)
+	uncached = new(big.Int).Sub(totalPrompt, big.NewInt(usage.CacheReadInputTokens))
+	uncached.Sub(uncached, big.NewInt(usage.CacheCreationInputTokens))
+	if uncached.Sign() < 0 {
+		uncached.SetInt64(0)
 	}
-	return reported, reported
+	return uncached, totalPrompt
 }
 
 // UsageExceedsAuthorizedTokens matches
 // storage_gcp_stage_d._usage_exceeds_authorized_tokens.
-func UsageExceedsAuthorizedTokens(row *Row, usage IntCounts, selectedEndpointID string, lookup EndpointLookup) bool {
+func UsageExceedsAuthorizedTokens(row *Row, usage IntCounts) bool {
 	if row == nil || row.StageDPromptTokens == nil || row.StageDMaxOutputTokens == nil {
 		return true
 	}
-	provider, modelID := SelectedEndpointIdentity(lookup, row.Provider, row.ModelID, selectedEndpointID)
-	_, totalPrompt := NormalizedDeliveredPrompt(provider, modelID, usage)
+	_, totalPrompt := NormalizedDeliveredPrompt(usage)
 	promptLimit := big.NewInt(*row.StageDPromptTokens)
 	outputLimit := big.NewInt(*row.StageDMaxOutputTokens)
 	authorizedPrompt := totalPrompt
@@ -293,7 +270,7 @@ func DeliveredUsageChargeMicrodollars(
 	if !ok {
 		return nil, errors.New("selected endpoint is absent from the Stage D pricing document")
 	}
-	uncached, _ := NormalizedDeliveredPrompt(provider, modelID, usage)
+	uncached, _ := NormalizedDeliveredPrompt(usage)
 	var priceTier *big.Int
 	if usage.PriceTierInputTokens != 0 {
 		priceTier = big.NewInt(usage.PriceTierInputTokens)
@@ -380,13 +357,13 @@ func EvaluatePure(
 	if row.Settled {
 		return Verdict{Status: http.StatusConflict, Reason: ReasonAlreadyTerminal}
 	}
-	if row.PricingSnapshot == nil || row.StageDReason == gwauth.StageDLeasedNotStreaming || !stream {
+	if row.PricingSnapshot == nil || gwauth.LeasedSnapshot(row.StageDReason) || !stream {
 		return Verdict{Status: http.StatusConflict, Reason: ReasonOutOfCohort, NeedsOpenRow: true}
 	}
 	if seq == nil || seq.Cmp(bigOne) < 0 || seq.Cmp(bigMaxInt64) > 0 {
 		return Verdict{Status: http.StatusConflict, Reason: ReasonEndpointMismatch, NeedsOpenRow: true}
 	}
-	if UsageExceedsAuthorizedTokens(row, usage, selectedEndpointID, lookup) {
+	if UsageExceedsAuthorizedTokens(row, usage) {
 		return Verdict{Status: http.StatusConflict, Reason: ReasonUsageExceedsCap, NeedsOpenRow: true}
 	}
 	provider, modelID := SelectedEndpointIdentity(lookup, row.Provider, row.ModelID, selectedEndpointID)

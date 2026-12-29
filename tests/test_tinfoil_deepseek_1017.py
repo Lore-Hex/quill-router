@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.pricing.manifest import refresh_refused
 from scripts.pricing.providers import tinfoil
 from tests.pinned_manifests import build_manifest_rows
 from trusted_router import catalog_ingest
@@ -106,6 +107,64 @@ def test_missing_or_changed_revision_immediately_holds_existing_dated_route(
     assert not catalog_ingest._filter_unserved_provider_endpoints(
         {stale.id: stale, byok.id: byok},
     )
+    # Old authorizations need the exact dated identity, not the still-live
+    # alias sharing its upstream id. Only the frozen settlement path may use it.
+    held, delisted = {}, {}
+    catalog_ingest._supplemental_provider_models_and_endpoints(held=held, delisted=delisted)
+    assert not delisted and set(held) == {stale.id}
+    assert held[stale.id][1].model_id == DATED
+    # At the price that it was sold at, whatever a request froze.
+    assert stale.price_tiers and held[stale.id][1].price_tiers == stale.price_tiers
+
+
+def test_a_held_revision_keeps_its_tariff_through_the_refreshes_that_follow(
+    monkeypatch, tmp_path: Path, catalog_row: dict,
+) -> None:
+    """Beside another route on sale, so that the manifest is rebuilt and not put
+    back by the guard against a mass prune. The alias goes on at other prices."""
+    path = tmp_path / "tinfoil.json"
+    path.write_text(json.dumps({"models": []}))
+    dedicated = {
+        **catalog_row, "id": NATIVE + "-1214", "name": "DeepSeek V4.1 Flash 1214",
+        "description": "DeepSeek V4.1 Flash (1214)",
+        "hugging_face_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    }
+    monkeypatch.setattr(tinfoil, "MANIFEST_PATH", path)
+    monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": [catalog_row, dedicated]})
+
+    def refresh(name: str) -> tuple[dict, dict, dict]:
+        """The dated row, and what a release then sells and holds."""
+        note = tinfoil.write_provider_manifest(tinfoil.fetch())
+        assert not refresh_refused(note)
+        rows = json.loads(path.read_text())["models"]
+        _, endpoints = build_manifest_rows(monkeypatch, tmp_path / name, "tinfoil", rows)
+        held: dict = {}
+        with monkeypatch.context() as reads:
+            reads.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path / name / "served_provider_models")
+            catalog_ingest._supplemental_provider_models_and_endpoints(held=held, delisted={})
+        return next(row for row in rows if row["id"] == DATED), endpoints, held
+
+    route = f"{DATED}@tinfoil/prepaid"
+    first, endpoints, held = refresh("sold")
+    sold = endpoints[route]
+    assert first.get("missing_since") is None and not held
+    catalog_row["description"] = "DeepSeek V4.1 Flash"
+    for at, price in enumerate(("0.75", "0.85")):
+        catalog_row["pricing"] = {
+            "inputTokenPricePer1M": price, "cachedInputTokenPricePer1M": "0.20",
+            "outputTokenPricePer1M": "1.95", "requestPrice": 0,
+        }
+        dated, endpoints, held = refresh(f"held-{at}")
+        assert dated["routable_reason"] == "upstream-revision-unconfirmed" and dated["missing_since"]
+        alias = endpoints[f"{BASE}@tinfoil/prepaid"]
+        assert alias.prompt_price_microdollars_per_million_tokens == round(float(price) * 1_055_000)
+        assert route not in endpoints and set(held) == {route}
+        for field in (
+            "price_tiers", "prompt_price_microdollars_per_million_tokens",
+            "completion_price_microdollars_per_million_tokens", "request_price_microdollars",
+        ):
+            assert getattr(held[route][1], field) == getattr(sold, field), field
+    assert sold.price_tiers[0].prompt_cached_price_microdollars_per_million_tokens == 137_150
 
 
 @pytest.mark.parametrize("change", [

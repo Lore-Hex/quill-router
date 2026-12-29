@@ -24,6 +24,16 @@ const StageDOK = "ok"
 // (stage_d.NOT_STREAMING_SNAPSHOT_REASON).
 const StageDLeasedNotStreaming = "leased_not_streaming"
 
+// StageDLeasedMessages is the reason of a leased /v1/messages request that
+// froze its candidates' prices on its row (stage_d.MESSAGES_SNAPSHOT_REASON).
+const StageDLeasedMessages = "leased_messages"
+
+// LeasedSnapshot reports whether reason names a leased request whose prices
+// are frozen on the row without heartbeats (stage_d.LEASED_SNAPSHOT_REASONS).
+func LeasedSnapshot(reason string) bool {
+	return reason == StageDLeasedNotStreaming || reason == StageDLeasedMessages
+}
+
 // The pricing document's constants (stage_d.py).
 const (
 	pricingDocumentVersion = int64(1)
@@ -60,6 +70,15 @@ func IsChatOrResponsesRoute(routeType *string) bool {
 	}
 	rt := strip(*routeType)
 	return rt == "chat.completions" || rt == "responses"
+}
+
+// IsMessagesRoute reports whether routeType, stripped as Python's Pydantic
+// schema strips strings, is messages.
+func IsMessagesRoute(routeType *string) bool {
+	if routeType == nil {
+		return false
+	}
+	return strip(*routeType) == "messages"
 }
 
 // StageDReasonOf is _stage_d_eligibility_reason (gateway.py), in its order,
