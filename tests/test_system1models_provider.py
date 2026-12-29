@@ -1380,7 +1380,7 @@ def test_legacy_public_links_and_api_ids_resolve_within_same_tier(client, suffix
 @pytest.mark.parametrize("native", ["s1-fast", "s1-fast-2", "s1-pro", "s1-pro-3"])
 async def test_previous_global_ids_use_only_the_matching_eu_endpoint(native):
     from tests.test_decide_models import _authorize
-    from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
+    from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, is_publicly_listed
     from trusted_router.catalog_registry import (
         CATALOG_RESOLVED_AT,
         HELD_PREPAID_SETTLEMENT_ENDPOINTS,
@@ -1402,7 +1402,9 @@ async def test_previous_global_ids_use_only_the_matching_eu_endpoint(native):
             assert response.status_code in {400, 404, 410}
         return
     assert old in HELD_PREPAID_SETTLEMENT_ENDPOINTS
-    assert MODELS[f"decisionmodelsio/{native}"].internal_only
+    legacy = MODELS[f"decisionmodelsio/{native}"]
+    assert not legacy.internal_only and not is_publicly_listed(legacy)
+    assert is_publicly_listed(MODELS[model])
     assert MODEL_ENDPOINTS[endpoint].completion_price_microdollars_per_million_tokens == 0
     for prefix in ("decisionmodelsio", "system1models", "system1models-eu"):
         alias = f"{prefix}/{native}"
