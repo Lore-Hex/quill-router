@@ -108,7 +108,13 @@ def test_wafer_kimi26_stale_feed_preserves_deadline_and_cannot_restore_route(
     assert rows[_KIMI_MODEL].get("routable") is not False
     assert rows[_KIMI_MODEL]["retirement_at"] == "2026-09-18T19:00:00Z"
 
+    # A refresh that fetched before the cutoff and writes at it keeps the date.
+    late = wafer.fetch()
     monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: _KIMI_CUTOFF)
+    wafer.write_provider_manifest(late)
+    rows = {row["id"]: row for row in json.loads(path.read_text())["models"]}
+    assert rows[_KIMI_MODEL]["retirement_at"] == "2026-09-18T19:00:00Z"
+
     after = wafer.fetch()
     assert set(after.prices) == set(ids) - {_KIMI_MODEL}
     assert _KIMI_MODEL not in wafer._DISCOVERED_MANIFEST_ROWS

@@ -277,10 +277,15 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         # Preserve human annotations and routable:false for rows that persist.
         row = dict(existing) if existing is not None else {}
         row.update(discovered)
-        # fetch() drops retired models, so a model that is still here after its
-        # recorded end date has returned to sale.
+        # A model past its recorded end date has returned to sale, unless our
+        # own retirement took effect between fetch() and this write.
+        now = provider_lifecycle._utc_now()
         ended = row.get("retirement_at")
-        if isinstance(ended, str) and datetime.fromisoformat(ended) <= provider_lifecycle._utc_now():
+        if (
+            isinstance(ended, str)
+            and datetime.fromisoformat(ended) <= now
+            and not provider_model_retired(SLUG, model_id, row.get("upstream_id"), at=now)
+        ):
             del row["retirement_at"]
 
         price = result.prices.get(model_id)
