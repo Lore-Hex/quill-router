@@ -83,6 +83,12 @@ def _short_page(rows, number=1):
     ("empty", "1 known models are not in the account catalog: @cf/cloudflare/clef"),
     ("price", "the two account queries disagree on @cf/cloudflare/clef$"),
     ("only-in-one", "the two account queries disagree on @cf/cloudflare/clef-omni$"),
+    ("private", "the two account queries disagree on a private model$"),
+    ("withdrawn-and-price", "the two account queries disagree on @cf/cloudflare/clef$"),
+    ("other-case-task", "the two account queries disagree on @cf/cloudflare/clef-omni$"),
+    ("renamed", "the account catalog spells these another way: @cf/cloudflare/clef-omni$"),
+    ("partial", "invalid short account page"),
+    ("cursor", "invalid short account page"),
     ("extra", "unexpected rows after short page"),
     ("count", "invalid short account page"),
     ("duplicate", "invalid short account page"),
@@ -90,7 +96,9 @@ def _short_page(rows, number=1):
 def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatch, tmp_path, case, error):
     manifest = tmp_path / "cloudflare.json"
     monkeypatch.setattr(cf, "MANIFEST_PATH", manifest)
-    known = ["clef", *{"three-withdrawn": "abc", "four-withdrawn": "abcd"}.get(case, "")]
+    known = ["clef", *{"three-withdrawn": "abc", "four-withdrawn": "abcd", "withdrawn-and-price": "a"}.get(case, "")]
+    if case == "renamed":
+        known.append("clef-omni")
     manifest.write_text(json.dumps({"models": [
         {"id": "cloudflare/" + name, "upstream_id": "@cf/cloudflare/" + name} for name in known
     ]}))
@@ -98,9 +106,15 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
     def handle(req):
         scoped = req.url.params.get("task") == "Text Generation"
         number = int(req.url.params.get("page", "1"))
-        rows = [] if case == "empty" else [_row("clef", 0.15 if case == "price" and scoped else 0.24)]
+        rows = [] if case == "empty" else [_row("clef", 0.15 if case.endswith("price") and scoped else 0.24)]
         if case == "only-in-one" and scoped:
             rows.append(_row("clef-omni"))
+        if case == "private" and scoped:
+            rows.append({**_row("clef-omni"), "name": "someone@example.test/preview"})
+        if case == "other-case-task" and not scoped:
+            rows.append({**_row("clef-omni"), "task": {"name": "text generation"}})
+        if case == "renamed":
+            rows.append(_row("Clef-Omni"))
         if not scoped:
             rows.append({"id": "two", "name": "@cf/embedding", "task": {"name": "Embeddings"}})
         if case == "duplicate":
@@ -108,11 +122,12 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
         if number == 2 and case != "extra":
             rows = []
         response = _short_page(rows, number)
+        body = response.json()
         if case == "count":
-            body = response.json()
             body["result_info"]["count"] += 1
-            return httpx.Response(200, json=body)
-        return response
+        if case == "cursor" and number == 1:
+            body["next_cursor"] = "more"
+        return httpx.Response(206 if case == "partial" and number == 1 else 200, json=body)
 
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
         url = "https://example.test/search?per_page=100"
