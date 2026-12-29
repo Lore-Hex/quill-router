@@ -32,7 +32,7 @@ from scripts.pricing.model_ids import (
     mapped_or_canonical_model_id,
     remember_upstream_id,
 )
-from trusted_router import refreshed_data
+from trusted_router import provider_lifecycle, refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "wafer"
@@ -48,6 +48,7 @@ EXPECTED_MODELS = [
 ]
 
 _NATIVE_TO_OR_ID = {
+    "Ergo": "amazon/ergo",
     "GLM-5.1": "z-ai/glm-5.1",
     "GLM-5.2": "z-ai/glm-5.2",
     "GLM-5.2-Fast": "z-ai/glm-5.2-fast",
@@ -276,6 +277,16 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         # Preserve human annotations and routable:false for rows that persist.
         row = dict(existing) if existing is not None else {}
         row.update(discovered)
+        # A model past its recorded end date has returned to sale, unless our
+        # own retirement took effect between fetch() and this write.
+        now = provider_lifecycle._utc_now()
+        ended = row.get("retirement_at")
+        if (
+            isinstance(ended, str)
+            and datetime.fromisoformat(ended) <= now
+            and not provider_model_retired(SLUG, model_id, row.get("upstream_id"), at=now)
+        ):
+            del row["retirement_at"]
 
         price = result.prices.get(model_id)
         if price is not None:
