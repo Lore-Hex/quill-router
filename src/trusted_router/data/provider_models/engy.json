@@ -244,7 +244,7 @@
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 240000,
       "cached_input_token_price_per_m": 6000,
-      "max_output_tokens": 65536
+      "max_output_tokens": 393216
     },
     {
       "display_name": "deepseek-v4.1-flash-1017",
@@ -274,7 +274,7 @@
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 240000,
       "cached_input_token_price_per_m": 6000,
-      "max_output_tokens": 65536
+      "max_output_tokens": 393216
     },
     {
       "display_name": "kimi-k3.1-pro",
@@ -323,7 +323,7 @@
       "status": 1,
       "id": "deepseek/deepseek-v4.1-flash-1214",
       "upstream_id": "deepseek-v4.1-flash-1214",
-      "context_length": 1376256,
+      "context_length": 1048576,
       "routable": true,
       "supported_features": [
         "chat",
@@ -397,6 +397,6 @@
       "cached_input_token_price_per_m": 130000
     }
   ],
-  "generated_at": "2026-12-29T14:46:29Z",
+  "generated_at": "2026-12-29T16:09:34Z",
   "model_count": 13
 }
