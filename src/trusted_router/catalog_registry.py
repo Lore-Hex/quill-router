@@ -1043,9 +1043,12 @@ DELISTED_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {
 # settlement needs the prices its authorization froze. Credential-gated chat
 # routes dropped in this region by apply_gateway_admission_holds go here too.
 HELD_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {}
+# Those of them that their provider's list no longer has. Their tariff is the
+# last one they were sold at, so it also prices a settlement that froze none.
+UNLISTED_CHAT_SETTLEMENT_ENDPOINTS: set[str] = set()
 _SUPPLEMENTAL_MODELS, _SUPPLEMENTAL_ENDPOINTS = _supplemental_provider_models_and_endpoints(
     at=CATALOG_RESOLVED_AT, delisted=DELISTED_CHAT_SETTLEMENT_ROUTES,
-    held=HELD_CHAT_SETTLEMENT_ROUTES,
+    held=HELD_CHAT_SETTLEMENT_ROUTES, unlisted=UNLISTED_CHAT_SETTLEMENT_ENDPOINTS,
 )
 _HELD_DECISION_MODELS, _HELD_DECISION_ENDPOINTS = _supplemental_provider_models_and_endpoints(
     at=CATALOG_RESOLVED_AT, held_decisions_only=True,

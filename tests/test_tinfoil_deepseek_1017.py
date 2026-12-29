@@ -114,6 +114,49 @@ def test_missing_or_changed_revision_immediately_holds_existing_dated_route(
     assert held[stale.id][1].model_id == DATED
 
 
+def test_the_held_revision_keeps_the_price_it_was_sold_at_for_requests_already_running(
+    monkeypatch, tmp_path: Path, catalog_row: dict,
+) -> None:
+    """A request authorized before the hold that froze no price settles at the
+    row's. That holds while the row is dated, which the refresh says of a row
+    that the list no longer has, and not once a list names the revision again."""
+    path = tmp_path / "tinfoil.json"
+    path.write_text(json.dumps({"models": []}))
+    monkeypatch.setattr(tinfoil, "MANIFEST_PATH", path)
+    others = [{**catalog_row, "id": native, "description": native}
+              for native in ("kimi-k3", "glm-5-1", "glm-5-3", "llama3-3-70b", "gemma4-31b")]
+    monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": [catalog_row, *others]})
+    route = f"{DATED}@tinfoil/prepaid"
+
+    def refreshed(price: str, description: str) -> tuple[dict, dict, dict, set[str]]:
+        catalog_row.update(description=description, pricing={**catalog_row["pricing"], "inputTokenPricePer1M": price})
+        tinfoil.write_provider_manifest(tinfoil.fetch())
+        rows = json.loads(path.read_text())["models"]
+        delisted: dict = {}
+        held: dict = {}
+        unlisted: set[str] = set()
+        with monkeypatch.context() as patch:
+            patch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
+            _, live = catalog_ingest._supplemental_provider_models_and_endpoints(
+                delisted=delisted, held=held, unlisted=unlisted,
+            )
+        assert not delisted
+        return next(row for row in rows if row["id"] == DATED), live, held, unlisted
+
+    _, live, held, unlisted = refreshed("0.65", "DeepSeek V4.1 Flash (1017)")
+    sold = live[route]
+    assert not held and not unlisted
+    # At once, and also when the list gives the undated model a new price.
+    for price in ("0.65", "0.75", "0.75"):
+        row, live, held, unlisted = refreshed(price, "DeepSeek V4.1 Flash (1214)")
+        assert row["missing_since"] and route not in live and set(held) == unlisted == {route}
+        assert (held[route][1].price_tiers, held[route][1].upstream_id) == (sold.price_tiers, sold.upstream_id)
+    row, live, held, unlisted = refreshed("0.75", "DeepSeek V4.1 Flash (1017)")
+    assert row["input_token_price_per_m"] == 750_000 and "missing_since" not in row
+    # The hold stays until somebody lifts it, and only frozen prices settle on it.
+    assert set(held) == {route} and not unlisted
+
+
 @pytest.mark.parametrize("change", [
     {"id": "unrelated-model"},
     {"pricing": {}},
