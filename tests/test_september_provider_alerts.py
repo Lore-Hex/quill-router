@@ -14,6 +14,7 @@ from trusted_router.catalog import MODEL_ENDPOINTS, endpoints_for_model
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.catalog_ingest import _filter_unserved_provider_endpoints
 from trusted_router.provider_contracts import provider_model_operator_held
+from trusted_router.provider_manifest_policy import provider_manifest_row_price_is_valid
 
 _CONFIRMED_UNAVAILABLE_ROUTES = [
     ("morph", "qwen/qwen3.6-27b"),
@@ -66,13 +67,16 @@ def test_confirmed_unavailable_routes_models_remain_served_elsewhere(
 def _assert_served_elsewhere(provider: str, model: str) -> None:
     """Another provider serves the model, or would but for the refresh's timed
     hold, which ends by itself: that is a warning. A provider that is dropping the
-    model (missing_since) or has no price for it does not come back by itself."""
+    model (missing_since) or has no price for it does not come back by itself. What
+    else ends during a hold, such as a retirement, is told when the hold is over."""
     if any(endpoint.provider != provider for endpoint in endpoints_for_model(model)):
         return
     for path in sorted(provider_holds._PROVIDER_MODELS_DIR.glob("*.json")):
         rows = provider_holds.committed_rows(path.stem, model)
         if path.stem != provider and rows and all(
-            not row.get("missing_since") and row.get("input_token_price_per_m") for row in rows
+            not row.get("missing_since")
+            and provider_manifest_row_price_is_valid(row | {"routable": True, "routable_reason": None})
+            for row in rows
         ):
             with contextlib.suppress(AssertionError):
                 assert_still_served(f"{model}@{path.stem}/prepaid", timed_hold_only=True)
@@ -82,7 +86,8 @@ def _assert_served_elsewhere(provider: str, model: str) -> None:
 
 def _held_row(**fields: Any) -> dict[str, Any]:
     return {
-        "id": "vendor/model", "routable": False, "input_token_price_per_m": 1,
+        "id": "vendor/model", "model_type": "chat", "routable": False,
+        "input_token_price_per_m": 1, "output_token_price_per_m": 1,
         "routable_reason": "provider-route-unserved",
         "unserved_prior_routable": True, "unserved_hold_count": 1,
         "unserved_held_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -98,7 +103,8 @@ def _write_rows(folder: Path, monkeypatch: pytest.MonkeyPatch, **providers: list
 def test_a_timed_hold_at_the_last_host_is_a_warning(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    _write_rows(tmp_path, monkeypatch, reseller=[_held_row()], other=[_held_row()])
+    _write_rows(tmp_path, monkeypatch, reseller=[_held_row()], dropped=[_held_row(missing_since="2026-11-01")],
+                gone=[_held_row(routable_reason="price-unavailable")], other=[_held_row()])
     with pytest.warns(UserWarning, match="vendor/model@other/prepaid is not served: .*held until"):
         _assert_served_elsewhere("reseller", "vendor/model")
 
@@ -112,10 +118,13 @@ def test_a_timed_hold_at_the_last_host_is_a_warning(
         [_held_row(missing_since="2026-11-01")],
         [_held_row(routable_reason="delisted-upstream", missing_since="2026-11-01")],
         [_held_row(input_token_price_per_m=None)],
+        [_held_row(output_token_price_per_m=None)],
         [_held_row(routable_reason="price-unavailable")],
         [_held_row(), _held_row(routable_reason="price-unavailable")],
+        [_held_row(), _held_row(missing_since="2026-11-01")],
     ],
-    ids=["none", "another-model", "overdue", "going", "gone", "no-price", "price-reason", "one-of-two"],
+    ids=["none", "another-model", "overdue", "going", "gone", "no-input-price", "no-output-price",
+         "price-reason", "one-of-two", "one-of-two-going"],
 )
 def test_nothing_else_explains_a_model_served_nowhere(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rows: list[dict[str, Any]],
@@ -139,6 +148,9 @@ def test_an_endpoint_counts_only_while_it_is_served(
     monkeypatch.setitem(MODEL_ENDPOINTS, route.id, route)
     monkeypatch.setitem(globals(), "endpoints_for_model", lambda _model: [route])
     _assert_served_elsewhere("reseller", "vendor/model")
+    # The one provider's own route is not elsewhere.
+    with pytest.raises(pytest.fail.Exception, match="must not retire"):
+        _assert_served_elsewhere("other", "vendor/model")
     monkeypatch.setitem(globals(), "endpoints_for_model", lambda _model: [])
     with pytest.raises(pytest.fail.Exception, match="must not retire"):
         _assert_served_elsewhere("reseller", "vendor/model")
