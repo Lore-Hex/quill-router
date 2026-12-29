@@ -169,7 +169,7 @@ class RouteNotice:
             return f"It stops working. {switch}"
         sentence = (
             f"{self.impact.provider_count} other providers still serve it; "
-            "requests switch automatically."
+            f"requests switch automatically unless you restricted them to {self.provider_label}."
         )
         for label in self.impact.privacy_losses:
             short = label.split(" (", 1)[0]
