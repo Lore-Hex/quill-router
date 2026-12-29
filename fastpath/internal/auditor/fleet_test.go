@@ -1,6 +1,7 @@
 package auditor
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -588,6 +589,50 @@ func TestAWorkspaceWhoseChecksKeepFailingIsTold(t *testing.T) {
 				f.store.due = nil
 			}
 		}, []string{failing + "3h0m0s", failing + "4h0m0s"}},
+		// Tried first a fifth of a second into its pass, after another one, it
+		// is that much short of three hours at the pass three hours later.
+		{"just short of three hours", func(int) bool { return false }, func(f *fleetFixture, pass int) {
+			f.store.due = []store.FleetWorkspace{{Workspace: "w", Enabled: true}}
+			switch pass {
+			case 0:
+				f.store.due = append(f.store.due, store.FleetWorkspace{Workspace: "a", Enabled: true})
+			case 1: // an hour after the first pass began, not ended
+				f.clock.advance(-time.Second / 5)
+			}
+		}, []string{failing + "4h0m0s", failing + "5h0m0s", failing + "6h0m0s", failing + "7h0m0s"}},
+		// Its winners check alone fails, each time after a read that was good,
+		// from the first pass to the fifth; the first also reads closed leases
+		// that it needs not read again.
+		{"the winners after a good read", func(pass int) bool { return pass%2 == 0 }, func(f *fleetFixture, pass int) {
+			f.store.failing = nil
+			live := bookings("live", 20)
+			for i := range live {
+				live[i].Closed = false
+			}
+			f.store.leases = map[string][]store.LeaseBooking{"w": append(live, bookings("closed", 21)...)}
+			f.store.onRead = func(_ context.Context, leases []string) error {
+				if pass < 5 && leases[0] == "closed-20" {
+					return context.DeadlineExceeded
+				}
+				return nil
+			}
+		}, []string{failing + "3h0m0s", failing + "4h0m0s"}},
+		// The hour of each pass but the fifth is over before its leases are
+		// read, a third of an hour each time, and the next begins an hour later.
+		{"the winners take more than the hour", func(pass int) bool { return pass%2 == 0 }, func(f *fleetFixture, pass int) {
+			f.store.failing, f.store.leases = nil, nil
+			if pass != 4 {
+				live := bookings("live", 100)
+				for i := range live {
+					live[i].Closed = false
+				}
+				f.store.leases = map[string][]store.LeaseBooking{"w": live}
+			}
+			f.store.onRead = func(context.Context, []string) error {
+				f.clock.advance(20 * time.Minute)
+				return nil
+			}
+		}, []string{failing + "3h0m0s", failing + "5h0m0s", failing + "7h0m0s", failing + "3h0m0s", failing + "5h0m0s"}},
 		// The hours count from the first try, ten minutes into its pass,
 		// and not from that pass's beginning.
 		{"first tried late in a pass", func(int) bool { return false }, func(f *fleetFixture, pass int) {
@@ -846,6 +891,20 @@ func TestAClosedLeasesWinnersAreReadOnce(t *testing.T) {
 		f.store.leases["w"] = grown
 		pass("one closed", []string{"live-b", "live-c", "live-a"})
 		pass("and is read once", []string{"live-b", "live-c"})
+		// A list that can't be read leaves what was checked as it was.
+		f.store.onCheck = func(_ context.Context, check, workspace string) error {
+			if check == "bookings" && workspace == "w" {
+				return errors.New("unavailable")
+			}
+			return nil
+		}
+		f.clock.advance(time.Hour)
+		fl.round(ctx)
+		if got := f.store.reads(); len(got) != 0 {
+			t.Fatalf("without the list: read %q", got)
+		}
+		f.store.onCheck = nil
+		pass("the list back", []string{"live-b", "live-c"})
 		for what, change := range map[string]func(*store.LeaseBooking){
 			"the version": func(l *store.LeaseBooking) { l.Version++ },
 			"consumed":    func(l *store.LeaseBooking) { l.Consumed++ },
@@ -1026,7 +1085,7 @@ func answersIn(ctx context.Context, took time.Duration) error {
 // the same; the list of the leases has its own; and what is left of the
 // pass's hour, counted from the pass's beginning and not from a workspace's,
 // ends any of them sooner. A workspace one of whose checks was ended is not
-// audited.
+// audited, and the journal has one line of it, for that check.
 func TestTheChecksHaveTheirDeadlines(t *testing.T) {
 	const s = time.Second
 	for _, tc := range []struct {
@@ -1038,25 +1097,31 @@ func TestTheChecksHaveTheirDeadlines(t *testing.T) {
 		want  time.Duration
 		reads int
 		sum   string
+		// ended is the check that the journal names, none when all are done.
+		ended string
+		// deadline is the configured one, ten seconds when it is not here.
+		deadline time.Duration
 	}{
 		{"all in time", time.Hour, map[string]time.Duration{"a identity": 4 * s, "a booked_usage": 3 * s, "a sums": 2 * s,
-			"a bookings": 9 * s, "a winners": 9 * s}, 27 * s, 1, "audited=2 leased_due=0 leased_audited=0 faults=0 failed=0"},
+			"a bookings": 9 * s, "a winners": 9 * s}, 27 * s, 1, "audited=2 leased_due=0 leased_audited=0 faults=0 failed=0", "", 0},
 		{"the first hangs", time.Hour, map[string]time.Duration{"a identity": -1, "a winners": 9 * s}, 19 * s, 1,
-			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1"},
+			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckIdentity, 0},
+		{"with another Deadline", time.Hour, map[string]time.Duration{"a identity": -1, "a bookings": 6 * s, "a winners": 6 * s},
+			19 * s, 1, "audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckIdentity, 7 * s},
 		{"the second hangs", time.Hour, map[string]time.Duration{"a identity": 4 * s, "a booked_usage": -1, "a winners": 9 * s},
-			19 * s, 1, "audited=1 leased_due=0 leased_audited=0 faults=0 failed=1"},
+			19 * s, 1, "audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckBookedUsage, 0},
 		{"the last of the three hangs", time.Hour, map[string]time.Duration{"a identity": 4 * s, "a booked_usage": 3 * s,
-			"a sums": -1, "a winners": 9 * s}, 19 * s, 1, "audited=1 leased_due=0 leased_audited=0 faults=0 failed=1"},
+			"a sums": -1, "a winners": 9 * s}, 19 * s, 1, "audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckSums, 0},
 		{"the list hangs", time.Hour, map[string]time.Duration{"a identity": 9 * s, "a bookings": -1}, 19 * s, 0,
-			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1"},
+			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckWinners, 0},
 		{"the pass ends in the three", 12 * s, map[string]time.Duration{"a winners": 8 * s, "b identity": -1}, 12 * s, 1,
-			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1"},
+			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckIdentity, 0},
 		{"the pass ends in the list", 12 * s, map[string]time.Duration{"a winners": 8 * s, "b bookings": -1}, 12 * s, 1,
-			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1"},
+			"audited=1 leased_due=0 leased_audited=0 faults=0 failed=1", CheckWinners, 0},
 		{"the pass ends in a read", 12 * s, map[string]time.Duration{"a sums": 8 * s, "a winners": 9 * s}, 12 * s, 1,
-			"audited=0 leased_due=0 leased_audited=0 faults=0 failed=1"},
+			"audited=0 leased_due=0 leased_audited=0 faults=0 failed=1", CheckWinners, 0},
 		{"a read ends just before the pass", 12 * s, map[string]time.Duration{"a sums": 4 * s, "a winners": 8*s - 1}, 12*s - 1, 1,
-			"audited=2 leased_due=0 leased_audited=0 faults=0 failed=0"},
+			"audited=2 leased_due=0 leased_audited=0 faults=0 failed=0", "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
@@ -1069,7 +1134,7 @@ func TestTheChecksHaveTheirDeadlines(t *testing.T) {
 				}
 				f.store.onRead = func(ctx context.Context, _ []string) error { return answersIn(ctx, tc.took["a winners"]) }
 				fl := f.fleet(t, "node-a", func(c *FleetConfig) {
-					c.Clock, c.Every = time.Now, tc.every
+					c.Clock, c.Every, c.Deadline = time.Now, tc.every, cmp.Or(tc.deadline, 10*s)
 					c.sleep = func(context.Context, time.Duration) error { return nil }
 				})
 				began := time.Now()
@@ -1082,6 +1147,14 @@ func TestTheChecksHaveTheirDeadlines(t *testing.T) {
 				}
 				if sums := f.summaries(); len(sums) != 1 || !says(sums[0], tc.sum) {
 					t.Errorf("summary %q, want %q", sums, tc.sum)
+				}
+				// The checks whose time that one took say nothing.
+				lines := slices.DeleteFunc(slices.Clone(f.lines), func(l string) bool {
+					return strings.HasPrefix(l, "fastpath fleet audit: ")
+				})
+				if tc.ended == "" && len(lines) != 0 || tc.ended != "" && (len(lines) != 1 ||
+					!strings.Contains(lines[0], tc.ended+" check") || !strings.HasSuffix(lines[0], " DeadlineExceeded")) {
+					t.Errorf("logged %q, want one line of the %s check", lines, tc.ended)
 				}
 			})
 		})
@@ -1468,8 +1541,7 @@ func TestTheLinesNeverGoQuietForAPass(t *testing.T) {
 // TestAFailingWorkspaceTakesItsTurn: a workspace whose checks keep failing
 // is never audited, but it was tried, so the rotation passes it by until
 // the others have had their turn, rather than putting it first in every
-// pass; the tries are the tenure's; and it is still told stale from its
-// last audit, not its last try.
+// pass; and the tries are the tenure's.
 func TestAFailingWorkspaceTakesItsTurn(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		ctx := context.Background()
@@ -1497,17 +1569,6 @@ func TestAFailingWorkspaceTakesItsTurn(t *testing.T) {
 		fl.round(ctx)
 		if got, want := f.store.audited(), []string{"l", "r-a", "r-b"}; !slices.Equal(got, want) {
 			t.Fatalf("the key taken back: audited %v, want %v", got, want)
-		}
-		// Leased and failing every try: told stale from when it was first
-		// seen, however often it was tried.
-		f.store.due[1].Leased = true
-		f.store.reset()
-		for f.store.due[1].Leased && len(f.told()) == 0 && f.clock.now().Before(time.Date(2026, 11, 6, 4, 0, 0, 0, time.UTC)) {
-			f.clock.advance(time.Minute)
-			fl.round(ctx)
-		}
-		if got := f.told(); len(got) == 0 || !strings.HasPrefix(got[0], "fleet_audit_stale r-a: ") {
-			t.Fatalf("the failing workspace, tried every pass: told %q", got)
 		}
 	})
 }
