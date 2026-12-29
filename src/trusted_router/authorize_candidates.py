@@ -744,8 +744,9 @@ def openai_lowered_ultrafast_endpoint(
         return None
     base = f"{OPENAI_ULTRAFAST_BASE_MODELS[endpoint.model_id]}@{endpoint.id.partition('@')[2]}"
     # A base route that takes no new requests still has the lower price.
-    held = catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES.get(base)
-    return endpoint_for_id(base) or (held[1] if held else None)
+    archived = (catalog_registry.DELISTED_CHAT_SETTLEMENT_ROUTES.get(base)
+                or catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES.get(base))
+    return endpoint_for_id(base) or (archived[1] if archived else None)
 
 
 def endpoint_cost_microdollars(

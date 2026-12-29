@@ -172,7 +172,7 @@ def _ultrafast_prices(document: str) -> dict[str, ModelPrice]:
     lines = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in tables[0].splitlines()]
     header = [cell.casefold() for cell in lines[0]]
     columns = [f"{context} context {kind}" for context in ("short", "long")
-               for kind in ("input", "output", "cached input")]
+               for kind in ("input", "output", "cached input", "30m write")]
     if len(set(header)) != len(header) or not {"model", *columns} <= set(header):
         return {}
     prices: dict[str, ModelPrice] = {}
@@ -186,10 +186,15 @@ def _ultrafast_prices(document: str) -> dict[str, ModelPrice]:
         rates = [int(Decimal(row[column][1:]) * 1_000_000) for column in columns]
         if min(rates) <= 0:
             continue
+        # A cache write is charged at 1.25 times the input rate, which the page
+        # must still say, and a read never costs more than the input.
+        short, long = rates[:4], rates[4:]
+        if any(4 * write != 5 * prompt or cached > prompt for prompt, _, cached, write in (short, long)):
+            continue
         price = ModelPrice(tiers=[
             PriceTier(max_prompt_tokens=limit, prompt_micro_per_m=prompt,
                       completion_micro_per_m=completion, prompt_cached_micro_per_m=cached)
-            for limit, (prompt, completion, cached) in ((272_000, rates[:3]), (None, rates[3:]))
+            for limit, (prompt, completion, cached, _) in ((272_000, short), (None, long))
         ])
         # The shared check of every other price: these are read after it ran.
         if not validate({model_id: price}, []):
@@ -214,7 +219,11 @@ def probe_openai_ultrafast(*, api_key: str, model: str) -> bool:
         return (
             data.get("status") == "completed" and data.get("service_tier") == "ultrafast"
             and re.fullmatch(re.escape(model) + r"(-\d{4}-\d{2}-\d{2})?", str(data.get("model"))) is not None
-            and any(item.get("type") == "message" for item in data.get("output") or [])
+            and any(
+                part.get("type") == "output_text" and part.get("text", "").strip()
+                for item in data.get("output") or [] if item.get("type") == "message"
+                for part in item.get("content") or []
+            )
             and all(type(usage.get(name)) is int and usage[name] > 0 for name in ("input_tokens", "output_tokens"))
         )
     except (httpx.HTTPError, ValueError, TypeError, AttributeError):

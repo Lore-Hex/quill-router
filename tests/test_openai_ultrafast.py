@@ -72,6 +72,9 @@ def test_the_price_is_the_ultrafast_table_and_no_other() -> None:
     PAGE.replace(NEW_ROW, NEW_ROW.replace("$120.00", "-", 1)),
     PAGE.replace(NEW_ROW, NEW_ROW.replace("$24.00", "$0.00")),
     PAGE.replace(NEW_ROW, NEW_ROW.replace("$120.00", "$99999", 1)),
+    PAGE.replace(NEW_ROW, NEW_ROW.replace("$2.40", "$99999")),
+    PAGE.replace(NEW_ROW, NEW_ROW.replace("$30.00", "-")),
+    PAGE.replace(NEW_ROW, NEW_ROW.replace("$30.00", "$36.00")),
     PAGE.replace(NEW_ROW, NEW_ROW.replace("| $24.00 ", "")),
     PAGE.replace("Short context output", "Short context something"),
     PAGE.replace("Short context 30m write", "Short context input"),
@@ -142,7 +145,8 @@ def test_a_failed_call_a_missing_price_or_a_missing_model_is_not_sold(monkeypatc
     assert ULTRA not in rows and calls == ["gpt-6-astra"]
 
 
-ANSWER = {"status": "completed", "service_tier": "ultrafast", "model": "gpt-6.2-astra", "output": [{"type": "message"}],
+ANSWER = {"status": "completed", "service_tier": "ultrafast", "model": "gpt-6.2-astra", "output": [
+    {"type": "reasoning"}, {"type": "message", "content": [{"type": "output_text", "text": "PONG"}]}],
            "usage": {"input_tokens": 9, "output_tokens": 5}}
 
 
@@ -153,6 +157,9 @@ ANSWER = {"status": "completed", "service_tier": "ultrafast", "model": "gpt-6.2-
     (ANSWER | {"service_tier": "default"}, False),
     (ANSWER | {"status": "incomplete"}, False),
     (ANSWER | {"output": []}, False),
+    (ANSWER | {"output": [{"type": "message", "content": []}]}, False),
+    (ANSWER | {"output": [{"type": "message", "content": [{"type": "output_text", "text": " "}]}]}, False),
+    (ANSWER | {"output": [{"type": "message", "content": [{"type": "refusal", "refusal": "No."}]}]}, False),
     (ANSWER | {"usage": None}, False),
     (ANSWER | {"usage": {"input_tokens": 9, "output_tokens": 0}}, False),
     ({"status": "completed", "service_tier": "ultrafast"}, False),
@@ -255,8 +262,11 @@ def test_the_base_price_outlives_the_base_route(on_sale: None, monkeypatch) -> N
     lowered = authorize_candidates.openai_lowered_ultrafast_endpoint
     assert lowered(ultra, "default") == standard and lowered(ultra, None) is None and lowered(standard, "default") is None
     monkeypatch.setattr(authorize_candidates, "endpoint_for_id", lambda _id: None)
-    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {standard.id: (None, standard)})
-    assert lowered(ultra, "default") == standard
+    assert lowered(ultra, "default") is None
+    for table in ("HELD_CHAT_SETTLEMENT_ROUTES", "DELISTED_CHAT_SETTLEMENT_ROUTES"):
+        with monkeypatch.context() as patch:
+            patch.setattr(catalog_registry, table, {standard.id: (None, standard)})
+            assert lowered(ultra, "default") == standard
 
 
 def test_a_catalog_without_the_tier_does_not_list_it(on_sale: None) -> None:
