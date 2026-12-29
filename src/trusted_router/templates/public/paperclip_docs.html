@@ -28,12 +28,13 @@
 <p>To use more than one kind of agent, add one connection for each API format. They can share the same key.</p>
 </section>
 <section class="content-section" id="models"><h2>Which model to choose</h2>
+<p><strong>Claude Code agents need a Claude model</strong>, such as <code>anthropic/claude-sonnet-5.5</code>. The Messages API does not accept the routes below. Codex, OpenCode and Hermes agents can use any of them.</p>
 <div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
 <tr>{% call cell("Model ID", true) %}<code>trustedrouter/auto</code>{% endcall %}{% call cell("What it does") %}TrustedRouter picks a model and provider for each request.{% endcall %}</tr>
 <tr>{% call cell("Model ID", true) %}<code>trustedrouter/zdr</code>{% endcall %}{% call cell("What it does") %}Routes only to providers with zero data retention.{% endcall %}</tr>
 <tr>{% call cell("Model ID", true) %}<code>trustedrouter/e2e</code>{% endcall %}{% call cell("What it does") %}Routes only to end-to-end encrypted providers.{% endcall %}</tr>
 </tbody></table></div>
-<p>These routes can change models between requests. For an agent that should behave the same way each day, name one model from the <a href="/models">catalog</a>. Claude Code agents need a Claude model, such as <code>anthropic/claude-sonnet-5.5</code>.</p>
+<p>These routes can change models between requests. For an agent that should behave the same way each day, name one model from the <a href="/models">catalog</a>.</p>
 </section>
 <section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
 <ul>

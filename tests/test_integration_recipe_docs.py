@@ -1,6 +1,7 @@
 """Setup guides for apps that reach TrustedRouter through their generic
 OpenAI-compatible provider (term-llm, Freefall, open-multi-agent, Capy, Paperclip), plus
-Claude Desktop, which reaches the Anthropic Messages API through its gateway mode."""
+Claude Desktop, which reaches the Anthropic Messages API through its gateway mode.
+Paperclip's Claude Code agents use the Messages API too."""
 
 from __future__ import annotations
 
