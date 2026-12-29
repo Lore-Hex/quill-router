@@ -3462,6 +3462,21 @@ def test_video_tariff_persists_without_stage_d_enrollment(
     assert stored.heartbeat_seq is None
 
 
+def test_the_fingerprint_of_the_prices_persists_as_the_first_request_had_it(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    kh = f"tariffs-{unique}"
+    first = _authorize(store, workspace_id, kh, idempotency_key=unique, candidate_tariffs="0123456789ab")
+    second = _authorize(store, workspace_id, kh, idempotency_key=unique, candidate_tariffs="ba9876543210")
+    assert first.id == second.id  # type: ignore[attr-defined]
+    stored = store.get_gateway_authorization(first.id)  # type: ignore[attr-defined]
+    assert stored is not None and stored.candidate_tariffs == "0123456789ab"
+    assert second.candidate_tariffs == "0123456789ab"  # type: ignore[attr-defined]
+    untold = _authorize(store, workspace_id, f"untold-{unique}")
+    stored = store.get_gateway_authorization(untold.id)  # type: ignore[attr-defined]
+    assert stored is not None and stored.candidate_tariffs is None
+
+
 def test_speech_tariff_persists_without_heartbeat_enrollment(
     store: Store, workspace_id: str, unique: str
 ) -> None:

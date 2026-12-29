@@ -29,6 +29,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 from starlette.types import Scope
@@ -210,6 +211,7 @@ from trusted_router.services.trust_release import (
     validated_aws_metadata,
     validated_azure_metadata,
 )
+from trusted_router.services.twenty_enterprise import record_enterprise_request
 from trusted_router.storage import STORE
 from trusted_router.storage_models import (
     ProviderBenchmarkSample,
@@ -1004,11 +1006,17 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
                                          properties={"requester_domain": requester_domain})
     elif payload.get("tracking_disabled") is not True:
         log_browser_funnel_event(request, event, requester_domain=requester_domain)
+    crm = None
+    if settings.twenty_enterprise_enabled and settings.twenty_api_key:
+        # After the response: neither the lead, already mailed, nor the
+        # visitor's document waits for the CRM.
+        crm = BackgroundTask(record_enterprise_request, email, resource, api_key=settings.twenty_api_key)
     return FileResponse(
         asset,
         media_type=media_type,
         filename=asset.name,
         headers=headers,
+        background=crm,
     )
 
 

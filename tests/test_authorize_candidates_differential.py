@@ -54,6 +54,7 @@ from starlette.requests import Request
 from tests.gateway_origin_contract import CREDENTIAL_REGIONS, reviewed_regions
 from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
+from tests.settle_budget_clock import pin_settle_handler_budgets
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
 from trusted_router import config
 from trusted_router.catalog import META_MODEL_IDS, MODELS, NAMED_DECISION_MODEL_PROVIDERS
@@ -575,6 +576,8 @@ def _compare(cases: list[dict[str, Any]], backend: str, monkeypatch: pytest.Monk
     clock = _fixed_clock()
     monkeypatch.setattr(gateway, "dt", clock)
     monkeypatch.setattr(FROZEN_GATEWAY, "dt", clock)
+    # The typed store's budget is spent by no real time.
+    pin_settle_handler_budgets(monkeypatch)
     statuses: dict[int, int] = {}
     messages: set[str] = set()
     mismatches = []
@@ -585,7 +588,7 @@ def _compare(cases: list[dict[str, Any]], backend: str, monkeypatch: pytest.Monk
             except ValidationError:
                 continue
             old = _strip_store_clock(_run(FROZEN_GATEWAY, case, backend, monkeypatch, caplog))
-            new = _strip_store_clock(_run(gateway, case, backend, monkeypatch, caplog))
+            new = _without_fingerprints(_strip_store_clock(_run(gateway, case, backend, monkeypatch, caplog)))
             if old != new:
                 mismatches.append((index, case, old, new))
             outcome = json.loads(new)
@@ -618,6 +621,21 @@ def _strip_store_clock(text: str) -> str:
         for name in ("updated_at", "expires_at", "reservation_expires_at"):
             stored.pop(name, None)
     return json.dumps(_without_durations(outcome), sort_keys=True)
+
+
+def _without_fingerprints(text: str) -> str:
+    """The frozen route tells no fingerprint of its prices. The route of now tells
+    one for each candidate of a request whose prices it does not freeze."""
+    outcome = json.loads(text)
+    if stored := outcome.get("stored"):
+        frozen = stored["pricing_snapshot"] is not None or stored["video_pricing_snapshot"] is not None
+        told, stored["candidate_tariffs"] = stored["candidate_tariffs"], None
+        if frozen:
+            assert told is None, stored
+        else:
+            assert re.fullmatch("([0-9a-f]{12})+", told)
+            assert len(told) == 12 * len(stored["candidate_endpoint_ids"]), stored
+    return json.dumps(outcome, sort_keys=True)
 
 
 def _without_durations(value: Any) -> Any:

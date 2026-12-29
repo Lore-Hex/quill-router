@@ -826,6 +826,7 @@ class _SdkLeasedDatabase:
         self.spanner_api = SimpleNamespace(
             execute_streaming_sql=self._recorded(self._execute_streaming_sql),
             execute_batch_dml=self._recorded(self._execute_batch_dml),
+            execute_sql=self._recorded(self._execute_sql),
             begin_transaction=self._recorded(self._begin_transaction),
             commit=self._recorded(self._commit),
             rollback=self._recorded(self._rollback),
@@ -977,6 +978,15 @@ class _SdkLeasedDatabase:
             status=Status(code=status.code, message=status.message),
             result_sets=[ResultSet(stats=ResultSetStats(row_count_exact=c)) for c in counts],
         )
+
+    def _execute_sql(self, **kwargs: Any) -> ResultSet:
+        """One statement that changes rows, in a transaction that has begun."""
+        self.calls.append("update")
+        request = kwargs["request"]
+        count = self._staged[bytes(request.transaction.id)].execute_update(
+            request.sql, params=self._decode_params(request, request.param_types), param_types=request.param_types,
+        )
+        return ResultSet(stats=ResultSetStats(row_count_exact=count))
 
     def _commit(self, **kwargs: Any) -> CommitResponse:
         self.calls.append("commit")

@@ -1454,6 +1454,9 @@ def test_not_streaming_freezes_prices_on_leased_row_without_changing_answer(
     baseline_row = store.get_gateway_authorization(baseline["authorization_id"])
     assert baseline_row is not None
     assert baseline_row.pricing_snapshot is None
+    # Admitted by a lease: its row has nothing that a node's own would not have.
+    assert baseline_row.fastpath_envelope == "sealed-pilot"
+    assert baseline_row.candidate_tariffs is None
     assert baseline_row.heartbeat_seq is None
     assert baseline_row.stage_d_reason == "not_streaming"
     assert baseline_row.lease_mark is None
@@ -1471,6 +1474,7 @@ def test_not_streaming_freezes_prices_on_leased_row_without_changing_answer(
     assert row.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
     assert row.pricing_snapshot is not None
     assert parse_pricing_snapshot(row.pricing_snapshot)["candidates"]
+    assert row.candidate_tariffs is None
     assert row.heartbeat_seq == 0
     assert row.lease_mark == "settle"
 

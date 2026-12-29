@@ -171,6 +171,10 @@ DEEPINFRA_INKLING_SMALL_RETIREMENT_AT = datetime(2026, 12, 24, 14, 22, tzinfo=UT
 # (its public model list: deprecated 1799055152, 32 seconds later) and then
 # redirects it to the different model inclusionAI/Ling-3.3-flash.
 DEEPINFRA_LING_32_FLASH_RETIREMENT_AT = datetime(2027, 1, 4, 9, 32, tzinfo=UTC)
+# DeepInfra deprecates tencent/Hy4-flash at 02:20 UTC on 5 Jan 2027 (its public
+# model list: deprecated 1799115647, 47 seconds later) and then redirects it to
+# the different model tencent/Hy4.1-flash.
+DEEPINFRA_HY4_FLASH_RETIREMENT_AT = datetime(2027, 1, 5, 2, 20, tzinfo=UTC)
 # Decart's December 2026 changelog retires Lucy Image 2 (lucy-image-2 and its
 # aliases) with no replacement image-editing model; POST
 # /v1/generate/lucy-image-2 returns HTTP 410 Gone. The hourly refresh still
@@ -2084,6 +2088,18 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"inclusionAI/Ling-3.2-flash"}),
         effective_at=DEEPINFRA_LING_32_FLASH_RETIREMENT_AT,
         replacement_model_ids=("inclusionai/ling-3.3-flash",),
+    ),
+    # DeepInfra's December 29 notice: tencent/Hy4-flash "will be deprecated on
+    # 2027-01-05 at 02:20 UTC." Later requests are redirected to Hy4.1-flash at
+    # a lower price. Those are different weights, so retire DeepInfra's route
+    # instead of accepting the substitution and quote the successor. No other
+    # provider's Hy4 Flash route changes.
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"tencent/hy4-flash"}),
+        upstream_ids=frozenset({"tencent/Hy4-flash"}),
+        effective_at=DEEPINFRA_HY4_FLASH_RETIREMENT_AT,
+        replacement_model_ids=("tencent/hy4.1-flash",),
     ),
     # Decart's December 2026 changelog (https://docs.platform.decart.ai/changelog)
     # retires Lucy Image 2 (lucy-image-2 and aliases lucy-image-latest,

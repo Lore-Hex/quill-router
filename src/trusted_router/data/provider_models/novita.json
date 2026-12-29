@@ -3,7 +3,7 @@
   "source": "https://api.novita.ai/openai/v1/models",
   "price_source": "https://novita.ai/pricing",
   "price_scale_to_microdollars_per_million_tokens": 100,
-  "generated_at": "2026-12-28T23:46:22Z",
+  "generated_at": "2026-12-29T07:45:52Z",
   "model_count": 195,
   "models": [
     {
@@ -5187,7 +5187,7 @@
     {
       "id": "inclusionai/ling-3.1-flash",
       "upstream_id": "inclusionai/ling-3.1-flash",
-      "display_name": "Ling 3.1 Flash 1019",
+      "display_name": "Ling 3.1 Flash",
       "title": "inclusionai/ling-3.1-flash",
       "model_type": "chat",
       "features": [
@@ -6157,7 +6157,7 @@
       "max_output_tokens": 262144,
       "pricing_source": "https://api.novita.ai/openai/v1/models",
       "input_token_price_per_m": 3500,
-      "output_token_price_per_m": 13500,
+      "output_token_price_per_m": 14000,
       "cached_input_token_price_per_m": 350
     }
   ]

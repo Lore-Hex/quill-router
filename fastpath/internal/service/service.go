@@ -318,8 +318,9 @@ func Defaults() Config {
 		// minutes as it goes, so no line for 90 minutes is an audit stopped,
 		// not a slow pass; a new owner begins within a minute of the ring's
 		// change; switches changed within 26 hours; at most five workspaces
-		// a second, ten seconds each; a leased workspace unaudited for three
-		// hours told.
+		// a second, ten seconds each, and ten for each read of its leases'
+		// winners; a leased workspace unaudited for three hours told, and any
+		// whose checks failed at every try for as long.
 		Fleet: auditor.FleetConfig{Every: time.Hour, Check: time.Minute, Progress: 30 * time.Minute,
 			Within: 26 * time.Hour, Rate: 5, Deadline: 10 * time.Second, Stale: 3 * time.Hour},
 		// The record comparer's defaults (step 7): ten-minute windows read ten

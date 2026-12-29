@@ -2049,8 +2049,12 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._endpoint_for_id_compat", gateway._endpoint_for_id_compat, _GW, "_endpoint_for_id_compat", "bfc3d7d004066dd6"),
     ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "50d4af90a8e47003"),
     # Held chat routes, consulted only for an endpoint already found authorized
-    # and absent: a refund may use one, a settle only with its frozen prices.
-    ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "84fc56c90fe70b19"),
+    # and absent: a refund may use one, a settle only with its frozen prices, or
+    # where its row shows that it was sold at the held row's own (was_sold_at;
+    # both are held in tests/test_settle_held_chat_routes.py).
+    ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "3d62a3fb0242c348"),
+    ("stage_d.tariffs", stage_d.tariffs, _SD, "tariffs", "1f8e4f571938f88b"),
+    ("stage_d.was_sold_at", stage_d.was_sold_at, _SD, "was_sold_at", "b8f735b770e52401"),
     ("gateway._actual_service_tier_or_error", gateway._actual_service_tier_or_error, _GW, "_actual_service_tier_or_error", "d326d4337e31b884"),
     ("gateway._provider_price_tier_input_tokens", gateway._provider_price_tier_input_tokens, _GW, "_provider_price_tier_input_tokens", "168a2e85e8788cbe"),
     ("gateway._partner_billing_mode_or_error", gateway._partner_billing_mode_or_error, _GW, "_partner_billing_mode_or_error", "30b13eb09a0e9484"),
@@ -2600,7 +2604,7 @@ def test_decision_inventory_source_checks_and_ast_fingerprints() -> None:
             f"AST fingerprint changed for function {label} ({rel_path}::{qualname}): "
             f"expected {expected_fp}, got {actual_fp}; review _DECISION_INVENTORY"
         )
-    assert len(seen_fn_labels) == 44
+    assert len(seen_fn_labels) == 46
 
     # Pin normalized AST fingerprints of the reviewed decision regions in _settle_gateway_authorization.
     gw_rel, gw_qual, _gw_exec, gw_node, _gw_lines = _resolve_function_ast(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from typing import Any, cast
 
 from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Request
@@ -78,6 +79,7 @@ from trusted_router.services.paypal_topup_guard import (
     PAYPAL_UNAVAILABLE_MESSAGE,
     checkout_guard_code,
     paypal_amount_cap_message,
+    paypal_workspace_cap_cents,
     show_paypal_phone_prompt,
 )
 from trusted_router.services.stripe_billing import (
@@ -246,6 +248,7 @@ def register(app: FastAPI) -> None:
                     active="credits",
                     page_title="Credits",
                     can_manage=False,
+                    paypal_retry=False,
                     api_base_url=ctx.api_base_url,
                     **balance,
                 ),
@@ -279,6 +282,16 @@ def register(app: FastAPI) -> None:
         presets, selected_preset = checkout_presets(
             verification_remaining if purpose == "identity_verification" else None
         )
+        fee_schedule = checkout_fee_schedule(settings)
+        paypal_retry = False
+        if error == GUARD_CODE_AMOUNT_CAP and paypal_enabled and not wallet_only_billing:
+            # Only prepare the form. A fresh POST still goes through the normal guard.
+            cap = paypal_workspace_cap_cents(STORE, ctx.workspace.id, settings, now=datetime.now(UTC))
+            balance["checkout_error_message"] = paypal_amount_cap_message(cap)
+            if cap % 100 == 0 and MIN_PAYPAL_CHECKOUT_DOLLARS <= cap // 100 < presets[-1]:
+                paypal_retry = True
+                selected_preset = presets[1] = cap // 100
+                fee_schedule["maximum_cents"]["paypal"] = cap
         default_rail = CHECKOUT_METHOD_RAILS["stablecoin" if wallet_only_billing else "auto"]
         default_fee = rail_processing_fee(settings, default_rail, selected_preset * 100)
         selected_microdollars = selected_preset * MICRODOLLARS_PER_DOLLAR
@@ -291,14 +304,13 @@ def register(app: FastAPI) -> None:
                 active="credits",
                 page_title="Credits",
                 can_manage=True,
+                paypal_retry=paypal_retry,
                 checkout_presets=presets,
                 checkout_selected_preset=selected_preset,
                 checkout_max_credit_dollars=(
-                    f"{stripe_max_credit_cents(settings, 'stablecoin' if wallet_only_billing else 'card') / 100:.2f}"
+                    f"{fee_schedule['maximum_cents']['paypal' if paypal_retry else default_rail] / 100:.2f}"
                 ),
-                checkout_fee_schedule_json=json.dumps(
-                    checkout_fee_schedule(settings), separators=(",", ":")
-                ),
+                checkout_fee_schedule_json=json.dumps(fee_schedule, separators=(",", ":")),
                 checkout_summary={
                     "credit": money(selected_microdollars),
                     "fee": money(default_fee_microdollars),
@@ -493,7 +505,10 @@ def register(app: FastAPI) -> None:
         except HTTPException as exc:
             guard_code = checkout_guard_code(exc)
             if guard_code is not None:
-                return RedirectResponse(url=f"/console/credits?error={guard_code}", status_code=303)
+                suffix = "&purpose=identity_verification" if (
+                    guard_code == GUARD_CODE_AMOUNT_CAP and body.purpose == "identity_verification"
+                ) else ""
+                return RedirectResponse(url=f"/console/credits?error={guard_code}{suffix}", status_code=303)
             if exc.status_code == 400:
                 raise
             return RedirectResponse(url="/console/credits?error=checkout_unavailable", status_code=303)
