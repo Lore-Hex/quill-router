@@ -18,7 +18,11 @@ from trusted_router.money import (
 from trusted_router.routes.console._shared import ConsoleDep, render, require_manager
 from trusted_router.routes.identity_verify import start_identity_session
 from trusted_router.storage import STORE
-from trusted_router.verification_gates import missing_identity_verification_requirements
+from trusted_router.verification_gates import (
+    funding_minimum_waived,
+    identity_funding_remaining,
+    missing_identity_verification_requirements,
+)
 
 
 def register(app: FastAPI) -> None:
@@ -41,9 +45,13 @@ def register(app: FastAPI) -> None:
             allow_stale=True,
         )
         required = VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS
+        funding_remaining = identity_funding_remaining(
+            user, ctx.workspace, settings, lifetime_topup
+        )
         missing = missing_identity_verification_requirements(
             user,
             settings,
+            workspace=ctx.workspace,
             lifetime_topup_microdollars=lifetime_topup,
         )
         guidance = guidance_for(
@@ -75,6 +83,10 @@ def register(app: FastAPI) -> None:
                 lifetime_topup_display=format_money_display(lifetime_topup),
                 lifetime_topup_required_display=format_money_display(required),
                 lifetime_topup_required=required,
+                funding_minimum_waived=funding_minimum_waived(user, ctx.workspace),
+                funding_remaining=funding_remaining,
+                # Any top-up at all unlocks the phone step.
+                funding_complete=lifetime_topup > 0 and funding_remaining == 0,
                 lifetime_progress=min(100, int(lifetime_topup * 100 / required)),
                 phone_funding_unlocked=lifetime_topup > 0,
                 phone_requires_identity=pv.console_phone_requires_identity(user),

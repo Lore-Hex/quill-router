@@ -122,6 +122,13 @@
         {% if page_subtitle and (active != "api-keys" or api_keys_classic|default(false)) %}<p>{{ page_subtitle }}</p>{% endif %}
       </header>
       <div class="console-page-body">
+        {% if paused_notice|default(none) %}
+        <p class="notice bad" role="status" style="margin-bottom:18px" data-paused-notice="{{ paused_notice }}"><strong>This workspace is paused.</strong>
+          {% if paused_notice == 'verified' %}Your identity is verified. <a href="/support">Contact support</a> to have the workspace reviewed and re-enabled.
+          {% elif paused_notice == 'pending' %}Your Level 4 identity verification is pending. <a href="/console/account/verification#identity">Check its status</a>. Once it is approved, <a href="/support">contact support</a> to have the workspace reviewed and re-enabled.
+          {% elif paused_notice == 'member' %}Once its owner has completed Level 4 identity verification, <a href="/support">contact support</a> to have it reviewed and re-enabled.
+          {% else %}To have it re-enabled, <a href="/console/account/verification#identity">complete Level 4 identity verification</a>, then <a href="/support">contact support</a>.{% endif %}</p>
+        {% endif %}
         {% block body %}{% endblock %}
       </div>
     </main>

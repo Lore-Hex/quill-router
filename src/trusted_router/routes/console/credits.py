@@ -31,7 +31,6 @@ from trusted_router.money import (
     MICRODOLLARS_PER_CENT,
     MICRODOLLARS_PER_DOLLAR,
     MIN_PAYPAL_CHECKOUT_DOLLARS,
-    VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS,
     AutoRefillSettingsError,
     check_auto_refill_settings,
     money_pair,
@@ -100,6 +99,7 @@ from trusted_router.signup_gate import (
 from trusted_router.storage import STORE
 from trusted_router.typed_balance import live_credit_summary
 from trusted_router.types import ErrorType
+from trusted_router.verification_gates import identity_funding_remaining
 from trusted_router.views import render_template
 
 _PRIVATE_CREDITS_HEADERS = {
@@ -265,7 +265,9 @@ def register(app: FastAPI) -> None:
         )
         # Display only. Checkout and verification still do their own checks.
         lifetime = STORE.get_lifetime_topup_microdollars(ctx.user.id, allow_stale=True)
-        verification_remaining = max(0, VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS - lifetime)
+        verification_remaining = identity_funding_remaining(
+            ctx.user, ctx.workspace, settings, lifetime
+        )
         paypal_enabled = settings.paypal_enabled or settings.environment.lower() in {"local", "test"}
         paypal_phone_prompt = (
             paypal_enabled and not wallet_only_billing
@@ -516,11 +518,12 @@ def register(app: FastAPI) -> None:
             data.update(
                 money_pair(
                     "verification_topup_remaining",
-                    max(
-                        0,
-                        VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS
+                    identity_funding_remaining(
+                        ctx.user,
+                        ctx.workspace,
+                        settings,
                         # Response metadata only; it does not approve checkout.
-                        - STORE.get_lifetime_topup_microdollars(
+                        STORE.get_lifetime_topup_microdollars(
                             ctx.user.id,
                             allow_stale=True,
                         ),
