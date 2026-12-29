@@ -1116,21 +1116,22 @@ PROVIDERS: dict[str, Provider] = {
         provider_policy_url="https://telnyx.com/privacy-policy",
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
     ),
-    # Wafer — OpenAI-compatible serverless API at pass.wafer.ai/v1. Wafer
-    # supports request-scoped ZDR with `Wafer-ZDR: required`; providers.py's
-    # live-provider allowlist sends that header on Wafer routes. The provider
-    # itself is not marked globally ZDR because several Wafer models explicitly
-    # report zdr_supported=false.
+    # Wafer — OpenAI-compatible serverless API at pass.wafer.ai/v1. Wafer says
+    # every serverless request is ZDR by default. The claim still comes from
+    # each model's own zdr_supported flag (catalog_privacy.py), so a model that
+    # loses the flag loses the label; Wafer had such models before.
     "wafer": Provider(
         slug="wafer",
         name="Wafer",
         supports_prepaid=True,
         provider_policy=(
-            "Wafer supports request-scoped ZDR via Wafer-ZDR: required on "
-            "supported models; model-level support differs, so TrustedRouter "
-            "keeps provider-level claims conservative."
+            "Wafer states that every serverless request has zero data retention "
+            "by default: it does not save prompts or outputs, may keep recent "
+            "prompts in server memory for caching, and keeps request metadata. "
+            "TrustedRouter labels a model ZDR only while Wafer's model list "
+            "marks it as ZDR."
         ),
-        provider_policy_url="https://docs.wafer.ai/serverless/api-reference",
+        provider_policy_url="https://docs.wafer.ai/serverless/zero-data-retention",
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
     ),
     # Crusoe Managed Inference — OpenAI-compatible API at
