@@ -1267,14 +1267,18 @@ def test_process_history_after_last_line_is_refused() -> None:
     assert _held([_totals(A, 40, {1: 9}, last=True), _totals(B, 41, {1: 1}, last=False)])["held_back_at_least"] == 10
 
 
-@pytest.mark.parametrize(("not_streaming", "kept"), [(0, 48), (1, 72), (100, 72)])
+@pytest.mark.parametrize(
+    ("not_streaming", "messages", "kept"),
+    [(0, 0, 48), (1, 0, 72), (100, 0, 72), (0, 1, 72), (0, 100, 72), (100, 100, 72)],
+)
 def test_a_process_keeps_the_hours_that_a_size_reads_and_its_line_stays_small(
-    monkeypatch: pytest.MonkeyPatch, not_streaming: int, kept: int,
+    monkeypatch: pytest.MonkeyPatch, not_streaming: int, messages: int, kept: int,
 ) -> None:
     """The totals are by the hour, so a process that lives long would write a
     line that grows. It keeps the last 48 names, and 72 while requests that do
-    not stream have a share too, which are a day and a half of hours of both
-    steps, more than a size lasts, and the line stays under the limit of one write."""
+    not stream or /v1/messages requests have a share too: a day of hours of all
+    three steps, more than a size lasts, and the line stays under the limit of
+    one write."""
     written: list[str] = []
     monkeypatch.setattr(shape_counts, "emit", lambda text: written.append(text) or len(text))
     # The line's time is one that the test gives, as the reader's test above gives it.
@@ -1282,7 +1286,11 @@ def test_a_process_keeps_the_hours_that_a_size_reads_and_its_line_stays_small(
     held = shape_counts.HELD_BACK
     monkeypatch.setattr(held, "keep", None)  # put back after the test
     for marked in (False, True):
-        settings: Any = SimpleNamespace(fastpath_marked_settles=marked, fastpath_not_streaming_percent=not_streaming)
+        settings: Any = SimpleNamespace(
+            fastpath_marked_settles=marked,
+            fastpath_not_streaming_percent=not_streaming,
+            fastpath_messages_percent=messages,
+        )
         shape_counts.start_held_back(settings)
         assert held.on is marked and held.keep == kept
     assert (close_off.HELD_BACK_KEEP, close_off.HELD_BACK_KEEP_OF_MORE) == (48, 72)
