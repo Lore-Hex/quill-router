@@ -6301,7 +6301,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     description = (
         fit_seo_description(
             (f"TrustedRouter has no {_snippet_name(provider.name)} models on offer right now.",),
-            " See its privacy policy and operator.",
+            " Check its routing and privacy labels.",
             " Read its location notes and sources.",
             " Compare other providers.",
             fallback="TrustedRouter has no models from this provider on offer right now.",
