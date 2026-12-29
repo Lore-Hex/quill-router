@@ -60,6 +60,7 @@ from trusted_router.catalog_privacy import (
     endpoint_stores_content,
     endpoint_zero_data_retention,
 )
+from trusted_router.model_aliases import DECISION_EU_MIGRATION
 from trusted_router.pricing import (
     SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS,
     STANDARD_PRICE_MARKUP_BASIS_POINTS,
@@ -534,7 +535,7 @@ def live_aliases() -> Aliases:
         router_base_rewrites=dict(ROUTER_BASE_REWRITES),
         # A native id is listed so the evaluator hands it to Python, as it does
         # an alias; it is not a requested model and expands to nothing here.
-        alias_targets={**routing.native_model_id_targets(), **ROUTING_MODEL_ALIAS_TARGETS},
+        alias_targets={**routing.native_model_id_targets(), **ROUTING_MODEL_ALIAS_TARGETS, **DECISION_EU_MIGRATION},
         dated_suffix_pattern=routing._DATED_SNAPSHOT_RE.pattern,
         bare_vendor_prefix=BARE_VENDOR_PREFIX,
         variant_suffixes=tuple(

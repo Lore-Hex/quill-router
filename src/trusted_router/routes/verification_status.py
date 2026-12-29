@@ -17,7 +17,10 @@ from trusted_router.schemas import CreatorUsernameRequest
 from trusted_router.storage import STORE
 from trusted_router.storage_models import User
 from trusted_router.types import ErrorType
-from trusted_router.verification_gates import missing_identity_verification_requirements
+from trusted_router.verification_gates import (
+    funding_minimum_waived,
+    missing_identity_verification_requirements,
+)
 
 
 def register_verification_status_routes(router: APIRouter) -> None:
@@ -27,11 +30,15 @@ def register_verification_status_routes(router: APIRouter) -> None:
         settings: SettingsDep,
     ) -> dict[str, dict[str, Any]]:
         user = _principal_user(principal)
+        waived = funding_minimum_waived(user, principal.workspace)
         # Response progress only; `missing_identity_verification_requirements`
         # below evaluates the gate with the strong default.
         lifetime_topup = STORE.get_lifetime_topup_microdollars(
             user.id,
             allow_stale=True,
+        )
+        missing = missing_identity_verification_requirements(
+            user, settings, workspace=principal.workspace
         )
         guidance = guidance_for(
             user.identity_status,
@@ -58,10 +65,15 @@ def register_verification_status_routes(router: APIRouter) -> None:
                 **money_pair("verification_fee", VERIFF_ATTEMPT_FEE_MICRODOLLARS),
                 **money_pair(
                     "lifetime_topup_required",
-                    VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS,
+                    0 if waived else VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS,
                 ),
-                "missing_requirements": missing_identity_verification_requirements(user, settings),
-                "next_step": _next_step(user, lifetime_topup),
+                "missing_requirements": missing,
+                "next_step": _next_step(
+                    user,
+                    lifetime_topup,
+                    funding_missing="funding" in missing,
+                    funding_waived=waived,
+                ),
             }
         }
 
@@ -122,13 +134,14 @@ def _principal_user(principal: Any) -> User:
     )
 
 
-def _next_step(user: User, lifetime_topup: int) -> str | None:
+def _next_step(
+    user: User, lifetime_topup: int, *, funding_missing: bool, funding_waived: bool
+) -> str | None:
     if not user.email or not user.email_verified:
         return "email"
-    if lifetime_topup < VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS:
-        return "funding"
     if not user.identity_verified:
-        return "identity"
-    if not user.phone_verified:
-        return "phone"
-    return None
+        return "funding" if funding_missing else "identity"
+    if user.phone_verified:
+        return None
+    # Phone verification needs some top-up, however small, and a pause refuses one.
+    return "phone" if lifetime_topup > 0 else None if funding_waived else "funding"

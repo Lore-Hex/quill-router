@@ -2,6 +2,8 @@ package asyncsettle
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"go/ast"
@@ -14,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/billingv1"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 )
 
 type vectorKey struct {
@@ -849,39 +852,78 @@ func BenchmarkRead(b *testing.B) {
 }
 
 // The edge hands Python a settlement that owes a lowered tier's price, as
-// Python's own async wire does (tests/test_openai_ultrafast.py).
+// Python's own async wire does (tests/test_openai_ultrafast.py). Each body is a
+// whole one, signed, whose frozen prices hold the route: without the rule the
+// edge would take it at them, the Ultrafast price.
 func TestReadLeavesALoweredUltrafastTierToPython(t *testing.T) {
 	base := vectorNamed(t, "route_chat_completions_plain")
-	read := func(endpoint string, tier any) Reason {
-		var body map[string]any
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := base.Rules.toRules()
+	rules.Keys = []Key{rules.Keys[0]}
+	rules.Keys[0].PublicKey = base64.RawURLEncoding.EncodeToString(public)
+	read := func(endpoint string, tier any) (*Settle, Reason) {
+		var body struct {
+			Snapshot map[string]any `json:"billing_snapshot"`
+			Observed map[string]any `json:"observed"`
+			Usage    map[string]any `json:"raw_usage"`
+			Ticket   string         `json:"settlement_ticket"`
+			Terminal map[string]any `json:"terminal"`
+		}
 		if err := json.Unmarshal(base.rawBody(t), &body); err != nil {
 			t.Fatal(err)
 		}
-		if endpoint != "" {
-			body["terminal"].(map[string]any)["selected_endpoint"] = endpoint
-		}
-		body["observed"].(map[string]any)["service_tier"] = tier
-		raw, err := json.Marshal(body)
+		candidate := body.Snapshot["candidates"].([]any)[0].(map[string]any)
+		candidate["endpoint_id"] = endpoint
+		candidate["model_id"], _, _ = strings.Cut(endpoint, "@")
+		body.Terminal["selected_endpoint"] = endpoint
+		body.Observed["service_tier"] = tier
+		raw, err := json.Marshal(body.Snapshot)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, reason := Read(raw, base.Rules.toRules(), base.Now)
-		return reason
-	}
-	if got := read("", "default"); got != ReasonNone {
-		t.Fatalf("an ordinary route at default: %q", got)
+		snapshot, err := billingv1.ParseSnapshot(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := billingv1.CanonicalHash(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body.Terminal["snapshot_hash"] = hash
+		parts := strings.Split(body.Ticket, ".")
+		payload, err := routingsnapshot.DecodeBase64URL(parts[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var claims ticketClaims
+		if err := json.Unmarshal(payload, &claims); err != nil {
+			t.Fatal(err)
+		}
+		claims.SnapshotHash = hash
+		signed := parts[0] + "." + base64.RawURLEncoding.EncodeToString(routingsnapshot.CanonicalJSON(claims))
+		body.Ticket = signed + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(private, []byte(signed)))
+		if raw, err = json.Marshal(body); err != nil {
+			t.Fatal(err)
+		}
+		return Read(raw, rules, base.Now)
 	}
 	for _, model := range []string{"gpt-6-astra", "gpt-6.2-astra"} {
-		fast := "openai/" + model + "-ultrafast@openai/prepaid"
-		if got := read(fast, "default"); got != ReasonExcluded {
-			t.Errorf("%s lowered: %q", fast, got)
+		plain, fast := "openai/"+model+"@openai/prepaid", "openai/"+model+"-ultrafast@openai/prepaid"
+		if got, reason := read(fast, "default"); reason != ReasonExcluded || got != nil {
+			t.Errorf("%s lowered: %q %+v", fast, reason, got)
 		}
-		// Its own tier, and the plain model, reach pricing: this snapshot has neither route.
-		if got := read(fast, nil); got == ReasonExcluded || got == ReasonNone {
-			t.Errorf("%s: %q", fast, got)
-		}
-		if got := read("openai/"+model+"@openai/prepaid", "default"); got == ReasonExcluded || got == ReasonNone {
-			t.Errorf("%s: %q", model, got)
+		// Its own tier, which the gateway does not name, and the plain model are the edge's.
+		for _, taken := range []struct {
+			endpoint string
+			tier     any
+		}{{fast, nil}, {plain, nil}, {plain, "default"}} {
+			got, reason := read(taken.endpoint, taken.tier)
+			if reason != ReasonNone || got == nil || got.Endpoint != taken.endpoint || got.Charge != base.Settle.Charge {
+				t.Errorf("%s at %v: %q %+v", taken.endpoint, taken.tier, reason, got)
+			}
 		}
 	}
 }

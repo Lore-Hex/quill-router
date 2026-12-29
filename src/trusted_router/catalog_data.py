@@ -402,8 +402,8 @@ _MODEL_PROVIDER_PRIVACY_OVERRIDES: dict[tuple[str, str], ModelProviderPrivacyOve
         provider_zero_data_retention=False,
         provider_policy=(
             "Wafer withdrew ZDR support for Kimi-K2.6 on 2026-06-26 "
-            "(capabilities.zdr.supported=false in their /v1/models). The "
-            "route is served at Open tier and excluded from "
+            "(capabilities.zdr.supported=false in their /v1/models) and "
+            "retired the route on 2026-09-18. It stays excluded from "
             "trustedrouter/zdr and provider.min_privacy=zdr routing."
         ),
     ),
@@ -1116,21 +1116,22 @@ PROVIDERS: dict[str, Provider] = {
         provider_policy_url="https://telnyx.com/privacy-policy",
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
     ),
-    # Wafer — OpenAI-compatible serverless API at pass.wafer.ai/v1. Wafer
-    # supports request-scoped ZDR with `Wafer-ZDR: required`; providers.py's
-    # live-provider allowlist sends that header on Wafer routes. The provider
-    # itself is not marked globally ZDR because several Wafer models explicitly
-    # report zdr_supported=false.
+    # Wafer — OpenAI-compatible serverless API at pass.wafer.ai/v1. Wafer says
+    # every serverless request is ZDR by default. The claim still comes from
+    # each model's own zdr_supported flag (catalog_privacy.py), so a model that
+    # loses the flag loses the label; Wafer had such models before.
     "wafer": Provider(
         slug="wafer",
         name="Wafer",
         supports_prepaid=True,
         provider_policy=(
-            "Wafer supports request-scoped ZDR via Wafer-ZDR: required on "
-            "supported models; model-level support differs, so TrustedRouter "
-            "keeps provider-level claims conservative."
+            "Wafer states that every serverless request has zero data retention "
+            "by default: it does not save prompts or outputs, may keep recent "
+            "prompts in server memory for caching, and keeps request metadata. "
+            "TrustedRouter labels a model ZDR only if Wafer's model list last "
+            "reported it as ZDR."
         ),
-        provider_policy_url="https://docs.wafer.ai/serverless/api-reference",
+        provider_policy_url="https://docs.wafer.ai/serverless/zero-data-retention",
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
     ),
     # Crusoe Managed Inference — OpenAI-compatible API at
@@ -1994,13 +1995,13 @@ PROVIDERS: dict[str, Provider] = {
     "inception": Provider(
         slug="inception",
         name="Inception Labs",
-        supports_prepaid=True,
+        supports_prepaid=False,
         supports_byok=False,
         provider_policy=(
-            "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Inception account. This route is Open."
+            "Inception shut down its Mercury API after December 28, 2026, so no "
+            "prepaid or BYOK route is enabled here."
         ),
-        provider_policy_url="https://docs.inceptionlabs.ai/",
+        provider_policy_url="https://docs.inceptionlabs.ai/support/wind-down.md",
     ),
     "sakana": Provider(
         slug="sakana",
@@ -2514,7 +2515,8 @@ PROVIDERS: dict[str, Provider] = {
             slug=slug,
             name=f"Decision Models ({tier})",
             supports_chat=False,
-            supports_prepaid=True,
+            supports_prepaid=tier == "EU",
+            internal_only=tier == "Global",
             supports_byok=False,
             stores_content=False,
             provider_policy=(

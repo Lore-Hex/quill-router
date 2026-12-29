@@ -282,7 +282,6 @@ jobs:
                       BOUNDLESS_API_KEY:trustedrouter-boundless-api-key \
                       ZRO_API_KEY:trustedrouter-zro-api-key \
                       BYTEPLUS_API_KEY:trustedrouter-byteplus-api-key \
-                      SYSTEM1MODELS_GLOBAL_API_KEY:trustedrouter-system1models-global-api-key \
                       SYSTEM1MODELS_EU_API_KEY:trustedrouter-system1models-eu-api-key \
                       PRIVATEMODE_API_KEY:trustedrouter-privatemode-api-key \
                       FEATHERLESS_API_KEY:trustedrouter-featherless-api-key \
@@ -305,8 +304,7 @@ jobs:
                       PERCEPTRON_INC_API_KEY:trustedrouter-perceptron-inc-api-key \
                       SAMBANOVA_API_KEY:trustedrouter-sambanova-api-key \
                       STREAMLAKE_API_KEY:trustedrouter-streamlake-api-key \
-                      ARCEE_API_KEY:trustedrouter-arcee-api-key \
-                      INCEPTION_API_KEY:trustedrouter-inception-api-key; do
+                      ARCEE_API_KEY:trustedrouter-arcee-api-key; do
             env="${pair%%:*}"
             secret="${pair#*:}"
             if ! KEY=$(gcloud secrets versions access latest \

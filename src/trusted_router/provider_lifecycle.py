@@ -250,7 +250,7 @@ TELNYX_NOVEMBER_2_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
 TELNYX_KIMI_K3_RETIREMENT_AT = datetime(2027, 1, 15, tzinfo=UTC)
 INCEPTION_MERCURY_2_RETIREMENT_AT = datetime(2026, 11, 15, 0, 0, tzinfo=UTC)
 # Inception shut down its whole API "after December 28, 2026" (date only). Its
-# last answer to our key was at 17:08 UTC on the 29th; every call since got 401.
+# last answer to our key was at 17:08 UTC on the 29th; every chat request since got 401.
 INCEPTION_SHUTDOWN_AT = datetime(2026, 12, 29, 0, 0, tzinfo=UTC)
 DEEPINFRA_LLAMA_31_70B_TURBO_RETIREMENT_AT = datetime(2026, 11, 3, 0, 0, tzinfo=UTC)
 DEEPINFRA_STEP_5_PREVIEW_RETIREMENT_AT = datetime(2026, 11, 4, 0, 0, tzinfo=UTC)

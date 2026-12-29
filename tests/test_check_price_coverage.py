@@ -737,6 +737,8 @@ def test_every_manifest_fallback_provider_is_age_gated() -> None:
         module = importlib.import_module(f"scripts.pricing.providers.{path.stem}")
         if bool(getattr(module, "MANIFEST_STALE_FALLBACK", False)):
             expected.add(module.SLUG)
+    # Shut down in December 2026: nothing reads its prices, so none can expire.
+    expected.remove("inception")
 
     assert check_price_coverage._OPTIONAL_STALE_MANIFEST_PROVIDER_SLUGS == expected
     assert check_price_coverage.EXPIRING_PROVIDER_MANIFEST_SLUGS == expected
@@ -744,7 +746,7 @@ def test_every_manifest_fallback_provider_is_age_gated() -> None:
 
 _FORMER_RUNTIME_ONLY_SLUGS = frozenset(
     {
-        "aion-labs", "akashml", "arcee", "inception", "mancer", "nextbit",
+        "aion-labs", "akashml", "arcee", "mancer", "nextbit",
         "reka", "sail-research", "sambanova", "upstage",
     }
 )
@@ -1091,7 +1093,6 @@ def test_direct_provider_discovery_configuration_comes_from_each_catalog() -> No
         check_price_coverage.aion_labs,
         check_price_coverage.sambanova,
         check_price_coverage.arcee,
-        check_price_coverage.inception,
     )
     configured = {
         slug: (url, env_names, normalize)

@@ -90,6 +90,7 @@ def test_console_verification_renders_four_live_steps_and_actions() -> None:
     assert 'data-step="identity" data-step-state="approved"' in complete.text
     assert "Ada Lovelace" in complete.text
     assert complete.text.count('class="verification-step complete"') == 4
+    assert "of $25.00 cumulative funding" in complete.text
 
 
 def test_console_identity_start_uses_shared_dev_flow_and_redirects() -> None:

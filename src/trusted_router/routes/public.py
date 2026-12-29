@@ -1566,9 +1566,29 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def open_multi_agent_docs() -> str:
         return public_page_html(settings, "docs/open-multi-agent")
 
+    @public_html_route("/docs/paperclip")
+    def paperclip_docs() -> str:
+        return public_page_html(settings, "docs/paperclip")
+
     @public_html_route("/docs/capy")
     def capy_docs() -> str:
         return public_page_html(settings, "docs/capy")
+
+    @public_html_route("/docs/cline")
+    def cline_docs() -> str:
+        return public_page_html(settings, "docs/cline")
+
+    @public_html_route("/docs/strix")
+    def strix_docs() -> str:
+        return public_page_html(settings, "docs/strix")
+
+    @public_html_route("/docs/coder")
+    def coder_docs() -> str:
+        return public_page_html(settings, "docs/coder")
+
+    @public_html_route("/docs/sonarqube")
+    def sonarqube_docs() -> str:
+        return public_page_html(settings, "docs/sonarqube")
 
     @public_html_route("/docs/claude-desktop")
     def claude_desktop_docs() -> str:

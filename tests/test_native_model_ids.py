@@ -22,7 +22,7 @@ from trusted_router.catalog import (
     Model,
 )
 from trusted_router.config import Settings
-from trusted_router.model_aliases import canonical_router_model_id
+from trusted_router.model_aliases import DECISION_EU_MIGRATION, canonical_router_model_id
 from trusted_router.routing import (
     canonical_model_id,
     chat_route_candidates,
@@ -222,11 +222,12 @@ def test_the_snapshot_lists_native_ids_beside_the_alias_targets(
     requested model, so no catalog model leaves the evaluator's cohort."""
     settings = Settings(environment="test")
     listed = routing_snapshot.live_aliases().alias_targets
-    assert listed == {**native_model_id_targets(), **ROUTING_MODEL_ALIAS_TARGETS}
+    fixed = {**ROUTING_MODEL_ALIAS_TARGETS, **DECISION_EU_MIGRATION}
+    assert listed == {**native_model_id_targets(), **fixed}
     assert {k: v for k, v in listed.items() if "nativefix" in k} == EXPECTED
     requested = routing_snapshot.live_requested_models(settings)
     monkeypatch.setattr(routing, "native_model_id_targets", dict)
-    assert routing_snapshot.live_aliases().alias_targets == dict(ROUTING_MODEL_ALIAS_TARGETS)
+    assert routing_snapshot.live_aliases().alias_targets == fixed
     assert routing_snapshot.live_requested_models(settings) == requested
     assert not {model.id for model in requested} & set(EXPECTED.values())
 

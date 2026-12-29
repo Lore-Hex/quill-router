@@ -365,6 +365,11 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/freefall",
     "/docs/open-multi-agent",
     "/docs/capy",
+    "/docs/paperclip",
+    "/docs/cline",
+    "/docs/strix",
+    "/docs/coder",
+    "/docs/sonarqube",
     "/docs/claude-desktop",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
@@ -1873,6 +1878,20 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "openai/gpt-6.1-terra for a reviewer. They share the TrustedRouter endpoint and key."),
         ),
     ),
+    "docs/paperclip": PublicPage(
+        template="public/paperclip_docs.html",
+        title="Paperclip with TrustedRouter: setup and models",
+        description="Connect Paperclip's Codex, Claude Code, OpenCode and Hermes agents to TrustedRouter: which connection to pick, the base URL for each, and model IDs.",
+        faq_items=(
+            ("How do I use TrustedRouter in Paperclip?",
+             "In Plugins, add a custom API connection with your TrustedRouter key: Responses API for "
+             "Codex or Chat Completions API for OpenCode and Hermes, both with base URL "
+             "https://api.trustedrouter.com/v1. Then pick that connection on the agent."),
+            ("Which base URL do Claude Code agents in Paperclip need?",
+             "Use the Messages API connection with https://api.trustedrouter.com and no /v1, because "
+             "Claude Code adds /v1/messages itself."),
+        ),
+    ),
     "docs/capy": PublicPage(
         template="public/capy_docs.html",
         title="Capy with TrustedRouter: setup and models",
@@ -1888,6 +1907,62 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Does Capy charge for tokens served through TrustedRouter?",
              "No. Capy doesn't charge for tokens served by your own connection; TrustedRouter "
              "bills them. Cloud threads still need a Capy plan or credits for machine time."),
+        ),
+    ),
+    "docs/cline": PublicPage(
+        template="public/cline_docs.html",
+        title="Cline with TrustedRouter: setup and models",
+        description="Use TrustedRouter in Cline after Cline credits end: pick the built-in provider, paste a key and choose a model, in the editor or the terminal.",
+        faq_items=(
+            ("How do I use TrustedRouter in Cline?",
+             "Open Cline's settings, set API Provider to TrustedRouter, paste a TrustedRouter key "
+             "and choose a model. In the terminal, run cline auth -p trustedrouter with your key "
+             "and a model ID."),
+            ("Why does Cline show $0 for TrustedRouter models?",
+             "Cline doesn't have their prices. You are still charged the price of the model that "
+             "answers. TrustedRouter's Observability page shows what each request cost."),
+        ),
+    ),
+    "docs/strix": PublicPage(
+        template="public/strix_docs.html",
+        title="Strix with TrustedRouter: AI pentest setup",
+        description="Run Strix security scans on TrustedRouter with three environment variables, open-weight models and a spend limit on the key.",
+        faq_items=(
+            ("How do I use TrustedRouter with Strix?",
+             "Set LLM_API_BASE to https://api.trustedrouter.com/v1, LLM_API_KEY to your TrustedRouter "
+             "key, and STRIX_LLM to openai/ followed by a TrustedRouter model ID, such as "
+             "openai/z-ai/glm-5.3."),
+            ("How do I cap what a Strix scan costs?",
+             "Set a daily spend limit on the TrustedRouter key. Strix's own --max-budget uses one "
+             "fixed price for the model, but what you pay depends on which provider answers."),
+        ),
+    ),
+    "docs/coder": PublicPage(
+        template="public/coder_docs.html",
+        title="Coder Agents with TrustedRouter: setup",
+        description="Add TrustedRouter to self-hosted Coder Agents as an OpenAI Compatible provider, then add models by ID for each organization.",
+        faq_items=(
+            ("How do I use TrustedRouter with Coder Agents?",
+             "A deployment admin adds an OpenAI Compatible provider in Admin settings, AI, Providers, "
+             "with base URL https://api.trustedrouter.com/v1 and a TrustedRouter key, then adds "
+             "models by ID."),
+            ("Do prompts stay inside my network?",
+             "Not with a hosted model. Coder runs the agents on your servers, but prompts go to "
+             "TrustedRouter and the provider that answers. Use a model you host if nothing may leave."),
+        ),
+    ),
+    "docs/sonarqube": PublicPage(
+        template="public/sonarqube_docs.html",
+        title="SonarQube Server with TrustedRouter: setup",
+        description="Connect SonarQube Server's AI agents to TrustedRouter with the Custom LLM provider type, and choose a model for each agent.",
+        faq_items=(
+            ("How do I use TrustedRouter with SonarQube Server?",
+             "An Instance Admin adds a Custom provider under Administration, Configuration, AI "
+             "capabilities, LLM providers, with endpoint https://api.trustedrouter.com/v1 and a "
+             "TrustedRouter key. Then each agent picks a model by ID."),
+            ("Does AI CodeFix use the TrustedRouter provider?",
+             "No. Sonar's docs say AI CodeFix has its own configuration and doesn't use the LLM "
+             "providers list."),
         ),
     ),
     "docs/claude-desktop": PublicPage(
@@ -4298,6 +4373,29 @@ def _provider_page_node(settings: Settings, provider: Provider) -> dict[str, obj
     }
 
 
+# Pages that take a reader through connecting one app. They close with a link
+# to star the repository, after the setup steps and the questions.
+SETUP_GUIDE_PAGES = frozenset({
+    "docs/agent-setup",
+    "docs/agentrun",
+    "docs/capy",
+    "docs/claude-code",
+    "docs/claude-desktop",
+    "docs/cline",
+    "docs/coder",
+    "docs/deepseek-harness",
+    "docs/freefall",
+    "docs/gomodel",
+    "docs/open-multi-agent",
+    "docs/opencode",
+    "docs/opencode-deepseek",
+    "docs/paperclip",
+    "docs/sonarqube",
+    "docs/strix",
+    "docs/term-llm",
+})
+
+
 def public_page_html(
     settings: Settings,
     page_key: str,
@@ -4769,6 +4867,7 @@ def _render_public_page(
             # comparison pages' closing band. /openrouter-alternative keeps its
             # own hero and buttons.
             guide_page=page.template.startswith("public/seo_") and page_key != "openrouter-alternative",
+            setup_guide=page_key in SETUP_GUIDE_PAGES,
             verified_on_label=verified_on_label,
             json_ld_blob=_json_ld_graph(
                 settings,
@@ -7712,8 +7811,18 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "OpenAI-compatible provider setup for the voice and screen agent, CLI and macOS app.",
         f"- [open-multi-agent with TrustedRouter](https://{domain}/docs/open-multi-agent): "
         "provider openai with a baseURL, per-agent models and an egress allowlist.",
+        f"- [Paperclip with TrustedRouter](https://{domain}/docs/paperclip): "
+        "custom connections for Codex, Claude Code, OpenCode and Hermes agents, with the base URL for each.",
         f"- [Capy with TrustedRouter](https://{domain}/docs/capy): "
         "custom endpoint setup for the hosted agent platform, adding models by ID, and privacy pools.",
+        f"- [Cline with TrustedRouter](https://{domain}/docs/cline): "
+        "built-in provider setup for VS Code, JetBrains and the terminal, for people moving from Cline credits.",
+        f"- [Strix with TrustedRouter](https://{domain}/docs/strix): "
+        "environment variables for AI security scans, open-weight models and spend limits.",
+        f"- [Coder Agents with TrustedRouter](https://{domain}/docs/coder): "
+        "OpenAI Compatible provider setup for self-hosted coding agents.",
+        f"- [SonarQube Server with TrustedRouter](https://{domain}/docs/sonarqube): "
+        "Custom LLM provider setup, with a model per agent.",
         f"- [Claude Desktop with TrustedRouter](https://{domain}/docs/claude-desktop): "
         "gateway setup for Chat, Cowork and Code sessions, Claude models and the 1M context window.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "

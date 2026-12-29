@@ -140,7 +140,7 @@ def test_picker_decisions_match_live_routes_without_exposing_hosts(client: TestC
     assert documented.keys() <= records.keys()
     assert {k for k, row in records.items() if row["decision_index"]} == {
         "typesafe-ai/jev", "cloudflare/clef-2", "cloudflare/clef-omni", "cloudflare/clef-flash",
-        "decisionmodelsio/s1-pro", "decisionmodelsio-eu/s1-pro-5", "decisionmodelsio/s1-fast-2",
+        "decisionmodelsio-eu/s1-pro-5",
     }
     for key, row in records.items():
         ms, inputs, outputs = choose_catalog._DECISION_TASKS[key]

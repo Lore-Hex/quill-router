@@ -9,12 +9,13 @@
 <section class="content-section"><h2>Codex API key and custom provider configuration</h2>
 <p>Codex supports custom provider configuration. The example below selects a Responses-compatible gateway and reads the credential from the environment. Swap in any model ID from <a href="/models">the catalog</a>, and merge the settings into your existing configuration.</p><pre><code>model = "{{ opencode_model.id if opencode_model else 'trustedrouter/cheap' }}"
 model_provider = "trustedrouter"
+web_search = "disabled"
 
 [model_providers.trustedrouter]
 name = "TrustedRouter"
 base_url = "https://api.trustedrouter.com/v1"
 env_key = "TRUSTEDROUTER_API_KEY"
-wire_api = "responses"</code></pre><p>Check the <a href="https://developers.openai.com/codex/config-advanced/">official Codex configuration reference</a> for your version. This setup works with the chat models in our catalog, so you can try DeepSeek, Claude or Kimi in Codex. Test the agent features you rely on before migrating.</p>
+wire_api = "responses"</code></pre><p>Check the <a href="https://developers.openai.com/codex/config-advanced/">official Codex configuration reference</a> for your version. This setup works with the chat models in our catalog, so you can try DeepSeek, Claude or Kimi in Codex. Test the agent features you rely on before migrating.</p><p>Put <code>web_search</code> above the first <code>[section]</code> in your file, or Codex ignores it. The example turns search off because TrustedRouter answers Codex's default setting, <code>"cached"</code>, with a 501 error. To let Codex search, use <code>web_search = "live"</code>. Searches are <a href="/docs/web-search">billed separately and send queries to a search engine</a>, so our privacy routes (zero data retention, Verified, Trusted, Green and EU) reject Codex requests with search on. Checked with Codex 0.180.0 and DeepSeek V4.1 Flash on <time datetime="2026-12-29">December 29, 2026</time>.</p>
 </section>
 <section class="content-section"><h2>Codex with OpenRouter or another gateway</h2>
 <p>Use a separate provider name for each connection, and pair its base URL with the corresponding credential. Each gateway issues its own key. Compare the same task and explicit model ID where both catalogs offer it; preserve the working configuration until the new route passes your checks.</p><p>Our <a href="/compare/openrouter">gateway comparison</a> covers the broader choice. Use <a href="/best-llm-for-coding">cost per accepted patch</a> to assess value rather than comparing one input-token price.</p>
