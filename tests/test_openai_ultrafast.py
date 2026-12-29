@@ -223,6 +223,22 @@ def test_a_request_is_charged_at_the_tier_that_served_it(
     assert settled.json()["data"]["cost_microdollars"] == _cost(charged, prompt=1_000, cached=400, output=1_000)
 
 
+@pytest.mark.parametrize(("models", "tier"), [((ULTRA,), "service_tier"), ((STANDARD, OLDER), "service_tier"), ((STANDARD,), None)])
+def test_an_authorization_that_can_end_ultrafast_never_settles_asynchronously(
+    on_sale: None, models: tuple[str, ...], tier: str | None,
+) -> None:
+    """The async wire charges the price frozen at authorize, and a lowered tier owes another."""
+    from tests.test_async_settle_admission import body as authorize_body
+    from tests.test_async_settle_ticket import authorization
+    from trusted_router import billing_snapshot
+    from trusted_router.services.async_settle import requested_facts
+
+    endpoints = [endpoint_for_id(f"{model}@openai/prepaid") for model in models]
+    body = authorize_body()
+    facts = requested_facts(body=body, authorization=authorization(), endpoints=endpoints, typed=True, federated=False)
+    assert billing_snapshot.exclusion(facts) == tier
+
+
 def test_only_gateways_that_know_the_tier_serve_it() -> None:
     for model_id in OPENAI_ULTRAFAST_BASE_MODELS:
         assert provider_model_available_from_gateway_region("openai", model_id, "us-central1")

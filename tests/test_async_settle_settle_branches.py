@@ -113,7 +113,7 @@ PRICING_NAMES = frozenset({
     "actual_cost", "selected_endpoint", "price_tier_input_tokens", "service_tier", "video_cost",
     "user_model_pair", "partner_mode", "billing_snapshot", "priced_by_snapshot", "additional_cost",
     "uncached_input", "total_input", "cache_read", "cache_creation", "cache_creation_1h",
-    "output_tokens",
+    "output_tokens", "lowered_endpoint",
 })
 
 
@@ -224,6 +224,8 @@ COVERED: list[tuple[Statement, str]] = [
     (Statement(("video_cost",), ("success and authorization.video_pricing_snapshot is not None",),
                "video_cost_microdollars(authorization.video_pricing_snapshot, "), "video_cost"),
     (Statement(("billing_snapshot",), (), "billing_pricing_snapshot(authorization)"), PLAIN),
+    (Statement(("lowered_endpoint",), (),
+               "openai_lowered_ultrafast_endpoint(selected_endpoint, service_tier)"), "service_tier"),
     (Statement(("priced_by_snapshot",), (),
                "billing_snapshot is not None and "
                "(not (selected_endpoint.id in _authorized_endpoint_ids(authorization) and "
@@ -234,6 +236,9 @@ COVERED: list[tuple[Statement, str]] = [
      "user_model"),
     (Statement(("actual_cost",), ("partner_mode is not None",), "partner_cost_microdollars(partner_mode, "),
      "partner"),
+    # An Ultrafast route that OpenAI served at a lower tier owes that tier's price.
+    (Statement(("actual_cost",), ("lowered_endpoint is not None",),
+               "_endpoint_cost_microdollars(lowered_endpoint, uncached_input, output_tokens, "), "service_tier"),
     # The Stage D document and the live catalog are the same formula over
     # prices of the same instant; its two private inputs are covered above.
     (Statement(("actual_cost",), ("priced_by_snapshot and billing_snapshot is not None",),
