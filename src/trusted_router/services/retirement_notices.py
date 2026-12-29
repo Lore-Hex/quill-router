@@ -159,6 +159,12 @@ class RouteNotice:
     def headline(self) -> str:
         return f"{self.model} — {self.provider_name} retires at {self.when}."
 
+    def _switch_condition(self) -> str:
+        return (
+            "your provider and credential settings allow them. "
+            f"Requests restricted to {self.provider_label} will fail."
+        )
+
     def consequence(self) -> str:
         """One short sentence: what happens, and what to do if anything."""
         if self.impact.stops_working:
@@ -169,7 +175,7 @@ class RouteNotice:
             return f"It stops working. {switch}"
         sentence = (
             f"{self.impact.provider_count} other providers still serve it; "
-            f"requests switch automatically unless you restricted them to {self.provider_label}."
+            f"requests switch automatically when {self._switch_condition()}"
         )
         for label in self.impact.privacy_losses:
             short = label.split(" (", 1)[0]
@@ -193,7 +199,8 @@ class RouteNotice:
             return f"<li>{model} stops working on {date}. {switch}</li>"
         body = (
             f"<li>{model} — {html.escape(self.provider_label)} stops serving it on {date}. "
-            f"{self.impact.provider_count} other providers still serve it."
+            f"{self.impact.provider_count} other providers still serve it; "
+            f"requests switch automatically when {html.escape(self._switch_condition())}"
         )
         for label in self.impact.privacy_losses:
             short = html.escape(label.split(" (", 1)[0])

@@ -114,4 +114,6 @@ def test_the_subject_counts_only_the_models_that_stop() -> None:
     assert message.subject == "Action needed: 1 model you use will stop working"
     assert _MODEL in message.text_body and "last no-store route" in message.text_body
     # The caveat is in the notice itself, not only in the no-action section.
-    assert "switch automatically unless you restricted them to DeepInfra." in message.text_body
+    for body in (message.text_body, message.html_body):
+        assert "when your provider and credential settings allow them." in body
+        assert "Requests restricted to DeepInfra will fail." in body
