@@ -218,6 +218,19 @@ const flush = async (s, longest=Infinity) => {
   assert.equal(asks,30+4);
   assert.equal(mixing.get('reserve-button').disabled,true);
   assert.deepEqual([...mixing.timers.values()].map(fn=>fn.delay),[10000]);
+  // Nor when a price is corrected within the day: many changes still start one wait.
+  let corrections=0;
+  const corrected=setup('?step=2&unit=blocks&grade=A', {fetch:async url=>{
+    corrections+=1;
+    const single=new URL(url).searchParams.get('lots')==='1';
+    return {ok:true,json:async()=>newer(corrected,url,single ? {A:{list_price_cents:1}} : {})};
+  }});
+  for (const round of [1,2]) {
+    for (let lots=2;lots<=31;lots+=1) { corrected.input(String(lots));await flush(corrected,1000);await flush(corrected,1000); }
+    assert.equal(corrections,round*(30+4));
+    assert.deepEqual([...corrected.timers.values()].map(fn=>fn.delay),[10000]);
+    await flush(corrected); // The wait ends.
+  }
   // An empty answer or a failure is not kept: the next choice asks again and can sell.
   for (const fault of ['empty','failed','corrected']) {
     let broken=true;

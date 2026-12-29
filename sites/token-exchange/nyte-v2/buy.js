@@ -76,7 +76,12 @@ document.addEventListener('DOMContentLoaded', () => {
   // Only a complete, valid day is kept. A release in progress can answer from two, so a
   // failed day is asked for again only after ten seconds: quotes are limited per minute.
   const serverDays = new Map();
-  const askAgainLater = iso => setTimeout(() => serverDays.delete(iso), 10000);
+  const waitingDays = new Set(); // One wait per day, or a spare timer would cut the next one short.
+  function askAgainLater(iso) {
+    if (waitingDays.has(iso)) return;
+    waitingDays.add(iso);
+    setTimeout(() => { waitingDays.delete(iso); serverDays.delete(iso); }, 10000);
+  }
   function readServerDay(iso) {
     if (!serverDays.has(iso)) {
       const reading = Promise.all(grades.map(grade => fetchQuote(grade, 1))).then(rows => {
