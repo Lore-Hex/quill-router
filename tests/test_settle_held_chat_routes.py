@@ -68,6 +68,8 @@ MULTI = {
     "endpoints": ["responses", "chat/completions", "completions"],
 }
 REPRICED = {"input_token_price_per_m": 9_000_000, "output_token_price_per_m": 30_000_000}
+HOLDS = [CANARY, MULTI, {"routable_reason": "upstream-revision-unconfirmed", "missing_since": "2026-12-28"}]
+HOLD_IDS = ["canary-failed", "multi-endpoint", "revision-unconfirmed"]
 
 
 def _parse(
@@ -120,7 +122,7 @@ def _freeze_prices(authorization: dict[str, Any], endpoint_id: str = LYCEUM_ENDP
 
 @pytest.mark.parametrize("last_host", [False, True])
 @pytest.mark.parametrize("price", [{}, REPRICED], ids=["same-price", "repriced"])
-@pytest.mark.parametrize("held", [CANARY, MULTI], ids=["canary-failed", "multi-endpoint"])
+@pytest.mark.parametrize("held", HOLDS, ids=HOLD_IDS)
 @pytest.mark.parametrize("path", ["refund", "settle"])
 def test_a_held_route_finishes_prior_requests_at_the_frozen_price(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -155,7 +157,7 @@ def test_a_held_route_finishes_prior_requests_at_the_frozen_price(
     assert _billing_state(inference_key, prior) == after
 
 
-@pytest.mark.parametrize("held", [CANARY, MULTI], ids=["canary-failed", "multi-endpoint"])
+@pytest.mark.parametrize("held", HOLDS, ids=HOLD_IDS)
 @pytest.mark.parametrize("price", [{}, REPRICED], ids=["same-price", "repriced"])
 def test_a_settle_without_a_frozen_price_is_retried_and_changes_nothing(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
