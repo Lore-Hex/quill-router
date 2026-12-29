@@ -357,7 +357,7 @@ def rollout(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.
 
 
 def _every_region_with_the_plan_on() -> dict[str, str]:
-    """As once steps 8 to 14 and 17 have all, whichever size or switch is
+    """As once steps 8 to 15 and 17 have all, whichever size or switch is
     deployed now: a way back or a later step starts from there."""
     return (
         _every_region()
@@ -532,8 +532,6 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert settings.fastpath_edge_settle_percent == 100
     assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
     assert not settings.fastpath_edge_settle_not_streaming
-    assert deployed["TR_FASTPATH_MESSAGES_PERCENT"] == "0"
-    assert settings.fastpath_messages_percent == 0
     assert deployed["TR_FASTPATH_EDGE_SETTLE_MESSAGES"] == "false"
     assert not settings.fastpath_edge_settle_messages
 
@@ -714,45 +712,50 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
 
 
 @pytest.mark.parametrize(
-    ("step_8", "step_11", "step_12", "step_17", "answers"),
+    ("step_8", "step_11", "step_12", "step_17", "step_15"),
+    # Of steps 17 and 15 the percent, and whether the edge answers.
     [
-        ("0", "0", "0", "0", "false"),
-        ("10", "0", "0", "0", "false"),
-        ("100", "10", "0", "0", "false"),
-        ("100", "50", "0", "0", "false"),
-        ("100", "100", "0", "0", "false"),
-        ("100", "100", "10", "0", "false"),
-        ("100", "100", "50", "0", "false"),
-        ("100", "100", "100", "0", "false"),
-        ("100", "100", "0", "10", "false"),
-        ("100", "100", "10", "50", "false"),
-        ("100", "100", "100", "100", "false"),
-        ("100", "100", "100", "100", "true"),
-    ],
-    ids=[
-        "step8-0", "step8-10", "step11-10", "step11-50", "step11-100", "step12-10", "step12-50", "step12-100",
-        "step17-10", "step17-50", "step17-100-off", "step17-100-on",
+        pytest.param("0", "0", "0", ("0", "false"), ("0", "false"), id="step8-0"),
+        pytest.param("10", "0", "0", ("0", "false"), ("0", "false"), id="step8-10"),
+        pytest.param("100", "10", "0", ("0", "false"), ("0", "false"), id="step11-10"),
+        pytest.param("100", "50", "0", ("0", "false"), ("0", "false"), id="step11-50"),
+        pytest.param("100", "100", "0", ("0", "false"), ("0", "false"), id="step11-100"),
+        pytest.param("100", "100", "10", ("0", "false"), ("0", "false"), id="step12-10"),
+        pytest.param("100", "100", "50", ("0", "false"), ("0", "false"), id="step12-50"),
+        pytest.param("100", "100", "100", ("0", "false"), ("0", "false"), id="step12-100"),
+        pytest.param("100", "100", "0", ("10", "false"), ("0", "false"), id="step17-10"),
+        pytest.param("100", "100", "10", ("50", "false"), ("0", "false"), id="step17-50"),
+        pytest.param("100", "100", "100", ("100", "false"), ("0", "false"), id="step17-100-off"),
+        pytest.param("100", "100", "100", ("100", "true"), ("0", "false"), id="step17-100-on"),
+        # Neither of the two steps waits for the other.
+        pytest.param("100", "100", "100", ("0", "false"), ("10", "false"), id="step15-10"),
+        pytest.param("100", "100", "100", ("10", "false"), ("50", "false"), id="step15-50"),
+        pytest.param("100", "100", "100", ("0", "false"), ("100", "false"), id="step15-100-off"),
+        pytest.param("100", "100", "100", ("0", "false"), ("100", "true"), id="step15-100-on"),
+        pytest.param("100", "100", "100", ("100", "true"), ("100", "true"), id="step15-and-17-on"),
     ],
 )
-def test_the_checks_pass_at_every_deployed_size_of_steps_8_11_12_and_17(
+def test_the_checks_pass_at_every_deployed_size_of_steps_8_11_12_15_and_17(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     step_8: str,
     step_11: str,
     step_12: str,
-    step_17: str,
-    answers: str,
+    step_17: tuple[str, str],
+    step_15: tuple[str, str],
 ) -> None:
     """Changing the deploy files' own texts to any size that the runbook takes
     the fleet through must keep every step-settings check green, whatever size
     the files have now."""
+    (not_streaming, answers), (messages, messages_answers) = step_17, step_15
     lists_text = LISTS.read_text(encoding="utf-8")
-    for of, percent in (("SETTLE_MARK", step_8), ("HEARTBEAT_MARK", step_12), ("NOT_STREAMING", step_17)):
+    for of, percent in (("SETTLE_MARK", step_8), ("HEARTBEAT_MARK", step_12), ("NOT_STREAMING", not_streaming), ("MESSAGES", messages)):
         lists_text, found = re.subn(
             rf'^TR_FASTPATH_{of}_PERCENT="[0-9]+"$', f'TR_FASTPATH_{of}_PERCENT="{percent}"', lists_text, flags=re.M)
         assert found == 1, of
     rollout_text = _with(ROLLOUT.read_text(encoding="utf-8"), {
-        "TR_FASTPATH_EDGE_SETTLE_PERCENT": step_11, "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": answers})
+        "TR_FASTPATH_EDGE_SETTLE_PERCENT": step_11, "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": answers,
+        "TR_FASTPATH_EDGE_SETTLE_MESSAGES": messages_answers})
     tmp_lists = tmp_path / "fastpath_lists.sh"
     tmp_rollout = tmp_path / "rollout.sh"
     tmp_lists.write_text(lists_text, encoding="utf-8")
@@ -764,16 +767,66 @@ def test_the_checks_pass_at_every_deployed_size_of_steps_8_11_12_and_17(
     assert deployed["TR_FASTPATH_SETTLE_MARK_PERCENT"] == step_8
     assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == step_11
     assert deployed["TR_FASTPATH_HEARTBEAT_MARK_PERCENT"] == step_12
-    assert deployed["TR_FASTPATH_NOT_STREAMING_PERCENT"] == step_17
+    assert deployed["TR_FASTPATH_NOT_STREAMING_PERCENT"] == not_streaming
     assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == answers
-    assert str(settings.fastpath_not_streaming_percent) == step_17
+    assert str(settings.fastpath_not_streaming_percent) == not_streaming
     assert settings.fastpath_edge_settle_not_streaming is (answers == "true")
+    assert deployed["TR_FASTPATH_MESSAGES_PERCENT"] == messages
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_MESSAGES"] == messages_answers
+    assert str(settings.fastpath_messages_percent) == messages
+    assert settings.fastpath_edge_settle_messages is (messages_answers == "true")
     test_each_list_is_one_the_settings_accept()
     test_the_deployed_marks_are_in_the_one_spelling_that_the_worker_copies()
     test_a_size_of_step_14_is_published_with_the_settings_that_a_deploy_gives(monkeypatch, rollout_text, 10)
     for step_re, cleared_marks, refused in WAY_BACK_CASES:
         test_a_way_back_leaves_settings_that_a_router_starts_with(monkeypatch, step_re, cleared_marks, refused)
     test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch)
+    test_stopping_the_settles_answers_stops_what_needs_them_too(tmp_path, monkeypatch)
+
+
+def test_stopping_the_settles_answers_stops_what_needs_them_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Step 11's stop is done in a hurry as the runbook has it: its lines go into
+    ENV_VARS, and nothing else is thought of. Whichever later step's answers are on
+    by then, a router starts with that, and answers for none of them; with any one
+    of its lines left out it does not start."""
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    section = runbook.split("\n## Answering settles\n", 1)[1].split("\n## ", 1)[0]
+    [lines] = re.findall(r"^```text\n(.*?)^```$", section.split("**To stop**", 1)[1], flags=re.M | re.S)
+    said = dict(env_vars_of(f"ENV_VARS=(\n{lines})\n"))
+    lists_text = LISTS.read_text(encoding="utf-8")
+    for of in ("SETTLE_MARK", "NOT_STREAMING", "MESSAGES"):
+        lists_text, found = re.subn(
+            rf'^TR_FASTPATH_{of}_PERCENT="[0-9]+"$', f'TR_FASTPATH_{of}_PERCENT="100"', lists_text, flags=re.M)
+        assert found == 1, of
+    answering = {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "100", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "true",
+                 "TR_FASTPATH_EDGE_SETTLE_MESSAGES": "true"}
+    # Every setting that answers settles, so that a later step's has its line too.
+    assert set(said) == set(answering) == {
+        f"TR_{name.upper()}" for name in Settings.model_fields
+        if re.fullmatch(r"fastpath_edge_settle_(?!workspaces$)\w+", name)}
+    rollout_text = ROLLOUT.read_text(encoding="utf-8")
+    (tmp_path / "lists").write_text(lists_text, encoding="utf-8")
+
+    def start(values: dict[str, str]) -> Settings:
+        (tmp_path / "rollout").write_text(_with(rollout_text, values), encoding="utf-8")
+        with monkeypatch.context() as files:
+            files.setattr(sys.modules[__name__], "LISTS", tmp_path / "lists")
+            files.setattr(sys.modules[__name__], "ROLLOUT", tmp_path / "rollout")
+            deployed = _every_region()
+        return _start_with(monkeypatch, deployed)
+
+    def answers(settings: Settings) -> tuple[int, bool, bool]:
+        return (settings.fastpath_edge_settle_percent, settings.fastpath_edge_settle_not_streaming,
+                settings.fastpath_edge_settle_messages)
+
+    assert answers(start(answering)) == (100, True, True)
+    stopped = start(answering | said)
+    assert answers(stopped) == (0, False, False)
+    # The marks stay: only who answers has changed.
+    assert (stopped.fastpath_not_streaming_percent, stopped.fastpath_messages_percent) == (100, 100)
+    for left_out in set(said) - {"TR_FASTPATH_EDGE_SETTLE_PERCENT"}:
+        with pytest.raises(ValueError, match="requires fastpath_edge_settles? .*fastpath_edge_settle_percent of 100"):
+            start(answering | said | {left_out: "true"})
 
 
 def test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch: pytest.MonkeyPatch) -> None:

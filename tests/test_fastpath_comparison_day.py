@@ -1406,6 +1406,58 @@ def test_edge_totals_with_messages_is_read_and_validated() -> None:
     assert any("unexpected messages" in f for f in comparison_day.read([hb_with_msg], "edge_heartbeat").faults)
 
 
+@pytest.mark.parametrize(("held_back", "not_streaming", "messages", "fault"), [
+    ({"same": 3}, {"same": 2, "held_back.same": 1}, {"same": 2, "held_back.same": 2}, None),
+    ({"same": 1}, {"same": 2, "held_back.same": 1}, None, None),
+    # More than all of the hundredth, than all of its own, and both together than all of the hundredth.
+    ({"same": 1}, {"same": 2, "held_back.same": 2}, None, "impossible not_streaming"),
+    ({"same": 3}, {"same": 1, "held_back.same": 2}, None, "impossible not_streaming"),
+    ({"same": 3}, {"answered": 1, "held_back.same": 1}, None, "impossible not_streaming"),
+    ({}, None, {"same": 2, "held_back.same": 1}, "impossible messages"),
+    ({"same": 2}, None, {"same": 1, "held_back.same": 2}, "impossible messages"),
+    ({"same": 2}, {"same": 2, "held_back.same": 1}, {"same": 2, "held_back.same": 2}, "impossible not_streaming and messages"),
+    # What the edge answered was not of the hundredth, and no other word is.
+    ({}, {"answered": 1, "held_back.answered": 1}, None, "invalid settle word 'held_back.answered' in not_streaming"),
+    ({}, None, {"held_back.bogus": 1}, "invalid settle word 'held_back.bogus' in messages"),
+    ({}, None, {"held_back.": 1}, "invalid settle word 'held_back.' in messages"),
+])
+def test_what_is_of_the_hundredth_in_a_part_is_in_both(
+    held_back: dict[str, int], not_streaming: dict[str, int] | None, messages: dict[str, int] | None, fault: str | None,
+) -> None:
+    line = _line(START + MINUTE, of="settle", held_back=held_back, not_streaming=not_streaming, messages=messages, same=5, answered=1)
+    faults = comparison_day.read([line], "settle", size=True).faults
+    assert [fault for fault in faults if "impossible" in fault or "invalid" in fault] == faults
+    assert len(faults) == (fault is not None) and all(fault is not None and fault in one for one in faults), faults
+    # A day, which is of no size, reads nothing of the hundredth.
+    if fault is None:
+        [read] = comparison_day.read([line], "settle").totals["a1"]
+        assert dict(read.not_streaming) == ({"same": 2} if not_streaming else {})
+
+
+@pytest.mark.parametrize("part", ["not_streaming", "messages"])
+def test_the_hundredths_part_grows_with_what_it_is_part_of(part: str) -> None:
+    """From one line to the next, no more of the hundredth than the hundredth
+    grew by, and than its own ends of that word did; and it never shrinks."""
+    def faults(first: dict[str, int], then: dict[str, int], held: int) -> list[str]:
+        lines = [
+            _line(at, of="settle", held_back={"same": back}, same=same, not_streaming=None if part == "messages" else counts,
+                  messages=counts if part == "messages" else None)
+            for at, back, same, counts in ((START + MINUTE, 5, 20, first), (START + 2 * MINUTE, held, 30, then))
+        ]
+        parsed = comparison_day.read(lines, "settle", size=True)
+        assert parsed.faults == []
+        return comparison_day.faults_of("a1", parsed.totals["a1"], START, START + HOUR, of="settle")
+
+    had = {"same": 6, "held_back.same": 2}
+    assert faults(had, {"same": 8, "held_back.same": 4}, 7) == []
+    [more_than_the_hundredth] = faults(had, {"same": 8, "held_back.same": 4}, 6)
+    [more_than_its_own] = faults(had, {"same": 7, "held_back.same": 4}, 9)
+    for said in (more_than_the_hundredth, more_than_its_own):
+        assert f"{part} increment for held_back.same" in said
+    [less] = faults(had, {"same": 8, "held_back.same": 1}, 7)
+    assert f"counts less {part}" in less
+
+
 RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md"
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
@@ -4013,6 +4065,11 @@ def test_a_tenth_with_too_few_counts_with_a_hundred(of: str) -> None:
     assert not _size(of, DAY, served=100, held=10)["counts"] and not _size(of, DAY, held=0)["counts"]
 
 
+def _of_the_hundredth(held: int) -> dict[str, int]:
+    """How the edge's line has, of the settles that do not stream or of messages, those of its hundredth: no word of none."""
+    return {"held_back.same": held} if held else {}
+
+
 def _step_17(
     answered: int, compared: int, *, held: int = 0, streams: int = 5000, end: int = SETTLE_SIZE_END,
     first_open: int = 0, at_end: Mapping[str, int] | None = None, **more: int,
@@ -4024,7 +4081,8 @@ def _step_17(
     def line(at: int, open_: int, ns: Mapping[str, int], held: int, **ends: int) -> str:
         return _line(at, of="settle", open_=open_, held_back={"same": held}, not_streaming=dict(ns), **ends)
 
-    had, got = {"answered": 7, "same": 40}, {"answered": 7 + answered, "same": 40 + compared, **more}
+    had = {"answered": 7, "same": 40}
+    got = {"answered": 7 + answered, "same": 40 + compared, **_of_the_hundredth(held), **more}
     before = {"answered": 57, "same": 50}
     after = {"answered": 57 + streams + answered, "same": 50 + 60 + compared, **more}
     last = got if at_end is None else at_end
@@ -4061,7 +4119,8 @@ def test_a_size_of_step_17_is_filled_by_what_does_not_stream_alone(
     assert found["not_streaming"] == what and found["held_back_least"] == held_back_least
     assert found["served"] == max(0, (compared if what == "compared" else answered) - first_open)
     assert found["held_back_compared"] == max(0, held - first_open) and found["held_back_ends"] == {"same": 60 + held}
-    assert found["not_streaming_ends"] == {word: n for word, n in (("answered", answered), ("same", compared)) if n}
+    assert found["not_streaming_ends"] == {
+        word: n for word, n in (("answered", answered), ("same", compared), ("held_back.same", held)) if n}
     # A size of step 11 of the same lines has the streams', and says nothing of these.
     streams = _read_step_17(lines, None)
     assert streams["counts"] and "not_streaming_ends" not in streams
@@ -4085,10 +4144,9 @@ def test_what_the_edge_compares_beside_its_hundredth_stops_the_size_of_the_answe
     compared: int, held: int, first_open: int, wrong: int, hundredth: int,
 ) -> None:
     """A router that has the setting off yet, or a node that has its policy: there
-    the edge answers none, and what it compares is not the hundredth. The lines do
-    not say whether such a one was a stream's, so it is taken off as if it was not.
-    An open request at the first line lowers the least count and never hides a
-    forbidden comparison."""
+    the edge answers none, and what it compares is not the hundredth. An open
+    request at the first line lowers the least count and never hides a forbidden
+    comparison."""
     found = _read_step_17(_step_17(2000, compared, held=held, first_open=first_open), "answered")
     assert found["whole"] and found["held_back_compared"] == hundredth, found
     assert found["wrong"] == ({"compared_beside_the_hundredth": wrong} if wrong else {})
@@ -4109,7 +4167,7 @@ def test_a_forbidden_comparison_on_first_line_or_boundary_stops_answered_size() 
     found_restart = _read_step_17([*base, *restarted_bad], "answered")
     assert found_restart["whole"] and not found_restart["counts"], found_restart
     assert found_restart["wrong"] == {"compared_beside_the_hundredth": 1}
-    assert found_restart["not_streaming_ends"] == {"answered": 1000, "same": 11}
+    assert found_restart["not_streaming_ends"] == {"answered": 1000, "same": 11, "held_back.same": 10}
 
     # Of two such processes, each is counted, and one before or after a clean one alike.
     earlier_bad = [line.replace("process=b2", "process=a0").replace("inst-b2", "inst-a0") for line in restarted_bad]
@@ -4119,7 +4177,8 @@ def test_a_forbidden_comparison_on_first_line_or_boundary_stops_answered_size() 
     # One that counts a settle of its hundredth only after the comparison was in an
     # earlier line has none to spare for another process.
     late = [
-        _line(at, "a0", of="settle", instance="inst-a0", held_back={"same": 1} if at > START else {}, not_streaming={"same": 1}, same=1)
+        _line(at, "a0", of="settle", instance="inst-a0", held_back={"same": 1} if at > START else {},
+              not_streaming={"same": 1, **_of_the_hundredth(int(at > START))}, same=1)
         for at in range(START - 5 * MINUTE, SETTLE_SIZE_END + 11 * MINUTE, 5 * MINUTE)
     ]
     for more, wrong in ((late, {}), ([*late, *restarted_bad], {"compared_beside_the_hundredth": 1})):
@@ -4127,7 +4186,8 @@ def test_a_forbidden_comparison_on_first_line_or_boundary_stops_answered_size() 
 
     # Same restarted process, with its first comparison explained by held_back.
     restarted_ok = [
-        _line(at, "b2", of="settle", instance="inst-b2", held_back={"same": 1}, not_streaming={"same": 1}, same=1)
+        _line(at, "b2", of="settle", instance="inst-b2", held_back={"same": 1},
+              not_streaming={"same": 1, "held_back.same": 1}, same=1)
         for at in range(START + 10 * MINUTE, SETTLE_SIZE_END + 11 * MINUTE, 5 * MINUTE)
     ]
     found_ok = _read_step_17([*base, *restarted_ok], "answered")
@@ -4227,18 +4287,18 @@ def test_truncated_first_not_streaming_member_cannot_inflate_minimum() -> None:
     # Answered mode: 999 answered and 9 held-back compared with 1 pre-window truncated cannot pass.
     ans_lines = _step_17(999, 9, held=9)
     ans_lines[:3] = [line.split(" not_streaming=")[0] + "\n" for line in ans_lines[:3]]
-    ans_lines[3:] = [line.replace('{"answered":1006,"same":49}', '{"answered":1000,"same":10}') for line in ans_lines[3:]]
+    ans_lines[3:] = [line.replace('{"answered":1006,"same":49,', '{"answered":1000,"same":10,') for line in ans_lines[3:]]
     found_ans = _read_step_17(ans_lines, "answered")
     assert found_ans["whole"] and found_ans["served"] == 0 and found_ans["held_back_compared"] == 0 and not found_ans["counts"], found_ans
     # With 1000 answered after the first not_streaming line, 9 held-back still cannot reach 10.
     ans_lines2 = _step_17(1001, 10, held=10)
     ans_lines2[:3] = [line.split(" not_streaming=")[0] + "\n" for line in ans_lines2[:3]]
     ans_lines2[3] = _line(
-        START + 5 * MINUTE, of="settle", held_back={"same": 65}, not_streaming={"answered": 1, "same": 1},
+        START + 5 * MINUTE, of="settle", held_back={"same": 65}, not_streaming={"answered": 1, "same": 1, "held_back.same": 1},
         answered=5058, same=111,
     )
     ans_lines2[4:] = [
-        line.replace('{"answered":1008,"same":50}', '{"answered":1001,"same":10}') for line in ans_lines2[4:]
+        line.replace('{"answered":1008,"same":50,', '{"answered":1001,"same":10,') for line in ans_lines2[4:]
     ]
     found_ans2 = _read_step_17(ans_lines2, "answered")
     assert found_ans2["whole"] and found_ans2["served"] == 1000 and found_ans2["held_back_compared"] == 9 and not found_ans2["counts"], found_ans2
@@ -4273,10 +4333,12 @@ def test_the_command_reads_a_size_of_step_17(tmp_path: Path, capsys: pytest.Capt
 
 def _step_15(
     answered: int, compared: int, *, held: int = 0, streams: int = 5000, ns_answered: int = 200,
-    end: int = SETTLE_SIZE_END, first_open: int = 0, at_end: Mapping[str, int] | None = None, **more: int,
+    ns_compared: int = 0, ns_held: int = 0, end: int = SETTLE_SIZE_END, first_open: int = 0,
+    at_end: Mapping[str, int] | None = None, **more: int,
 ) -> list[str]:
     """An edge that had answered 5 messages settles before a size and compared
-    30, beside streams and non-streaming settles, and in it did as many as told."""
+    30, beside streams and non-streaming settles, and in it did as many as told:
+    of each of the two, `held` and `ns_held` of the compared as of its hundredth."""
     def line(
         at: int, open_: int, ns: Mapping[str, int], msg: Mapping[str, int], held: int, **ends: int,
     ) -> str:
@@ -4285,11 +4347,13 @@ def _step_15(
             not_streaming=dict(ns), messages=dict(msg), **ends,
         )
 
-    ns_had, ns_got = {"answered": 7, "same": 40}, {"answered": 7 + ns_answered, "same": 40}
-    had, got = {"answered": 5, "same": 30}, {"answered": 5 + answered, "same": 30 + compared, **more}
+    ns_had = {"answered": 7, "same": 40}
+    ns_got = {"answered": 7 + ns_answered, "same": 40 + ns_compared, **_of_the_hundredth(ns_held)}
+    had, got = {"answered": 5, "same": 30}, {"answered": 5 + answered, "same": 30 + compared, **_of_the_hundredth(held), **more}
     before = {"answered": 62, "same": 80}
-    after = {"answered": 62 + streams + ns_answered + answered, "same": 80 + 60 + compared, **more}
+    after = {"answered": 62 + streams + ns_answered + answered, "same": 80 + 60 + ns_compared + compared, **more}
     last = got if at_end is None else at_end
+    held += ns_held
     return [
         line(START - 11 * MINUTE, 0, ns_had, had, 4, **before),
         line(START - MINUTE, 0, ns_had, had, 4, **before),
@@ -4326,10 +4390,45 @@ def test_a_size_of_step_15_is_filled_by_messages_alone(
     assert found["messages"] == what and found["held_back_least"] == held_back_least
     assert found["served"] == max(0, (compared if what == "compared" else answered) - first_open)
     assert found["held_back_compared"] == max(0, held - first_open) and found["held_back_ends"] == {"same": 60 + held}
-    assert found["messages_ends"] == {word: n for word, n in (("answered", answered), ("same", compared)) if n}
+    assert found["messages_ends"] == {
+        word: n for word, n in (("answered", answered), ("same", compared), ("held_back.same", held)) if n}
     # Streams size says nothing of messages_ends.
     streams = _read_step_15(lines, None)
     assert streams["counts"] and "messages_ends" not in streams
+
+
+@pytest.mark.parametrize(("messages", "not_streaming", "wrong_15", "wrong_17"), [
+    # (compared, of them of the hundredth) of each.
+    ((10, 10), (10, 10), 0, 0),
+    # Step 17's answers are off, so the edge compares every one of its, and step 15's are on; and the reverse.
+    ((10, 10), (500, 0), 0, 500), ((10, 10), (500, 5), 0, 495),
+    ((500, 0), (10, 10), 500, 0), ((500, 5), (10, 10), 495, 0),
+    # A single one of the other's changes nothing, and one of its own does.
+    ((10, 10), (1, 0), 0, 1), ((11, 10), (10, 10), 1, 0),
+])
+def test_the_answers_of_the_two_steps_are_read_apart(
+    messages: tuple[int, int], not_streaming: tuple[int, int], wrong_15: int, wrong_17: int,
+) -> None:
+    """Whether the edge answers messages and whether it answers what does not
+    stream are two settings. What it compares of the one, since it does not answer
+    them or since they are of its hundredth, says nothing of the other's size."""
+    lines = _step_15(1000, messages[0], held=messages[1], ns_answered=1000, ns_compared=not_streaming[0], ns_held=not_streaming[1])
+    for found, held, wrong in (
+        (_read_step_15(lines, "answered"), messages[1], wrong_15),
+        (_read_step_17(lines, "answered"), not_streaming[1], wrong_17),
+    ):
+        assert found["whole"] and found["served"] == 1000 and found["held_back_compared"] == held, found
+        assert found["wrong"] == ({"compared_beside_the_hundredth": wrong} if wrong else {})
+        assert found["counts"] is (not wrong and held >= 10)
+
+
+def test_a_node_that_does_not_say_which_are_of_its_hundredth_stops_the_size_of_the_answers() -> None:
+    """A release from before the edge wrote held_back.<word> beside the words of
+    those that do not stream: nothing there says that a comparison was its hundredth's."""
+    lines = [line.replace(',"held_back.same":10', "") for line in _step_17(1000, 10, held=10)]
+    found = _read_step_17(lines, "answered")
+    assert found["whole"] and not found["counts"] and found["held_back_compared"] == 0
+    assert found["wrong"] == {"compared_beside_the_hundredth": 10}
 
 
 @pytest.mark.parametrize("ends", [{"answered": 1}, {"asked.refused": 1}, {"answered": 2, "asked.unreachable": 3}])

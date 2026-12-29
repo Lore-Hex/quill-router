@@ -148,8 +148,10 @@ What is checked:
   (close_off.py held-back --not-streaming). One that the edge answered, or asked an
   owner of, is a wrong end: not_streaming.answered, not_streaming.asked.<reason>.
   "answered": the edge answers them, and compares its hundredth alone, of which there
-  have to be ten. What it compared beside the hundredth, streams too, is wrong
-  (compared_beside_the_hundredth): somewhere the setting is still off. It has one size,
+  have to be ten: held_back.same and held_back.differs, which its line has in
+  not_streaming={...} beside the words of all of them. What it compared of these and
+  not of the hundredth is wrong (compared_beside_the_hundredth): somewhere the
+  setting is still off, or a node runs a release that does not say it. It has one size,
   so no --tenth. What stops a size is read of all settles, streams too. A size of step 11 has none of them in its
   numbers: the edge answers them, and holds any back, only by a setting that
   needs step 11 at every workspace.
@@ -214,6 +216,9 @@ HELD_BACK_CLOCK_SKEW_MS = 60_000
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 BOUNDARY_PRECISION_ERROR = "window boundary cannot be finer than whole milliseconds"
 COMPARED = ("same", "differs")
+# How the edge counts, in not_streaming={...} and messages={...}, the ends of theirs that are its hundredth's too.
+OF_THE_HUNDREDTH = "held_back."
+HUNDREDTH_COMPARED = tuple(f"{OF_THE_HUNDREDTH}{word}" for word in COMPARED)
 # What a step's new path did, for the steps whose sizes are read here (12, 11 and 14).
 SERVED = {
     "heartbeat": ("heartbeat_marked",),
@@ -371,6 +376,42 @@ DIFF_TAG = {of: re.compile(rf"(?<!\S){re.escape(name)}\b") for of, name in DIFF_
 _EMPTY_COUNTS: Mapping[str, int] = types.MappingProxyType({})
 
 
+def _whole(totals: Mapping[str, int], held_back: Mapping[str, int]) -> dict[str, int]:
+    return {**totals, **{f"{OF_THE_HUNDREDTH}{word}": count for word, count in held_back.items()}}
+
+
+def _subset(
+    raw: str, what: str, whole: Mapping[str, int], *, of: str, size: bool, process: str, at: int, faults: set[str],
+) -> dict[str, int] | None:
+    """The counts of not_streaming={...} or messages={...}, none if the line has
+    no such member, or None if they cannot be: a fault says why. Outside of a size
+    nothing is read of the hundredth, theirs neither."""
+    if not raw:
+        return {}
+    if of != "settle":
+        faults.add(f"process {process} has unexpected {what} for {of} at {at}")
+        return None
+    counts = _parse_counts(raw, process=process, at=at, what=what, faults=faults)
+    if counts is None:
+        return None
+    if "arrived" in counts:
+        faults.add(f"process {process} has invalid settle word 'arrived' in {what} at {at}")
+        return None
+    if size:
+        words, asked, held_back_words = EDGE_WORDS["settle"]
+        known = words | {f"{OF_THE_HUNDREDTH}{word}" for word in held_back_words}
+        unknown = next((k for k in counts if k not in known and (asked is None or not asked.fullmatch(k))), None)
+        if unknown is not None:
+            faults.add(f"process {process} has invalid settle word {unknown!r} in {what} at {at}")
+            return None
+    else:
+        counts = {word: n for word, n in counts.items() if not word.startswith(OF_THE_HUNDREDTH)}
+    if any(n > min(whole.get(word, 0), counts.get(word.removeprefix(OF_THE_HUNDREDTH), 0)) for word, n in counts.items()):
+        faults.add(f"process {process} has impossible {what} at {at}: more than its totals")
+        return None
+    return counts
+
+
 class Line(NamedTuple):
     """A process's totals as it wrote them."""
 
@@ -383,6 +424,11 @@ class Line(NamedTuple):
     has_not_streaming: bool = False
     messages: Mapping[str, int] = _EMPTY_COUNTS
     has_messages: bool = False
+
+    @property
+    def whole(self) -> dict[str, int]:
+        """What the words of not_streaming and messages are each a part of."""
+        return _whole(self.totals, self.held_back)
 
     @property
     def open(self) -> int:
@@ -824,61 +870,15 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     )
                     continue
                 cleaned_held = parsed_held
-            cleaned_not_streaming: dict[str, int] = {}
-            if raw_not_streaming:
-                if of != "settle":
-                    faults.add(f"process {process} has unexpected not_streaming for {of} at {at}")
-                    continue
-                by_ns = _parse_counts(
-                    raw_not_streaming, process=process, at=at, what="not_streaming", faults=faults,
-                )
-                if by_ns is None:
-                    continue
-                if "arrived" in by_ns:
-                    faults.add(f"process {process} has invalid settle word 'arrived' in not_streaming at {at}")
-                    continue
-                if size:
-                    its_words, asked, _held_back_words = EDGE_WORDS["settle"]
-                    unknown_ns = next(
-                        (k for k in by_ns if k not in its_words and (asked is None or not asked.fullmatch(k))),
-                        None,
-                    )
-                    if unknown_ns is not None:
-                        faults.add(f"process {process} has invalid settle word {unknown_ns!r} in not_streaming at {at}")
-                        continue
-                if any(count > cleaned.get(word, 0) for word, count in by_ns.items()):
-                    faults.add(f"process {process} has impossible not_streaming at {at}: more than its totals")
-                    continue
-                cleaned_not_streaming = by_ns
-            cleaned_messages: dict[str, int] = {}
-            if raw_messages:
-                if of != "settle":
-                    faults.add(f"process {process} has unexpected messages for {of} at {at}")
-                    continue
-                by_msg = _parse_counts(
-                    raw_messages, process=process, at=at, what="messages", faults=faults,
-                )
-                if by_msg is None:
-                    continue
-                if "arrived" in by_msg:
-                    faults.add(f"process {process} has invalid settle word 'arrived' in messages at {at}")
-                    continue
-                if size:
-                    its_words, asked, _held_back_words = EDGE_WORDS["settle"]
-                    unknown_msg = next(
-                        (k for k in by_msg if k not in its_words and (asked is None or not asked.fullmatch(k))),
-                        None,
-                    )
-                    if unknown_msg is not None:
-                        faults.add(f"process {process} has invalid settle word {unknown_msg!r} in messages at {at}")
-                        continue
-                if any(count > cleaned.get(word, 0) for word, count in by_msg.items()):
-                    faults.add(f"process {process} has impossible messages at {at}: more than its totals")
-                    continue
-                cleaned_messages = by_msg
-            if cleaned_not_streaming and cleaned_messages and any(
-                cleaned_not_streaming.get(word, 0) + cleaned_messages.get(word, 0) > cleaned.get(word, 0)
-                for word in cleaned_not_streaming.keys() | cleaned_messages.keys()
+            whole = _whole(cleaned, cleaned_held)
+            cleaned_not_streaming, cleaned_messages = (
+                _subset(raw, what, whole, of=of, size=size, process=process, at=at, faults=faults)
+                for what, raw in (("not_streaming", raw_not_streaming), ("messages", raw_messages))
+            )
+            if cleaned_not_streaming is None or cleaned_messages is None:
+                continue
+            if any(
+                n + cleaned_messages.get(word, 0) > whole.get(word, 0) for word, n in cleaned_not_streaming.items()
             ):
                 faults.add(f"process {process} has impossible not_streaming and messages at {at}: more than its totals")
                 continue
@@ -1046,43 +1046,15 @@ def surely_within_held_back(
     return max(0, delta - first.open)
 
 
-def _compared_more(had: Mapping[str, int], has: Mapping[str, int]) -> int:
-    return sum(has.get(word, 0) - had.get(word, 0) for word in COMPARED)
+def _compared_more(had: Mapping[str, int], has: Mapping[str, int], words: Sequence[str] = COMPARED) -> int:
+    return sum(has.get(word, 0) - had.get(word, 0) for word in words)
 
 
-def _surely_held_back_subset(lines: list[Line], start: int, end: int, *, attr: str, has_attr: str) -> int:
-    within = [line for line in lines if start <= line.at < end and getattr(line, has_attr)]
-    if not within:
-        return 0
-    first, last = within[0], within[-1]
-    beside = _compared_more(first.totals, last.totals) - _compared_more(first.held_back, last.held_back)
-    held = _compared_more(getattr(first, attr), getattr(last, attr)) - beside
-    return max(0, held - first.open)
-
-
-def surely_held_back_not_streaming(lines: list[Line], start: int, end: int) -> int:
-    """Between the first of its lines within [start, end) that carries
-    not_streaming and the last of them: how many settles that do not stream it
-    surely compared as of the hundredth. Its lines count the hundredth and
-    those that do not stream each apart, and not what is in both, so what was
-    compared beside the hundredth is taken off the second."""
-    return _surely_held_back_subset(lines, start, end, attr="not_streaming", has_attr="has_not_streaming")
-
-
-def surely_held_back_messages(lines: list[Line], start: int, end: int) -> int:
-    """Between the first of its lines within [start, end) that carries
-    messages and the last of them: how many messages settles it surely
-    compared as of the hundredth."""
-    return _surely_held_back_subset(lines, start, end, attr="messages", has_attr="has_messages")
-
-
-def compared_beside_the_hundredth(before: Line | None, close: Line) -> int:
-    """How many comparisons from a process's last line before the window (or
-    from none if it has none) to its closing line are not explained by its
-    held_back counts."""
-    had = before.totals if before is not None else _EMPTY_COUNTS
-    had_held = before.held_back if before is not None else _EMPTY_COUNTS
-    return max(0, _compared_more(had, close.totals) - _compared_more(had_held, close.held_back))
+def compared_beside_the_hundredth(before: Mapping[str, int], close: Mapping[str, int]) -> int:
+    """How many comparisons of not_streaming or messages, from a process's last line
+    before the window (or from none if it has none) to its closing line, are not of
+    the hundredth. A node whose release does not say which are has none that is."""
+    return max(0, _compared_more(before, close) - _compared_more(before, close, HUNDREDTH_COMPARED))
 
 
 def gap_faults(process: str, times: Sequence[int], start: int, end: int) -> list[str]:
@@ -1113,6 +1085,7 @@ def faults_of(
         if any(after.totals.get(word, 0) < n for word, n in one.totals.items()):
             found.append(f"process {process} counts less at {after.at} than at {one.at}")
         if of in EDGE_WORDS:
+            had_whole, has_whole = one.whole, after.whole
             for part, had, has in (
                 ("held_back", one.held_back, after.held_back),
                 ("not_streaming", one.not_streaming, after.not_streaming),
@@ -1122,7 +1095,10 @@ def faults_of(
                     more = has.get(word, 0) - had.get(word, 0)
                     if more < 0:
                         found.append(f"process {process} counts less {part} at {after.at} than at {one.at}")
-                    elif more > after.totals.get(word, 0) - one.totals.get(word, 0):
+                    elif more > has_whole.get(word, 0) - had_whole.get(word, 0) or (
+                        word.startswith(OF_THE_HUNDREDTH)
+                        and more > _compared_more(had, has, (word.removeprefix(OF_THE_HUNDREDTH),))
+                    ):
                         found.append(
                             f"process {process} {part} increment for {word} at {after.at} "
                             f"exceeds totals increment since {one.at}"
@@ -1133,7 +1109,7 @@ def faults_of(
             ):
                 ns_more = after.not_streaming.get(word, 0) - one.not_streaming.get(word, 0)
                 msg_more = after.messages.get(word, 0) - one.messages.get(word, 0)
-                if ns_more >= 0 and msg_more >= 0 and ns_more + msg_more > after.totals.get(word, 0) - one.totals.get(word, 0):
+                if ns_more > 0 and msg_more > 0 and ns_more + msg_more > has_whole.get(word, 0) - had_whole.get(word, 0):
                     found.append(
                         f"process {process} not_streaming and messages increment for {word} at {after.at} "
                         f"exceeds totals increment since {one.at}"
@@ -1348,20 +1324,20 @@ def day(
         faults += faults_of(process, said, start, end, of=of, gaps=passes is None)
         compared += surely_within(said, start, end)
         if not_streaming:
+            had_ns = before_line.not_streaming if before_line is not None else _EMPTY_COUNTS
             size_served += surely_within(said, start, end, words=NOT_STREAMING[not_streaming], not_streaming=True)
             if not_streaming == "answered":
-                size_held_back_compared += surely_held_back_not_streaming(said, start, end)
-                beside_the_hundredth += compared_beside_the_hundredth(before_line, close)
-            had_ns = before_line.not_streaming if before_line is not None else {}
+                size_held_back_compared += surely_within(said, start, end, words=HUNDREDTH_COMPARED, not_streaming=True)
+                beside_the_hundredth += compared_beside_the_hundredth(had_ns, close.not_streaming)
             not_streaming_ends.update({
                 word: n - had_ns.get(word, 0) for word, n in close.not_streaming.items() if n > had_ns.get(word, 0)
             })
         elif messages:
+            had_msg = before_line.messages if before_line is not None else _EMPTY_COUNTS
             size_served += surely_within(said, start, end, words=NOT_STREAMING[messages], messages=True)
             if messages == "answered":
-                size_held_back_compared += surely_held_back_messages(said, start, end)
-                beside_the_hundredth += compared_beside_the_hundredth(before_line, close)
-            had_msg = before_line.messages if before_line is not None else {}
+                size_held_back_compared += surely_within(said, start, end, words=HUNDREDTH_COMPARED, messages=True)
+                beside_the_hundredth += compared_beside_the_hundredth(had_msg, close.messages)
             messages_ends.update({
                 word: n - had_msg.get(word, 0) for word, n in close.messages.items() if n > had_msg.get(word, 0)
             })

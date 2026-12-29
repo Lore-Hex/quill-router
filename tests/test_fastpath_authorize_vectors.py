@@ -1335,8 +1335,8 @@ def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
     in its Stage D members, and its rows are a stream's."""
     by_name = {case["name"]: case for case in _load(ASYNC_CASES)["cases"]}
     plain = json.loads(by_name["answer:async.B:single:openai/gpt-4.1"]["expect"]["response"])["data"]
-    streamed_bodies = [case for case in by_name.values() if json.loads(case["request"]["body"]).get("stream") is True]
-    assert len(streamed_bodies) == 16
+    streamed_bodies = [body for case in by_name.values() if (body := json.loads(case["request"]["body"])).get("stream") is True]
+    assert len([body for body in streamed_bodies if body.get("route_type") != "messages"]) == 16
     # And for a leased answer's stream (G15 "Leased answers"): Python's
     # leased answer to it in a workspace admission covers is the same.
     for name in ("answer:async.B:stream", "pass:body.stream:async.B:member_absent", "answer:async.B:leased:stream",
@@ -1363,6 +1363,16 @@ def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
     assert {k: v for k, v in ticketed.items() if k not in per_request} == {
         k: v for k, v in plain.items() if k not in per_request}
     assert list(ticketed_stream).index("cap_micro") + 1 == list(ticketed_stream).index("async_eligible")
+    # And of a messages request, whose prices only a lease freezes, so that one
+    # without has neither a snapshot nor a ticket (fast-admission-messages.md section 2).
+    for name, leased in (("answer:async.B:messages", True), ("pass:key.key_cap:async.A:messages", False)):
+        one, stream = (json.loads((expect.get("shadow") or expect)["response"])["data"]
+                       for expect in (by_name[name]["expect"], by_name[f"{name}:stream"]["expect"]))
+        assert (one["stage_d"]["reason"], stream["stage_d"]["reason"]) == ("not_streaming", "route"), name
+        members = [member for member in one if member.startswith(("async_", "billing_snapshot", "settlement_"))]
+        assert members == [member for member in stream if member.startswith(("async_", "billing_snapshot", "settlement_"))]
+        assert members == (["async_eligible", "billing_snapshot", "billing_snapshot_hash"] if leased else ["async_eligible"]), name
+        assert one["async_eligible"] is stream["async_eligible"] is False
     member_absent = by_name["pass:body.stream:async.B:member_absent"]["expect"]
     assert member_absent["python"]["leased"] and member_absent["shadow"]["status"] == 200
     shadow_row = json.loads(member_absent["shadow"]["authorization_row"]["payload"])

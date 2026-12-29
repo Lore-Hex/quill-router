@@ -1995,7 +1995,8 @@ def test_messages_stream_settle_records_streamed_true_on_older_wire(
     assert row is not None and row.stage_d_reason == MESSAGES_SNAPSHOT_REASON and row.lease_mark is None
     assert door.seen[-1][1]["Stream"] is False
 
-    settle_body = _settle_body(authorized).model_copy(update={"route_type": "messages", "streamed": True})
+    sent_body = _settle_body(authorized)
+    settle_body = type(sent_body).model_validate({**sent_body.model_dump(exclude_unset=True), "route_type": "messages", "streamed": True})
     door.answers["/v1/settle"] = {**WON, "Charge": 200}
     data = gateway._settle_gateway_authorization(settle_body, success=True, settings=settings)["data"]
     assert data["settled"] is True

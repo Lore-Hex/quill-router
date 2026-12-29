@@ -45,7 +45,10 @@ for the reason it says today, `route` for a stream. The new reason is the row's 
 
 **A ticket** is given to a request whose row has the new reason, and to no other of the
 route: an unmarked settle with a ticket costs Python more commits than one on the older
-wire. So the ticket needs no setting of its own.
+wire. So the ticket needs no setting of its own. Where the workspace has no share of
+step 15, a node that asks Python to sign one for this route is answered
+`async_eligible` false (`messages_off`), as for a decide with its setting off, where the
+body was refused with a 422 before.
 
 **A heartbeat** for such a row is refused, `out_of_cohort`, as for step 17's.
 
@@ -101,11 +104,19 @@ Step 17's gates (its section 6) with this step's number:
 
 - the hundredth is by step 15's number, and Python counts it as `step=15`;
 - the edge adds `messages={...}` to its line of totals, streams or not, and such a
-  settle is not in `not_streaming={...}`;
+  settle is not in `not_streaming={...}`. In both, an end that is of the edge's
+  hundredth too is counted once more, as `held_back.<word>`: the two steps' answers
+  are two settings, and what the edge compares of the one, since it does not answer
+  them yet, says nothing of the other's size;
 - `close_off.py held-back` and `comparison_day.py --of settle --size` take `--messages`
   as they take `--not-streaming`, with the same numbers to reach.
 
 A page, a difference or a quarantined settle stops a size as it does today.
+
+The comparison of the routing (`fastpath edge shadow:`) knows both of Python's answers.
+A messages request that got no lease is answered `async_eligible` false alone, with no
+ticket and no snapshot, so the edge compares that one with its own decision without a
+lease, and it is a difference where the row that is read back has a lease after all.
 
 ## 7. The way back
 

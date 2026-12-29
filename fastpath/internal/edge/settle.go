@@ -122,11 +122,13 @@ type settles struct {
 	heldBack map[string]int64
 	// notStreaming counts the ends of marked settles whose ticket did not
 	// stream and whose route is not messages (step 17). They stay in totals
-	// too, and the member is omitted from the totals line while empty.
+	// too, and the member is omitted from the totals line while empty. The end
+	// of one that is also in heldBack is counted once more, as
+	// "held_back.<word>": each step's gate reads its own hundredth.
 	notStreaming map[string]int64
 	// messages counts the ends of marked /v1/messages settles, streamed or not
-	// (step 15). They stay in totals too, never in notStreaming, and the
-	// member is omitted from the totals line while empty.
+	// (step 15), as notStreaming does. They stay in totals too, never in
+	// notStreaming, and the member is omitted from the totals line while empty.
 	messages map[string]int64
 	pending  []pendingRecordDiff
 	retrying int
@@ -313,11 +315,17 @@ func (s *settles) recordEnd(authID, end string, heldBack, notStreaming, messages
 	if heldBack {
 		s.heldBack[word]++
 	}
-	if notStreaming {
-		s.notStreaming[word]++
-	}
-	if messages {
-		s.messages[word]++
+	for _, subset := range []struct {
+		in     bool
+		counts map[string]int64
+	}{{notStreaming, s.notStreaming}, {messages, s.messages}} {
+		if !subset.in {
+			continue
+		}
+		subset.counts[word]++
+		if heldBack {
+			subset.counts["held_back."+word]++
+		}
 	}
 	if settleApart(word) {
 		if s.beforeApart != nil {

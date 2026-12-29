@@ -502,6 +502,26 @@ func (d Decided) Admit() (*Decision, bool) {
 // alone, and never admitted (Admit is).
 func (d Decided) ForShadow() *Decision { return d.shadowOnly }
 
+// withoutLease is d with the decision as it is for a /v1/messages request that
+// no lease admits, and true; d and false for any other decision. Only a lease
+// freezes the prices of one (docs/design/fast-admission-messages.md section 2),
+// so without one its answer carries no snapshot. A chat or Responses request's
+// answer carries one either way.
+func (d Decided) withoutLease() (Decided, bool) {
+	if d.shadowOnly == nil || d.shadowOnly.Input.LeasedSnapshotReason != gwauth.StageDLeasedMessages {
+		return d, false
+	}
+	un := *d.shadowOnly
+	un.Input.LeasedSnapshotReason = ""
+	staged, err := gwauth.Stage(un.Input)
+	if err != nil {
+		return d, false
+	}
+	un.Staged = staged
+	d.shadowOnly = &un
+	return d, true
+}
+
 // Decide runs the pipeline: the boot, the request, the caches, the key's
 // and workspace's facts, the policy, the evaluator, the identity and the
 // compose, in §3's order (the boot first: the edge reads nothing else of a

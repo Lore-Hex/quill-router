@@ -4148,18 +4148,28 @@ func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
 	})
 }
 
-func TestSettleHeldBackHundredthIsCompared(t *testing.T) {
-	var heldID, normalID string
-	for i := 0; heldID == "" || normalID == ""; i++ {
-		id := fmt.Sprintf("gwa-edge-step11-%d", i)
+// settleIDs names so many authorizations of step 11's hundredth, and so many
+// that are not of it.
+func settleIDs(t *testing.T, prefix string, held, others int) (heldIDs, otherIDs []string) {
+	t.Helper()
+	for i := range 100_000 {
+		id := fmt.Sprintf("%s-%d", prefix, i)
 		if marks.HeldBack(id, marks.StepAnswers) {
-			if heldID == "" {
-				heldID = id
-			}
-		} else if normalID == "" {
-			normalID = id
+			heldIDs = append(heldIDs, id)
+		} else {
+			otherIDs = append(otherIDs, id)
+		}
+		if len(heldIDs) >= held && len(otherIDs) >= others {
+			return heldIDs[:held], otherIDs[:others]
 		}
 	}
+	t.Fatalf("of 100,000 ids %d are of the hundredth and %d are not", len(heldIDs), len(otherIDs))
+	return nil, nil
+}
+
+func TestSettleHeldBackHundredthIsCompared(t *testing.T) {
+	held, others := settleIDs(t, "gwa-edge-step11", 1, 1)
+	heldID, normalID := held[0], others[0]
 	now := int64(1791979200)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -5009,18 +5019,8 @@ func TestSettleChecksTicketExpiryAfterBodyArrives(t *testing.T) {
 // that does not stream is Python's and compared whatever its id: the edge
 // answers none, so it holds none back.
 func TestSettleTotalsHeldBackCountsAnsweringCohortOnly(t *testing.T) {
-	var heldIDs []string
-	var normalID string
-	for i := 0; len(heldIDs) < 4 || normalID == ""; i++ {
-		id := fmt.Sprintf("gwa-hb-test-%d", i)
-		if marks.HeldBack(id, marks.StepAnswers) {
-			if len(heldIDs) < 4 {
-				heldIDs = append(heldIDs, id)
-			}
-		} else if normalID == "" {
-			normalID = id
-		}
-	}
+	heldIDs, others := settleIDs(t, "gwa-hb-test", 4, 1)
+	normalID := others[0]
 	now := int64(1791979200)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -6230,17 +6230,8 @@ func TestSettleMinuteLineWrittenBeforePendingLookupsReturn(t *testing.T) {
 // while passed-through settles never call SettleByOwner and reach Python
 // untouched.
 func TestSettleAnswerSetsEdgeOrigin(t *testing.T) {
-	var heldID, normalID string
-	for i := 0; heldID == "" || normalID == ""; i++ {
-		id := fmt.Sprintf("gwa-edge-origin-%d", i)
-		if marks.HeldBack(id, marks.StepAnswers) {
-			if heldID == "" {
-				heldID = id
-			}
-		} else if normalID == "" {
-			normalID = id
-		}
-	}
+	held, others := settleIDs(t, "gwa-edge-origin", 1, 1)
+	heldID, normalID := held[0], others[0]
 	now := int64(1791979200)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -6401,30 +6392,13 @@ func (h *settleHarness) panicAtEndpoints() {
 //   - With fastpath_edge_settle_not_streaming and answer_percent 100, marked
 //     non-streaming settles are answered by the edge (counted in totals and
 //     not_streaming), except step 11's hundredth which compares and is counted
-//     in totals, held_back and not_streaming.
+//     in totals, held_back and not_streaming, and there as held_back.<word> too.
 //   - One whose work panics once its row is read counts as it would have
 //     without, whether the edge answers it or compares it.
 func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
-	var heldID, heldUnmarkedID, normalID, unmarkedID, streamID string
-	for i := 0; heldID == "" || heldUnmarkedID == "" || normalID == "" || unmarkedID == "" || streamID == ""; i++ {
-		id := fmt.Sprintf("gwa-ns-settle-%d", i)
-		if marks.HeldBack(id, marks.StepAnswers) {
-			if heldID == "" {
-				heldID = id
-			} else if heldUnmarkedID == "" {
-				heldUnmarkedID = id
-			}
-		} else {
-			switch {
-			case normalID == "":
-				normalID = id
-			case unmarkedID == "":
-				unmarkedID = id
-			case streamID == "":
-				streamID = id
-			}
-		}
-	}
+	held, others := settleIDs(t, "gwa-ns-settle", 2, 3)
+	heldID, heldUnmarkedID := held[0], held[1]
+	normalID, unmarkedID, streamID := others[0], others[1], others[2]
 	now := int64(1791979200)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -6613,7 +6587,7 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 				strconv.FormatInt(now*1000, 10) +
 				` totals={"answered":1,"arrived":7,"failed.panic":3,"passed.not_marked":2,"same":1}` +
 				` held_back={"failed.panic":1,"passed.not_marked":1,"same":1}` +
-				` not_streaming={"answered":1,"failed.panic":3,"same":1}`
+				` not_streaming={"answered":1,"failed.panic":3,"held_back.failed.panic":1,"held_back.same":1,"same":1}`
 			if lastLine != wantLine {
 				t.Fatalf("got:  %s\nwant: %s", lastLine, wantLine)
 			}
@@ -6630,34 +6604,15 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 //     fastpath_edge_settle_messages is off.
 //   - With fastpath_edge_settle_messages and answer_percent 100, marked messages
 //     settles (streamed and non-streamed) are answered by the edge, step 11's
-//     hundredth compares and counts in totals, held_back and messages, unmarked
-//     messages stays out of messages, and panics after the row read still count
+//     hundredth compares and counts in totals, held_back and messages (there as
+//     held_back.<word> too), unmarked messages stays out of messages, and panics after the row read still count
 //     in messages.
 //   - When both not_streaming and messages are non-empty, messages={...} prints
 //     right after not_streaming={...}; when messages is empty it is omitted.
 func TestSettleMessagesAnsweringAndTotals(t *testing.T) {
-	var heldStreamID, heldPlainID, normalStreamID, normalPlainID, unmarkedID, nsID string
-	for i := 0; heldStreamID == "" || heldPlainID == "" || normalStreamID == "" || normalPlainID == "" || unmarkedID == "" || nsID == ""; i++ {
-		id := fmt.Sprintf("gwa-msg-settle-%d", i)
-		if marks.HeldBack(id, marks.StepAnswers) {
-			if heldStreamID == "" {
-				heldStreamID = id
-			} else if heldPlainID == "" {
-				heldPlainID = id
-			}
-		} else {
-			switch {
-			case normalStreamID == "":
-				normalStreamID = id
-			case normalPlainID == "":
-				normalPlainID = id
-			case unmarkedID == "":
-				unmarkedID = id
-			case nsID == "":
-				nsID = id
-			}
-		}
-	}
+	held, others := settleIDs(t, "gwa-msg-settle", 2, 4)
+	heldStreamID, heldPlainID := held[0], held[1]
+	normalStreamID, normalPlainID, unmarkedID, nsID := others[0], others[1], others[2], others[3]
 	now := int64(1791979200)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -6806,7 +6761,7 @@ func TestSettleMessagesAnsweringAndTotals(t *testing.T) {
 				` totals={"answered":3,"arrived":7,"failed.panic":1,"passed.not_marked":1,"same":2}` +
 				` held_back={"same":2}` +
 				` not_streaming={"answered":1}` +
-				` messages={"answered":2,"failed.panic":1,"same":2}`
+				` messages={"answered":2,"failed.panic":1,"held_back.same":2,"same":2}`
 			if lastLine != wantLine {
 				t.Fatalf("got:  %s\nwant: %s", lastLine, wantLine)
 			}

@@ -63,7 +63,6 @@ import dataclasses
 import datetime as real_dt
 import hashlib
 import importlib.util
-import itertools
 import json
 import os
 import random
@@ -223,6 +222,8 @@ ADMIT = {"Status": "admitted", "Envelope": ENVELOPE, "EndOfLife": END_OF_LIFE}
 # The same from an owner that names its lease, which the row keeps: the only
 # kind whose authorization may have a mark (_run_case opens the lease).
 ADMIT_LEASE = {**ADMIT, "Lease": "lease-e2-marks-0000000"}
+# How many ids are looked at for one of a share or of none: a hundredth is found within a few hundred.
+ID_TRIES = 100_000
 # The edge policy's members that say whose settles and heartbeats are marked.
 SETTLE_MARK_MEMBERS = ("fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent")
 HEARTBEAT_MARK_MEMBERS = ("fastpath_heartbeat_mark_workspaces", "fastpath_heartbeat_mark_percent")
@@ -1531,7 +1532,7 @@ def settle_mark_cases(add: Any) -> None:
     stream = {"model": GEMINI, "stream": True}
 
     def mark(name: str, *, policy: dict[str, Any], body: dict[str, Any], held: bool = False, **more: Any) -> None:
-        tries = (f"answer:mark:{name}:{n}" for n in itertools.count())
+        tries = (f"answer:mark:{name}:{n}" for n in range(ID_TRIES))
         case = next(c for c in tries if held_back(case_ids(c)["authorization_id"], STEP_SETTLES) is held)
         add(case, body=body, policy=policy, door=ADMIT_LEASE, **more)
 
@@ -1557,7 +1558,7 @@ def settle_mark_cases(add: Any) -> None:
         held_heartbeats: bool = False,
         **more: Any,
     ) -> None:
-        tries = (f"answer:mark:hb:{name}:{n}" for n in itertools.count())
+        tries = (f"answer:mark:hb:{name}:{n}" for n in range(ID_TRIES))
         case = next(
             c for c in tries
             if held_back(case_ids(c)["authorization_id"], STEP_SETTLES) is held_settles
@@ -1611,7 +1612,7 @@ def settle_mark_cases(add: Any) -> None:
         held_step8: bool = False,
         **more: Any,
     ) -> None:
-        tries = (f"answer:mark:ns:{name}:{n}" for n in itertools.count())
+        tries = (f"answer:mark:ns:{name}:{n}" for n in range(ID_TRIES))
         case = next(
             c for c in tries
             if held_back(case_ids(c)["authorization_id"], STEP_NOT_STREAMING) is held_step17
@@ -1661,7 +1662,7 @@ def settle_mark_cases(add: Any) -> None:
         held_step8: bool = False,
         **more: Any,
     ) -> None:
-        tries = (f"answer:mark:msg:{name}:{n}" for n in itertools.count())
+        tries = (f"answer:mark:msg:{name}:{n}" for n in range(ID_TRIES))
         case = next(
             c for c in tries
             if held_back(case_ids(c)["authorization_id"], STEP_MESSAGES) is held_step15
@@ -2602,6 +2603,7 @@ def async_cases() -> list[dict[str, Any]]:
                     "async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True, "image_input": True}}, admits=admits)
     leased_cases(add)
     async_streams_cases(add)
+    async_messages_cases(add)
     # Any header list but exactly ["async-v1"] adds nothing (§2.1). With no
     # header the edge answers; any present header but exactly async-v1 it
     # passes (header.settlement_async, which G15c keeps for these), and the
@@ -2665,6 +2667,22 @@ def leased_cases(add: Any) -> None:
     add("answer:async.C:edge_tickets:leased:overlap_listed", body=nonce,
         policy={**ALL_MODE, "async_settle": {**LEASED_ADMISSION, "fastpath_overlap_workspaces": [COHORT_WS],
                                              "edge_tickets": True}})
+
+
+def async_messages_cases(add: Any) -> None:
+    """Async-v1 /v1/messages requests of a workspace that step 15 covers
+    (docs/design/fast-admission-messages.md section 2), streamed and not. One
+    that Python leases carries the snapshot that it froze (shape B). One that it
+    does not, a key with a lifetime cap here, has none to carry, and its answer
+    is async_eligible false alone (shape A), while Go composes the leased one
+    for the shadow under fastpath_pilot_soft_caps: the shadow compares it with
+    Go's own decision without a lease."""
+    policy = {"fastpath_pilot_streams": True, "fastpath_edge_streams": True, "reap_snapshot_booking_enabled": True,
+              "fastpath_settle_mark_percent": 100, "fastpath_messages_percent": 100}
+    for name, body in (("", {"route_type": "messages"}), (":stream", {"route_type": "messages", "stream": True})):
+        add(f"answer:async.B:messages{name}", body=body, policy=policy, door=ADMIT_LEASE)
+        add(f"pass:key.key_cap:async.A:messages{name}", "key.key_cap", body=body, policy=policy,
+            world={"key": {"limit_microdollars": 10_000_000}})
 
 
 def async_streams_cases(add: Any) -> None:

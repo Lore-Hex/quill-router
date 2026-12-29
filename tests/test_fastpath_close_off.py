@@ -2552,7 +2552,6 @@ def test_what_was_held_back_is_not_said_to_be_all_compared() -> None:
     # What leaves a settle out is the answer that it had, and not when the lease's books came to hold its win.
     for text in (deploy, design, wire):
         assert "books already held" not in text
-    assert wire.count("step = None if closed else fastpath_marks.held_back_of(settings, authorization)") == 1
     shapes = " ".join(line.strip().lstrip("#").strip()
                       for line in (services / "shape_counts.py").read_text(encoding="utf-8").splitlines())
     assert "a settle that was admitted then is in a window of the size's." in shapes

@@ -146,7 +146,8 @@ edge's totals.
 - The hundredth is by step 17's number, for the workspace's share and for the
   authorization's, and Python counts it as `step=17`.
 - The edge adds to its line of totals `not_streaming={...}`, the ends of those
-  settles, which stay in `totals` too, as `held_back` is written.
+  settles, which stay in `totals` too, as `held_back` is written. One that is in both
+  is counted there once more, as `held_back.<word>`.
 - `close_off.py held-back` takes `--not-streaming`, and then reads step 17's
   hundredth, of which ten have to have been compared.
 - `comparison_day.py --of settle --size` takes `--not-streaming`, with a word for

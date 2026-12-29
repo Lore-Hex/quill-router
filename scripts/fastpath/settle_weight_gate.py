@@ -959,6 +959,9 @@ def _parse_settle_line(node: str, match: re.Match[str], invocation_id: str) -> S
         raise Refused(f"process {process} comparison totals has {ended} ended, more than {arrived} arrived")
     if last and ended != arrived:
         raise Refused(f"process {process} final comparison total has {ended} ended for {arrived} arrived")
+    # What not_streaming and messages are each a part of: the totals, and, as
+    # "held_back.<word>", those of the edge's hundredth.
+    whole = dict(totals)
     held_back_raw = match.group("held_back")
     if held_back_raw is not None:
         held_back = _loads_strict(held_back_raw, f"process {process} held_back")
@@ -967,7 +970,7 @@ def _parse_settle_line(node: str, match: re.Match[str], invocation_id: str) -> S
         for key, val in held_back.items():
             if not isinstance(key, str) or not key:
                 raise Refused(f"process {process} held_back has invalid key {key!r}")
-            _non_neg_int(val, f"process {process} held_back.{key}")
+            whole[f"held_back.{key}"] = _non_neg_int(val, f"process {process} held_back.{key}")
     subsets: dict[str, dict[str, int]] = {}
     for subset in ("not_streaming", "messages"):
         subset_raw = match.group(subset) if subset in match.re.groupindex else None
@@ -980,14 +983,14 @@ def _parse_settle_line(node: str, match: re.Match[str], invocation_id: str) -> S
                 if not isinstance(key, str) or not key:
                     raise Refused(f"process {process} {subset} has invalid key {key!r}")
                 count = _non_neg_int(val, f"process {process} {subset}.{key}")
-                if key == "arrived" or count > totals.get(key, 0):
+                if key == "arrived" or count > whole.get(key, 0):
                     raise Refused(f"process {process} {subset}.{key} exceeds totals")
                 cleaned_subset[key] = count
             subsets[subset] = cleaned_subset
     ns_counts, msg_counts = subsets.get("not_streaming", {}), subsets.get("messages", {})
     if ns_counts and msg_counts:
         for key in ns_counts.keys() | msg_counts.keys():
-            if ns_counts.get(key, 0) + msg_counts.get(key, 0) > totals.get(key, 0):
+            if ns_counts.get(key, 0) + msg_counts.get(key, 0) > whole.get(key, 0):
                 raise Refused(f"process {process} not_streaming and messages.{key} exceed totals")
     return SettleLine(
         node=node,

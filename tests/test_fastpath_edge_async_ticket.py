@@ -70,6 +70,11 @@ def facts(monkeypatch):
     return SimpleNamespace(body=body, snapshot=snapshot, runtime=rt, settings=settings(), candidate=candidate)
 
 
+def asked(facts, **changes):
+    """The body with these changes, as the route reads it: model_copy checks nothing."""
+    return route.EdgeTicketRequest.model_validate({**facts.body.model_dump(), **changes})
+
+
 def call(facts, **changes):
     return service.edge_ticket(**{
         "body": facts.body, "settings": facts.settings, "runtime": facts.runtime, "typed": True, "now": NOW,
@@ -94,7 +99,7 @@ def metric(caplog, facts, outcome, reason, eligible):
 @pytest.mark.parametrize("route_type,streamed", [("chat.completions", False), ("responses", True), ("decide", False)])
 def test_issued_matches_projection_claim_by_claim(facts, caplog, admitted, route_type, streamed):
     caplog.set_level(logging.INFO, logger="trusted_router.async_settle_timing")
-    facts.body = facts.body.model_copy(update={"route_type": route_type, "streamed": streamed})
+    facts.body = asked(facts, route_type=route_type, streamed=streamed)
     facts.settings.async_settle_decide_route = route_type == "decide"
     if not admitted:
         facts.runtime.admission = None
@@ -146,7 +151,7 @@ def test_refusal_never_signs(facts, monkeypatch, caplog, reason):
     elif reason == "hash":
         changed = replace(facts.candidate, completion_price_microdollars_per_million_tokens=999_999)
         digest = canonical_hash(build_snapshot([catalog.effective_endpoint(changed, at=datetime.fromtimestamp(NOW, UTC))], Eligibility()))
-        changes["body"] = facts.body.model_copy(update={"billing_snapshot_hash": digest})
+        changes["body"] = asked(facts, billing_snapshot_hash=digest)
     elif reason == "error":
         monkeypatch.setattr(catalog, "endpoint_for_id", Mock(side_effect=RuntimeError("test")))
     assert call(facts, **changes) == {"async_eligible": False}
@@ -189,7 +194,7 @@ def test_region_rule_reads_the_authorization_region(facts, caplog, regions, regi
     assert facts.runtime.effective_journal_region == "us-central1"
     cfg = settings(async_settle_negotiation_regions=regions, serving_region="us-central1")
     assert cfg.serving_region == cfg.effective_serving_region == "us-central1"
-    body = facts.body.model_copy(update={"region": region})
+    body = asked(facts, region=region)
     result = call(facts, body=body, settings=cfg)
     if issued:
         assert set(result) == {"async_eligible", "settlement_ticket", "settlement_status_url"}
@@ -410,7 +415,7 @@ def test_messages_edge_ticket_issued_when_covered_and_refused_when_off(
     caplog.set_level(logging.INFO, logger="trusted_router.async_settle_timing")
     ws = facts.body.workspace_id
     ws_share = share(ws, STEP_MESSAGES)
-    body = facts.body.model_copy(update={"route_type": "messages", "streamed": streamed})
+    body = asked(facts, route_type="messages", streamed=streamed)
     if not admitted:
         facts.runtime.admission = None
 

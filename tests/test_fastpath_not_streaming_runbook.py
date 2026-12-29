@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -284,7 +285,8 @@ def test_a_release_that_reads_the_settings_is_told_by_its_source(tmp_path: Path)
 def _a_window(
     tmp_path: Path, words: list[str], *, each: dict[str, int], streams: dict[str, int], held: int,
 ) -> None:
-    """Of each of two nodes, `each` ends of settles that do not stream beside the streams' own."""
+    """Of each of two nodes, `each` ends of settles that do not stream beside the
+    streams' own, and `held` of the former's comparisons of its hundredth."""
     start, end = _window_of(words)
     lines, served, passes = [], [], []
 
@@ -298,7 +300,9 @@ def _a_window(
     base_held = {"same": 1}
     total = {word: streams.get(word, 0) + each.get(word, 0) + base_ns.get(word, 0) for word in {**streams, **each, **base_ns}}
     after_ns = {word: each.get(word, 0) + base_ns.get(word, 0) for word in {**each, **base_ns}}
-    after_held = {"same": held + base_held["same"]}
+    if held:
+        after_ns["held_back.same"] = held
+    after_held = {"same": held + streams["same"] + base_held["same"]}
     for node, process in zip(NODES, ("aa11", "bb22"), strict=True):
         lines += [line(start + at * MINUTE, process, node, base_ns, base_held, base_ns) for at in (-11, -1, 1)]
         for at in range(start + 5 * MINUTE, end + 11 * MINUTE, 5 * MINUTE):
@@ -327,7 +331,7 @@ def test_a_size_is_read_by_the_command_as_it_is_written(
     words = _read_of("scripts/fastpath/comparison_day.py", "--not-streaming", what)
     start, end = _window_of(words)
     assert end - start >= comparison_day.WINDOW_MS
-    held = 300 + (each["same"] - held_short if what == "answered" else 0)
+    held = each["same"] - held_short if what == "answered" else 0
     _a_window(tmp_path, words, each=each, streams={"answered": 9000, "same": 300}, held=held)
     done = _run_in(tmp_path, words)
     found: dict[str, Any] = json.loads(done.stdout)
@@ -356,7 +360,7 @@ def test_the_tenth_command_accepts_a_hundred_after_a_day(tmp_path: Path) -> None
     day = {"end": _iso(start + comparison_day.DAY_MS)}
     for each_same, tenth, code in ((50, True, 0), (49, True, 1), (50, False, 1)):
         asked = _with(words, **day, **({"tenth": None} if tenth else {}))
-        _a_window(tmp_path, asked, each={"same": each_same}, streams={"answered": 9000, "same": 300}, held=300)
+        _a_window(tmp_path, asked, each={"same": each_same}, streams={"answered": 9000, "same": 300}, held=0)
         done = _run_in(tmp_path, asked)
         found: dict[str, Any] = json.loads(done.stdout)
         assert (done.returncode, found["served"], found["served_least"]) == (code, 2 * each_same, 100 if tenth else 1000), found
@@ -549,12 +553,15 @@ def test_the_older_steps_stops_name_what_a_router_would_not_start_with(monkeypat
     assert stopped == {PERCENT: ["0"], IMAGES: ["false"], ANSWERS: ["false"]}
     assert _published(_start_settings(monkeypatch, **{
         **ALL_ON, "TR_FASTPATH_SETTLE_MARK_PERCENT": "0", **{name: said for name, [said] in stopped.items()}})) == STREAMS
-    # Step 11's is one change of both, as rollout.sh has them, whatever this step has on.
-    [both] = re.findall(r"^```text\n(.*?)^```$", settles, flags=re.M | re.S)
-    assert sorted(env_vars_of(f"ENV_VARS=(\n{both})\n")) == sorted(STEP_11_STOPPED.items())
+    # Step 11's is one change of all, as rollout.sh has them, whatever this step has on,
+    # and step 15, whose answers are a setting of its own beside this one's.
+    [lines] = re.findall(r"^```text\n(.*?)^```$", settles, flags=re.M | re.S)
+    said = env_vars_of(f"ENV_VARS=(\n{lines})\n")
+    step_11_stopped = {**STEP_11_STOPPED, "TR_FASTPATH_EDGE_SETTLE_MESSAGES": "false"}
+    assert sorted(said) == sorted(step_11_stopped.items())
     deployed = dict(env_vars_of((ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8")))
-    assert STEP_11_STOPPED.keys() <= deployed.keys()
-    assert _published(_start_settings(monkeypatch, **{**ALL_ON, **STEP_11_STOPPED})) == {
+    assert step_11_stopped.keys() <= deployed.keys()
+    assert _published(_start_settings(monkeypatch, **{**ALL_ON, **step_11_stopped})) == {
         "fastpath_not_streaming_percent": 100, "image_input": True}
 
 
@@ -613,6 +620,22 @@ def test_the_older_ways_back_point_to_this_steps_release_floors() -> None:
     # And before the release is pinned, for whoever reads no further.
     route = " ".join(route.split())
     assert route.index("The releases do not go back") < route.index('("Pinning a release")')
+
+
+def test_step_15s_section_has_its_own_floors_and_commands() -> None:
+    """The floors here point to it, and what it has to be asked of a release is so
+    of this one: each command names what the source has under that name."""
+    heading = "Claude-style requests (/v1/messages)"
+    floors = " ".join(SECTION.split("**The releases do not go back.**", 1)[1].split())
+    assert f'"Stopping and release floors" in "{heading}"' in floors
+    section = RUNBOOK.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+    assert "\n- **Stopping and release floors.** " in section
+    commands = [textwrap.dedent(block) for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, flags=re.M | re.S)]
+    assert len(commands) == 2
+    for command in commands:
+        for name, there in ((" HEAD ", 0), (" HEAD:docs ", 1)):
+            done = subprocess.run(["bash", "-c", command.replace(" HEAD ", name)], cwd=ROOT, capture_output=True, text=True, check=False)  # noqa: S603, S607
+            assert done.returncode == there, (command, done)
 
 
 RUN = "Before an older release is deployed or pinned, this exits 0 with that release in place of `HEAD`"

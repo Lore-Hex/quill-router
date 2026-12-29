@@ -3585,18 +3585,20 @@ weight"). Then, with the deploy lock still held by the run that ended:
    was for is over ("Holding regional traffic during an incident" of
    `docs/runbook.md`), and deploy again, this size or the stop.
 
-**To stop**, one change gives `ENV_VARS` in `scripts/deploy/rollout.sh` these two
+**To stop**, one change gives `ENV_VARS` in `scripts/deploy/rollout.sh` these three
 values, and `tests/test_fastpath_lists.py` the same, since CI refuses the one without
 the other:
 
 ```text
   "TR_FASTPATH_EDGE_SETTLE_PERCENT=0"
   "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=false"
+  "TR_FASTPATH_EDGE_SETTLE_MESSAGES=false"
 ```
 
 The second has that value already unless step 17's answers are on ("Requests that do
-not stream"). A router does not start with it on and the percent below `100`, so the
-two are never two deploys. Deploy every region, until the look at the routers
+not stream"), and the third unless step 15's are ("Claude-style requests
+(/v1/messages)"). A router does not start with either of them on and the percent below
+`100`, so the three are never more than one deploy. Deploy every region, until the look at the routers
 above prints `[[], ['true'], [], ['0']]` of each: a list of workspaces, the third,
 would go on being answered. A deploy
 whose billing gate rolls it back, since the edge itself answers with a 5xx, is no
@@ -5314,9 +5316,11 @@ python3 scripts/fastpath/comparison_day.py --of settle --size --not-streaming an
   --served served.txt --passes passes.log --apart apart.txt settles.log
 ```
 
-A `compared_beside_the_hundredth` in `wrong` is of settles that the edge compared
-though they are not of the hundredth: some router or node still has the setting off,
-and the window begins again, with a new S, once none has. And in what it printed, the
+A `compared_beside_the_hundredth` in `wrong` is of settles of these that the edge
+compared though they are not of the hundredth, by its own count of those that are
+(`held_back.same` in `not_streaming_ends`): some router or node still has the setting
+off, and the window begins again, with a new S, once none has. Those of
+`/v1/messages`, which step 15 answers or not by a setting of its own, are not in it. And in what it printed, the
 `asked.<reason>` of `not_streaming_ends` together are no more than one in a hundred of
 its `answered`.
 
@@ -5379,7 +5383,9 @@ release"), between a floor's From and its To.
    node of it refuses the whole policy, and answers nobody. A stop of the settles'
    answers, or of the heartbeats', leaves this step's percent on, and so this floor.
 
-A fault in what reads the rows is mended by a newer release.
+A fault in what reads the rows is mended by a newer release. Step 15 has two floors of
+the same kind, by its own rows and settings: "Stopping and release floors" in
+"Claude-style requests (/v1/messages)".
 
 ## Claude-style requests (/v1/messages)
 
@@ -5427,9 +5433,12 @@ differences:
   check `messages_ends` and `wrong` (`messages.answered`,
   `messages.asked.<reason>`, `compared_beside_the_hundredth`).
 - **Stopping and release floors.** Stopping sets
-  `TR_FASTPATH_EDGE_SETTLE_MESSAGES=false` in `scripts/deploy/rollout.sh` and
-  `TR_FASTPATH_MESSAGES_PERCENT="0"` in `scripts/deploy/fastpath_lists.sh` (and
-  in `tests/test_fastpath_lists.py` where checked). Once
+  `TR_FASTPATH_EDGE_SETTLE_MESSAGES=false` in `scripts/deploy/rollout.sh` and in
+  `tests/test_fastpath_lists.py`, and, for a fault in the marks or in what reads
+  them, `TR_FASTPATH_MESSAGES_PERCENT="0"` in
+  `scripts/deploy/fastpath_lists.sh` in the same change. The stop of step 11
+  ("To stop" in "Answering settles") takes the first off too, and leaves the
+  percent. Once
   `TR_FASTPATH_MESSAGES_PERCENT` has been above `0`, neither routers, nodes nor
   the settle drain go back below a release that reads `leased_messages`:
 
