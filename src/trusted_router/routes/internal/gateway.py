@@ -160,6 +160,7 @@ from trusted_router.pricing import (
 )
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
+    OPENAI_ULTRAFAST_BASE_MODELS,
     SPONSORED_PROVIDER_MODELS,
     provider_model_has_private_price_tier_basis,
     provider_model_uses_passthrough_retail_price,
@@ -7782,6 +7783,9 @@ def _native_batch_eligibility(
         and not broadcast_destinations
         and not names_router_model(requested_model_id)
         and endpoint.provider.strip().lower() in _NATIVE_BATCH_BILLED_FRACTION_BPS
+        # OpenAI's Batch API has no Ultrafast tier. The gateway knows the names
+        # alone, not their dated aliases.
+        and endpoint.model_id not in OPENAI_ULTRAFAST_BASE_MODELS
     )
 
 

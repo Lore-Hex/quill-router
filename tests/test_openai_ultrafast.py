@@ -5,6 +5,7 @@ https://developers.openai.com/api/docs/guides/ultrafast-mode (read 2026-12-29).
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -267,6 +268,23 @@ def test_the_base_price_outlives_the_base_route(on_sale: None, monkeypatch) -> N
         with monkeypatch.context() as patch:
             patch.setattr(catalog_registry, table, {standard.id: (None, standard)})
             assert lowered(ultra, "default") == standard
+            # The archives hold no row for a caller's own key: it owes the same price.
+            own = lowered(replace(ultra, id=f"{ULTRA}@openai/byok", usage_type="BYOK"), "default")
+            assert own == replace(standard, id=f"{STANDARD}@openai/byok", usage_type="BYOK")
+
+
+def test_no_name_for_it_reaches_openais_batch_api(on_sale: None) -> None:
+    from trusted_router.routes.internal.gateway import _native_batch_eligibility
+    from trusted_router.types import UsageType
+
+    for model, eligible in ((STANDARD, True), (ULTRA, False)):
+        endpoint = endpoint_for_id(f"{model}@openai/prepaid")
+        assert endpoint is not None
+        for requested in (model, f"{model}-2026-11-17"):
+            assert _native_batch_eligibility(
+                route_type="batch.native.chat.completions", retention_allowed=True, model_usage_type=UsageType.CREDITS,
+                custom_model=None, broadcast_destinations=[], requested_model_id=requested, endpoint=endpoint,
+            ) is eligible
 
 
 def test_a_catalog_without_the_tier_does_not_list_it(on_sale: None) -> None:
