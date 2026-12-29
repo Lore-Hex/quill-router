@@ -194,7 +194,7 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     ),
     "decisionmodelsio": ProviderBrand(
         "https://decisionmodels.io/",
-        description="Formerly System1 Models. Models use the decisionmodelsio namespace. The Global route uses the peer-to-peer tier.",
+        description="Formerly System1 Models. The four former Global model IDs now use Decision Models (EU) at EU prices.",
     ),
     "decisionmodelsio-eu": ProviderBrand(
         "https://decisionmodels.io/eu",

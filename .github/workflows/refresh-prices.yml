@@ -282,7 +282,6 @@ jobs:
                       BOUNDLESS_API_KEY:trustedrouter-boundless-api-key \
                       ZRO_API_KEY:trustedrouter-zro-api-key \
                       BYTEPLUS_API_KEY:trustedrouter-byteplus-api-key \
-                      SYSTEM1MODELS_GLOBAL_API_KEY:trustedrouter-system1models-global-api-key \
                       SYSTEM1MODELS_EU_API_KEY:trustedrouter-system1models-eu-api-key \
                       PRIVATEMODE_API_KEY:trustedrouter-privatemode-api-key \
                       FEATHERLESS_API_KEY:trustedrouter-featherless-api-key \

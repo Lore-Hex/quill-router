@@ -1301,7 +1301,7 @@ def test_public_pages_identify_decision_api_and_provider(client, slug):
     page = client.get(f"/models/{model_id}/api")
     assert page.status_code == 200
     assert "/decide" in page.text and "chat.completions.create" not in page.text
-    provider = client.get(f"/providers/{slug}")
+    provider = client.get(f"/providers/{slug}", follow_redirects=True)
     assert provider.status_code == 200
     assert "Decision Models" in provider.text
     assert "Formerly System1 Models" in provider.text
@@ -1339,16 +1339,17 @@ def test_rebrand_preserves_keys_prices_and_residency(tier):
 def test_hourly_refresh_and_native_cloud_secret_contract():
     from scripts.check_price_coverage import _DISCOVERABLE_MANIFEST_PROVIDERS
     from scripts.pricing.providers import system1models, system1models_eu
-    from scripts.pricing.refresh import _PRICING_RESULT_PROVIDER_ALIASES
+    from scripts.pricing.refresh import _PRICING_RESULT_PROVIDER_ALIASES, PROVIDER_SLUGS
 
     root = Path(__file__).resolve().parents[1]
-    for module in (system1models, system1models_eu):
-        assert _PRICING_RESULT_PROVIDER_ALIASES[module.__name__.rsplit(".", 1)[-1]] == (module.SLUG,)
-        assert any(row[0] == module.SLUG for row in _DISCOVERABLE_MANIFEST_PROVIDERS)
-        coord = (
-            f"{module.CATALOG.key_env}:trustedrouter-system1models-{module.CATALOG.tier}-api-key"
-        )
-        assert coord in (root / ".github/workflows/refresh-prices.yml").read_text()
+    workflow = (root / ".github/workflows/refresh-prices.yml").read_text()
+    for module, active in ((system1models, False), (system1models_eu, True)):
+        name = module.__name__.rsplit(".", 1)[-1]
+        assert _PRICING_RESULT_PROVIDER_ALIASES[name] == (module.SLUG,)
+        assert (name in PROVIDER_SLUGS) is active
+        assert any(row[0] == module.SLUG for row in _DISCOVERABLE_MANIFEST_PROVIDERS) is active
+        coord = f"{module.CATALOG.key_env}:trustedrouter-system1models-{module.CATALOG.tier}-api-key"
+        assert (coord in workflow) is active
 
 
 @pytest.mark.usefixtures("served_system1")
@@ -1365,7 +1366,45 @@ def test_legacy_public_links_and_api_ids_resolve_within_same_tier(client, suffix
     for path in (f"/providers/{old}", f"/models/{old}/s1-fixture"):
         response = client.get(path, follow_redirects=False)
         assert response.status_code in {301, 308}
-        assert response.headers["location"] == path.replace(old, new)
+        assert response.headers["location"] == (
+            "/providers/decisionmodelsio-eu" if path.startswith("/providers/") else path.replace(old, new)
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", ["s1-fast", "s1-fast-2", "s1-pro", "s1-pro-3"])
+async def test_previous_global_ids_use_only_the_matching_eu_endpoint(native):
+    from tests.test_decide_models import _authorize
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.catalog_registry import HELD_PREPAID_SETTLEMENT_ENDPOINTS
+    from trusted_router.model_aliases import router_model_aliases
+
+    model = f"decisionmodelsio-eu/{native}"
+    endpoint = f"{model}@decisionmodelsio-eu/prepaid"
+    old = f"decisionmodelsio/{native}@decisionmodelsio/prepaid"
+    assert old not in MODEL_ENDPOINTS
+    assert old in HELD_PREPAID_SETTLEMENT_ENDPOINTS
+    assert MODEL_ENDPOINTS[endpoint].completion_price_microdollars_per_million_tokens == 0
+    for prefix in ("decisionmodelsio", "system1models", "system1models-eu"):
+        alias = f"{prefix}/{native}"
+        assert alias in router_model_aliases(model)
+        response = await _authorize({
+            "model": alias, "route_type": "decide", "estimated_input_tokens": 100, "max_output_tokens": 1,
+        })
+        assert response.status_code == 200, response.text
+        data = response.json().get("data", response.json())
+        assert data["model"] == model and data["provider"] == "decisionmodelsio-eu"
+        assert [(c["endpoint_id"], c["upstream_model"]) for c in data["route_candidates"]] == [(endpoint, native)]
+
+
+def test_eu_migration_never_redirects_unlisted_or_retired_versions(client):
+    from trusted_router.model_aliases import canonical_router_model_id
+
+    for native in ("s1-pro-2", "s1-pro-4", "s1-vision", "reax-1.5", "unknown"):
+        assert canonical_router_model_id(f"decisionmodelsio/{native}") == f"decisionmodelsio/{native}"
+    for prefix in ("decisionmodelsio", "system1models"):
+        result = client.get(f"/v1/models/{prefix}/s1-fast/endpoints").json()["data"]
+        assert [row["endpoint_id"] for row in result] == ["decisionmodelsio-eu/s1-fast@decisionmodelsio-eu/prepaid"]
 
 
 @pytest.mark.parametrize("tier", ["eu", "global"])
