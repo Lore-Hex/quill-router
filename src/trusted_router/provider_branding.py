@@ -114,6 +114,10 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "greenference": ProviderBrand("https://greenference.com/"),
     "hetzner": ProviderBrand("https://www.hetzner.com/ai/inference-api/"),
     "lithosai": ProviderBrand("https://www.lithosai.com/"),
+    "heabsy": ProviderBrand("https://heabsy.com/", resources=(("Models and pricing", "https://heabsy.com/models"),)),
+    "lebrel": ProviderBrand("https://lebrel.ai/", resources=(("Pricing", "https://lebrel.ai/pricing"),)),
+    "openuncensored": ProviderBrand("https://openuncensored.com/", resources=(("Routing", "https://openuncensored.com/docs#routing"),)),
+    "refuseless": ProviderBrand("https://refuseless.com/", resources=(("Trust", "https://refuseless.com/trust"),)),
     "river": ProviderBrand(
         "https://river.ai/",
         description="OpenAI-compatible inference for open-weight chat, reasoning, tool-calling and multimodal models.",

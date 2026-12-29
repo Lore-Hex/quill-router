@@ -413,6 +413,15 @@
     "route_mode": "Prepaid + BYOK",
     "slug": "grok"
   },
+  "heabsy": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Heabsy",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "heabsy"
+  },
   "hetzner": {
     "card_version": 2,
     "model_count": 5,
@@ -511,6 +520,15 @@
     "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "krea"
+  },
+  "lebrel": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Lebrel",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "lebrel"
   },
   "lightning": {
     "card_version": 2,
@@ -737,6 +755,15 @@
     "route_mode": "Prepaid + BYOK",
     "slug": "openai"
   },
+  "openuncensored": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "OpenUncensored",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "openuncensored"
+  },
   "ovhcloud": {
     "card_version": 2,
     "model_count": 0,
@@ -844,6 +871,15 @@
     "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "recraft"
+  },
+  "refuseless": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Refuseless",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "refuseless"
   },
   "regolo": {
     "card_version": 2,

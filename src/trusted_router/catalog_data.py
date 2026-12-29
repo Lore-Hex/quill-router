@@ -2213,6 +2213,34 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://docs.lithosai.com/",
     ),
+    "heabsy": Provider(
+        slug="heabsy", name="Heabsy", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Heabsy lists this model on its own infrastructure. No retention or confidential compute guarantee on this route.",
+        provider_policy_url="https://heabsy.com/privacy",
+    ),
+    "lebrel": Provider(
+        slug="lebrel", name="Lebrel", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="This uses Lebrel's standard API at published list rates. TrustedRouter does not verify the serving hardware or weights on this route.",
+        provider_policy_url="https://lebrel.ai/privacy",
+    ),
+    "openuncensored": Provider(
+        slug="openuncensored", name="OpenUncensored", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Pinned to OpenUncensored's own servers. No retention or confidential compute guarantee on this route.",
+        provider_policy_url="https://openuncensored.com/privacy",
+    ),
+    "refuseless": Provider(
+        slug="refuseless", name="Refuseless", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Refuseless can send requests to partner providers at peak load. This route does not carry a verified privacy guarantee.",
+        provider_policy_url="https://refuseless.com/trust",
+    ),
     "river": Provider(
         slug="river", name="River AI", supports_prepaid=True, supports_byok=False,
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
@@ -2745,6 +2773,10 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "doubleword",
         "hetzner",
         "lithosai",
+        "heabsy",
+        "lebrel",
+        "openuncensored",
+        "refuseless",
         "river",
         "subquadratic",
         "coralbricks",
@@ -4993,6 +5025,22 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
     "general-reasoning": ModelOrigin(
         country=None, lab_name="General Reasoning", source_url="https://www.gr.inc/releases/relic",
         note="The Relic announcement identifies the lab but does not specify the country of development.",
+    ),
+    "heabsy": ModelOrigin(
+        country=None, lab_name="Heabsy (API model namespace)",
+        source_url="https://api.heabsy.com/v1/models",
+    ),
+    "lebrel": ModelOrigin(
+        country=None, lab_name="Lebrel (API model namespace)",
+        source_url="https://attested.lebrel.ai/v1/models",
+    ),
+    "openuncensored": ModelOrigin(
+        country=None, lab_name="OpenUncensored (API model namespace)",
+        source_url="https://api.openuncensored.com/v1/models",
+    ),
+    "refuseless": ModelOrigin(
+        country=None, lab_name="Refuseless (API model namespace)",
+        source_url="https://api.refuseless.com/v1/models",
     ),
     "lyber": ModelOrigin(
         country=None, lab_name="Lyber (API model namespace)",
