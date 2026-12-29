@@ -66,6 +66,7 @@ from trusted_router.authorize_candidates import (
     NamedChainRefusal,
     available_from_gateway,
     finish_candidates,
+    openai_lowered_ultrafast_endpoint,
     openai_priority_applies,
     plan_route,
     require_rerank_route,
@@ -5264,7 +5265,8 @@ def _settle_gateway_authorization(
         except ValueError as exc:
             raise api_error(400, str(exc), ErrorType.BAD_REQUEST) from exc
     billing_snapshot = billing_pricing_snapshot(authorization)
-    priced_by_snapshot = billing_snapshot is not None and not (
+    lowered_endpoint = openai_lowered_ultrafast_endpoint(selected_endpoint, service_tier)
+    priced_by_snapshot = billing_snapshot is not None and lowered_endpoint is None and not (
         selected_endpoint.id in _authorized_endpoint_ids(authorization)
         and openai_priority_applies(selected_endpoint, service_tier, at=authorization.created_at)
     )
@@ -5294,7 +5296,7 @@ def _settle_gateway_authorization(
         )
         if priced_by_snapshot and billing_snapshot is not None
         else _endpoint_cost_microdollars(
-            selected_endpoint,
+            lowered_endpoint or selected_endpoint,
             uncached_input,
             output_tokens,
             cache_read_tokens=cache_read,
@@ -5302,7 +5304,7 @@ def _settle_gateway_authorization(
             cache_creation_1h_tokens=cache_creation_1h,
             price_tier_input_tokens=price_tier_input_tokens,
             effective_at=authorization.created_at,
-            service_tier=service_tier,
+            service_tier=None if lowered_endpoint is not None else service_tier,
         )
     )
     app_markup_micro = 0

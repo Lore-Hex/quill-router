@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import os
 import re
+from decimal import Decimal
 from typing import Any
 
 import httpx
 
 from scripts.pricing.base import (
+    ModelPrice,
+    PriceTier,
     ProviderPricingResult,
     emit_workflow_warning,
     fetch_provider,
@@ -28,6 +31,7 @@ from scripts.pricing.openai_catalog import (
 )
 from trusted_router import refreshed_data
 from trusted_router.image_generation import OPENAI_IMAGE_MODEL_IDS
+from trusted_router.provider_contracts import OPENAI_ULTRAFAST_BASE_MODELS
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "openai"
@@ -154,6 +158,59 @@ def _is_stable_chat_model(row: dict[str, Any]) -> bool:
     return value.startswith(("gpt-", "o1", "o3", "o4", "chat-latest"))
 
 
+def _ultrafast_prices(document: str) -> dict[str, ModelPrice]:
+    """The Ultrafast rates of the reviewed models, read by column name.
+
+    Nothing is guessed: a table that moved, lost a column or repeats a model
+    gives no price, and the route goes off sale instead of on at a wrong one."""
+    tables = re.findall(
+        r"^### Ultrafast pricing data\s*\n((?:\|[^\n]*(?:\n|$))+)", document, re.M,
+    )
+    if len(tables) != 1:
+        return {}
+    lines = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in tables[0].splitlines()]
+    header = [cell.casefold() for cell in lines[0]]
+    columns = [f"{context} context {kind}" for context in ("short", "long")
+               for kind in ("input", "output", "cached input")]
+    if len(set(header)) != len(header) or not {"model", *columns} <= set(header):
+        return {}
+    prices: dict[str, ModelPrice] = {}
+    for model_id, base in OPENAI_ULTRAFAST_BASE_MODELS.items():
+        rows = [cells for cells in lines[1:] if cells[0] == base.removeprefix("openai/")]
+        if len(rows) != 1 or len(rows[0]) != len(header):
+            continue
+        row = dict(zip(header, rows[0], strict=True))
+        if not all(re.fullmatch(r"\$[0-9]+(?:\.[0-9]+)?", row[column]) for column in columns):
+            continue
+        rates = [int(Decimal(row[column][1:]) * 1_000_000) for column in columns]
+        if min(rates) <= 0:
+            continue
+        prices[model_id] = ModelPrice(tiers=[
+            PriceTier(max_prompt_tokens=limit, prompt_micro_per_m=prompt,
+                      completion_micro_per_m=completion, prompt_cached_micro_per_m=cached)
+            for limit, (prompt, completion, cached) in ((272_000, rates[:3]), (None, rates[3:]))
+        ])
+    return prices
+
+
+def probe_openai_ultrafast(*, api_key: str, model: str) -> bool:
+    """One small call at the tier itself. OpenAI answers a request it does not
+    serve at Ultrafast at another tier, and says so in the response."""
+    try:
+        response = httpx.post(
+            f"{BASE_URL}/responses",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"model": model, "input": "Reply PONG", "service_tier": "ultrafast",
+                  "max_output_tokens": 500, "store": False},
+            timeout=60,
+        )
+        response.raise_for_status()
+        data = response.json()
+        return data.get("status") == "completed" and data.get("service_tier") == "ultrafast"
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def _audio_meter_notes(document: str, available: set[str]) -> list[str]:
     """Report native tariffs without treating four meters as two chat rates."""
     tables = re.findall(
@@ -233,6 +290,23 @@ def fetch() -> ProviderPricingResult:
         if row := discovered.get(model_id):
             row.update(metadata)
 
+    ultrafast = _ultrafast_prices(documents[0]) if documents else {}
+    for model_id, base in OPENAI_ULTRAFAST_BASE_MODELS.items():
+        if base not in discovered:
+            continue
+        if model_id not in ultrafast:
+            note = f"openai: no single Ultrafast price for {base}"
+            emit_workflow_warning(note)
+            result.notes.append(note)
+            continue
+        native_id = model_id.removeprefix("openai/")
+        UPSTREAM_ID_MAP[model_id] = native_id
+        result.prices[model_id] = ultrafast[model_id]
+        # The tier is the same model: OpenAI's list has only the model's own name.
+        discovered[model_id] = {
+            **discovered[base], "id": model_id, "upstream_id": native_id, "display_name": native_id,
+        }
+
     available = {row.get("id") for row in rows}
     if documents:
         result.notes[:0] = _audio_meter_notes(documents[0], {s for s in available if isinstance(s, str)})
@@ -255,6 +329,8 @@ def fetch() -> ProviderPricingResult:
 
     def probe(model_id: str) -> bool:
         native = UPSTREAM_ID_MAP[model_id]
+        if base := OPENAI_ULTRAFAST_BASE_MODELS.get(model_id):
+            return probe_openai_ultrafast(api_key=api_key, model=base.removeprefix("openai/"))
         if model_id in OPENAI_IMAGE_MODEL_IDS:
             return probe_openai_image(api_key=api_key, model=native)
         if native in _PINNED_CHAT_SNAPSHOTS:

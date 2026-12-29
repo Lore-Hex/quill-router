@@ -45,6 +45,7 @@ from trusted_router.catalog import (
     Model,
     ModelEndpoint,
     effective_endpoint,
+    endpoint_for_id,
 )
 from trusted_router.catalog_data import PROVIDERS
 from trusted_router.config import Settings
@@ -60,6 +61,7 @@ from trusted_router.openai_service_tiers import (
 from trusted_router.partner_billing import PartnerBillingMode, partner_cost_microdollars
 from trusted_router.pricing import rampart_charge_microdollars
 from trusted_router.provider_contracts import (
+    OPENAI_ULTRAFAST_BASE_MODELS,
     credential_available_from_gateway_region,
     explicit_gateway_regions,
     provider_model_available_from_gateway_region,
@@ -725,6 +727,23 @@ def openai_priority_applies(
         and (service_tier == "priority" or (service_tier == "auto" and reserve_auto))
         and openai_service_tiers.openai_priority_pricing(endpoint.model_id, at=at) is not None
     )
+
+
+def openai_lowered_ultrafast_endpoint(
+    endpoint: ModelEndpoint, service_tier: str | None
+) -> ModelEndpoint | None:
+    """The standard route whose price a settled Ultrafast request owes when
+    OpenAI served it at another tier, or None when its own price stands.
+
+    ``service_tier`` is the tier OpenAI reported: the gateway leaves it out of
+    the settlement when that was Ultrafast. It is never the caller's request,
+    so authorization must not ask: a hold is always at the Ultrafast price."""
+    if service_tier is None or endpoint.provider != "openai":
+        return None
+    base = OPENAI_ULTRAFAST_BASE_MODELS.get(endpoint.model_id)
+    if base is None:
+        return None
+    return endpoint_for_id(f"{base}@{endpoint.id.partition('@')[2]}")
 
 
 def endpoint_cost_microdollars(
