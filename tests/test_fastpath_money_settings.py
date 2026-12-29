@@ -44,11 +44,15 @@ ALLOWANCE_TIER2 = 250_000_000
 ALLOWANCE_TIER1 = 100_000_000
 FLOOR = 2_000_000
 # OpenAI's Ultrafast tier costs up to six times its model's price, so one hold
-# of these passes the floor (reviewed 2026-12-29). A workspace near the end of
-# its credit may be answered 503 with Retry-After while its leases hold the
-# rest, as for a long prompt, which no floor covers either; no charge or
-# admission is wrong. A floor for them would keep every small workspace off the
-# fast path. Each still fits in the largest lease top-up.
+# of these passes the floor, even for a short prompt (reviewed 2026-12-29).
+# What that costs is availability, not money: leases cannot be combined, so a
+# workspace whose credit is spread over leases that each have less than the
+# hold left is answered 503 with Retry-After, with more than the hold unspent,
+# until a lease goes idle (ten minutes). Long prompts do the same today, for
+# which no floor or top-up has room: up to $23 on the plain GPT-6 Astra. A
+# floor for these would keep every small workspace off the fast path, for
+# every model. No charge or admission is wrong. Each hold still fits in the
+# largest top-up, so a workspace with the credit for a new lease is served.
 PAST_THE_FLOOR = frozenset(OPENAI_ULTRAFAST_BASE_MODELS)
 # A hold's output budget, which the floor must leave room for once:
 # authorize_candidates.HOLD_OUTPUT_TOKENS, the most output a catalog
