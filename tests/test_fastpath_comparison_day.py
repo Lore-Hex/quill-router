@@ -1458,6 +1458,23 @@ def test_the_hundredths_part_grows_with_what_it_is_part_of(part: str) -> None:
     assert f"counts less {part}" in less
 
 
+def test_the_two_parts_grow_by_no_more_together_than_what_they_are_parts_of() -> None:
+    """An end is of one route: each part alone may grow as the whole did, and
+    both together may not grow by more."""
+    def faults(whole: int) -> list[str]:
+        lines = [
+            _line(at, of="settle", held_back={}, same=same, not_streaming={"same": n}, messages={"same": n})
+            for at, same, n in ((START + MINUTE, 20, 2), (START + 2 * MINUTE, whole, 5))
+        ]
+        parsed = comparison_day.read(lines, "settle", size=True)
+        assert parsed.faults == []
+        return comparison_day.faults_of("a1", parsed.totals["a1"], START, START + HOUR, of="settle")
+
+    assert faults(26) == []
+    [together] = faults(25)
+    assert "not_streaming and messages increment for same" in together
+
+
 RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md"
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"

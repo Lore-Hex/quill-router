@@ -271,6 +271,7 @@ var asyncShapes = map[string]string{"none": AsyncNone, "A": AsyncFalseOnly, "B":
 var p6Reasons = map[string]string{
 	"undeclared_member":      AsyncReasonUndeclared,
 	"route_type":             AsyncReasonRouteType,
+	"messages":               AsyncReasonRouteType, // of a /v1/messages request without a lease
 	"input_modalities":       AsyncReasonInputModalities,
 	"requested_parameter":    AsyncReasonRequestedParameter,
 	"typed_records_false":    AsyncReasonUntyped,
@@ -342,13 +343,19 @@ func membersBytes(t *testing.T, members pyjson.Object) string {
 // accounted for.
 func TestEveryAsyncCaseIsPythonsBytes(t *testing.T) {
 	g := loadAsyncGoldens(t)
-	equal, membersOnly, admission, leftOut, excluded, leased, unleased := 0, 0, 0, 0, 0, 0, 0
+	equal, membersOnly, admission, leftOut, excluded, leased, unleased, withoutLease := 0, 0, 0, 0, 0, 0, 0, 0
 	shapes, reasons := map[string]int{}, map[string]int{}
 	for _, c := range g.cases {
 		if c.target == nil {
 			t.Fatalf("%s: no Python answer to hold the compose to", c.Name)
 		}
 		in, _ := asyncInputOf(t, g, c)
+		if c.reason == "key.key_cap" && in.LeasedSnapshotReason == StageDLeasedMessages {
+			// Python's pilot leased none under the key's cap, and only a
+			// lease freezes the prices of a /v1/messages request.
+			in.LeasedSnapshotReason = ""
+			withoutLease++
+		}
 		if leasedAnswer(c, in.WorkspaceID) {
 			// Admission covers the workspace, and Python answers a leased
 			// authorization of it as with admission off: composed and
@@ -462,6 +469,9 @@ func TestEveryAsyncCaseIsPythonsBytes(t *testing.T) {
 		admission, unleased, shapes, reasons)
 	if equal+membersOnly+admission+unleased != len(g.cases) {
 		t.Fatalf("%d of %d cases accounted for", equal+membersOnly+admission+unleased, len(g.cases))
+	}
+	if withoutLease != 2 { // one with stream and one without
+		t.Fatalf("%d messages requests without a lease", withoutLease)
 	}
 	// Positive control: the file is the one this test was written against,
 	// every shape and every reason P6 can show reached.
