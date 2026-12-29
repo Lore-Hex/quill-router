@@ -293,10 +293,10 @@ def test_non_latching_event_after_a_fraud_latch_keeps_the_latch(backend: Backend
 
 
 def _strip_reason(payload: str) -> str:
-    """The inbox payload as written before observations carried a reason."""
+    """The inbox payload as written before observations carried a reason or a mark."""
 
     body = json.loads(payload)
-    body.pop("refund_reason", None)
+    del body["refund_reason"], body["fraud_evidence"]
     return json.dumps(body, separators=(",", ":"), sort_keys=True)
 
 
@@ -398,10 +398,11 @@ def _histories(name: str, story: str, apart: int) -> Iterator[tuple[tuple[Advers
             yield order, before
 
 
-#: What a fact says of the money and of its own state.
+#: What a fact says of the money, its own state and its canonical stamp.
 FACTS = (
-    "kind", "event_id", "lifecycle_status", "amount_micro", "credited_micro", "recovered_micro",
-    "recovery_target", "unrecovered_micro", "cumulative_refunded", "debit_status", "provider_ordering_watermark",
+    "kind", "event_id", "provider", "original_payment_ref", "adverse_ref", "provider_subtype", "lifecycle_status",
+    "occurred_at", "amount_micro", "credited_micro", "recovered_micro", "recovery_target", "unrecovered_micro",
+    "cumulative_refunded", "debit_status", "provider_ordering_watermark",
 )
 
 

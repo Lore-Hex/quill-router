@@ -262,10 +262,10 @@ def test_inbox_payload_round_trips_the_refund_reason(reason: str | None) -> None
 
 
 def _legacy_payload(event: AdverseTrustEvent) -> str:
-    """The inbox payload as written before observations carried a reason."""
+    """The inbox payload as written before observations carried a reason or a mark."""
 
     body = json.loads(adverse_event_payload(event))
-    del body["refund_reason"]
+    del body["refund_reason"], body["fraud_evidence"]
     return json.dumps(body, separators=(",", ":"), sort_keys=True)
 
 
