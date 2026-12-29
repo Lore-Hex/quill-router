@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pytest
 
-from scripts.check_price_spike import spiking_providers
+from scripts.check_price_spike import APPROVED_ENDPOINT_PRICE_TRANSITIONS, spiking_providers
 
 # USD per million, old and new: input, output, cached input. Then the rates that at least doubled.
 INCREASES = {
@@ -50,6 +50,32 @@ def _held(root, route, old, new, *, provider=None, tag=None):
     before, before_manifests = _catalog(root / "before", slug, model, native, old, tag or slug)
     after, after_manifests = _catalog(root / "after", slug, model, native, new, tag or slug)
     return spiking_providers(before, after, before_manifests, after_manifests)
+
+
+def test_exactly_the_held_steps_are_approved():
+    """The rates and names the hold listed, and nothing else for these listings."""
+    mimo = "xiaomi/mimo-v2.6-pro [primalabs:{}:primalabs-ai/MiMo-V2.6-Pro]"
+    steps = {
+        "deepseek/deepseek-v4.1-flash-1214 [morph:morph:morph-dsv41flash-1214]":
+            {("prompt", "0.029", "0.075")},
+        "deepseek/deepseek-v4.1-flash-1214 [morph:morph:morph-dsv41flash-1214] cached-input":
+            {("prompt", "0.001", "0.004")},
+        "deepseek/deepseek-v3.2 [io-net:io-net:deepseek/deepseek-v3.2]":
+            {("completion", "0.766667", "1.75")},
+        "deepseek/deepseek-v3.2 [io-net:io-net:deepseek-ai/DeepSeek-V3.2]":
+            {("completion", "0.766667", "1.75")},
+        mimo.format("primalabs/fp8"): {("prompt", "0.792", "1.584"), ("completion", "1.584", "3.168")},
+        mimo.format("primalabs"): {("prompt", "0.792", "1.584"), ("completion", "1.584", "3.168")},
+        mimo.format("primalabs") + " cached-input": {("prompt", "0.0072", "0.0144")},
+        "deepseek/deepseek-v4.1-flash [coralbricks:coralbricks:deepseek-v4.1-flash-fast]":
+            {("prompt", "0.01", "0.325")},
+    }
+    expected = {(name, rate, Decimal(old) / 1_000_000, Decimal(new) / 1_000_000)
+                for name, rates in steps.items() for rate, old, new in rates}
+    listings = {name.removesuffix(" cached-input") for name in steps}
+    approved = {step for step in APPROVED_ENDPOINT_PRICE_TRANSITIONS
+                if step[0].removesuffix(" cached-input") in listings}
+    assert approved == expected
 
 
 @CASES
