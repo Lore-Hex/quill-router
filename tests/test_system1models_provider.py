@@ -1376,13 +1376,26 @@ def test_legacy_public_links_and_api_ids_resolve_within_same_tier(client, suffix
 async def test_previous_global_ids_use_only_the_matching_eu_endpoint(native):
     from tests.test_decide_models import _authorize
     from trusted_router.catalog import MODEL_ENDPOINTS
-    from trusted_router.catalog_registry import HELD_PREPAID_SETTLEMENT_ENDPOINTS
+    from trusted_router.catalog_registry import (
+        CATALOG_RESOLVED_AT,
+        HELD_PREPAID_SETTLEMENT_ENDPOINTS,
+    )
     from trusted_router.model_aliases import router_model_aliases
+    from trusted_router.provider_lifecycle import provider_model_retired
 
     model = f"decisionmodelsio-eu/{native}"
     endpoint = f"{model}@decisionmodelsio-eu/prepaid"
     old = f"decisionmodelsio/{native}@decisionmodelsio/prepaid"
     assert old not in MODEL_ENDPOINTS
+    if provider_model_retired("decisionmodelsio-eu", model, native, at=CATALOG_RESOLVED_AT):
+        assert endpoint not in MODEL_ENDPOINTS
+        for prefix in ("decisionmodelsio", "system1models"):
+            response = await _authorize({
+                "model": f"{prefix}/{native}", "route_type": "decide",
+                "estimated_input_tokens": 100, "max_output_tokens": 1,
+            })
+            assert response.status_code in {400, 404, 410}
+        return
     assert old in HELD_PREPAID_SETTLEMENT_ENDPOINTS
     assert MODEL_ENDPOINTS[endpoint].completion_price_microdollars_per_million_tokens == 0
     for prefix in ("decisionmodelsio", "system1models", "system1models-eu"):

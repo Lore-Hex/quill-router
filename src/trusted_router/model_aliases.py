@@ -10,15 +10,16 @@ _OPENROUTER_MODEL_ID_ALIASES = {
     "mistralai/mistral-large-4-0": "mistralai/mistral-large-4",
 }
 
+# The four previously sold Global IDs now use EU credentials and prices.
+# Never infer a match or substitute a rolling profile when a pin retires.
+DECISION_EU_MIGRATION = {
+    f"{prefix}/{native}": f"decisionmodelsio-eu/{native}"
+    for prefix in ("decisionmodelsio", "system1models")
+    for native in ("s1-fast", "s1-fast-2", "s1-pro", "s1-pro-3")
+}
+
 _ROUTER_MODEL_ID_ALIASES = {
-    # The four previously sold Global IDs now use EU credentials and prices.
-    # Never infer a match for another model or substitute a rolling profile
-    # when a pinned version retires.
-    **{
-        f"{prefix}/{native}": f"decisionmodelsio-eu/{native}"
-        for prefix in ("decisionmodelsio", "system1models")
-        for native in ("s1-fast", "s1-fast-2", "s1-pro", "s1-pro-3")
-    },
+    **DECISION_EU_MIGRATION,
     "stealth/red-dolphin": "stealth/eliza-quark",
     # Reviewed OpenRouter request slugs. Match checkpoint identity, never a
     # nearest name, a moving "~" alias, or the base of a billing/privacy variant.
@@ -121,6 +122,8 @@ def canonical_router_model_id(model_id: str) -> str:
 
 
 def router_model_aliases(model_id: str) -> list[str]:
+    if model_id in DECISION_EU_MIGRATION:
+        return []
     explicit_aliases = [alias for alias, canonical in _ROUTER_MODEL_ID_ALIASES.items() if canonical == model_id]
     publisher, separator, native_id = model_id.partition("/")
     if publisher in {"decisionmodelsio", "decisionmodelsio-eu"} and separator:

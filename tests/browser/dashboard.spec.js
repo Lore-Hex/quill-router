@@ -1155,8 +1155,8 @@ test("model picker marks the highest displayed Decision Index, not the fastest c
   await expect(rows.locator("tr").first()).toContainText("Highest shown");
   await expect(rows).toContainText("Jev 1.14");
   await expect(rows).toContainText("Clef 2");
-  await expect(rows).toContainText("Blink v0.3");
-  await expect(rows.getByRole("button", { name: /^decisionmodelsio\/s1-fast(?!-2)/ })).toHaveCount(0);
+  await expect(rows).toContainText("Mammoth-1");
+  await expect(rows.getByRole("button", { name: /^decisionmodelsio\// })).toHaveCount(0);
   await rows.getByRole("button", { name: /cloudflare\/clef-2/ }).press("Enter");
   await expect(page.locator("#tooltip")).toContainText("Decision Index 61.73");
   await page.getByRole("button", { name: /SOTA only/ }).click();

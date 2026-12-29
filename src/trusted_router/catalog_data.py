@@ -2514,7 +2514,8 @@ PROVIDERS: dict[str, Provider] = {
             slug=slug,
             name=f"Decision Models ({tier})",
             supports_chat=False,
-            supports_prepaid=True,
+            supports_prepaid=tier == "EU",
+            internal_only=tier == "Global",
             supports_byok=False,
             stores_content=False,
             provider_policy=(
