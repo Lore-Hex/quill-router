@@ -1907,9 +1907,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "Open Cline's settings, set API Provider to TrustedRouter, paste a TrustedRouter key "
              "and choose a model. In the terminal, run cline auth -p trustedrouter with your key "
              "and a model ID."),
-            ("Why does Cline show $0 for some TrustedRouter options?",
-             "Routing options such as trustedrouter/zdr pick a model for each request, so Cline "
-             "has no fixed price to show. You are charged the price of the model that answers."),
+            ("Why does Cline show $0 for TrustedRouter models?",
+             "Cline doesn't have their prices. You are still charged the price of the model that "
+             "answers. TrustedRouter's Observability page shows what each request cost."),
         ),
     ),
     "docs/factory-droid": PublicPage(

@@ -7,7 +7,7 @@
 <p>SonarQube's agents send your code to the model. TrustedRouter runs <a href="/who-can-see-your-data">open source gateway code that you can verify</a>, and shows which providers can see your prompts. Each agent can use a different model on the same key, with <a href="/docs/spend-controls">spend limits</a> on it.</p>
 </section>
 <section class="content-section" id="config"><h2>Add the provider</h2>
-<p>You need to be an Instance Admin.</p>
+<p>You need to be an Instance Admin. Hunter Agent and Remediation Agent need SonarQube Server Enterprise or Data Center, plus a separate Sonar subscription for each agent.</p>
 <ol>
 <li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
 <li>In SonarQube, open <strong>Administration → Configuration → AI capabilities → LLM providers</strong> and choose <strong>Add provider</strong>.</li>
@@ -17,13 +17,12 @@
 </ol>
 </section>
 <section class="content-section" id="models"><h2>Choose a model for each agent</h2>
-<p>Open the agent's page under <strong>Administration → Configuration → AI capabilities</strong>, choose the TrustedRouter provider and paste a model ID from the <a href="/models">catalog</a>.</p>
-<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>z-ai/glm-5.3</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>An open-weight coding model.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-sonnet-5.6</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>A strong general coding model.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to providers with zero data retention (ZDR). It picks the model as well as the provider.</td></tr>
+<p>Open the agent's page under <strong>Administration → Configuration → AI capabilities</strong>, choose the TrustedRouter provider and paste a model ID. Sonar supports only certain models for each agent, so start with these.</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">Where to use it</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>z-ai/glm-5.3</code></td><td><span class="reference-cell-label" aria-hidden="true">Where to use it</span>Hunter Agent, in both the primary and secondary fields. An open-weight model.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-opus-5.5</code></td><td><span class="reference-cell-label" aria-hidden="true">Where to use it</span>Remediation Agent.</td></tr>
 </tbody></table></div>
-<p>AI CodeFix has its own model settings and doesn't use this provider list.</p>
+<p>Sonar lists the other models it supports for <a href="https://docs.sonarsource.com/sonarqube-server/2026.6/instance-administration/ai-features/hunter-agent">Hunter Agent</a> and <a href="https://docs.sonarsource.com/sonarqube-server/instance-administration/ai-features/remediation-agent">Remediation Agent</a>. Its docs say AI CodeFix has its own configuration and doesn't use this provider list.</p>
 </section>
 <section class="content-section" id="check"><h2>Check that SonarQube uses TrustedRouter</h2>
 <p>Run the agent once. The request shows on the TrustedRouter <a href="/console/activity">Observability</a> page.</p>
@@ -32,6 +31,8 @@
 <ul>
 <li><strong>The provider won't save:</strong> check that the endpoint ends in <code>/v1</code>, and that your SonarQube server can reach <code>api.trustedrouter.com</code>.</li>
 <li><strong>401 or "Invalid API key" when an agent runs:</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>"Not available in this edition":</strong> the agent needs Enterprise or Data Center.</li>
+<li><strong>"Hunter Agent requires a secondary model":</strong> fill in both model fields. They can be the same model.</li>
 <li><strong>Model not found:</strong> use the full ID with its vendor prefix, such as <code>z-ai/glm-5.3</code>.</li>
 </ul>
 </section>
