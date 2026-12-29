@@ -2310,6 +2310,10 @@ class InMemoryStore:
             money.total_usage_microdollars += cost
             return "applied"
 
+    def list_workspace_trust_events(self, workspace_id: str, *, limit: int) -> list[TrustEvent]:
+        with self._lock:
+            return [row for (ws, _), row in self.trust_events.items() if ws == workspace_id][:limit]
+
     def credit_event_recorded(self, event_id: str) -> bool:
         with self._lock:
             return event_id in self.stripe_events
