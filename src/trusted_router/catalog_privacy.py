@@ -150,7 +150,7 @@ def _model_provider_privacy_override(
         privacy_tier=(PRIVACY_TIER_ZERO_RETENTION if zdr_supported else PRIVACY_TIER_STANDARD),
         provider_zero_data_retention=zdr_supported,
         provider_policy=(
-            "Wafer's model list marks this model as ZDR, and Wafer states that "
+            "Wafer's model list last reported this model as ZDR, and Wafer states that "
             "every serverless request has zero data retention by default: it does "
             "not save prompts or outputs, may keep recent prompts in server memory "
             "for caching, and keeps request metadata."

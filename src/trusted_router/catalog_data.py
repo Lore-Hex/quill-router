@@ -402,8 +402,8 @@ _MODEL_PROVIDER_PRIVACY_OVERRIDES: dict[tuple[str, str], ModelProviderPrivacyOve
         provider_zero_data_retention=False,
         provider_policy=(
             "Wafer withdrew ZDR support for Kimi-K2.6 on 2026-06-26 "
-            "(capabilities.zdr.supported=false in their /v1/models). The "
-            "route is served at Open tier and excluded from "
+            "(capabilities.zdr.supported=false in their /v1/models) and "
+            "retired the route on 2026-09-18. It stays excluded from "
             "trustedrouter/zdr and provider.min_privacy=zdr routing."
         ),
     ),
@@ -1128,8 +1128,8 @@ PROVIDERS: dict[str, Provider] = {
             "Wafer states that every serverless request has zero data retention "
             "by default: it does not save prompts or outputs, may keep recent "
             "prompts in server memory for caching, and keeps request metadata. "
-            "TrustedRouter labels a model ZDR only while Wafer's model list "
-            "marks it as ZDR."
+            "TrustedRouter labels a model ZDR only if Wafer's model list last "
+            "reported it as ZDR."
         ),
         provider_policy_url="https://docs.wafer.ai/serverless/zero-data-retention",
         provider_headquarters_country=PROVIDER_JURISDICTION_US,

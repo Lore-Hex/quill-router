@@ -71,8 +71,8 @@ OPENAI_COMPATIBLE_PROVIDERS: dict[str, tuple[tuple[str, ...], str]] = {
         ("THINKING_MACHINES_API_KEY", "TINKER_API_KEY"),
         "https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1",
     ),
-    # Wafer serverless API — OpenAI-compatible chat completions with
-    # request-scoped ZDR when `Wafer-ZDR: required` is present.
+    # Wafer serverless API — OpenAI-compatible chat completions. Every request
+    # is ZDR by default; `Wafer-ZDR: required` is accepted but no longer needed.
     "wafer": (("WAFER_API_KEY",), "https://pass.wafer.ai/v1"),
     # Crusoe Managed Inference — OpenAI-compatible chat completions.
     "crusoe": (("CRUSOE_API_KEY",), "https://api.inference.crusoecloud.com/v1"),
