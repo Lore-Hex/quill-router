@@ -3,7 +3,7 @@
 {% block body %}
 {% macro cell(label, key=false) %}<td{% if key %} class="reference-key"{% endif %}><span class="reference-cell-label" aria-hidden="true">{{ label }}</span>{{ caller() }}</td>{% endmacro %}
 <div class="content-document" data-content-toc>
-<p><a href="https://github.com/paperclipai/paperclip">Paperclip</a> is an open-source app for running a team of AI agents. It connects to TrustedRouter through its custom API connections, so one TrustedRouter key can serve its Codex, Claude Code, OpenCode and Hermes agents. Setting names follow <a href="https://github.com/paperclipai/paperclip/blob/master/doc/connections/AI-CONNECTIONS.md">Paperclip's connection docs</a> as of <time datetime="2026-12-29">December 29, 2026</time>.</p>
+<p><a href="https://github.com/paperclipai/paperclip">Paperclip</a> is an open-source app for running a team of AI agents. It connects to TrustedRouter through its custom API connections, so one TrustedRouter key can serve its Codex, Claude Code, OpenCode and Hermes agents. We followed these steps in Paperclip 2026.1221.0 on <time datetime="2026-12-29">December 29, 2026</time>.</p>
 <section class="content-section" id="why"><h2>Why run Paperclip on TrustedRouter</h2>
 <p>Agents in Paperclip run for a long time without you. One TrustedRouter key gives them {{ public_catalog_claim() }}, on one bill, with <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a> on the key. You also choose <a href="/who-can-see-your-data">which providers may see a prompt</a>, including zero data retention and end-to-end encrypted routes.</p>
 </section>
