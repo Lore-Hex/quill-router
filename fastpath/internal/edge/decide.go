@@ -691,8 +691,8 @@ func Decide(in DecideInputs) Decided {
 	region := gwauth.ChooseRegion(policy.ConfiguredRegions, policy.PrimaryRegion, r.RequestedRegion)
 
 	// The requested models first: the evaluator passes a private proxy's
-	// decision chain and refuses a model its catalog lacks, where Python
-	// answers either, so these are named before it answers (and the
+	// decision chain and a model its catalog lacks, and Python answers
+	// either, so these are named before it answers (and the
 	// candidates' models are checked again after).
 	requested := append([]string{r.Model}, r.Models...)
 	if snap.PrivateProxy(requested...) {
@@ -813,7 +813,7 @@ func Decide(in DecideInputs) Decided {
 		// no service_tier (request cohort and res.ServiceTier), accepted
 		// verified boot (bootPass and PassDigestNotAccepted), no Abliterate
 		// estimated usage (PassCandidatesEstimated), no Featherless quote
-		// (absent from routing snapshot, PassEvaluateRefused), and leased
+		// (absent from routing snapshot, PassEvaluate), and leased
 		// (Decided.Admit). The request cohort still permits messages,
 		// embeddings, decide and omitted route_type, and fastpath_edge_streams
 		// permits streams, so route type, non-streaming and typed records are
