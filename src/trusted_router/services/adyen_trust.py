@@ -8,7 +8,8 @@ from trusted_router.services.provider_trust import invalid, observation, timesta
 from trusted_router.storage_models import AdverseTrustEvent
 
 # Full-principal claims use the existing dispute graph and recovery formula.
-# A fraud/chargeback notification latches without claiming until charged back.
+# A notification of fraud latches without claiming. A notification of chargeback
+# does neither: the chargeback itself, when it comes, does both.
 ADYEN_ADVERSE_CODES = {
     "REFUND": ("refund", "refund", "succeeded"),
     "REFUND_FAILED": ("refund", "refund", "reversed"),

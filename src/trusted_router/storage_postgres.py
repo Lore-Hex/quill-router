@@ -281,6 +281,7 @@ from trusted_router.trust_reconciliation import (
     OWNER_INVENTORY_SOURCE,
 )
 from trusted_router.trust_tiers import (
+    adverse_event_latches,
     adverse_event_payload,
     adverse_restamp_wins,
     adverse_transition_outcome,
@@ -5391,6 +5392,31 @@ class PostgresStore(OperationalAnalyticsReads):
             "provider_ordering_watermark"
         )
 
+    def _latch_for_fraud_tx(self, conn: Any, workspace_id: str) -> None:
+        """Set the write-once fraud latch on every active shard that lacks it."""
+
+        account = self._read_entity_tx(conn, "credit", workspace_id, CreditAccount)
+        if account is None:
+            raise RuntimeError("payment fact has no credit account")
+        # Locked in shard order, as every writer of these rows locks them.
+        rows = conn.execute(
+            "SELECT shard, trust_latched_at FROM tr_credit_balance "
+            "WHERE workspace_id = %s ORDER BY shard FOR UPDATE",
+            (workspace_id,),
+        ).fetchall()
+        active = set(range(credit_shard_count(account)))
+        if not active <= {int(row[0]) for row in rows}:
+            raise RuntimeError("configured tr_credit_balance shard set is incomplete")
+        if all(row[1] is not None for row in rows):
+            # Providers repeat an observation many times; only the first writes.
+            return
+        conn.execute(
+            "UPDATE tr_credit_balance SET trust_latched_at = CURRENT_TIMESTAMP, "
+            "updated_at = CURRENT_TIMESTAMP "
+            "WHERE workspace_id = %s AND trust_latched_at IS NULL",
+            (workspace_id,),
+        )
+
     def record_adverse_trust_event(self, event: AdverseTrustEvent) -> AdverseTrustResult:
         return self._record_adverse_trust_event(event)
 
@@ -5431,6 +5457,10 @@ class PostgresStore(OperationalAnalyticsReads):
                 return AdverseTrustResult(
                     "illegal", workspace_id=payment.workspace_id, provider=event.provider
                 )
+            if adverse_event_latches(event):
+                # Before the transition is classified: a stale or repeated
+                # observation is evidence too.
+                self._latch_for_fraud_tx(conn, payment.workspace_id)
             outcome = adverse_transition_outcome(
                 kind=event.kind,
                 old_status=existing.lifecycle_status if existing else None,
@@ -5519,12 +5549,6 @@ class PostgresStore(OperationalAnalyticsReads):
                 (payment.workspace_id,),
                 prepare=False,
             ).fetchall()
-            conn.execute(
-                "UPDATE tr_credit_balance SET trust_latched_at = "
-                "COALESCE(trust_latched_at, CURRENT_TIMESTAMP), "
-                "updated_at = CURRENT_TIMESTAMP WHERE workspace_id = %s",
-                (payment.workspace_id,),
-            )
             adverse_rows = conn.execute(
                 "SELECT " + self._trust_event_select() + " FROM tr_trust_event "  # noqa: S608 - fixed columns.
                 "WHERE workspace_id = %s AND provider = %s "
@@ -5547,7 +5571,8 @@ class PostgresStore(OperationalAnalyticsReads):
                     take = min(remaining, max(0, int(credits) - int(usage) - int(reserved)))
                     if take:
                         changed = conn.execute(
-                            "UPDATE tr_credit_balance SET total_credits = total_credits - %s "
+                            "UPDATE tr_credit_balance SET total_credits = total_credits - %s, "
+                            "updated_at = CURRENT_TIMESTAMP "
                             "WHERE workspace_id = %s AND shard = %s "
                             "AND total_credits - total_usage - reserved >= %s",
                             (take, payment.workspace_id, shard, take),
@@ -5568,7 +5593,8 @@ class PostgresStore(OperationalAnalyticsReads):
                 for shard, amount in enumerate(distribute_credit_amount(restore, len(balance_rows))):
                     if amount:
                         conn.execute(
-                            "UPDATE tr_credit_balance SET total_credits = total_credits + %s "
+                            "UPDATE tr_credit_balance SET total_credits = total_credits + %s, "
+                            "updated_at = CURRENT_TIMESTAMP "
                             "WHERE workspace_id = %s AND shard = %s",
                             (amount, payment.workspace_id, shard),
                         )
@@ -5604,6 +5630,13 @@ class PostgresStore(OperationalAnalyticsReads):
                     adverse_event_id,
                 ),
             )
+            # The pause is the workspace's, the claim one payment's: a payment
+            # that owes nothing must not lift the pause another payment holds.
+            owing = unrecovered > 0 or conn.execute(
+                "SELECT 1 FROM tr_trust_event WHERE workspace_id = %s "
+                "AND kind = 'payment' AND unrecovered_micro > 0 LIMIT 1",
+                (payment.workspace_id,),
+            ).fetchone() is not None
             causes = set()
             if balance_rows:
                 raw_causes = balance_rows[0][4]
@@ -5612,7 +5645,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 elif raw_causes:
                     causes = set(raw_causes)
             before = set(causes)
-            if unrecovered:
+            if owing:
                 causes.add("principal_recovery")
             else:
                 causes.discard("principal_recovery")
@@ -5620,7 +5653,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 causes = set(shard_pause_causes(causes))
                 conn.execute(
                     "UPDATE tr_credit_balance SET billing_pause_causes = %s::jsonb, "
-                    "pause_epoch = COALESCE(pause_epoch, 0) + 1 "
+                    "pause_epoch = COALESCE(pause_epoch, 0) + 1, updated_at = CURRENT_TIMESTAMP "
                     "WHERE workspace_id = %s",
                     (json.dumps(sorted(causes)), payment.workspace_id),
                 )
@@ -5633,7 +5666,7 @@ class PostgresStore(OperationalAnalyticsReads):
                     )
                     workspace.billing_paused = bool(workspace.billing_pause_causes)
                     workspace.billing_pause_reason = (
-                        "principal_recovery" if unrecovered else ""
+                        "principal_recovery" if owing else ""
                     )
                     self._write_entity_tx(conn, "workspace", workspace.id, workspace)
             return AdverseTrustResult(

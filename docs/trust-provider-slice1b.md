@@ -34,7 +34,19 @@ name, so a reversal cannot sort before the successful refund it reverses. Both
 live and historical conversion use this same tie rule.
 Refunds claim pro-rata credited principal, excluding processing fees. Disputes,
 reversals, cancellations and capture failures claim at most one payment's
-principal. Fraud notifications latch without claiming. Decision 76 explicitly
+principal. Fraud notifications latch without claiming. Only evidence of fraud
+sets the write-once trust latch (`trust_tiers.adverse_event_latches`, shared by
+every backend): chargebacks, PayPal/Adyen capture reversals, Adyen fraud
+notifications and Stripe refunds given as `fraudulent` (at any status, including
+a pending or failed refund, since the fraud call is the evidence). Every
+observation of a known payment is asked, not only one that moves the lifecycle:
+a stale or repeated observation moves no money but is evidence all the same, so
+the latch does not depend on delivery order. Courtesy refunds, cancellations,
+failed captures and reversed refunds recover principal without latching. Stripe
+inquiries and Adyen's notification of chargeback claim nothing and do not latch.
+The recovery pause belongs to the workspace and the claim to one payment, so an
+event on a payment that owes nothing never lifts the pause while another
+payment's claim is unpaid. Decision 76 explicitly
 classifies Adyen `REFUNDED_REVERSED` as a full-principal claim; `REFUND_FAILED`
 removes the refund claim. Every payment preserves
 `recovery_target = recovered_micro + unrecovered_micro`.
@@ -44,10 +56,19 @@ collide. PayPal/Adyen inbox keys additionally hash each lifecycle observation;
 the payload retains the canonical adverse identity. This prevents a pending
 observation from swallowing completion before the payment arrives. PostgreSQL
 inbox draining uses the payment transaction's connection, including historical
-fact insertion; no separate commit can escape rollback. Stripe/x402 identities
-and handling remain unchanged.
+fact insertion; no separate commit can escape rollback. Stripe/x402 keep
+the first observation under the adverse ID, as before. A later one that is
+evidence of fraud marks that row (`fraud_evidence`), so an inquiry that arrives
+before its payment cannot swallow the evidence in the chargeback that follows.
+The mark only latches: what the replay does to the money is what the first
+observation does. The backfill preview reads
+the scan and the recorded facts, not the waiting rows. PostgreSQL replays no waiting Stripe/x402 row, as before.
 
 ## Historical and rolling-deploy reconciliation
+
+A row beyond its horizon is retired as `terminal_by_horizon`. When what the
+provider reports at that point is evidence of fraud, the retirement carries the
+same mark, so it latches although the status no longer says why.
 
 The packaged entry point is available in the existing production image:
 

@@ -1730,6 +1730,15 @@ class _FakeTransaction:
                 ("insert_typed_dml", "tr_trust_inbox", pk, dict(p))
             )
             return 1
+        if sql.startswith("UPDATE tr_trust_inbox SET payload=@payload WHERE"):
+            pk = (p["provider"], p["adverse_ref"])
+            rec = self._typed_current("tr_trust_inbox", pk)
+            if rec is None:
+                return 0
+            self.pending_writes.append(
+                ("update_typed", "tr_trust_inbox", pk, dict(rec, payload=p["payload"]))
+            )
+            return 1
         if sql.startswith("DELETE FROM tr_trust_inbox"):
             pk = (p["provider"], p["adverse_ref"])
             if self._typed_current("tr_trust_inbox", pk) is None:
