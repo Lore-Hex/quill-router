@@ -4277,7 +4277,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.8 Max",
@@ -4961,7 +4964,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 3.8 Flash",
@@ -5053,7 +5059,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5",
@@ -5498,7 +5507,10 @@
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 50000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 3 Flash Preview Developer AiStudio",
@@ -5523,7 +5535,10 @@
       "output_token_price_per_m": 1200000,
       "cached_input_token_price_per_m": 20000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/api/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 3.8 Flash Developer",
@@ -5576,7 +5591,10 @@
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 60000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/api/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 4 Argon",
@@ -5850,7 +5868,9 @@
       ],
       "supported_sampling_parameters": [],
       "pricing_source": "https://api.atlascloud.ai/v1/models",
-      "missing_since": "2026-12-29"
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6 Astra Codex",
@@ -5889,7 +5909,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6 Astra Developer AZ",
@@ -5928,7 +5951,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6 Astra OAI",
@@ -5967,7 +5993,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6 Astra Z",
@@ -6006,7 +6035,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6 Luna",
@@ -6084,7 +6116,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6 Luna Developer AZ",
@@ -6123,7 +6158,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6 Luna OAI",
@@ -6162,7 +6200,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6 Sol",
@@ -6240,7 +6281,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6 Sol OAI",
@@ -6279,7 +6323,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6 Sol Z",
@@ -6318,7 +6365,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6.1 Sol",
@@ -6396,7 +6446,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6.1 Terra",
@@ -6474,7 +6527,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6.2 Astra",
@@ -6552,7 +6608,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6.2 Astra Developer AZ",
@@ -6591,7 +6650,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6.2 Sol",
@@ -6669,7 +6731,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6.2 Sol Developer AZ",
@@ -6708,7 +6773,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Hy4",
@@ -7093,7 +7161,7 @@
       "supported_sampling_parameters": [],
       "pricing_source": "https://api.atlascloud.ai/v1/models",
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "delisted-upstream",
       "input_token_price_per_m": 8000000,
       "output_token_price_per_m": 40000000,
       "cached_input_token_price_per_m": 400000,
@@ -7110,7 +7178,8 @@
           "output_token_price_per_m": 60000000,
           "cached_input_token_price_per_m": 800000
         }
-      ]
+      ],
+      "missing_since": "2026-12-29"
     },
     {
       "display_name": "MiMo V2.6 Flash",
@@ -7290,7 +7359,7 @@
       "supported_sampling_parameters": [],
       "pricing_source": "https://api.atlascloud.ai/v1/models",
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "delisted-upstream",
       "input_token_price_per_m": 8000000,
       "output_token_price_per_m": 40000000,
       "cached_input_token_price_per_m": 400000,
@@ -7307,7 +7376,8 @@
           "output_token_price_per_m": 60000000,
           "cached_input_token_price_per_m": 800000
         }
-      ]
+      ],
+      "missing_since": "2026-12-29"
     },
     {
       "display_name": "Gemini Nano Banana 3",
@@ -7377,6 +7447,6 @@
       ]
     }
   ],
-  "generated_at": "2026-12-29T07:45:52Z",
+  "generated_at": "2026-12-29T14:46:29Z",
   "model_count": 219
 }

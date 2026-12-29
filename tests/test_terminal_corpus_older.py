@@ -2090,7 +2090,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
 _PINNED_GATEWAY_REGION_FINGERPRINTS: tuple[tuple[str, str, str, str], ...] = (
     ("gateway.replay_tags_and_attribution", "zero_reap_pending = authorization.settled", "settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)", "6866141a11c9320a"),
     ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "c46b9439fb127c1e"),
-    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "9121fddf9ae29a31"),
+    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "0d00d403e9d8ca37"),
     ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "a00acdfeeddcc006"),
     ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "075e2a260fc50268"),
     ("gateway.routing_observation", "if success and (not held_route) and (body.route_type in ", "if success and (not held_route) and (body.route_type in ", "3b347d976349adbf"),
@@ -2267,6 +2267,7 @@ _DECISION_INVENTORY: tuple[DecisionArm, ...] = (
     _excl("excluded.missing_model_500", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise api_error(500, 'Authorized model is no longer configured'", "corrupt catalog state (endpoint without model entry), not a valid wire input"),
     _excl("excluded.user_model_with_partner_400", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise api_error(400, 'User-provided models do not support partner billing'", "authorize never combines user-provided models with partner billing"),
     _excl("excluded.partner_byok_400", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise api_error(400, 'Parasail Liberty does not support BYOK routes'", "authorize only admits Credits endpoints for partner routes"),
+    _excl("excluded.ultrafast_lowered_charge", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Call, "_endpoint_cost_microdollars(lowered_endpoint, uncached_input,", "an OpenAI Ultrafast route served at a lower tier is priced by Python alone; tests/test_openai_ultrafast.py holds it", parent_expr="actual_cost ="),
     _excl("excluded.rampart_fee_charge", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Assign, "actual_cost = rampart_charge_microdollars(", "fee-bearing rampart authorizations stay on Python and are outside this corpus"),
     _excl("excluded.signed_receipt_fee_charge", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Assign, "actual_cost = signed_receipt_price_microdollars(", "signed receipt fee authorizations stay on Python and are outside this corpus"),
     _excl("excluded.custom_model_markup_charge", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Assign, "custom_model_markup_micro = custom_model_markup_microdollars(", "prompt-wrapper custom model markup overlays have dedicated marketplace tests"),
@@ -2324,6 +2325,7 @@ _PINNED_CATALOG_CHANGE_DECISION_IDS: frozenset[str] = frozenset({"selection.miss
 _PINNED_EXCLUDED_DECISION_IDS: frozenset[str] = frozenset({
     "excluded.retired_settlement_409", "excluded.missing_model_500",
     "excluded.user_model_with_partner_400", "excluded.partner_byok_400",
+    "excluded.ultrafast_lowered_charge",
     "excluded.rampart_fee_charge", "excluded.signed_receipt_fee_charge",
     "excluded.custom_model_markup_charge", "excluded.transcription_token_billed_400",
     "excluded.speech_token_billed_400", "excluded.user_model_additional_cost_400",
@@ -2581,11 +2583,11 @@ def test_decision_inventory_source_checks_and_ast_fingerprints() -> None:
     assert _normalized_ast_fingerprint(sample_a) == _normalized_ast_fingerprint(sample_b)
     assert _normalized_ast_fingerprint(sample_a) != _normalized_ast_fingerprint(sample_c)
 
-    # Pin exact partition of the 100 reviewed decision IDs.
+    # Pin exact partition of the 101 reviewed decision IDs.
     assert not (_PINNED_CORPUS_DECISION_IDS & _PINNED_CATALOG_CHANGE_DECISION_IDS)
     assert not (_PINNED_CORPUS_DECISION_IDS & _PINNED_EXCLUDED_DECISION_IDS)
     assert not (_PINNED_CATALOG_CHANGE_DECISION_IDS & _PINNED_EXCLUDED_DECISION_IDS)
-    assert len(_PINNED_DECISION_IDS) == 100
+    assert len(_PINNED_DECISION_IDS) == 101
 
     tree_cache: dict[Path, tuple[ast.Module, list[str]]] = {}
 

@@ -1687,10 +1687,98 @@
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 1250000,
       "cached_input_token_price_per_m": 20000
+    },
+    {
+      "display_name": "gpt-6-astra-ultrafast",
+      "title": "gpt-6-astra-ultrafast",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6-astra-ultrafast",
+      "upstream_id": "gpt-6-astra-ultrafast",
+      "created": 1787853604,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 60000000,
+      "output_token_price_per_m": 300000000,
+      "cached_input_token_price_per_m": 6000000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 60000000,
+          "output_token_price_per_m": 300000000,
+          "cached_input_token_price_per_m": 6000000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 120000000,
+          "output_token_price_per_m": 450000000,
+          "cached_input_token_price_per_m": 12000000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-6.2-astra-ultrafast",
+      "title": "gpt-6.2-astra-ultrafast",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.2-astra-ultrafast",
+      "upstream_id": "gpt-6.2-astra-ultrafast",
+      "created": 1793430042,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 24000000,
+      "output_token_price_per_m": 120000000,
+      "cached_input_token_price_per_m": 1200000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 24000000,
+          "output_token_price_per_m": 120000000,
+          "cached_input_token_price_per_m": 1200000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 48000000,
+          "output_token_price_per_m": 180000000,
+          "cached_input_token_price_per_m": 2400000
+        }
+      ]
     }
   ],
   "source": "https://api.openai.com/v1/models",
-  "generated_at": "2026-12-29T07:45:52Z",
+  "generated_at": "2026-12-29T14:46:29Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 58
+  "model_count": 60
 }

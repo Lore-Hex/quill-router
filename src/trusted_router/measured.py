@@ -45,6 +45,8 @@ _SPEED_TIERS = {
     "meta-llama/llama-3.3-70b-instruct": ("turbo", "fp8-fast"),
     "moonshotai/kimi-k3": ("fast",),
     "moonshotai/kimi-k3.1-pro": ("ultra", "ultrafast", "us"),
+    "openai/gpt-6-astra": ("ultrafast",),
+    "openai/gpt-6.2-astra": ("ultrafast",),
     "openai/gpt-oss-120b": ("ultra",),
     "z-ai/glm-5.2": ("fast",),
     "z-ai/glm-5.3": ("fast", "ultra-chat"),

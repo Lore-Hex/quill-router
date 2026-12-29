@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for DeepInfra models whose live /v1/openai/models feed is ahead of the shared snapshot. Verified against https://api.deepinfra.com/v1/openai/models on 2026-06-20. DeepInfra uses mixed-case upstream author/model IDs, so the enclave preserves upstream_id verbatim for this provider.",
   "provider": "deepinfra",
   "source": "https://api.deepinfra.com/v1/openai/models",
-  "generated_at": "2026-12-29T07:45:52Z",
+  "generated_at": "2026-12-29T14:46:29Z",
   "model_count": 164,
   "models": [
     {
@@ -965,7 +965,10 @@
         "json-mode",
         "reasoning"
       ],
-      "limits_source": "placeholder"
+      "limits_source": "placeholder",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "google/gemma-4-E4B-it",
@@ -1865,7 +1868,10 @@
         "json-mode",
         "reasoning"
       ],
-      "limits_source": "placeholder"
+      "limits_source": "placeholder",
+      "missing_since": "2026-12-29",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "openai/gpt-oss-20b",
@@ -4297,7 +4303,7 @@
       "supported_features": [],
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 0,
-      "pricing_valid_until": "2026-12-30T00:00:00+00:00",
+      "pricing_valid_until": "2026-12-30T12:00:00+00:00",
       "pricing_source": "https://api.deepinfra.com/models/list"
     },
     {
@@ -4434,7 +4440,7 @@
       "supported_features": [],
       "input_token_price_per_m": 42000,
       "output_token_price_per_m": 0,
-      "pricing_valid_until": "2026-12-30T00:00:00+00:00",
+      "pricing_valid_until": "2026-12-30T12:00:00+00:00",
       "pricing_source": "https://api.deepinfra.com/models/list"
     },
     {
