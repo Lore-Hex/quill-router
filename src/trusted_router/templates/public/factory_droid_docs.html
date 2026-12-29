@@ -1,0 +1,57 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://factory.ai">Factory</a> makes Droid, a coding agent for the terminal and desktop. Droid reaches TrustedRouter through its custom models setting. Field names follow Factory's <a href="https://docs.factory.com/model-independence/byok">custom models documentation</a> as of <time datetime="2026-12-29">December 29, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why run Droid on TrustedRouter</h2>
+<p>Droid sends your code to the model on every step. TrustedRouter gives it one key for {{ public_catalog_claim() }} from 100+ providers, and you choose which providers may see your code by picking a <code>trustedrouter/</code> routing pool as a model. <a href="/who-can-see-your-data">Who can see your data</a> compares the privacy tiers. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when Droid runs unattended.</p>
+</section>
+<section class="content-section" id="config"><h2>Set it up</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>Set it as <code>TRUSTEDROUTER_API_KEY</code> in the shell that starts Droid.</li>
+<li>Add the models you want to <code>~/.factory/settings.json</code>. If the file already has settings, add <code>customModels</code> beside them.</li>
+</ol>
+<pre><code>{
+  "customModels": [
+    {
+      "model": "z-ai/glm-5.3",
+      "displayName": "GLM 5.3 (TrustedRouter)",
+      "baseUrl": "{{ api_base_url }}",
+      "apiKey": "${TRUSTEDROUTER_API_KEY}",
+      "provider": "generic-chat-completion-api",
+      "maxOutputTokens": 16384
+    },
+    {
+      "model": "trustedrouter/zdr",
+      "displayName": "ZDR pool (TrustedRouter)",
+      "baseUrl": "{{ api_base_url }}",
+      "apiKey": "${TRUSTEDROUTER_API_KEY}",
+      "provider": "generic-chat-completion-api",
+      "maxOutputTokens": 16384
+    }
+  ]
+}</code></pre>
+<p>In Droid, run <code>/model</code> and pick one under <strong>Custom Models</strong>. The desktop app has the same list under <strong>Settings → Custom Models</strong>. Factory's docs say personal custom models don't appear in its hosted web or mobile apps.</p>
+</section>
+<section class="content-section" id="models"><h2>Choose models</h2>
+<p>Add one entry for each model, with its ID from the <a href="/models">catalog</a>.</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>z-ai/glm-5.3</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>An open-weight coding model.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-sonnet-5.6</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>A strong general coding model for long tasks.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to providers with zero data retention (ZDR). It picks the model as well as the provider.</td></tr>
+</tbody></table></div>
+<p>TrustedRouter holds credit for each request's possible output before it runs, so a very large <code>maxOutputTokens</code> can fail on a low balance. See <a href="/docs#upfront-reservation">upfront reservation</a>.</p>
+</section>
+<section class="content-section" id="check"><h2>Check that Droid uses TrustedRouter</h2>
+<p>Pick the custom model and send a short prompt. The request shows on the TrustedRouter <a href="/console/activity">Observability</a> page.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401 or "Invalid API key":</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>. Also check that <code>TRUSTEDROUTER_API_KEY</code> is set in the shell that started Droid.</li>
+<li><strong>The model isn't in the list:</strong> check that <code>settings.json</code> is valid JSON and that each entry has <code>model</code>, <code>baseUrl</code> and <code>provider</code>.</li>
+<li><strong>402:</strong> add credits or lower <code>maxOutputTokens</code>.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

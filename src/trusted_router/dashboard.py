@@ -366,6 +366,10 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/open-multi-agent",
     "/docs/capy",
     "/docs/cline",
+    "/docs/factory-droid",
+    "/docs/conductor",
+    "/docs/linear",
+    "/docs/amp",
     "/docs/strix",
     "/docs/coder",
     "/docs/sonarqube",
@@ -1906,6 +1910,61 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Why does Cline show $0 for TrustedRouter models?",
              "Cline doesn't have their prices. You are still charged the price of the model that "
              "answers. TrustedRouter's Observability page shows what each request cost."),
+        ),
+    ),
+    "docs/factory-droid": PublicPage(
+        template="public/factory_droid_docs.html",
+        title="Factory Droid with TrustedRouter: setup",
+        description="Add TrustedRouter models to Factory Droid in settings.json, pick them with /model, and choose which providers see your code.",
+        faq_items=(
+            ("How do I use TrustedRouter in Factory Droid?",
+             "Add an entry to customModels in ~/.factory/settings.json with baseUrl "
+             "https://api.trustedrouter.com/v1, your key, a TrustedRouter model ID and provider "
+             "generic-chat-completion-api. Then pick it with /model."),
+            ("Do TrustedRouter models work in Factory's web app?",
+             "Not as personal custom models. Factory's docs say those work in the Droid CLI and "
+             "the desktop app, not in its hosted web or mobile apps."),
+        ),
+    ),
+    "docs/conductor": PublicPage(
+        template="public/conductor_docs.html",
+        title="Conductor with TrustedRouter: agent setup",
+        description="Run Conductor's Claude Code and OpenCode agents on one TrustedRouter key, with two environment variables and per-key spend limits.",
+        faq_items=(
+            ("How do I use TrustedRouter in Conductor?",
+             "For Claude Code, open Settings, Environment and set ANTHROPIC_BASE_URL to "
+             "https://api.trustedrouter.com and ANTHROPIC_AUTH_TOKEN to your TrustedRouter key. "
+             "For OpenCode, set TRUSTEDROUTER_API_KEY."),
+            ("Can Conductor use models other than Claude through TrustedRouter?",
+             "Yes, with the OpenCode agent, which has TrustedRouter built in. The Claude Code path "
+             "serves Claude models only."),
+        ),
+    ),
+    "docs/linear": PublicPage(
+        template="public/linear_docs.html",
+        title="Linear coding agent with TrustedRouter: setup",
+        description="Send Linear's cloud coding agent to TrustedRouter through a custom endpoint for Claude Code or Codex, with spend limits on the key.",
+        faq_items=(
+            ("How do I use TrustedRouter with Linear's coding agent?",
+             "A workspace owner or admin opens the cloud coding agent settings, finds Inference and "
+             "adds a custom endpoint. Use https://api.trustedrouter.com in the Anthropic row and "
+             "https://api.trustedrouter.com/v1 in the OpenAI row, with a TrustedRouter key."),
+            ("Does Linear still charge credits when I use TrustedRouter?",
+             "Yes, for the sandbox that runs the code. TrustedRouter bills the model usage."),
+        ),
+    ),
+    "docs/amp": PublicPage(
+        template="public/amp_docs.html",
+        title="Amp with TrustedRouter: model routing setup",
+        description="Route Amp through TrustedRouter with a custom URL connection, map model names, and keep every model on one key with spend limits.",
+        faq_items=(
+            ("How do I use TrustedRouter in Amp?",
+             "In Amp's Model Routing settings, add a provider with a custom URL. Set the base URL "
+             "to https://api.trustedrouter.com/v1, paste a TrustedRouter key, keep chat- "
+             "completions and list the models to route."),
+            ("Why does Amp say a Claude model isn't found?",
+             "Amp writes claude-opus-5-5 and TrustedRouter writes claude-opus-5.5. Map one to the "
+             "other with an arrow, or let Refresh Models List add it."),
         ),
     ),
     "docs/strix": PublicPage(
@@ -7776,6 +7835,14 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "custom endpoint setup for the hosted agent platform, adding models by ID, and privacy pools.",
         f"- [Cline with TrustedRouter](https://{domain}/docs/cline): "
         "built-in provider setup for VS Code, JetBrains and the terminal, for people moving from Cline credits.",
+        f"- [Factory Droid with TrustedRouter](https://{domain}/docs/factory-droid): "
+        "customModels entries in settings.json, model IDs and privacy pools.",
+        f"- [Conductor with TrustedRouter](https://{domain}/docs/conductor): "
+        "environment variables for Claude Code, and the built-in OpenCode provider for other models.",
+        f"- [Linear coding agent with TrustedRouter](https://{domain}/docs/linear): "
+        "custom endpoint setup for the cloud coding agent, for Claude Code and Codex.",
+        f"- [Amp with TrustedRouter](https://{domain}/docs/amp): "
+        "custom URL connection in Model Routing, model name mapping and metadata overrides.",
         f"- [Strix with TrustedRouter](https://{domain}/docs/strix): "
         "environment variables for AI security scans, open-weight models and spend limits.",
         f"- [Coder Agents with TrustedRouter](https://{domain}/docs/coder): "

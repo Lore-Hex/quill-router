@@ -1,6 +1,6 @@
 """Setup guides for apps that reach TrustedRouter through their generic
-OpenAI-compatible provider or a built-in one, plus Claude Desktop,
-which reaches the Anthropic Messages API."""
+OpenAI-compatible provider or a built-in one, plus Claude Desktop and Conductor,
+which reach the Anthropic Messages API."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from tests.test_catalog_count_claims import invalid_rendered_claims
+from trusted_router.routing import resolve_model_alias
 
 CHECKED_ON = {
     "/docs/term-llm": "2026-12-16",
@@ -19,11 +20,15 @@ CHECKED_ON = {
     "/docs/capy": "2026-12-19",
     "/docs/claude-desktop": "2026-12-20",
     "/docs/cline": "2026-12-29",
+    "/docs/factory-droid": "2026-12-29",
+    "/docs/conductor": "2026-12-29",
+    "/docs/linear": "2026-12-29",
+    "/docs/amp": "2026-12-29",
     "/docs/strix": "2026-12-29",
     "/docs/coder": "2026-12-29",
     "/docs/sonarqube": "2026-12-29",
 }
-MESSAGES_PATHS = ("/docs/claude-desktop",)
+MESSAGES_PATHS = ("/docs/claude-desktop", "/docs/conductor")
 OPENAI_COMPATIBLE_PATHS = tuple(path for path in CHECKED_ON if path not in MESSAGES_PATHS)
 PATHS = tuple(CHECKED_ON)
 
@@ -81,3 +86,16 @@ def test_claude_desktop_guide_uses_the_messages_base_url(client: TestClient) -> 
     assert "https://api.trustedrouter.com" in text
     assert "https://api.trustedrouter.com/v1" not in text
     assert "sk-tr-" not in text
+
+
+def test_messages_api_guides_leave_v1_off_the_claude_base_url(client: TestClient) -> None:
+    conductor = BeautifulSoup(client.get("/docs/conductor").text, "html.parser").get_text()
+    assert "ANTHROPIC_BASE_URL=https://api.trustedrouter.com\n" in conductor
+    linear = BeautifulSoup(client.get("/docs/linear").text, "html.parser")
+    steps = [step for step in linear.select(".content-document ol li") if "Anthropic row" in step.get_text()]
+    assert [code.get_text() for code in steps[0].find_all("code")][0] == "https://api.trustedrouter.com"
+
+
+def test_model_names_the_guides_promise_resolve_to_listed_models() -> None:
+    assert resolve_model_alias("claude-sonnet-5-6") == "anthropic/claude-sonnet-5.6"
+    assert resolve_model_alias("gpt-6.1-terra") == "openai/gpt-6.1-terra"

@@ -1574,6 +1574,22 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def cline_docs() -> str:
         return public_page_html(settings, "docs/cline")
 
+    @public_html_route("/docs/factory-droid")
+    def factory_droid_docs() -> str:
+        return public_page_html(settings, "docs/factory-droid")
+
+    @public_html_route("/docs/conductor")
+    def conductor_docs() -> str:
+        return public_page_html(settings, "docs/conductor")
+
+    @public_html_route("/docs/linear")
+    def linear_docs() -> str:
+        return public_page_html(settings, "docs/linear")
+
+    @public_html_route("/docs/amp")
+    def amp_docs() -> str:
+        return public_page_html(settings, "docs/amp")
+
     @public_html_route("/docs/strix")
     def strix_docs() -> str:
         return public_page_html(settings, "docs/strix")
