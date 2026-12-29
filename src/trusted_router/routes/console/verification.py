@@ -18,10 +18,12 @@ from trusted_router.money import (
 from trusted_router.routes.console._shared import ConsoleDep, render, require_manager
 from trusted_router.routes.identity_verify import start_identity_session
 from trusted_router.storage import STORE
+from trusted_router.storage_models import User
 from trusted_router.verification_gates import (
     funding_minimum_waived,
     identity_funding_remaining,
     missing_identity_verification_requirements,
+    reusable_identity_session,
 )
 
 
@@ -102,7 +104,7 @@ def register(app: FastAPI) -> None:
                     user.identity_status,
                     "Not started",
                 ),
-                identity_action_label=_identity_action_label(user.identity_status),
+                identity_action_label=_identity_action_label(user, settings),
                 identity_guidance=guidance,
                 identity_action_enabled=(
                     not missing
@@ -170,10 +172,14 @@ _REQUIREMENT_LABELS = {
 }
 
 
-def _identity_action_label(status: str) -> str:
+def _identity_action_label(user: User, settings: Settings) -> str:
+    status = user.identity_status
     if status in {"declined", "resubmission_requested", "expired"}:
         return "Retry identity verification"
     if status == "pending":
+        # Resuming is free; a session too old to resume is a new, paid attempt.
+        if not reusable_identity_session(user, settings):
+            return f"Start again for {format_money_display(VERIFF_ATTEMPT_FEE_MICRODOLLARS)}"
         return "Resume identity verification"
     return "Start identity verification"
 

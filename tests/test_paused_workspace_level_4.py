@@ -161,6 +161,23 @@ def test_a_started_check_reads_as_pending() -> None:
     assert "Continue" not in line
 
 
+def test_the_button_says_when_a_pending_check_costs_another_fee() -> None:
+    client, user, workspace = _signed_in()
+    _pause(workspace)
+    STORE.set_user_identity_status(
+        user.id, status="pending", session_id="paid", session_url="https://verify.example/paid",
+        increment_attempts=True,
+    )
+    page = client.get("/console/account/verification").text
+    assert "Resume identity verification" in page and "Start again for" not in page
+
+    stored = STORE.get_user(user.id)
+    assert stored is not None
+    stored.veriff_session_created_at = "2020-01-01T00:00:00Z"
+    page = client.get("/console/account/verification").text
+    assert "Start again for $5.00" in page and "Resume identity verification" not in page
+
+
 @pytest.mark.parametrize("status", ["declined", "expired", "resubmission_requested"])
 def test_a_failed_check_asks_again(status: str) -> None:
     client, user, workspace = _signed_in()
