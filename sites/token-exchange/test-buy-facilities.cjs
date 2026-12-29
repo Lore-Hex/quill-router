@@ -96,7 +96,7 @@ function setup(search = '', options = {}) {
     NYTECatalog: {read: async () => ({data:[]})}};
   const timers = new Map(); let timerId = 0;
   vm.runInNewContext(source, {document, window, location, history, URL, URLSearchParams, Intl, Date,
-    setTimeout(fn) { timers.set(++timerId, fn); return timerId; }, clearTimeout(id) { timers.delete(id); },
+    setTimeout(fn, delay) { fn.delay = delay; timers.set(++timerId, fn); return timerId; }, clearTimeout(id) { timers.delete(id); },
     fetch: options.fetch || (async () => ({ok:false})),
   });
   const radio = (name, value) => radios.find(node => node.name === name && node.value === value);

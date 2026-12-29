@@ -73,8 +73,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const grades = ['AAA', 'A', 'B', 'C'];
   const updating = 'Index prices are being updated. Reload this page in a few minutes, or book a call.';
   // The four prices of each index day, asked for once however often the choice changes.
-  // Only a complete, valid day is kept; a release in progress can answer from two.
+  // Only a complete, valid day is kept. A release in progress can answer from two, so a
+  // failed day is asked for again only after ten seconds: quotes are limited per minute.
   const serverDays = new Map();
+  const askAgainLater = iso => setTimeout(() => serverDays.delete(iso), 10000);
   function readServerDay(iso) {
     if (!serverDays.has(iso)) {
       const reading = Promise.all(grades.map(grade => fetchQuote(grade, 1))).then(rows => {
@@ -85,7 +87,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return {day, rows};
       });
       serverDays.set(iso, reading);
-      reading.catch(() => serverDays.delete(iso));
+      reading.catch(() => askAgainLater(iso));
     }
     return serverDays.get(iso);
   }
@@ -98,7 +100,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const labels = grades.map(grade => get(`price-${grade}`));
     if (labels.some(label => !label)) throw new Error(updating);
     if (rows[grades.indexOf(quote.grade)]?.list_price_cents !== quote.list_price_cents) {
-      serverDays.delete(iso); // That day was corrected after it was read.
+      askAgainLater(iso); // That day was corrected after it was read.
       throw new Error(updating);
     }
     rows.forEach((row, index) => {

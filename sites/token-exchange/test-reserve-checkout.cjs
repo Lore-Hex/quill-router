@@ -10,22 +10,22 @@ if (!process.argv[2]) {
   process.argv[2] = path.join(root, 'buy');
 }
 const {setup} = require('./test-buy-facilities.cjs');
-const quoteFor = (s, url) => {
+const quoteFor = (s, url, discount=1000) => {
   const grade=s.radio('grade', new URL(url).searchParams.get('grade'));
   const lots=Number(new URL(url).searchParams.get('lots'));
   const listCents=Number(grade.dataset.price)*100;
-  const perLot=Math.floor((listCents*9000+5000)/10000);
+  const perLot=Math.floor((listCents*(10000-discount)+5000)/10000);
   const subtotal=perLot*lots;
   const exchangeFee=Math.floor((subtotal*10+5000)/10000);
   const processingFee=Math.ceil((subtotal+exchangeFee+30)*10000/9710)-subtotal-exchangeFee;
   return {grade:grade.value,lots,index_as_of:s.get('as-of').dateTime,
-    list_price_cents:listCents,per_lot_cents:perLot,discount_bps:1000,max_lots:100,
+    list_price_cents:listCents,per_lot_cents:perLot,discount_bps:discount,max_lots:100,
     subtotal_cents:subtotal,exchange_fee_bps:10,exchange_fee_cents:exchangeFee,
     processing_fee_bps:290,processing_fee_fixed_cents:30,processing_fee_cents:processingFee,
     total_cents:subtotal+exchangeFee+processingFee};
 };
-const flush = async s => {
-  for (const [id, fn] of [...s.timers]) { s.timers.delete(id); fn(); }
+const flush = async (s, longest=Infinity) => {
+  for (const [id, fn] of [...s.timers].filter(([, fn]) => fn.delay <= longest)) { s.timers.delete(id); fn(); }
   await new Promise(setImmediate);
 };
 (async () => {
@@ -170,9 +170,11 @@ const flush = async s => {
     await settle(again);
     again.get('reserve-terms').checked=true;again.handlers.change();
     assert.equal(again.get('reserve-button').disabled,false,late);
+    const settled=again.get('reserve-price').textContent;
     old.forEach(request=>answer(request,late==='failure'?null:'2031-02-27'));
     await settle(again);
     assert.equal(again.get('as-of').dateTime,'2031-03-01',late);
+    assert.equal(again.get('reserve-price').textContent,settled,late);
     assert.equal(again.get('reserve-button').disabled,false,late);
   }
   // Changing the choice while the four prices load asks for them once.
@@ -206,6 +208,16 @@ const flush = async s => {
     assert.equal(rolling.get('as-of').dateTime,'2031-02-28');
     assert(rolling.get('reserve-price').textContent.includes('Index as of 2031-02-28'));
   }
+  // Prices from two days mixed together are not asked for again at every change, only after a wait.
+  let asks=0;
+  const mixing=setup('?step=2&unit=blocks&grade=A', {fetch:async url=>{
+    asks+=1;
+    return {ok:true,json:async()=>newer(mixing,url,{C:{index_as_of:'2031-02-28'}})};
+  }});
+  for (let lots=2;lots<=31;lots+=1) { mixing.input(String(lots));await flush(mixing,1000);await flush(mixing,1000); }
+  assert.equal(asks,30+4);
+  assert.equal(mixing.get('reserve-button').disabled,true);
+  assert.deepEqual([...mixing.timers.values()].map(fn=>fn.delay),[10000]);
   // An empty answer or a failure is not kept: the next choice asks again and can sell.
   for (const fault of ['empty','failed','corrected']) {
     let broken=true;
@@ -237,8 +249,10 @@ const flush = async s => {
   await settle(outrun);
   outrun.get('reserve-terms').checked=true;outrun.handlers.change();
   assert.equal(outrun.get('reserve-button').disabled,false);
-  slowFirst.resolve({ok:true,json:async()=>({...quoteFor(outrun,slowFirst.url),total_cents:1})});
+  const kept=outrun.get('reserve-price').textContent;
+  slowFirst.resolve({ok:true,json:async()=>quoteFor(outrun,slowFirst.url,2000)}); // Valid, but not the newest.
   await settle(outrun);
+  assert.equal(outrun.get('reserve-price').textContent,kept);
   assert.equal(outrun.get('reserve-button').disabled,false,'late first answer');
   // Mixed days, a bad price or an impossible day change nothing on the page and sell nothing.
   const everyGrade=change=>Object.fromEntries(grades.map(grade=>[grade,change]));
