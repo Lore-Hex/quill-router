@@ -107,6 +107,13 @@ def _expected_active_chain(model_id: str) -> tuple[str, ...]:
     )
 
 
+def _every_host_is_held(model_id: str) -> bool:
+    """We hold every provider on the name's chain on purpose (Inception shut
+    down on 2026-12-29, and it was mev-1.0's only host). The name is then known
+    to be down, and the hourly check must not report it again."""
+    return all(host in PREPAID_PROVIDER_HOLD_REASONS for host in NAMED_DECISION_MODEL_PROVIDERS[model_id])
+
+
 def _serving_chain(model_id: str) -> tuple[str, ...]:
     """The chain hosts serving the name's backing model today, in chain order."""
     backing = PRIVATE_PROXY_MODEL_TARGETS[model_id]
@@ -259,6 +266,9 @@ def test_every_native_decision_model_has_a_prepaid_route_on_its_unretired_chain(
             named.id for named in NAMED_DECISION_MODELS
             if model_id in (named.id, named.backing_model_id)
         ), None)
+        if named_id is not None and _every_host_is_held(named_id):
+            assert not providers, f"{model_id} is still sold through a held provider"
+            continue
         expected = _expected_active_chain(named_id) if named_id is not None else (provider,)
         # A host whose reviewed retirement of the backing model has taken
         # effect has announced its loss (e.g. Together's Llama 3.3 70B, 2026-10-22).
@@ -1342,6 +1352,9 @@ def test_the_preferred_unretired_host_still_serves_the_backing_model(model_id: s
     # A host whose reviewed retirement of the backing model has taken effect
     # has left the chain on the record; the first host after it is preferred.
     active = _expected_active_chain(model_id)
+    if _every_host_is_held(model_id):
+        assert not _serving_chain(model_id)
+        return
     assert active, f"{model_id} has no unretired host left on its chain"
     preferred = active[0]
     assert preferred in {
