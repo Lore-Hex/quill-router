@@ -23,134 +23,121 @@ from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.price_rises import PRICE_FEEDS, PriceRises
 
 START = datetime(2026, 12, 29, 12, 40, tzinfo=UTC)
-MODEL = "deepseek/deepseek-v4.1-flash-1214"
-ROUTE = f"{MODEL} [morph:morph:morph-dsv41flash-1214]"
-OLD, NEW = Decimal("2.9E-8"), Decimal("7.5E-8")
+MODEL = "z-ai/glm-5.3-flash"
+ROUTE = f"{MODEL} [together:together:zai-org/GLM-5.3-Flash]"
+CACHED = ROUTE + check_price_spike.CACHED_SUFFIX
+OLD, NEW = Decimal("3.1E-8"), Decimal("7.7E-8")
 
 
-def _listed(*endpoints: dict[str, Any], model: str = MODEL, provider: str = "morph") -> list[dict[str, Any]]:
+def _listed(*endpoints: dict[str, Any], model: str = MODEL, provider: str = "together") -> list[dict[str, Any]]:
     return [{"id": model, "endpoints": [{"tr_provider_slug": provider, "pricing": pricing} for pricing in endpoints]}]
-
-
-def _rises(directory: Path | None = None, *, listed: list[dict[str, Any]] | None = None,
-           hours: float = 0) -> PriceRises:
-    return PriceRises(listed or [], directory, START + timedelta(hours=hours))
 
 
 def _spike(new: Decimal = NEW, *, route: str = ROUTE, dim: str = "prompt", old: Decimal = OLD) -> SpikingRoute:
     return SpikingRoute(route, ("reason",), ((route, dim, old, new),))
 
 
-def _published(rises: PriceRises, route: SpikingRoute, slug: str = "morph", source: str = "api") -> bool:
-    waiting = rises.waits(slug, source, route)
-    assert (waiting is None) == (set(route.rises) <= rises.confirmed.keys())
-    return waiting is None
-
-
-def _hourly(directory: Path, prices: list[Decimal | None], *, slug: str = "morph", source: str = "api",
-            listed: list[dict[str, Any]] | None = None) -> list[bool]:
-    """One refresh an hour, each reading the next price (None: no rise)."""
+def _refreshes(directory: Path | None, prices: list[Decimal | None], *, slug: str = "together", source: str = "api",
+               listed: list[dict[str, Any]] | None = None, hours: list[float] | None = None) -> list[bool]:
+    """Whether each refresh publishes the price it reads (None: no rise), one an hour or at HOURS."""
     published = []
-    for hour, price in enumerate(prices):
-        rises = _rises(directory, listed=listed, hours=hour)
-        published.append(price is not None and _published(rises, _spike(price), slug, source))
+    for hour, price in zip(hours or range(len(prices)), prices, strict=True):
+        rises = PriceRises(listed or [], directory, START + timedelta(hours=hour))
+        waiting = rises.waits(slug, source, _spike(price)) if price is not None else None
+        published.append(price is not None and waiting is None)
+        assert set(rises.confirmed) == ({(ROUTE, "prompt", OLD, price)} if published[-1] else set())
         rises.record()
     return published
-
-
-# --- OpenRouter lists the same price ------------------------------------------
-
-@pytest.mark.parametrize(("pricing", "published"), [
-    ({"prompt": "0.000000075"}, True),
-    ({"prompt": "0.0000000754"}, True),  # Rounded.
-    ({"prompt": "0.000000077"}, False),
-    ({"prompt": "0.000000029"}, False),
-    ({"prompt": "0.000000075", "discount": 0}, True),
-    ({"prompt": "0.000000075", "discount": 0.5}, False),
-    ({"prompt": "0"}, False),
-    ({"prompt": None}, False),
-])
-def test_openrouters_listing_of_the_same_route_confirms_at_once(pricing: dict[str, Any], published: bool) -> None:
-    # Also for a price read from a page: two readers do not make one mistake.
-    assert _published(_rises(listed=_listed(pricing)), _spike(), "azure", "deterministic") is published
-
-
-def test_only_the_same_provider_model_and_rate_confirm() -> None:
-    same = {"prompt": "0.000000075", "completion": "0.00000027", "input_cache_read": "0.000000004"}
-    assert not _published(_rises(listed=_listed(same, provider="wafer")), _spike())
-    assert not _published(_rises(listed=_listed(same, model="deepseek/deepseek-v4.1-flash")), _spike())
-    rises = _rises(listed=_listed(same))
-    cached = ROUTE + check_price_spike.CACHED_SUFFIX
-    assert _published(rises, _spike(Decimal("4E-9"), route=cached, old=Decimal("1E-9")))
-    assert not _published(rises, _spike(NEW, route=cached, old=Decimal("1E-9")))
-    assert _published(rises, _spike(Decimal("2.7E-7"), dim="completion"))
-    # OpenRouter states one price; which prompt lengths, images or minutes it
-    # is for is not said, so it confirms no other kind of price.
-    for other in (f"{ROUTE} tier[max=200000]", f"{ROUTE} image_price_per_m"):
-        assert not _published(rises, _spike(route=other))
-
-
-def test_a_reader_that_takes_the_providers_dearer_variant_is_not_confirmed(tmp_path: Path) -> None:
-    # Morph sells this model twice on OpenRouter. Our route buys the cheap one.
-    listed = _listed({"prompt": "0.000000585"}, {"prompt": "0.000000029"})
-    assert _hourly(tmp_path, [Decimal("5.85E-7")] * 6, listed=listed) == [False] * 6
 
 
 # --- The provider's price API keeps saying so ---------------------------------
 
 def test_a_price_api_that_repeats_the_rise_for_about_three_hours_confirms_it(tmp_path: Path) -> None:
-    assert _hourly(tmp_path, [NEW] * 5) == [False, False, False, True, True]
+    assert _refreshes(tmp_path, [NEW] * 5) == [False, False, False, True, True]
 
 
-def test_a_rise_that_was_gone_for_an_hour_waits_from_the_start(tmp_path: Path) -> None:
-    assert _hourly(tmp_path, [NEW, NEW, None, NEW, NEW, NEW, NEW]) == [False] * 6 + [True]
+@pytest.mark.parametrize("between", [None, NEW * 2, NEW * Decimal("1.01"), OLD * 2])
+def test_an_hour_without_exactly_this_price_starts_the_wait_again(tmp_path: Path, between: Decimal | None) -> None:
+    assert _refreshes(tmp_path, [NEW, NEW, NEW, between, NEW, NEW, NEW, NEW]) == [False] * 7 + [True]
 
 
-def test_a_pending_price_that_doubles_again_waits_from_the_start(tmp_path: Path) -> None:
-    # A price that only drifts is the same rise, and publishes as it is by then.
-    drift = [NEW, NEW * Decimal("1.2"), NEW * Decimal("0.9"), NEW * Decimal("1.1")]
-    assert _hourly(tmp_path / "drift", drift) == [False, False, False, True]
-    assert _hourly(tmp_path / "again", [NEW, NEW, NEW, NEW * 2, NEW * 2, NEW * 2, NEW * 2]) == [False] * 6 + [True]
+def test_a_refresh_that_failed_or_never_ran_starts_the_wait_again(tmp_path: Path) -> None:
+    # A failed refresh saves the state it was given, so nothing in it changes.
+    assert _refreshes(tmp_path / "gap", [NEW] * 6, hours=[0, 1, 3, 4, 5, 6]) == [False] * 5 + [True]
+    assert _refreshes(tmp_path / "late", [NEW] * 5, hours=[0, 1.1, 2.6, 2.7, 9]) == [False, False, True, True, False]
+    # Refreshes started by hand do not shorten the wait.
+    assert _refreshes(tmp_path / "hand", [NEW] * 4, hours=[0, 0.1, 0.2, 0.3]) == [False] * 4
 
 
-def test_three_hours_need_three_readings_and_three_readings_need_the_hours(tmp_path: Path) -> None:
-    for hours in (0, 0.1, 0.2, 0.3):  # Four refreshes started by hand.
-        rises = _rises(tmp_path, hours=hours)
-        assert not _published(rises, _spike())
-        rises.record()
-    late = tmp_path / "late"
-    for hours, published in ((0, False), (5, False), (6, True)):
-        rises = _rises(late, hours=hours)
-        assert _published(rises, _spike()) is published
-        rises.record()
+def test_nothing_is_confirmed_without_the_state_between_runs() -> None:
+    assert _refreshes(None, [NEW] * 5) == [False] * 5
 
 
-def test_time_alone_confirms_no_page_no_other_reader_and_nothing_openrouter_contradicts(tmp_path: Path) -> None:
-    hours = [NEW] * 8
-    never = [False] * 8
-    assert _hourly(tmp_path / "page", hours, slug="morph", source="deterministic") == never
-    assert _hourly(tmp_path / "healed", hours, slug="morph", source="self_healed") == never
-    assert _hourly(tmp_path / "unknown", hours, slug="azure") == never
-    assert _hourly(tmp_path / "lower", hours, listed=_listed({"prompt": str(OLD)})) == never
-    # A higher price there cannot mean that we charge too much.
-    assert _hourly(tmp_path / "higher", hours[:4], listed=_listed({"prompt": "0.0000001"}))[-1] is True
+@pytest.mark.parametrize(("slug", "source"), [
+    ("together", "deterministic"), ("together", "self_healed"), ("azure", "api"), ("phala", "api"), ("near_ai", "api"),
+])
+def test_time_confirms_no_price_that_a_page_or_our_own_code_states(tmp_path: Path, slug: str, source: str) -> None:
+    assert _refreshes(tmp_path, [NEW] * 8, slug=slug, source=source) == [False] * 8
+    # Those readings do not count for the API either.
+    assert _refreshes(tmp_path, [NEW], hours=[8]) == [False]
 
 
-def test_every_rise_of_a_route_has_to_be_confirmed_and_other_failures_never_are() -> None:
-    completion = (ROUTE, "completion", Decimal("1E-7"), Decimal("3E-7"))
-    both = SpikingRoute(ROUTE, ("a", "b"), (*_spike().rises, completion))
-    waiting = _rises(listed=_listed({"prompt": str(NEW), "completion": "0.0000001"})).waits("morph", "api", both)
-    assert waiting is not None
-    assert waiting == ROUTE and waiting.reasons == ("a", "b", "waits: OpenRouter lists completion 1E-7")
-    unknown = SpikingRoute(ROUTE, ("both prompt and completion went to 0",))
-    assert _rises(listed=_listed({"prompt": str(NEW)})).waits("morph", "api", unknown) is unknown
-
-
-@pytest.mark.parametrize("text", ["", "{", "[1]", "null", '[{"route": "x"}]', '[{"route": "x", "dim": "prompt", "old": "?",'
-                                  ' "first": "1", "since": "2026-12-01T00:00:00+00:00", "readings": 9}]'])
-def test_an_unreadable_state_starts_the_wait_again(tmp_path: Path, text: str) -> None:
+@pytest.mark.parametrize("text", [
+    "", "{", "[1]", "null", '[["x"]]', json.dumps([[ROUTE, "prompt", str(OLD), "NaN", "2026-12-29T09:00:00+00:00"] * 2]),
+    json.dumps([[ROUTE, "prompt", str(OLD), number, "2026-12-29T09:00:00+00:00", "2026-12-29T11:40:00+00:00"]
+                for number in ("NaN", "sNaN")]),
+    json.dumps([[ROUTE, "prompt", str(OLD), str(NEW), "2026-12-29T09:00:00+00:00", "2026-12-30T09:00:00+00:00"]]),
+])
+def test_an_unreadable_or_impossible_state_starts_the_wait_again(tmp_path: Path, text: str) -> None:
     (tmp_path / "pending.json").write_text(text)
-    assert _hourly(tmp_path, [NEW] * 4) == [False, False, False, True]
+    assert _refreshes(tmp_path, [NEW] * 4) == [False, False, False, True]
+
+
+# --- OpenRouter can only stop a rise ------------------------------------------
+
+@pytest.mark.parametrize(("listed", "published"), [
+    ([], True),
+    (_listed({"prompt": str(NEW)}), True),
+    (_listed({"prompt": "0.00000007699"}), True),  # Rounded.
+    (_listed({"prompt": "0.0000001"}), True),  # We would charge too little, not too much.
+    (_listed({"prompt": "0.0000000762"}), False),
+    (_listed({"prompt": str(OLD)}), False),
+    (_listed({"prompt": "0"}), False),
+    (_listed({"prompt": str(OLD), "discount": 0.5}), False),
+    # Its dearer variant, and the price of our route.
+    (_listed({"prompt": str(NEW)}, {"prompt": str(OLD)}), False),
+    (_listed({"prompt": str(OLD)}, {"prompt": str(NEW)}), False),
+    # Nothing about this price.
+    (_listed({"prompt": None, "completion": "0"}), True),
+    (_listed({"prompt": "-1"}), True),
+    (_listed({"prompt": str(OLD)}, provider="deepinfra"), True),
+    (_listed({"prompt": str(OLD)}, model="z-ai/glm-5.3"), True),
+    ([None, {"id": MODEL}, {"id": MODEL, "endpoints": [None, {"tr_provider_slug": "together"}]}], True),
+])
+def test_a_lower_price_on_openrouter_stops_the_rise(tmp_path: Path, listed: list[Any], published: bool) -> None:
+    assert _refreshes(tmp_path, [NEW] * 4, listed=listed)[-1] is published
+
+
+def test_openrouters_other_name_for_a_model_and_its_cached_price_count_too() -> None:
+    small = "mistralai/mistral-small-3.2-24b-instruct"
+    route = f"{small}-2506 [deepinfra:deepinfra:x]"
+    listed = _listed({"prompt": str(OLD)}, model=small, provider="deepinfra")
+    waiting = PriceRises(listed, None, START).waits("deepinfra", "api", _spike(route=route))
+    assert waiting is not None and waiting.reasons[-1] == f"waits for an approval: OpenRouter lists prompt {OLD}"
+    cached = PriceRises(_listed({"prompt": "0", "input_cache_read": "4E-9"}), None, START).waits(
+        "together", "api", _spike(Decimal("5E-9"), route=CACHED, old=Decimal("1E-9")))
+    assert cached is not None and cached.reasons[-1] == "waits for an approval: OpenRouter lists prompt 4E-9"
+
+
+def test_every_rise_of_a_route_has_to_be_confirmed_and_other_failures_never_are(tmp_path: Path) -> None:
+    both = SpikingRoute(ROUTE, ("a", "b"), (*_spike().rises, (ROUTE, "completion", Decimal("1E-7"), Decimal("3E-7"))))
+    assert _refreshes(tmp_path, [NEW] * 3) == [False] * 3
+    rises = PriceRises([], tmp_path, START + timedelta(hours=3))
+    waiting = rises.waits("together", "api", both)
+    assert waiting is not None and waiting == ROUTE and waiting.reasons == (
+        "a", "b", "waits about three hours: its price API has said so since 2026-12-29T15:40Z")
+    unknown = SpikingRoute(ROUTE, ("both prompt and completion went to 0",))
+    assert rises.waits("together", "api", unknown) is unknown
 
 
 def test_every_price_feed_is_a_reader_that_reads_no_page() -> None:
@@ -171,7 +158,7 @@ def _prices(prompt: str, completion: str = "0.000001") -> dict[str, dict[str, st
 
 
 def test_the_gate_accepts_exactly_the_confirmed_rise() -> None:
-    before, after = _prices("0.000000029"), _prices("0.000000075")
+    before, after = _prices("0.000000031"), _prices("0.000000077")
     confirmed = {(ROUTE, "prompt", OLD, NEW)}
     assert check_price_spike.check(before, after)[0]
     assert check_price_spike.check(before, after, confirmed=confirmed)[0] == []
@@ -195,15 +182,44 @@ def test_no_confirmation_passes_the_gate_for_a_change_that_a_person_must_see(
     assert check_price_spike.check(before, after, confirmed=confirmed)[0]
 
 
+def _rises_of(before: dict[str, dict[str, str]], after: dict[str, dict[str, str]]) -> list[Any]:
+    """The changes that a refresh could confirm, each of which the gate then accepts."""
+    failures = [line for found in check_price_spike.failing_route_reasons(before, after).values() for line in found]
+    changes = [line.change for line in failures if isinstance(line, check_price_spike.Rise)]
+    rest = check_price_spike.check(before, after, confirmed=changes)[0]
+    assert len(rest) == len(failures) - len(changes) and set(rest) <= set(failures)
+    return changes
+
+
+def test_only_the_one_price_that_a_route_states_can_be_confirmed() -> None:
+    flat, risen = _prices("0.00000014"), _prices("0.0000003")
+    first, long = f"{ROUTE} tier[max=199999]", f"{ROUTE} tier[uncapped]"
+    tiers = {first: _prices("0.00000014")[ROUTE], long: _prices("0.0000003")[ROUTE]}
+    dearer = {first: _prices("0.0000003")[ROUTE], long: _prices("0.0000009")[ROUTE]}
+    assert _rises_of(flat, risen) == [(ROUTE, "prompt", Decimal("1.4E-7"), Decimal("3E-7"))]
+    # OpenRouter's price and our reading say nothing about the prompt's length.
+    for before, after in ((flat, {**flat, **tiers}), ({**flat, **tiers}, {**risen, **dearer}), ({**flat, **tiers}, risen)):
+        assert check_price_spike.check(before, after)[0] and _rises_of(before, after) == []
+
+
+def test_a_cached_price_that_the_provider_stopped_stating_is_not_confirmed() -> None:
+    before = {**_prices("0.0000005"), CACHED: {"prompt": "0.0000001", "completion": "0"}}
+    stated = {**before, CACHED: {"prompt": "0.0000005", "completion": "0"}}
+    assert _rises_of(before, stated) == [(CACHED, "prompt", Decimal("1E-7"), Decimal("5E-7"))]
+    # The whole input price is our guess then.
+    unstated = _prices("0.0000005")
+    assert check_price_spike.check(before, unstated)[0] and _rises_of(before, unstated) == []
+
+
 @pytest.mark.parametrize(("text", "status"), [
-    (None, 1), ("[]", 1), (json.dumps([[ROUTE, "prompt", "2.9E-8", "7.5E-8"]]), 0), ("{", 2), ("[1]", 2),
+    (None, 1), ("[]", 1), (json.dumps([[ROUTE, "prompt", "3.1E-8", "7.7E-8"]]), 0), ("{", 2), ("[1]", 2),
     ('[["a", "prompt", "x", "1"]]', 2),
 ])
 def test_the_gate_reads_the_confirmed_rises_from_a_file(tmp_path: Path, text: str | None, status: int) -> None:
-    for name, prompt in (("before", "0.000000029"), ("after", "0.000000075")):
+    for name, prompt in (("before", "0.000000031"), ("after", "0.000000077")):
         (tmp_path / name).write_text(json.dumps({"models": [{
             "id": MODEL, "pricing": {"prompt": prompt, "completion": "0.000001"}, "endpoints": [{
-                "tr_provider_slug": "morph", "tag": "morph", "model_id": "morph-dsv41flash-1214",
+                "tr_provider_slug": "together", "tag": "together", "model_id": "zai-org/GLM-5.3-Flash",
                 "pricing": {"prompt": prompt, "completion": "0.000001"}}]}]}))
     confirmed = tmp_path / "confirmed.json"
     if text is not None:
@@ -215,14 +231,14 @@ def test_the_gate_reads_the_confirmed_rises_from_a_file(tmp_path: Path, text: st
 # --- The refresh, run by run ---------------------------------------------------
 
 @pytest.fixture
-def morph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+def together(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """A refresh of two providers whose published files, state and clock carry on."""
     data = tmp_path / "data"
     manifests, parsers = data / "provider_models", tmp_path / "parsers"
     manifests.mkdir(parents=True)
     parsers.mkdir()
     snapshot = data / "openrouter_snapshot.json"
-    models = {MODEL: ("morph", "0.000000029"), "z-ai/glm-5.2": ("morph", "0.000001"),
+    models = {MODEL: ("together", "0.000000031"), "z-ai/glm-5.2": ("together", "0.000001"),
               "x-ai/grok-next": ("grok", "0.000003")}
     snapshot.write_text(json.dumps({"models": [
         {"id": model, "pricing": (pricing := {"prompt": prompt, "completion": "0.000004"}),
@@ -233,7 +249,7 @@ def morph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(refresh, "SNAPSHOT_PATH", snapshot)
     monkeypatch.setattr(refresh, "PROVIDER_MANIFEST_DIR", manifests)
     monkeypatch.setattr(refresh, "PARSERS_DIR", parsers)
-    monkeypatch.setattr(refresh, "PROVIDER_SLUGS", ("morph", "grok"))
+    monkeypatch.setattr(refresh, "PROVIDER_SLUGS", ("together", "grok"))
     monkeypatch.setattr(refresh, "_import_provider", lambda _slug: SimpleNamespace())
     monkeypatch.setattr(refresh, "_read_existing_snapshot", lambda: json.loads(snapshot.read_text()))
     monkeypatch.setattr(refresh, "_new_parser_requirements", lambda *_args: {})
@@ -255,7 +271,7 @@ def morph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         monkeypatch.setenv("TR_PRICE_QUARANTINE_AT", (START + timedelta(hours=run.hour)).isoformat())
         run.hour += 1
         monkeypatch.setattr(refresh, "_fetch_all_providers", lambda: ({
-            "morph": ProviderPricingResult(slug="morph", source="api", prices={
+            "together": ProviderPricingResult(slug="together", source="api", prices={
                 MODEL: ModelPrice(flash, 4_000_000), "z-ai/glm-5.2": ModelPrice(glm, 4_000_000)}),
             "grok": ProviderPricingResult(slug="grok", source="api", prices={
                 "x-ai/grok-next": ModelPrice(3_000_000, 4_000_000)}),
@@ -271,39 +287,46 @@ def morph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 
 def test_a_held_provider_publishes_its_whole_list_once_the_rise_has_lasted(
-    morph: SimpleNamespace, capsys: pytest.CaptureFixture[str],
+    together: SimpleNamespace, capsys: pytest.CaptureFixture[str],
 ) -> None:
     for hour in range(3):
-        prices = morph.refreshed(75_000, 1_100_000 + hour)
-        assert (prices[MODEL], prices["z-ai/glm-5.2"]) == ("0.000000029", "0.000001")
+        prices = together.refreshed(77_000, 1_100_000 + hour)
+        assert (prices[MODEL], prices["z-ai/glm-5.2"]) == ("0.000000031", "0.000001")
         out = capsys.readouterr().out
-        assert f"waits about three hours: its price API has said so since 2026-12-29T12:40Z ({hour + 1} readings)" in out
+        assert "waits about three hours: its price API has said so since 2026-12-29T12:40Z" in out
         assert "Price rises published" not in out
-        assert morph.passes_without_confirmation
-    prices = morph.refreshed(76_000, 1_200_000)
-    assert (prices[MODEL], prices["z-ai/glm-5.2"]) == ("0.000000076", "0.0000012")
+        assert together.passes_without_confirmation
+    prices = together.refreshed(77_000, 1_200_000)
+    assert (prices[MODEL], prices["z-ai/glm-5.2"]) == ("0.000000077", "0.0000012")
     # Only the confirmation let it through, and the run says so.
-    assert not morph.passes_without_confirmation
+    assert not together.passes_without_confirmation
     out = capsys.readouterr().out
     assert refresh.HELD_FOR_REVIEW_HEADING not in out
     assert ("Price rises published without an approval (scripts/pricing/price_rises.py):\n"
-            f"  {MODEL} [morph::{MODEL}] prompt: 2.9E-8 → 7.6E-8; "
-            "its price API has said so since 2026-12-29T12:40Z (4 readings)\n") in out
+            f"  {MODEL} [together::{MODEL}] prompt: 3.1E-8 → 7.7E-8; "
+            "its price API has said so since 2026-12-29T12:40Z\n") in out
     # It is the published price now, and nothing waits.
-    assert morph.refreshed(76_000, 1_200_000)[MODEL] == "0.000000076"
-    assert morph.passes_without_confirmation
+    assert together.refreshed(77_000, 1_200_000)[MODEL] == "0.000000077"
+    assert together.passes_without_confirmation
 
 
-def test_a_rise_that_openrouter_lists_publishes_in_the_same_refresh(morph: SimpleNamespace) -> None:
-    morph.listed[MODEL] = {"prompt": "0.000000075", "completion": "0.000004"}
-    assert morph.refreshed(75_000, 1_100_000)[MODEL] == "0.000000075"
+def test_a_price_that_openrouter_contradicts_stays_held(
+    together: SimpleNamespace, capsys: pytest.CaptureFixture[str],
+) -> None:
+    together.listed[MODEL] = {"prompt": "0.000000031", "completion": "0.000004"}
+    for _ in range(5):
+        assert together.refreshed(77_000, 1_100_000)[MODEL] == "0.000000031"
+    assert "waits for an approval: OpenRouter lists prompt 3.1E-8" in capsys.readouterr().out
+    # The hours counted: only OpenRouter was in the way.
+    del together.listed[MODEL]
+    assert together.refreshed(77_000, 1_100_000)[MODEL] == "0.000000077"
 
 
 def test_one_confirmed_rise_does_not_publish_a_list_with_another(
-    morph: SimpleNamespace, capsys: pytest.CaptureFixture[str],
+    together: SimpleNamespace, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    morph.listed[MODEL] = {"prompt": "0.000000075"}
-    prices = morph.refreshed(75_000, 3_000_000)
-    assert (prices[MODEL], prices["z-ai/glm-5.2"]) == ("0.000000029", "0.000001")
+    for hour in range(4):
+        prices = together.refreshed(77_000, 3_000_000 + hour)
+    assert (prices[MODEL], prices["z-ai/glm-5.2"]) == ("0.000000031", "0.000001")
     out = capsys.readouterr().out
     assert "Price rises published" not in out and refresh.HELD_FOR_REVIEW_HEADING in out

@@ -1583,9 +1583,10 @@ class Rise(str):
 
 def _compare(
     route: str, prev: dict[str, str], cur: dict[str, str], spike: Decimal, drop: Decimal,
-    confirmed: Collection[Change] = (),
+    confirmed: Collection[Change] | None = None,
 ) -> list[str]:
-    """Why one rate's change must not be published unseen."""
+    """Why one rate's change must not be published unseen. CONFIRMED is None for
+    a rate whose rises only a person may approve."""
     failures: list[str] = []
     prev_p, cur_p = _to_decimal(prev["prompt"]), _to_decimal(cur["prompt"])
     prev_c, cur_c = _to_decimal(prev["completion"]), _to_decimal(cur["completion"])
@@ -1603,10 +1604,12 @@ def _compare(
             # provider gives away.
             ratio = Decimal(_customer_price(int(curv * MICRODOLLARS_PER_M))) / _customer_price(0)
         change = (route, dim, prv, curv)
-        if ratio >= spike and not (approved_pair or change in APPROVED_ENDPOINT_PRICE_TRANSITIONS
-                                   or (ratio < MAX_CONFIRMED_RATIO and change in confirmed)):
+        if ratio >= spike and not (approved_pair or change in APPROVED_ENDPOINT_PRICE_TRANSITIONS):
             line = f"{route} {dim}: {prv} → {curv} (×{ratio:.2f} ≥ ×{spike})"
-            failures.append(Rise(line, change) if ratio < MAX_CONFIRMED_RATIO else line)
+            if confirmed is None or ratio >= MAX_CONFIRMED_RATIO:
+                failures.append(line)
+            elif change not in confirmed:
+                failures.append(Rise(line, change))
         # A ≥100× drop on either dimension, including to 0: the signature of a
         # misread unit (a per-1K or per-token price read as per-1M is 1,000× or
         # 1,000,000× too low), which would under-bill silently. A real cut that
@@ -1643,7 +1646,10 @@ def _failures(
                 if all(cur in also for cur in now):
                     yield route, now, []
                     continue
-        found = [failure for cur in now for failure in _compare(route, prev, cur, spike, drop, confirmed)]
+        # A confirmation is for a route's one price, as its provider states it.
+        plain = not tier and base not in before_tiers and base not in after_tiers and route in after
+        found = [failure for cur in now
+                 for failure in _compare(route, prev, cur, spike, drop, confirmed if plain else None)]
         yield route, now, list(dict.fromkeys(found))
 
 
