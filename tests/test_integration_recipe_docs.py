@@ -1,7 +1,6 @@
 """Setup guides for apps that reach TrustedRouter through their generic
-OpenAI-compatible provider (term-llm, Freefall, open-multi-agent, Capy, Paperclip), plus
-Claude Desktop, which reaches the Anthropic Messages API through its gateway mode.
-Paperclip's Claude Code agents use the Messages API too."""
+OpenAI-compatible provider or a built-in one, plus Claude Desktop,
+which reaches the Anthropic Messages API."""
 
 from __future__ import annotations
 
@@ -20,8 +19,13 @@ CHECKED_ON = {
     "/docs/capy": "2026-12-19",
     "/docs/paperclip": "2026-12-29",
     "/docs/claude-desktop": "2026-12-20",
+    "/docs/cline": "2026-12-29",
+    "/docs/strix": "2026-12-29",
+    "/docs/coder": "2026-12-29",
+    "/docs/sonarqube": "2026-12-29",
 }
-OPENAI_COMPATIBLE_PATHS = tuple(path for path in CHECKED_ON if path != "/docs/claude-desktop")
+MESSAGES_PATHS = ("/docs/claude-desktop",)
+OPENAI_COMPATIBLE_PATHS = tuple(path for path in CHECKED_ON if path not in MESSAGES_PATHS)
 PATHS = tuple(CHECKED_ON)
 
 

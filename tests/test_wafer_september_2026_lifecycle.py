@@ -10,77 +10,47 @@ import pytest
 from scripts.pricing.providers import wafer
 from trusted_router import provider_lifecycle
 
-_CUTOFF = datetime(2026, 9, 5, 6, 59, tzinfo=UTC)
 _MODEL_ID = "z-ai/glm-5.2"
 _UPSTREAM_ID = "GLM-5.2"
 _KIMI_CUTOFF = datetime(2026, 9, 18, 19, tzinfo=UTC)
 _KIMI_MODEL = "moonshotai/kimi-k2.6"
 
 
-def test_wafer_parser_filters_glm52_from_stale_feed_after_cutoff(
-    monkeypatch: pytest.MonkeyPatch,
+def test_returned_glm52_and_ergo_go_on_sale_from_the_feed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    def row(native_id: str) -> dict[str, object]:
-        return {
-            "id": native_id,
-            "wafer": {
-                "pricing": {
-                    "input_cents_per_million": 126,
-                    "output_cents_per_million": 396,
-                }
-            },
-        }
+    # Wafer retired GLM 5.2 on 2026-09-05 and listed it again by 2026-12-29.
+    path = tmp_path / "wafer.json"
+    path.write_text(json.dumps({"models": [{
+        "id": _MODEL_ID, "upstream_id": _UPSTREAM_ID,
+        "input_token_price_per_m": 1_260_000, "output_token_price_per_m": 3_960_000,
+        "retirement_at": "2026-09-05T06:59:00Z", "missing_since": "2026-09-06",
+        "routable": False, "routable_reason": "delisted-upstream",
+    }]}))
+    payload = {"data": [
+        {"id": native, "zdr_supported": True, "wafer": {"pricing": {
+            "input_cents_per_million": cents, "output_cents_per_million": 440,
+        }}}
+        for native, cents in ((_UPSTREAM_ID, 19), ("Ergo", 100))
+    ]}
+    monkeypatch.setattr(wafer.httpx, "HTTPTransport", lambda **_: httpx.MockTransport(
+        lambda request: httpx.Response(200, json=payload),
+    ))
+    monkeypatch.setattr(wafer, "MANIFEST_PATH", path)
+    monkeypatch.setattr(wafer, "UPSTREAM_ID_MAP", dict(wafer.UPSTREAM_ID_MAP))
+    monkeypatch.setattr(wafer, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: datetime(2026, 12, 29, tzinfo=UTC))
 
-    payload = {
-        "data": [
-            row(_UPSTREAM_ID),
-            row("Kimi-K2.6"),
-        ]
-    }
+    wafer.write_provider_manifest(wafer.fetch())
 
-    class FakeResponse:
-        def raise_for_status(self) -> None:
-            return None
-
-        def json(self) -> dict[str, object]:
-            return payload
-
-    class FakeClient:
-        def __init__(self, **_kwargs: object) -> None:
-            return None
-
-        def __enter__(self) -> FakeClient:
-            return self
-
-        def __exit__(self, *_exc: object) -> None:
-            return None
-
-        def get(self, *_args: object, **_kwargs: object) -> FakeResponse:
-            return FakeResponse()
-
-    monkeypatch.setattr(wafer.httpx, "Client", FakeClient)
-
-    monkeypatch.setattr(
-        provider_lifecycle,
-        "_utc_now",
-        lambda: _CUTOFF - timedelta(microseconds=1),
-    )
-    assert _MODEL_ID in wafer.fetch().prices
-
-    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: _CUTOFF)
-    after = wafer.fetch()
-    assert _MODEL_ID not in after.prices
-    assert "moonshotai/kimi-k2.6" in after.prices
-    assert _MODEL_ID not in wafer._DISCOVERED_MANIFEST_ROWS
-
-
-def test_wafer_manifest_records_glm52_retirement() -> None:
-    rows = {
-        row["id"]: row
-        for row in json.loads(wafer.MANIFEST_PATH.read_text())["models"]
-    }
-
-    assert rows[_MODEL_ID]["retirement_at"] == "2026-09-05T06:59:00Z"
+    rows = {row["id"]: row for row in json.loads(path.read_text())["models"]}
+    assert set(rows) == {_MODEL_ID, "amazon/ergo"}
+    assert rows["amazon/ergo"]["upstream_id"] == "Ergo"
+    assert rows["amazon/ergo"]["input_token_price_per_m"] == 1_000_000
+    glm = rows[_MODEL_ID]
+    assert glm["input_token_price_per_m"] == 190_000
+    assert glm.get("routable") is not False
+    assert not {"retirement_at", "missing_since", "routable_reason"} & set(glm)
 
 
 def test_wafer_kimi26_cutoff_invalidates_public_catalog(
@@ -138,7 +108,13 @@ def test_wafer_kimi26_stale_feed_preserves_deadline_and_cannot_restore_route(
     assert rows[_KIMI_MODEL].get("routable") is not False
     assert rows[_KIMI_MODEL]["retirement_at"] == "2026-09-18T19:00:00Z"
 
+    # A refresh that fetched before the cutoff and writes at it keeps the date.
+    late = wafer.fetch()
     monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: _KIMI_CUTOFF)
+    wafer.write_provider_manifest(late)
+    rows = {row["id"]: row for row in json.loads(path.read_text())["models"]}
+    assert rows[_KIMI_MODEL]["retirement_at"] == "2026-09-18T19:00:00Z"
+
     after = wafer.fetch()
     assert set(after.prices) == set(ids) - {_KIMI_MODEL}
     assert _KIMI_MODEL not in wafer._DISCOVERED_MANIFEST_ROWS

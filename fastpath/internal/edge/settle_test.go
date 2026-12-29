@@ -6683,6 +6683,56 @@ func TestSettleMessagesAnsweringAndTotals(t *testing.T) {
 		})
 	})
 
+	t.Run("answers_need_no_switch_of_step_17", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, msgStream, nil, func(p *routingsnapshot.EdgePolicy) {
+				pct, on := int64(100), true
+				p.FastpathEdgeSettles.AnswerPercent = &pct
+				p.FastpathEdgeSettleMessages = &on
+				if p.FastpathEdgeSettleNotStreaming != nil || p.FastpathNotStreamingPercent != nil {
+					t.Error("the policy has a member of step 17")
+				}
+			}, nil)
+			cases := []settleVectorCase{msgStream, msgPlain, nsPlain}
+			digests := map[string][]byte{}
+			for _, c := range cases {
+				h.rows.by[c.Row.AuthorizationID] = c.Row.toSettleRow(t)
+				digests[c.Expect.Ask.Row.Admission], _ = hex.DecodeString(c.Expect.Ask.FullSHA256)
+			}
+			h.admitter.settleFn = func(_ context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+				return frontdoor.TerminalAnswer{
+					Status: frontdoor.Won, Kind: record.Settle, Charge: s.Charge, Digest: digests[s.Row.Admission],
+				}, ""
+			}
+			h.admitter.dispFn = func(_ context.Context, d frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+				return frontdoor.DispositionAnswer{
+					Status: frontdoor.Settled, Outcome: "settled", Cost: 200, CostKnown: true, Digest: digests[d.Row.Admission],
+				}
+			}
+			for i, c := range cases {
+				h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(c.Expect.Ask.Won))
+				})
+				resp, body := h.post(t, c.Body, nil)
+				if resp.StatusCode != http.StatusOK || string(body) != c.Expect.Ask.Won {
+					t.Fatalf("%s: %d %q", c.Name, resp.StatusCode, body)
+				}
+				// The chat request that does not stream is step 17's, and still Python's.
+				if want := i / 2; len(h.pyRequests()) != want {
+					t.Fatalf("%s: %d requests reached python, want %d", c.Name, len(h.pyRequests()), want)
+				}
+			}
+			h.waitInflight()
+			h.edge.WaitSettles(context.Background())
+			lines := h.linesWith(settlesTotalPrefix)
+			if last := lines[len(lines)-1]; !strings.HasSuffix(last,
+				` totals={"answered":2,"arrived":3,"same":1} held_back={} not_streaming={"same":1} messages={"answered":2}`) {
+				t.Fatal(last)
+			}
+		})
+	})
+
 	t.Run("flag_on_answers_both_and_prints_messages_after_not_streaming", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			answerBoth := func(p *routingsnapshot.EdgePolicy) {

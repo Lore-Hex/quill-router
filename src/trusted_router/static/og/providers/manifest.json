@@ -224,15 +224,6 @@
     "route_mode": "Prepaid",
     "slug": "decart"
   },
-  "decisionmodelsio": {
-    "card_version": 2,
-    "model_count": 4,
-    "name": "Decision Models (Global)",
-    "privacy": "Policy documented",
-    "route_count": 4,
-    "route_mode": "Prepaid",
-    "slug": "decisionmodelsio"
-  },
   "decisionmodelsio-eu": {
     "card_version": 2,
     "model_count": 7,
@@ -1099,10 +1090,10 @@
   },
   "wafer": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 15,
     "name": "Wafer",
     "privacy": "Policy documented",
-    "route_count": 26,
+    "route_count": 30,
     "route_mode": "Prepaid + BYOK",
     "slug": "wafer"
   },

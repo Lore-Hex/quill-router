@@ -111,7 +111,7 @@ from trusted_router.provider_manifest_policy import (  # noqa: E402
 HELD_FOR_REVIEW_HEADING = "Held for price review (last published prices kept):"
 
 # Retiring particular models must not disable discovery for an entire provider.
-RETIRED_PROVIDER_SLUGS: frozenset[str] = frozenset()
+RETIRED_PROVIDER_SLUGS = frozenset({"system1models"})
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT_PATH = refreshed_data.DIRECTORY / "openrouter_snapshot.json"
@@ -244,7 +244,6 @@ PROVIDER_SLUGS = [
     "voyage",
     # The same decision model at its vendor, read from TypeSafe's models page.
     "typesafe",
-    "system1models",
     "system1models_eu",
 ]
 
