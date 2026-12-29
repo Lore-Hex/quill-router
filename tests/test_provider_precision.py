@@ -7,7 +7,7 @@ from datetime import date
 import pytest
 
 from tests.fixture_routes import bypass_catalog_caches
-from tests.provider_holds import assert_provider_still_serves
+from tests.provider_holds import assert_provider_still_serves, committed_row
 from trusted_router import provider_precision
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, model_to_openrouter_shape
 from trusted_router.catalog_data import Model, ModelEndpoint
@@ -82,6 +82,13 @@ def test_reviewed_precision_is_exact_and_has_pinned_sources(record) -> None:
         assert record.sources[0].sha256
 
 
+# A provider can put other weights behind a name. The refresh then holds the
+# dated route that shared the name, and the report below stays red until a
+# person has corrected the precision records and added the route here.
+# Tinfoil's undated name went from 1017 to 1214 on 2026-12-28.
+_MOVED_TO_OTHER_WEIGHTS = {("tinfoil", "deepseek/deepseek-v4.1-flash-1017")}
+
+
 @pytest.mark.provider_health
 @pytest.mark.parametrize("record", _records(), ids=lambda r: f"{r.provider}/{r.model_id}")
 def test_reviewed_route_is_still_served(record) -> None:
@@ -92,6 +99,11 @@ def test_reviewed_route_is_still_served(record) -> None:
     # A route past its scheduled retirement (Tinfoil's kimi-k3 on 2026-11-12)
     # must be gone; the reviewed record stays as the history of what it served.
     if provider_model_retired(record.provider, record.model_id, record.upstream_id):
+        assert _endpoint(record.provider, record.model_id) is None
+    elif (record.provider, record.model_id) in _MOVED_TO_OTHER_WEIGHTS:
+        row = committed_row(record.provider, record.model_id)
+        assert row and row.get("routable") is False
+        assert row.get("routable_reason") == "upstream-revision-unconfirmed"
         assert _endpoint(record.provider, record.model_id) is None
     else:
         assert_provider_still_serves(record.model_id, record.provider)
@@ -137,7 +149,15 @@ def test_mixed_experts_and_nested_text_quantization_are_preserved() -> None:
     ds = endpoint_precision_metadata(_reviewed_endpoint("tinfoil", "deepseek/deepseek-v4.1-flash"))
     assert ds["label"] == "FP8 + FP4 experts"
     assert ds["weight_formats"] == ["fp8", "fp4"]
-    assert ds["kv_cache_dtype"] is None
+    assert ds["kv_cache_dtype"] == "fp8_ds_mla"
+    # One deployment answers both of Tinfoil's names.
+    dated = "deepseek/deepseek-v4.1-flash-1214"
+    undated = _reviewed_endpoint("tinfoil", "deepseek/deepseek-v4.1-flash")
+    ds_1214 = endpoint_precision_metadata(replace(undated, model_id=dated, upstream_id="deepseek-v4-1-flash-1214"))
+    for record in (ds, ds_1214):
+        assert record["model_repository"] == "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+        assert record["model_revision"] == "1589ebaad349c28fa53ee02584ff0b48c1728522"
+        assert record["weight_formats"] == ["fp8", "fp4"] and record["reviewed_on"] == "2026-12-29"
     kimi = endpoint_precision_metadata(_reviewed_endpoint("chutes", "moonshotai/kimi-k2.6"))
     assert kimi["quantization"] == "int4"
     assert "excluded" in kimi["notes"]
