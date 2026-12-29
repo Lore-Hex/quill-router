@@ -250,8 +250,6 @@ class OutstandingAdverse:
     lifecycle_status: str
     occurred_at: datetime
     evidence_deadline: datetime | None = None
-    #: What the stored fact is stamped with; None on a row read from a provider.
-    provider_ordering_watermark: str | None = None
 
     @property
     def horizon_at(self) -> datetime:

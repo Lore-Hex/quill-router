@@ -77,19 +77,15 @@ def provider_inbox_key(event: AdverseTrustEvent) -> str:
     """Retain every provider lifecycle observation until its payment arrives.
 
     The payload retains the canonical adverse id; this is only the inbox key.
-    Stripe/x402 keep the first observation of each lifecycle state, and apart
-    from it the first that is evidence of fraud. The payment then replays them
-    in order and ends where live delivery would have: an inquiry does not
-    swallow the chargeback that follows it, nor the chargeback its win. Several
-    Events report one state, and those share a row.
+    Stripe/x402 keep the first observation under the adverse id, and the first
+    one that is evidence of fraud under its own key beside it: an inquiry (or
+    a refund seen without its reason) that arrives first must not swallow the
+    chargeback that follows, or the payment would arrive to an inbox that no
+    longer says fraud. Keeping two rows at most, not one per Event, keeps the
+    stale-inbox alert at one or two pages per adverse object.
     """
     if event.provider not in {"paypal", "adyen"}:
-        key = f"{event.adverse_ref}:{event.lifecycle_status}"
-        if adverse_event_latches(event):
-            key += ":fraud"
-        if len(key) <= 255:  # tr_trust_inbox.adverse_ref
-            return key
-        return "observation:" + hashlib.sha256(key.encode()).hexdigest()
+        return f"{event.adverse_ref}:fraud" if adverse_event_latches(event) else event.adverse_ref
     identity = repr((event.kind, event.adverse_ref, event.provider_ordering_watermark,
                      event.lifecycle_status, event.original_payment_ref, event.amount_micro))
     return "observation:" + hashlib.sha256(identity.encode()).hexdigest()

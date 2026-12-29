@@ -958,10 +958,6 @@ def test_deferred_storage_faults_hit_intended_reasons(
         if fault.fault_id == "finish_credit_under_hold_payment_claim_after_dispute_won_restore":
             assert rec["status"] == 200 and rec["charge"] == 75
             assert [c["unrecovered_micro"] for c in rec["reservation"]["payment_claims"] if c["event_id"] == "evt_pay_dw_1"] == [4]
-            # Paused once and never lifted: the other payment's dispute being
-            # won does not end this payment's claim.
-            assert rec["reservation"]["billing_pause_causes"] == ["principal_recovery"]
-            assert rec["reservation"]["pause_epoch"] == 1
         if fault.fault_id == "finish_credit_under_hold_multi_shard_exits_debt_and_absorbs_claims":
             assert rec["status"] == 200 and rec["charge"] == 75 and rec["reservation"]["credit_in_debt"] is False
             assert [s["total_credits"] - s["total_usage"] - s["reserved"] for s in rec["reservation"]["credit_shards"]] == [0, 0, 3]

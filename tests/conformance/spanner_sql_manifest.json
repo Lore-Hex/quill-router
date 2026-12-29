@@ -3388,7 +3388,7 @@
       ]
     },
     "storage_gcp_trust:drain_matching_trust_inbox_tx:1": {
-      "fingerprint": "75bd6784c81ca49f08f4f85ab040acad82730577738e2c57128db64e6e5e3436",
+      "fingerprint": "19112b87dd2898f3f9f248e2e857bfea4576630557be9ef4a4cf40784929eb07",
       "scenarios": [
         {
           "bindings": {},
@@ -3399,7 +3399,7 @@
       ]
     },
     "storage_gcp_trust:drain_matching_trust_inbox_tx:2": {
-      "fingerprint": "75bd6784c81ca49f08f4f85ab040acad82730577738e2c57128db64e6e5e3436",
+      "fingerprint": "19112b87dd2898f3f9f248e2e857bfea4576630557be9ef4a4cf40784929eb07",
       "scenarios": [
         {
           "bindings": {},
@@ -5508,7 +5508,7 @@
     "storage_gcp_trust:_read_payment_tx": "9ac34a03bafecc780294d11ae6fb4cb82804c072636c8731137355a2f5836614",
     "storage_gcp_trust:absorb_unrecovered_recovery_tx": "fe449281da7a0c7604f2b99589f70ab9b04e25602f290f4343a1f1bda1c9c4de",
     "storage_gcp_trust:_debit_available_principal_tx": "4b84f597af7aa5e4a320710c132f72f7f0f2591a4c9b4a766f7028282e5fa0de",
-    "storage_gcp_trust:drain_matching_trust_inbox_tx": "75bd6784c81ca49f08f4f85ab040acad82730577738e2c57128db64e6e5e3436",
+    "storage_gcp_trust:drain_matching_trust_inbox_tx": "19112b87dd2898f3f9f248e2e857bfea4576630557be9ef4a4cf40784929eb07",
     "storage_gcp_trust:evaluate_workspace_trust_tier": "6f4487f32a5d95e89b4f7618885db9e591d66ab0efba6bca68fba91c4eb7e510",
     "storage_gcp_trust:recompute_workspace_trust_tier_tx.txn": "b8312c070ffa7b9509a0902cac2f304b9269ae5da628c63ff703f9ba6140c795",
     "storage_gcp_trust:RecordingReader.query": "72a8ba66b4e528b3f6e39e11ff4ab20158a64a0cea4a78fb4b24a1eec8361b9e",
@@ -5661,11 +5661,11 @@
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "provider_trust_postgres:drain_provider_inbox_tx:1": {
-      "fingerprint": "7eddc5cb4e40780c8b018c3557886ac9c40cc19fb08f696282aa125f72cef9ca",
+      "fingerprint": "f690cd92a7b209b3ccafee8acb680fc7566b21d061921f566bdecc28a3937c79",
       "reason": "PostgreSQL adapter SQL (positional bindings / PostgreSQL backend)"
     },
     "provider_trust_postgres:drain_provider_inbox_tx:2": {
-      "fingerprint": "7eddc5cb4e40780c8b018c3557886ac9c40cc19fb08f696282aa125f72cef9ca",
+      "fingerprint": "f690cd92a7b209b3ccafee8acb680fc7566b21d061921f566bdecc28a3937c79",
       "reason": "PostgreSQL adapter SQL (positional bindings / PostgreSQL backend)"
     },
     "storage_legacy_trust:postgres_pause:1": {

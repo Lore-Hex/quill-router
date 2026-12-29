@@ -1,4 +1,4 @@
-"""Inbox replay on the existing PostgreSQL credit transaction."""
+"""PayPal/Adyen inbox replay on the existing PostgreSQL credit transaction."""
 from __future__ import annotations
 
 from typing import Any
@@ -7,7 +7,7 @@ from trusted_router.trust_tiers import adverse_event_from_payload
 
 
 def drain_provider_inbox_tx(store: Any, conn: Any, provider: str, payment_ref: str | None) -> None:
-    if not payment_ref:
+    if provider not in {"paypal", "adyen"} or not payment_ref:
         return
     rows = conn.execute(
         "SELECT adverse_ref, payload FROM tr_trust_inbox WHERE provider=%s "

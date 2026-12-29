@@ -8,7 +8,6 @@ from typing import Any
 
 from trusted_router.safe_logging import safe_log
 from trusted_router.synthetic.alerts import ops_alert
-from trusted_router.trust_tiers import adverse_event_from_payload
 
 log = logging.getLogger(__name__)
 
@@ -61,41 +60,18 @@ def alert_stale_trust_inbox(store: Any, *, now: datetime | None = None) -> int:
         rows = store.list_stale_trust_inbox(
             older_than=observed_at - timedelta(seconds=delay)
         )
-        seen: set[str] = set()
         for row in rows:
             if row.provider != provider:
                 continue
-            reference = _inbox_adverse_ref(row)
-            if reference in seen:
-                continue
-            seen.add(reference)
             ops_alert(
                 "trust.inbox_stale "
-                f"provider={row.provider} adverse_ref={reference} "
+                f"provider={row.provider} adverse_ref={row.adverse_ref} "
                 f"received_at={row.received_at.isoformat()}",
-                fingerprint=["trust.inbox_stale", row.provider, reference],
-                tags={"provider": row.provider, "adverse_ref": reference},
+                fingerprint=["trust.inbox_stale", row.provider, row.adverse_ref],
+                tags={"provider": row.provider, "adverse_ref": row.adverse_ref},
             )
             alerted += 1
     return alerted
-
-
-def _inbox_adverse_ref(row: Any) -> str:
-    """The id an operator can look up, one per refund or dispute.
-
-    Stripe/x402 keep a row per lifecycle state, so the key is not the id. A
-    PayPal/Adyen row is resolved by its key, and the alert names that.
-    """
-
-    if row.provider in {"stripe", "x402"}:
-        try:
-            return adverse_event_from_payload(str(row.payload)).adverse_ref
-        except Exception as exc:  # noqa: BLE001 - a row that cannot be read must still page
-            safe_log(
-                log, logging.WARNING, "trust.inbox_payload_unreadable provider=%s error=%s",
-                row.provider, type(exc).__name__,
-            )
-    return str(row.adverse_ref)
 
 
 # PR 1b providers remain nonqualifying, but their unmatched adverse work pages.

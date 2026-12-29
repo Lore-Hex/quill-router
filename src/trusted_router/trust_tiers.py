@@ -212,36 +212,16 @@ def adverse_transition_outcome(
     new_status: str,
     new_watermark: str,
 ) -> str:
-    """Classify one lifecycle observation without applying money.
-
-    Stripe stamps its Events with whole seconds, and the Event id after the
-    second says nothing about order. Within one second the lifecycle graph,
-    which only runs forward, decides: a later state is applied and an earlier
-    one is stale, whichever arrives first.
-    """
+    """Classify one lifecycle observation without applying money."""
 
     if old_status == new_status:
         return "replay"
+    if old_watermark is not None and new_watermark <= old_watermark:
+        return "stale"
     graph = _REFUND_TRANSITIONS if kind == "refund" else _DISPUTE_TRANSITIONS
-    forward = new_status in graph.get(old_status, frozenset())
-    if old_watermark is not None:
-        if _same_stripe_second(old_watermark, new_watermark):
-            if not forward and old_status in graph.get(new_status, frozenset()):
-                return "stale"
-        elif new_watermark <= old_watermark:
-            return "stale"
-    return "applied" if forward else "illegal"
-
-
-def _same_stripe_second(left: str, right: str) -> bool:
-    """Whether two ``<20-digit unix second>:<id>`` watermarks share their second.
-
-    PayPal and Adyen watermarks break ties by lifecycle rank already
-    (``provider_trust.ordering_watermark``) and never have this shape.
-    """
-
-    second, separator, _ = left.partition(":")
-    return bool(separator) and len(second) == 20 and second.isdigit() and right.startswith(second + ":")
+    if new_status not in graph.get(old_status, frozenset()):
+        return "illegal"
+    return "applied"
 
 
 def adverse_restamp_wins(old_watermark: str | None, event: AdverseTrustEvent) -> bool:

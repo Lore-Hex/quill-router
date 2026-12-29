@@ -1624,8 +1624,7 @@ it is put in. These stay on today's Python path:
   - The grant reads the effective tier, as stored on the credit rows it
     already reads. An operator's override to tier 3 counts: that is what an
     override is for, and it is how a workspace funded by a grant of credit
-    gets leases. Evidence of fraud (a chargeback, or a refund given as
-    fraudulent) latches the tier to zero at once
+    gets leases. A dispute latches the tier to zero at once
     (`trust_latched_at`), while the stored number changes only at the tier
     job's next pass, so the grant and the state cache read the latch and
     the pause too.

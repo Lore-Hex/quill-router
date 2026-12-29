@@ -2407,13 +2407,11 @@ class InMemoryStore:
                 available -= take
             money.total_credits_microdollars += available
             self._sync_principal_recovery_pause_locked(workspace_id)
-            for _watermark, key, pending in sorted(
-                (event.provider_ordering_watermark, key, event)
-                for key, event in (
-                    (key, adverse_event_from_payload(inbox.payload))
-                    for key, inbox in self.trust_inbox.items()
-                )
+            for key, inbox in sorted(
+                tuple(self.trust_inbox.items()),
+                key=lambda item: (item[1].received_at, item[1].adverse_ref),
             ):
+                pending = adverse_event_from_payload(inbox.payload)
                 if (
                     pending.provider == provenance.provider
                     and pending.original_payment_ref == provenance.external_ref

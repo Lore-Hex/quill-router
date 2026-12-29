@@ -254,7 +254,6 @@ def _outstanding(events: Iterable[TrustEvent]) -> tuple[OutstandingAdverse, ...]
                 original_payment_ref=event.original_payment_ref,
                 lifecycle_status=str(event.lifecycle_status),
                 occurred_at=event.occurred_at,
-                provider_ordering_watermark=event.provider_ordering_watermark,
             )
         )
     return tuple(sorted(rows, key=lambda row: (row.occurred_at, row.adverse_ref)))

@@ -5381,31 +5381,6 @@ class PostgresStore(OperationalAnalyticsReads):
             "provider_ordering_watermark"
         )
 
-    def _latch_for_fraud_tx(self, conn: Any, workspace_id: str) -> None:
-        """Set the write-once fraud latch on every active shard that lacks it."""
-
-        account = self._read_entity_tx(conn, "credit", workspace_id, CreditAccount)
-        if account is None:
-            raise RuntimeError("payment fact has no credit account")
-        # Locked in shard order, as every writer of these rows locks them.
-        rows = conn.execute(
-            "SELECT shard, trust_latched_at FROM tr_credit_balance "
-            "WHERE workspace_id = %s ORDER BY shard FOR UPDATE",
-            (workspace_id,),
-        ).fetchall()
-        active = set(range(credit_shard_count(account)))
-        if not active <= {int(row[0]) for row in rows}:
-            raise RuntimeError("configured tr_credit_balance shard set is incomplete")
-        if all(row[1] is not None for row in rows):
-            # Providers repeat an observation many times; only the first writes.
-            return
-        conn.execute(
-            "UPDATE tr_credit_balance SET trust_latched_at = CURRENT_TIMESTAMP, "
-            "updated_at = CURRENT_TIMESTAMP "
-            "WHERE workspace_id = %s AND trust_latched_at IS NULL",
-            (workspace_id,),
-        )
-
     def record_adverse_trust_event(self, event: AdverseTrustEvent) -> AdverseTrustResult:
         return self._record_adverse_trust_event(event)
 
@@ -5448,8 +5423,13 @@ class PostgresStore(OperationalAnalyticsReads):
                 )
             if adverse_event_latches(event):
                 # Before the transition is classified: a stale or repeated
-                # observation is evidence too.
-                self._latch_for_fraud_tx(conn, payment.workspace_id)
+                # observation is evidence too. Only the first one writes.
+                conn.execute(
+                    "UPDATE tr_credit_balance SET trust_latched_at = CURRENT_TIMESTAMP, "
+                    "updated_at = CURRENT_TIMESTAMP "
+                    "WHERE workspace_id = %s AND trust_latched_at IS NULL",
+                    (payment.workspace_id,),
+                )
             outcome = adverse_transition_outcome(
                 kind=event.kind,
                 old_status=existing.lifecycle_status if existing else None,

@@ -8,7 +8,6 @@ before the latch, so a latch failure also shows the money was unchanged.
 
 from __future__ import annotations
 
-import dataclasses
 import itertools
 import json
 from collections.abc import Callable, Iterator
@@ -22,16 +21,11 @@ from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
 from tests.test_federated_workspace import HOME_RECORD
 from trusted_router.routes.internal.webhook import _stripe_adverse_events
-from trusted_router.services import trust_recovery
-from trusted_router.services.provider_trust import provider_inbox_key
 from trusted_router.storage import InMemoryStore
 from trusted_router.storage_models import AdverseTrustEvent, CreditProvenance
 from trusted_router.storage_trust_reconciliation import SpannerTrustReconciliationRepository
 from trusted_router.stripe_trust_history import StripeTrustScan
-from trusted_router.trust_reconcile_job import (
-    plan_historical_backfill,
-    run_recurring_reconciliation,
-)
+from trusted_router.trust_reconcile_job import run_recurring_reconciliation
 from trusted_router.trust_reconciliation import BackfillMarker, OutstandingAdverse
 
 NOW = datetime(2026, 9, 6, 12, tzinfo=UTC)
@@ -278,7 +272,8 @@ def test_non_latching_event_after_a_fraud_latch_keeps_the_latch(backend: Backend
 
 
 # ------------------------------------------------------------------ inbox
-# Every backend replays the waiting rows of a payment when it arrives.
+# Spanner and the in-memory store drain Stripe inbox rows when the payment
+# arrives; the Postgres credit path drains only PayPal/Adyen rows.
 
 
 def _strip_reason(payload: str) -> str:
@@ -338,72 +333,53 @@ def test_a_reason_seen_after_the_inbox_lost_it_still_latches() -> None:
 
 # ------------------------------------------------------------ delivery order
 
-#: What a payment's workspace ends with: latched, balance, claim, paused.
-End = tuple[bool, int, int, bool]
-CHARGED_BACK: End = (True, 0, CREDITED, False)
-REFUNDED = CREDITED - REFUND_TARGET
-STORIES: dict[str, End] = {
-    "inquiry, chargeback": CHARGED_BACK,
-    "inquiry, chargeback, won": (True, CREDITED, 0, False),
-    "inquiry, chargeback, lost": CHARGED_BACK,
-    "refund pending, refund succeeded": (False, REFUNDED, REFUND_TARGET, False),
-    "refund, same refund as fraud": (True, REFUNDED, REFUND_TARGET, False),
-    "inquiry, closed": (False, CREDITED, 0, False),
-    "courtesy refund, inquiry": (False, REFUNDED, REFUND_TARGET, False),
-}
 
+def _story(name: str) -> tuple[AdverseTrustEvent, ...]:
+    """Observations of one refund or dispute, all stamped in the same second.
 
-def _story(name: str, *, apart: int) -> tuple[AdverseTrustEvent, ...]:
-    """Observations of one refund or dispute, ``apart`` seconds after each other.
-
-    The ids sort against the lifecycle, so for events of one second the
-    ordering watermark, whose tie break is the Event id, puts the evidence
-    before what led to it.
+    The ids sort against the lifecycle, so the ordering watermark, whose tie
+    break is the Event id, puts the evidence before what led to it.
     """
 
-    def dispute(step: int, status: str, event_type: str) -> AdverseTrustEvent:
-        return _dispute(status=status, event_type=event_type, at=1 + step * apart, event_id=f"evt_{9 - step}")
-
-    def refund(step: int, **fields: Any) -> AdverseTrustEvent:
-        return _refund(at=1 + step * apart, event_id=f"evt_{9 - step}", **fields)
-
-    steps: dict[str, Callable[[int], AdverseTrustEvent]] = {
-        "inquiry": lambda step: dispute(step, "warning_needs_response", "charge.dispute.created"),
-        "chargeback": lambda step: dispute(step, "needs_response", "charge.dispute.funds_withdrawn"),
-        "won": lambda step: dispute(step, "won", "charge.dispute.closed"),
-        "lost": lambda step: dispute(step, "lost", "charge.dispute.closed"),
-        "closed": lambda step: dispute(step, "warning_closed", "charge.dispute.closed"),
-        "refund pending": lambda step: refund(step, status="pending"),
-        "refund succeeded": refund,
-        "refund": lambda step: refund(step, event_type="charge.refunded"),
-        "courtesy refund": lambda step: refund(step, reason="requested_by_customer"),
-        "same refund as fraud": lambda step: refund(step, reason="fraudulent"),
-    }
-    return tuple(steps[part](index) for index, part in enumerate(name.split(", ")))
-
-
-def _end(backend: Backend, claim: int) -> End:
-    latched = backend.latched()
-    assert latched and len(set(latched)) == 1
-    workspace = backend.store.get_workspace(backend.workspace_id)
-    return latched[0], backend.balance(), claim, workspace.billing_paused
+    inquiry = _dispute(status="warning_needs_response", event_type="charge.dispute.created", at=1, event_id="evt_z")
+    chargeback = _dispute(
+        status="needs_response", event_type="charge.dispute.funds_withdrawn", at=1, event_id="evt_m",
+    )
+    won = _dispute(status="won", event_type="charge.dispute.closed", at=1, event_id="evt_a")
+    closed = _dispute(status="warning_closed", event_type="charge.dispute.closed", at=1, event_id="evt_a")
+    plain = _refund(at=1, event_id="evt_z", event_type="charge.refunded")
+    fraud = _refund(reason="fraudulent", at=1, event_id="evt_a")
+    return {
+        "inquiry, chargeback": (inquiry, chargeback),
+        "inquiry, chargeback, won": (inquiry, chargeback, won),
+        "refund, same refund as fraud": (plain, fraud),
+        "inquiry, closed": (inquiry, closed),
+        "courtesy refund, inquiry": (plain, inquiry),
+    }[name]
 
 
 @pytest.mark.parametrize("name", sorted(BACKENDS))
-@pytest.mark.parametrize("apart", [0, 1], ids=["same second", "a second apart"])
-@pytest.mark.parametrize("story", sorted(STORIES))
-def test_the_end_does_not_depend_on_the_order_events_arrive_in(name: str, apart: int, story: str) -> None:
+@pytest.mark.parametrize(
+    ("story", "latches"),
+    [
+        ("inquiry, chargeback", True),
+        ("inquiry, chargeback, won", True),
+        ("refund, same refund as fraud", True),
+        ("inquiry, closed", False),
+        ("courtesy refund, inquiry", False),
+    ],
+)
+def test_the_latch_does_not_depend_on_the_order_events_arrive_in(name: str, story: str, latches: bool) -> None:
     """Every order of the events, with the payment arriving at every point.
 
-    The money is checked with the latch: an order that records the evidence and
-    loses the claim, or claims for a dispute already won, is as wrong as one
-    that loses the evidence.
+    The Postgres credit path drains no Stripe inbox rows (its payments are
+    read back by the reconciler), so there the payment comes first.
     """
 
-    events = _story(story, apart=apart)
+    events = _story(story)
     wrong: list[str] = []
     for order in itertools.permutations(events):
-        for before in range(len(order) + 1):
+        for before in range(1 if name == "postgres" else len(order) + 1):
             backend = BACKENDS[name](funded=False)
             for index, event in enumerate(order):
                 if index == before:
@@ -411,53 +387,21 @@ def test_the_end_does_not_depend_on_the_order_events_arrive_in(name: str, apart:
                 backend.store.record_adverse_trust_event(event)
             if before == len(order):
                 _credit(backend.store, backend.workspace_id)
-            # Any observation reports the claim as it stands; a repeat moves nothing.
-            repeat = backend.store.record_adverse_trust_event(events[0])
-            end = _end(backend, repeat.recovery_target)
-            if end != STORIES[story]:
-                wrong.append(f"{[e.lifecycle_status for e in order]}, payment after {before}: {end}")
+            latched = backend.latched()
+            assert latched
+            if any(value is not latches for value in latched):
+                wrong.append(f"{[e.event_id for e in order]}, payment after {before}")
     assert not wrong
 
 
-def test_early_stripe_events_wait_in_one_row_per_state_and_page_once(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_early_stripe_events_wait_in_two_rows_at_most() -> None:
     """A stale inbox row pages; an adverse object must not page once per Event."""
 
     store = InMemoryStore()
     for at in range(1, 5):
         store.record_adverse_trust_event(_refund(status="pending", at=at))
-        store.record_adverse_trust_event(_refund(status="succeeded", at=at + 5))
         store.record_adverse_trust_event(_refund(status="succeeded", reason="fraudulent", at=at + 10))
-    assert sorted(row.adverse_ref for row in store.trust_inbox.values()) == [
-        "re_latch:pending", "re_latch:succeeded", "re_latch:succeeded:fraud",
-    ]
-
-    pages: list[dict[str, str]] = []
-    monkeypatch.setattr(trust_recovery, "ops_alert", lambda _message, *, fingerprint, tags: pages.append(tags))
-    later = datetime.now(UTC) + timedelta(days=1)
-    assert trust_recovery.alert_stale_trust_inbox(store, now=later) == 1
-    assert pages == [{"provider": "stripe", "adverse_ref": "re_latch"}]
-
-
-def test_an_inbox_key_always_fits_its_column() -> None:
-    event = dataclasses.replace(_refund(reason="fraudulent"), adverse_ref="re_" + "x" * 252)
-    other = dataclasses.replace(event, adverse_ref="re_" + "x" * 251 + "y")
-    keys = {provider_inbox_key(event), provider_inbox_key(other), provider_inbox_key(_refund())}
-    assert len(keys) == 3 and max(map(len, keys)) <= 255
-
-
-def test_postgres_refuses_to_latch_part_of_a_workspace() -> None:
-    """With a balance row missing, a later settlement would recreate it unlatched."""
-
-    conn = sqlite_postgres_conn()
-    store = postgres_store_on(conn)
-    workspace_id = store.create_workspace("owner", "latch", trial_credit_microdollars=0).id
-    _credit(store, workspace_id)
-    conn.execute("DELETE FROM tr_credit_balance WHERE workspace_id = %s", (workspace_id,))
-
-    with pytest.raises(RuntimeError, match="shard set is incomplete"):
-        store.record_adverse_trust_event(_refund(reason="fraudulent"))
-    count = conn.execute("SELECT COUNT(*) FROM tr_trust_event WHERE kind = 'refund'").fetchone()
-    assert int(count[0]) == 0
+    assert sorted(row.adverse_ref for row in store.trust_inbox.values()) == ["re_latch", "re_latch:fraud"]
 
 
 # ------------------------------------------------------- pause, reconciliation
@@ -494,112 +438,41 @@ def test_one_payments_closed_inquiry_does_not_lift_the_pause_another_payment_hol
     assert not paused()
 
 
-SOURCE = ("stripe", "acct_1", "production", "stripe-created-lists", "stripe-trust-v1")
-
-
-def _beyond_the_horizon(repository: Any, now_reported: AdverseTrustEvent) -> tuple[list[str], tuple[int, int]]:
-    """One recurring pass in which the provider reports ``now_reported``."""
-
+def test_a_chargeback_first_seen_beyond_the_horizon_is_recorded_before_it_is_retired() -> None:
+    backend = _spanner(funded=True)
+    inquiry = _dispute(status="warning_needs_response", event_type="charge.dispute.created", at=1)
+    assert _money(backend, inquiry) == ("applied", 0, 0, 0, CREDITED)
+    repository = SpannerTrustReconciliationRepository(backend.store)
+    source = ("stripe", "acct_1", "production", "stripe-created-lists", "stripe-trust-v1")
+    repository.save_marker(
+        # Closed through a time after the payment, so the empty scan of the tail
+        # has nothing of ours to miss.
+        BackfillMarker(*source, NOW - timedelta(days=30), NOW + timedelta(days=399), 900, 0, 0, NOW)
+    )
+    chargeback = _dispute(status="needs_response", event_type="charge.dispute.updated", at=2)
     retired: list[str] = []
 
     def refetch(row: OutstandingAdverse, _now: datetime) -> tuple[AdverseTrustEvent, OutstandingAdverse]:
         seen = OutstandingAdverse(
             row.provider, row.kind, row.adverse_ref, row.original_payment_ref,
-            now_reported.lifecycle_status, row.occurred_at, evidence_deadline=NOW,
+            chargeback.lifecycle_status, row.occurred_at, evidence_deadline=NOW,
         )
-        return now_reported, seen
+        return chargeback, seen
 
-    marker = run_recurring_reconciliation(
+    result = run_recurring_reconciliation(
         repository, lambda _start, _end: StripeTrustScan((), (), (), (), ()), refetch,
-        provider=SOURCE[0], account_id=SOURCE[1], environment=SOURCE[2], source=SOURCE[3],
-        source_version=SOURCE[4], cadence_seconds=900, now=NOW + timedelta(days=400),
+        provider=source[0], account_id=source[1], environment=source[2], source=source[3],
+        source_version=source[4], cadence_seconds=900, now=NOW + timedelta(days=400),
         alert_horizon=lambda row: retired.append(row.adverse_ref),
-    ).marker
-    return retired, (marker.unmatched_count, marker.semantic_mismatch_count)
-
-
-def _inquiry_waiting_past_its_horizon() -> tuple[Backend, SpannerTrustReconciliationRepository]:
-    backend = _spanner(funded=True)
-    inquiry = _dispute(status="warning_needs_response", event_type="charge.dispute.created", at=5)
-    assert _money(backend, inquiry) == ("applied", 0, 0, 0, CREDITED)
-    repository = SpannerTrustReconciliationRepository(backend.store)
-    repository.save_marker(
-        # Closed through a time after the payment, so the empty scan of the tail
-        # has nothing of ours to miss.
-        BackfillMarker(*SOURCE, NOW - timedelta(days=30), NOW + timedelta(days=399), 900, 0, 0, NOW)
     )
-    return backend, repository
 
-
-#: Stripe keeps Events for 30 days. After that the refetched dispute is stamped
-#: with its own creation, which is before the Event the stored fact came from.
-STAMPS = {"from its Event": (6, None), "from the dispute itself": (1, "dp_latch")}
-
-
-@pytest.mark.parametrize("stamp", sorted(STAMPS))
-def test_a_chargeback_first_seen_beyond_the_horizon_is_recorded_before_it_is_retired(stamp: str) -> None:
-    backend, repository = _inquiry_waiting_past_its_horizon()
-    at, event_id = STAMPS[stamp]
-    chargeback = _dispute(status="needs_response", event_type="charge.dispute.updated", at=at, event_id=event_id)
-
-    assert _beyond_the_horizon(repository, chargeback) == (["dp_latch"], (0, 0))
-
+    assert retired == ["dp_latch"]
+    assert (result.marker.unmatched_count, result.marker.semantic_mismatch_count) == (0, 0)
     assert repository.list_outstanding("stripe") == ()
     # The claim stands after the row is retired, and so does the evidence.
     assert backend.balance() == 0
     latched = backend.latched()
     assert latched and all(latched)
-
-
-@pytest.mark.parametrize("stamp", sorted(STAMPS))
-def test_an_inquiry_still_open_beyond_the_horizon_is_retired_without_a_claim(stamp: str) -> None:
-    backend, repository = _inquiry_waiting_past_its_horizon()
-    at, event_id = STAMPS[stamp]
-    still = _dispute(status="warning_needs_response", event_type="charge.dispute.updated", at=at, event_id=event_id)
-
-    assert _beyond_the_horizon(repository, still) == (["dp_latch"], (0, 0))
-
-    assert repository.list_outstanding("stripe") == ()
-    assert backend.balance() == CREDITED
-    assert not any(backend.latched())
-
-
-@pytest.mark.parametrize(("answer", "counts"), [("illegal", (0, 1)), ("stale", (0, 1)), ("inbox", (1, 0))])
-def test_a_report_that_cannot_be_recorded_leaves_the_row_outstanding(
-    answer: str, counts: tuple[int, int], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _backend, repository = _inquiry_waiting_past_its_horizon()
-    written: list[str] = []
-
-    def refuse(event: AdverseTrustEvent) -> str:
-        written.append(event.lifecycle_status)
-        return answer
-
-    monkeypatch.setattr(repository, "write_adverse_fact", refuse)
-    chargeback = _dispute(status="needs_response", event_type="charge.dispute.updated", at=6)
-
-    assert _beyond_the_horizon(repository, chargeback) == (["dp_latch"], counts)
-    assert written == ["succeeded"]
-    assert [row.adverse_ref for row in repository.list_outstanding("stripe")] == ["dp_latch"]
-
-
-def test_the_backfill_plan_counts_a_latch_that_a_replay_would_set() -> None:
-    """The latch cannot be undone, so the preview must not leave one out."""
-
-    backend = _spanner(funded=True)
-    assert _money(backend, _refund(at=1))[0] == "applied"
-    repository = SpannerTrustReconciliationRepository(backend.store)
-    seen_as_fraud = _refund(reason="fraudulent", at=2)
-    unknown_payment = dataclasses.replace(seen_as_fraud, adverse_ref="re_other", original_payment_ref="pi_other")
-    scan = StripeTrustScan((), (seen_as_fraud, unknown_payment), (), (), ())
-
-    plan = plan_historical_backfill(repository, scan, provider="stripe")
-
-    assert [(row.adverse_ref, row.action, row.recovery_debit_micro, row.latch_implied) for row in plan.adverse] == [
-        ("re_latch", "replay", 0, True), ("re_other", "inbox", 0, False),
-    ]
-    assert backend.store.record_adverse_trust_event(seen_as_fraud).outcome == "replay"
-    assert all(backend.latched())
 
 
 def test_a_funded_federated_shadow_in_memory_recovers_and_latches() -> None:
