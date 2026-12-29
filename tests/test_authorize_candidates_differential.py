@@ -319,13 +319,19 @@ def _reference_context_candidates(candidates: Any, body: GatewayAuthorizeRequest
 
 
 # Misspellings the matrix sends, each with the one listed model it differs from
-# in case and separators alone.
-NEAR_MISSES = {
+# in case and separators alone. A pool has no route of its own and is not named.
+NEAR_MISSES: dict[str, str | None] = {
     "openai/gpt-oss-20-b": "openai/gpt-oss-20b",
     "OpenAI/GPT_OSS_20B": "openai/gpt-oss-20b",
     "openai/text-embedding-3.small": "openai/text-embedding-3-small",
-    "trustedrouter/Auto_": "trustedrouter/auto",
+    "trustedrouter/Auto_": None,
 }
+
+
+def _unknown_model(model_id: str) -> str:
+    meant = NEAR_MISSES.get(model_id)
+    hint = f"Did you mean {meant}?" if meant else "GET /v1/models lists the exact IDs"
+    return f"Unknown model: {model_id}. {hint}"
 
 
 def _reference_refusal(model_ids: tuple[str, ...], route_type: str | None) -> HTTPException | None:
@@ -344,10 +350,8 @@ def _reference_refusal(model_ids: tuple[str, ...], route_type: str | None) -> HT
         if route_type != "decide":
             if model is not None:
                 text = f"Model does not support chat completions: {model_id}"
-            elif model_id in NEAR_MISSES:
-                text = f"Unknown model: {model_id}. Did you mean {NEAR_MISSES[model_id]}?"
             else:
-                text = f"Unknown model: {model_id}. GET /v1/models lists the exact IDs"
+                text = _unknown_model(model_id)
         elif model is not None and model.supports_decide:
             text = f"Decision model {model_id} takes no variant suffix or fallback models"
         elif model is not None:
@@ -683,10 +687,10 @@ def test_the_memory_store_matrix_is_byte_identical(monkeypatch: pytest.MonkeyPat
     assert {400, 403, 501} <= set(statuses)
 
 
-@pytest.mark.parametrize("typed,meant", NEAR_MISSES.items())
+@pytest.mark.parametrize("typed", NEAR_MISSES)
 @pytest.mark.parametrize("route_type", ["chat.completions", "responses", "messages", "embeddings"])
 def test_a_misspelt_name_is_refused_as_it_was_typed(
-    typed: str, meant: str, route_type: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    typed: str, route_type: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
     # The matrix compares requests after both sides resolved the name, so it
     # cannot see a name that begins to resolve. This holds the typed name.
@@ -694,7 +698,7 @@ def test_a_misspelt_name_is_refused_as_it_was_typed(
                               "memory", monkeypatch, caplog))
     error = outcome["detail"]["error"]
     assert (outcome["status"], error["type"], error["message"]) == (
-        400, "model_not_supported", f"Unknown model: {typed}. Did you mean {meant}?",
+        400, "model_not_supported", _unknown_model(typed),
     )
 
 

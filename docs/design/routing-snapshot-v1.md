@@ -867,9 +867,9 @@ It passes to Python, with the reason, and never guesses:
   (`canonical_router_model_id` rewrites these to `decisionmodelsio`, which
   `router_prefix_rewrites` does not carry); an empty or non-printable-ASCII
   model string.
-- A model the snapshot does not list. Python may know the name as an alias
-  the snapshot does not carry; it refuses any other as unknown and names the
-  listed model the ID was probably meant to be, from its whole catalog.
+- A model the snapshot does not list. Python may know the name (an alias, or a
+  model of another kind) and answers from its whole catalog; a name it does not
+  know either it refuses as unknown, with a near miss named.
 - `provider` fields and spellings outside the list above: a `max_price`
   spelling **max_price** names, `preferred_max_latency`,
   `preferred_min_throughput` when not null, a

@@ -17,7 +17,6 @@ from fastapi import HTTPException
 from trusted_router import routing
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, Model
 from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
-from trusted_router.catalog_data import NAMED_DECISION_MODEL_PROVIDERS, PRIVATE_PROXY_MODEL_TARGETS
 from trusted_router.config import Settings
 from trusted_router.routes import catalog as catalog_routes
 
@@ -68,17 +67,18 @@ def test_a_near_miss_is_refused_and_names_the_listed_id(
 @pytest.mark.parametrize("resolver", CHAT_RESOLVERS)
 @pytest.mark.parametrize("typed", ["nope/unknown-model", "vendor/solar-v4-2-flash", "other/solar-v4-1-flash", "solar-v4.1-flash",
                                    "vendor/solar-v4-1-flash版", "vendor/solar-v4-1 -flash",
-                                   # A long s and a Kelvin sign turn into s and k when folded.
-                                   "vendor/\u017folar-v4-1-flash", "vendor/solar-v4-1-fla\u017fh"])
+                                   # The long s and the Kelvin sign become s and k when folded.
+                                   "vendor/\u017folar-v4-1-flash", "vendor/\u212ailo-4"])
 def test_any_other_name_points_to_the_list(
     add: Callable[..., Model], resolver: Resolver, typed: str,
 ) -> None:
     add("vendor/solar-v4-1-flash")
+    add("vendor/kilo-4")
     assert _refusal(resolver, typed) == f"Unknown model: {typed}. {LIST}"
 
 
 @pytest.mark.parametrize("hidden", [{"internal_only": True}, {"on_sale": False}])
-def test_only_an_offered_model_is_named(add: Callable[..., Model], hidden: dict[str, Any]) -> None:
+def test_only_a_model_on_sale_is_named(add: Callable[..., Model], hidden: dict[str, Any]) -> None:
     add("vendor/solar-v4-1-flash", **hidden)
     typed = "vendor/solar-v4.1-flash"
     assert _refusal(routing.chat_route_endpoint_candidates, typed) == f"Unknown model: {typed}. {LIST}"
@@ -106,32 +106,19 @@ def test_two_equally_near_models_are_not_guessed_between(add: Callable[..., Mode
     assert _refusal(routing.chat_route_endpoint_candidates, typed) == f"Unknown model: {typed}. {LIST}"
 
 
-@pytest.mark.parametrize("typed,meant", [
-    # A pool and a named decision model have no route of their own.
-    ("trustedrouter/Auto", "trustedrouter/auto"),
-    ("trustedrouter/trev-1-0", "trustedrouter/trev-1.0"),
-])
-def test_a_model_served_by_others_is_named(typed: str, meant: str) -> None:
-    assert _refusal(routing.chat_route_endpoint_candidates, typed) == f"Unknown model: {typed}. Did you mean {meant}?"
-
-
-def test_a_named_decision_model_nothing_can_serve_is_not_named(monkeypatch: pytest.MonkeyPatch) -> None:
-    typed, meant = "trustedrouter/oev-1-0", "trustedrouter/oev-1.0"
-    resolver = routing.chat_route_endpoint_candidates
-    assert _refusal(resolver, typed) == f"Unknown model: {typed}. Did you mean {meant}?"
-    backing, chain = PRIVATE_PROXY_MODEL_TARGETS[meant], NAMED_DECISION_MODEL_PROVIDERS[meant]
-    for endpoint_id, route in list(MODEL_ENDPOINTS.items()):
-        if route.model_id == backing and route.provider in chain:
-            monkeypatch.delitem(MODEL_ENDPOINTS, endpoint_id)
-    assert _refusal(resolver, typed) == f"Unknown model: {typed}. {LIST}"
+@pytest.mark.parametrize("typed", ["trustedrouter/Auto", "trustedrouter/trev-1-0", "trustedrouter/archimedes-1-0",
+                                   "trustedrouter/polyphemus-1-0"])
+def test_a_name_served_by_other_models_is_left_to_the_list(typed: str) -> None:
+    assert any(routing._loose_spelling(model_id) == routing._loose_spelling(typed) for model_id in MODELS)
+    assert _refusal(routing.chat_route_endpoint_candidates, typed) == f"Unknown model: {typed}. {LIST}"
 
 
 def test_every_named_model_is_on_the_public_list() -> None:
     public = {shape["id"] for shape in catalog_routes._current_catalog_payload().shapes}
-    offered = {model.id for model in MODELS.values() if routing._is_offered(model)}
-    assert offered <= public
-    # Positive control: nearly all of the list can be named, the pools included.
-    assert len(offered) > 0.9 * len(public) and "trustedrouter/auto" in offered
+    named = {model.id for model in MODELS.values() if routing._has_own_route(model)}
+    assert named <= public
+    # Positive control: nearly all of the list can be named.
+    assert len(named) > 0.9 * len(public)
 
 
 def test_a_model_that_exists_keeps_the_old_answer() -> None:

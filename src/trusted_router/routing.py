@@ -45,7 +45,6 @@ from trusted_router.catalog import (
     endpoints_for_model,
     is_publicly_listed,
     meta_candidate_models,
-    model_to_openrouter_shape,
     request_model,
 )
 from trusted_router.catalog_aliases import is_listing_alias
@@ -340,27 +339,31 @@ def _loose_spelling(model_id: str) -> str:
     return model_id.lower().translate(_SEPARATORS)
 
 
-def _is_offered(model: Model) -> bool:
-    """Whether GET /v1/models lists this ID with a route, by that list's own rule."""
-    facts = model_to_openrouter_shape(model)["trustedrouter"]
+def _has_own_route(model: Model) -> bool:
+    """Whether GET /v1/models lists this ID and it is served by its own routes.
+
+    A pool, or a name served through another model, has none: what it can serve
+    depends on other models, so the hint leaves those to the list.
+    """
     return (
-        isinstance(facts, dict)
-        and not facts["internal_only"]
-        and bool(facts["prepaid_available"] or facts["byok_available"])
+        is_publicly_listed(model)
         and not is_listing_alias(model.id, MODELS)
+        and model.id not in PRIVATE_PROXY_MODEL_TARGETS
+        and model.id not in META_MODEL_IDS
+        and bool(endpoints_for_model(model.id))
     )
 
 
 def _unknown_model_error(model_id: str) -> HTTPException:
     """Refuse an ID that is no model, and name the one it was probably meant to be.
 
-    The hint is about the name alone: the one offered ID that differs only in
-    case and separators. Whether that model fits the request is for the next
+    The hint is about the name alone: the one ID with a route of its own that
+    differs only in case and separators. Whether that model fits the request is for the next
     request to find out, which gets its own answer. Two such IDs are not
     chosen between. Every model ID is ASCII, so no other spelling is near one.
     """
     spelling = _loose_spelling(model_id) if model_id.isascii() else None
-    meant = [model.id for model in MODELS.values() if _loose_spelling(model.id) == spelling and _is_offered(model)]
+    meant = [model.id for model in MODELS.values() if _loose_spelling(model.id) == spelling and _has_own_route(model)]
     hint = f"Did you mean {meant[0]}?" if len(meant) == 1 else "GET /v1/models lists the exact IDs"
     return api_error(400, f"Unknown model: {model_id}. {hint}", ErrorType.MODEL_NOT_SUPPORTED)
 
