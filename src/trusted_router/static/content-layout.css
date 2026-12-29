@@ -809,7 +809,9 @@ table.content-reference,
     gap: var(--content-gap);
   }
 
-  .content-document {
+  /* Only inside a reader. On its own the document is a child of the page grid,
+     where row 1 belongs to the page title. */
+  .content-reader > .content-document {
     grid-column: 1;
     grid-row: 1;
   }
