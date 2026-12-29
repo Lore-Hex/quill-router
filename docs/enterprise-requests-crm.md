@@ -15,10 +15,10 @@ It is off, and stays off until every step below is done.
    `SECURITY_PACK`.
 2. Create a Twenty role that can read, create and update People and nothing
    else, and an API key with that role.
-3. Add Twenty to `SYSTEM_SUBPROCESSORS` in `src/trusted_router/content/legal.py`
-   and give the notice the subprocessor page promises. It would receive
-   visitors' addresses. `tests/test_subprocessor_disclosure.py` refuses the
-   switch without the entry.
+3. Twenty is on the public subprocessor list (`SYSTEM_SUBPROCESSORS` in
+   `src/trusted_router/content/legal.py`), since it would receive visitors'
+   addresses. Check that the entry still says what is sent.
+   `tests/test_subprocessor_disclosure.py` refuses the switch without it.
 4. Put `TWENTY_API_KEY=` in the private deployment key file and run the
    reviewed secret sync. Do not commit the value.
 5. Set `TR_TWENTY_ENTERPRISE_ENABLED=true` in `scripts/deploy/rollout.sh` and
