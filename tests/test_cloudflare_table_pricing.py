@@ -36,9 +36,9 @@ def test_public_prices_need_private_inventory_and_verified_usage(monkeypatch, tm
         if case == "conflict":
             monkeypatch.setattr(cf, "fetch_html", lambda url: pytest.fail("unnecessary HTML price lookup"))
             props["price"].append({"unit": "per M input tokens", "price": 3})
-    monkeypatch.setattr(cf, "_account_catalog", lambda *a: {"result": [
+    monkeypatch.setattr(cf, "_account_catalog", lambda *a: ({"result": [
         {"name": NATIVE, "task": "Text Generation", "properties": props},
-    ]})
+    ]}, {}))
     calls = []
 
     def post(url, *, headers, json, **kwargs):
@@ -115,10 +115,10 @@ def catalog(monkeypatch, tmp_path):
             for native, (prompt, output, on_sale) in committed.items()
         ]}))
         monkeypatch.setattr(cf, "fetch_html", lambda url: table)
-        monkeypatch.setattr(cf, "_account_catalog", lambda *a: {"result": [
+        monkeypatch.setattr(cf, "_account_catalog", lambda *a: ({"result": [
             {"name": native, "task": "Text Generation", "properties": {"context_length": 1000, **properties}}
             for native, properties in quotes.items()
-        ]})
+        ]}, {}))
         result = cf.fetch()
         cf.write_provider_manifest(result)
         rows = {row["upstream_id"]: row for row in json.loads(cf.MANIFEST_PATH.read_text())["models"]}
