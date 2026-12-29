@@ -70,7 +70,7 @@ is let in too, whatever the switch for its streams says.
 **Images.** `input_modalities` with nothing but `text` and `image` no longer keeps
 a ticket from a request. Audio, video and `null` do, as today.
 
-**What stays out**: `/v1/messages` (step 15), decide, embeddings, speech,
+**What stays out**: `/v1/messages` (step 15 has the same rule for it), decide, embeddings, speech,
 transcription, fetch, video, and streams of strict keys. Abliterate's estimated usage
 and Featherless's quote stay out too: each has frozen prices and a reason of its own,
 which the settle and the answer to authorize go by.
