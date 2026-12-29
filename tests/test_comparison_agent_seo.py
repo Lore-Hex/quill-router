@@ -60,4 +60,8 @@ def test_client_examples_keep_protocols_and_secrets_separate(client: TestClient)
     keys = client.get("/coding-agent-api-keys").text
     assert 'wire_api = "responses"' in keys
     assert 'env_key = "TRUSTEDROUTER_API_KEY"' in keys
+    # Codex offers its hosted web search tool by default, which the gateway refuses. The key is
+    # top level, so it has to come before the first table.
+    config = keys.split('model_provider = "trustedrouter"', 1)[1]
+    assert 'web_search = "disabled"' in config.split("[model_providers.trustedrouter]", 1)[0]
     assert "Tab completion" in keys
