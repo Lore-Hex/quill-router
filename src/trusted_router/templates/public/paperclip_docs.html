@@ -5,7 +5,7 @@
 <div class="content-document" data-content-toc>
 <p><a href="https://github.com/paperclipai/paperclip">Paperclip</a> is an open-source app for running a team of AI agents. It connects to TrustedRouter through its custom API connections, so one TrustedRouter key can serve its Codex, Claude Code, OpenCode and Hermes agents. We followed these steps in Paperclip 2026.1221.0 on <time datetime="2026-12-29">December 29, 2026</time>.</p>
 <section class="content-section" id="why"><h2>Why run Paperclip on TrustedRouter</h2>
-<p>Agents in Paperclip run for a long time without you. One TrustedRouter key gives them {{ public_catalog_claim() }}, on one bill, with <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a> on the key. You also choose <a href="/who-can-see-your-data">which providers may see a prompt</a>, including zero data retention and end-to-end encrypted routes.</p>
+<p>Agents in Paperclip run for a long time without you. One TrustedRouter key gives them {{ public_catalog_claim() }}, on one bill, with <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a> on the key. You also choose <a href="/who-can-see-your-data">which providers may see a prompt</a>. Codex, OpenCode and Hermes agents can also use the zero data retention and end-to-end encrypted routes.</p>
 </section>
 <section class="content-section" id="connection"><h2>Pick the connection for your agent</h2>
 <p>Each kind of agent speaks one API format, and Paperclip has a connection for each format. The base URL is different for Claude Code.</p>
@@ -39,7 +39,7 @@
 <section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
 <ul>
 <li><strong>401:</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
-<li><strong>404 from a Claude Code agent:</strong> remove <code>/v1</code> from the end of the base URL.</li>
+<li><strong>404 from a Claude Code agent:</strong> the base URL ends in <code>/v1</code>. Add a new connection without it.</li>
 <li><strong>The connection is missing from the agent's list:</strong> its API format does not match the agent. Check the first table.</li>
 <li><strong>Wrong URL saved:</strong> reconnecting only replaces the key. Add a new connection with the right URL.</li>
 </ul>
