@@ -82,6 +82,7 @@ from trusted_router.auth import settings_from_request
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.internal import gateway
+from trusted_router.storage import InMemoryStore
 from trusted_router.storage_gcp_authorize import _dispose_open_transaction
 from trusted_router.storage_gcp_channel_failover import ChannelProbe, FailoverChannel
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
@@ -185,6 +186,33 @@ def test_the_work_ends_before_the_caller_stops_waiting(
     # The next request has its own time.
     assert _post(client, "key", path=path).status_code == 200
     assert seen == [pytest.approx(budget, abs=1e-6), pytest.approx(20.0, abs=1e-6)]
+
+
+@pytest.mark.parametrize("surface", ["combined", "internal"])
+@pytest.mark.parametrize("version", ["", "/v1"])
+@pytest.mark.parametrize("kind", ["heartbeat", "settle", "refund"])
+def test_only_an_authorize_ends_when_its_caller_stops_waiting(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, kind: str, version: str, surface: str
+) -> None:
+    """What was served is booked, a hold is given back and a stream goes on,
+    however little time the gateway had left when it asked."""
+    seen: list[float | None] = []
+
+    def looked_up(_store: InMemoryStore, _authorization_id: str) -> None:
+        seen.append(shared_rpc_budget_remaining())
+
+    monkeypatch.setattr(InMemoryStore, "get_gateway_authorization", looked_up)
+    client = _app(service_surface=surface)
+    body: dict[str, Any] = {"authorization_id": "gwauth_none"}
+    if kind == "heartbeat":
+        body |= {
+            "seq": 1, "started_at_ms": 1, "selected_endpoint_id": "route", "elapsed_ms": 1, "stream": True,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    for told in ({}, {"X-TR-Time-Left-Ms": "0"}, {"X-TR-Time-Left-Ms": "7500"}):
+        answer = client.post(f"{version}/internal/gateway/{kind}", json=body, headers=told)
+        assert answer.status_code == 404, answer.text
+    assert seen == [20.0, 20.0, 20.0]
 
 
 @pytest.mark.parametrize("path", PATHS)
