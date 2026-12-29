@@ -189,8 +189,8 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     "muna": "provider-access-unavailable",
     # December 29, 2026: Inception shut down the Mercury API after December 28
     # (https://docs.inceptionlabs.ai/support/wind-down.md), and every chat
-    # request answers 401. The hold stops new requests while earlier ones can
-    # still settle or refund.
+    # request answers 401. This hold stopped new requests, and earlier ones
+    # settled, before its models were removed.
     "inception": "provider-access-unavailable",
 }
 # Lightning revoked platform access during its October 16 security incident.

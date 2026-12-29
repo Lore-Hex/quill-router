@@ -3238,6 +3238,7 @@ def _hero_model_name(model: Model) -> str:
 # and "never": public-page copy avoids them.
 HERO_FREE_TO_START = STARTER_CREDIT_OFFER[:1].upper() + STARTER_CREDIT_OFFER[1:]
 HERO_BRING_YOUR_OWN_KEY = "Bring your own key"
+HERO_NOT_ON_OFFER = "Not on offer today"
 _HERO_STARTER = "One key "
 
 
@@ -3559,6 +3560,10 @@ def _provider_hero(provider: Provider, credits_model_count: int) -> tuple[str, s
         reach = f"reaches all {credits_model_count} {name} models, with the privacy posture shown on every route."
     elif credits_model_count == 1:
         reach = f"reaches the {name} model, with its privacy posture shown on the route."
+    elif not provider.supports_byok:
+        return HERO_NOT_ON_OFFER, (
+            f"TrustedRouter has no {name} models on offer right now, on credits or on your own key."
+        )
     else:
         return HERO_BRING_YOUR_OWN_KEY, (
             f"Bring your own {name} key and route {name} models through TrustedRouter "

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from scripts.pricing import refresh
 from trusted_router import provider_lifecycle
@@ -27,3 +28,11 @@ def test_mercury_3_retires_with_inception_and_names_no_replacement() -> None:
 def test_the_hourly_refresh_no_longer_reads_inception() -> None:
     assert "inception" not in refresh.PROVIDER_SLUGS
     assert "inception" in refresh.RETIRED_PROVIDER_SLUGS
+
+
+def test_the_provider_page_offers_neither_credits_nor_your_own_key(client: Any) -> None:
+    page = client.get("/providers/inception")
+    assert page.status_code == 200
+    assert "TrustedRouter has no Inception Labs models on offer right now" in page.text
+    assert "Bring your own Inception Labs key" not in page.text
+    assert "shut down its Mercury API" in page.text

@@ -2838,7 +2838,6 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "sambanova",
         "arcee",
         "perceptron-inc",
-        "inception",
         "io-net",
         "tencent",
         "scaleway",
