@@ -5432,11 +5432,14 @@ differences:
   cause: it names its authorization, whose row says `leased_messages` or
   `leased_not_streaming`, and each step's comparisons and its hundredth are counted
   apart. Two that change in one release have the same S and E, and the settles are
-  taken once and read twice, with `--messages` and with `--not-streaming`. Each read
-  holds every settle too, so a fault in either's blocks both. But each has its own
-  thousand and its own ten of the hundredth, and one that is short of them holds back
-  its own next size and not the other's. A fault stops the step that its row names,
-  and both when its cause is in what they share or is not known yet.
+  taken once and read twice, with `--messages` and with `--not-streaming`. Do both
+  reads before either size is closed off. Each holds every settle's comparison, so a
+  difference in either's blocks both. But only the read of a step finds an end of its
+  own that is not allowed yet (an `answered` or an `asked.<reason>`), and one found
+  blocks both too. Each has its own thousand and its own ten of the hundredth, and one
+  that is short of them holds back its own next size and not the other's. A fault
+  stops the step that its row names, and both when its cause is in what they share or
+  is not known yet.
 - **Gateway tickets.** The gateway asks for tickets on `/v1/messages` with
   `X-TR-Settlement-Mode: async-v1`. That release may go out before or after the
   router and node release; while the percent is `0`, authorize answers
