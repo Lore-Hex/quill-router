@@ -1,0 +1,202 @@
+"""Publish a real price rise without a person typing it in.
+
+The price gate (scripts/check_price_spike.py) stops every rise of 2x or more,
+because a misread price looks the same. Until 2026-12-29 only a person could
+let one through, by adding its exact values to a list in that file. That list
+grew to over 200 entries, each of them a real rise, and a provider whose rise
+nobody had entered yet kept its whole price list as it was: four providers were
+stuck that way on that day, one of them for 1.8 days, each over a single model.
+
+A rise below MAX_CONFIRMED_RATIO is now confirmed when the provider's own price
+API (PRICE_FEEDS) has stated exactly this price for the model in every refresh
+for about three hours. A glitch or a price that jumps for one hour is gone by
+then. A lower price of that provider for the model on OpenRouter stops it, if
+the refresh got one from there.
+
+Everything else waits for a person as before: a price read from a web page (a
+reader that takes the wrong column takes it every hour), one that depends on
+the prompt's length, one that the reader did not just read (kept from the last
+refresh, guessed, or filled in from OpenRouter), larger rises, falls of 100x or
+more, and two prices that go to 0. The provider keeps its committed prices
+meanwhile.
+
+The refresh runs once an hour in a new job, so what it has read so far travels
+in a file, beside the quarantine state in the ``price-quarantine`` workflow
+artifact, which only workflow runs can write. TR_PRICE_RISES names the
+directory: ``pending.json`` is read at the start and replaced at the end, and
+``confirmed.json`` tells the workflow's price gate what this run confirmed.
+Without that directory nothing is confirmed. A lost, unreadable or old file
+starts the three hours again, and so does a refresh that failed: the workflow
+saves nothing of it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Iterable, Iterator
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+from scripts.check_price_spike import CACHED_SUFFIX, Change, SpikingRoute, route_provider
+from scripts.pricing.base import ProviderPricingResult
+from trusted_router.model_aliases import _OPENROUTER_MODEL_ID_ALIASES, _ROUTER_MODEL_ID_ALIASES
+
+# Refreshes start about an hour apart, some of them early: the fourth reading.
+CONFIRM_AFTER = timedelta(hours=2, minutes=30)
+# A longer time between two readings means that a refresh in between read none.
+MAX_GAP = timedelta(minutes=100)
+# Prices are read in microdollars per million tokens, and compared per token.
+MICRODOLLARS_PER_M = Decimal(10**12)
+
+# The readers (scripts/pricing/providers) that take every token price as a
+# number from the provider's own API. A reader of a web page, or one that fills
+# in a price from a page or from its own source code, does not belong here.
+PRICE_FEEDS = frozenset({
+    "abliteration", "aion_labs", "akashml", "baseten", "cerebras", "chutes", "coralbricks", "crusoe", "deepinfra",
+    "doubleword", "engy", "friendli", "gmi", "greenference", "hetzner", "inceptron", "io_net", "jina", "lyber",
+    "makora", "morph", "muna", "nebius", "neurometric", "nextbit", "nextbit_eu", "onton", "particle", "pearl",
+    "primalabs", "river", "sail_research", "sambanova", "telnyx", "tinfoil", "together", "venice", "wafer", "zero_g",
+})
+
+
+class PriceRises:
+    def __init__(self, listed_models: Iterable[object], directory: Path | None, now: datetime) -> None:
+        self._listed = _lowest_listed(listed_models)
+        self._directory = directory
+        self._now = now
+        # Since when every refresh has read a rise, and when the last one did.
+        self._before = _load(directory / "pending.json") if directory else {}
+        self._pending: dict[Change, tuple[datetime, datetime]] = {}
+        self.confirmed: dict[Change, str] = {}
+
+    @classmethod
+    def of_this_run(cls, listed_models: Iterable[object]) -> PriceRises:
+        """With the state TR_PRICE_RISES names, at the time the workflow loaded it."""
+        directory = os.environ.get("TR_PRICE_RISES", "")
+        try:
+            now = datetime.fromisoformat(os.environ["TR_PRICE_QUARANTINE_AT"])
+        except (KeyError, ValueError):
+            now = datetime.now(UTC)
+        return cls(listed_models, Path(directory) if directory else None, now if now.tzinfo else datetime.now(UTC))
+
+    def waits(self, slug: str, result: ProviderPricingResult, route: SpikingRoute) -> SpikingRoute | None:
+        """ROUTE with what it waits for added to its reasons, or None when every
+        one of its rises is confirmed. SLUG is the reader, RESULT what it just read."""
+        if not route.rises or self._directory is None:
+            return route
+        waiting = {change: self._waits(slug, result, change) for change in route.rises}
+        if not any(waiting.values()):
+            return None
+        said = [f"{dim}{' cached' * name.endswith(CACHED_SUFFIX)} {why or 'needs no approval'}"
+                for (name, dim, _, _), why in waiting.items()]
+        return SpikingRoute(route, (*route.reasons, *said), route.rises)
+
+    def _waits(self, slug: str, result: ProviderPricingResult, change: Change) -> str | None:
+        route, dim, _old, new = change
+        base = route.removesuffix(CACHED_SUFFIX)
+        model_id = base.partition(" [")[0]
+        dim = "input_cache_read" if base != route else dim
+        if slug not in PRICE_FEEDS or _just_read(result, model_id).get(dim) != new:
+            return "waits for an approval: no price API confirms it"
+        listed = self._listed.get((_model(model_id), route_provider(base), dim))
+        if listed is not None and listed < new:
+            return f"waits for an approval: OpenRouter lists {listed}"
+
+        since, last = self._before.get(change, (self._now, self._now))
+        if not timedelta(0) <= self._now - last <= MAX_GAP:
+            since = self._now
+        self._pending[change] = since, self._now
+        said = f"its price API has said so since {since:%Y-%m-%dT%H:%MZ}"
+        if self._now - since < CONFIRM_AFTER:
+            return f"waits about three hours: {said}"
+        self.confirmed[change] = said
+        return None
+
+    def record(self) -> None:
+        """Write what this run read for the next one, and what it confirmed for
+        the workflow's price gate. Without the second the gate stops the run."""
+        if self._directory is None:
+            return
+        self._directory.mkdir(parents=True, exist_ok=True)
+        (self._directory / "confirmed.json").write_text(
+            json.dumps([_stated(change) for change in sorted(self.confirmed)], indent=2) + "\n", encoding="utf-8")
+        (self._directory / "pending.json").write_text(json.dumps(
+            [[*_stated(change), since.isoformat(), last.isoformat()]
+             for change, (since, last) in sorted(self._pending.items())], indent=2) + "\n", encoding="utf-8")
+
+
+def _stated(change: Change) -> list[str]:
+    return [str(part) for part in change]
+
+
+def _just_read(result: ProviderPricingResult, model_id: str) -> dict[str, Decimal]:
+    """The rates per token that the provider's API just stated for a model."""
+    price = result.prices.get(model_id)
+    if result.source != "api" or model_id in result.price_holds or price is None or len(price.tiers) != 1:
+        return {}
+    tier = price.tiers[0]
+    rates = {"prompt": tier.prompt_micro_per_m, "completion": tier.completion_micro_per_m,
+             "input_cache_read": tier.prompt_cached_micro_per_m}
+    return {dim: rate / MICRODOLLARS_PER_M for dim, rate in rates.items() if rate is not None}
+
+
+def _spelled(model_id: str) -> str:
+    """A model's name without its publisher, which has several names too, and separators."""
+    return re.sub(r"[^a-z0-9]", "", model_id.rpartition("/")[2].lower())
+
+
+_ALIASES = {_spelled(alias): _spelled(model_id)
+            for table in (_OPENROUTER_MODEL_ID_ALIASES, _ROUTER_MODEL_ID_ALIASES) for alias, model_id in table.items()}
+
+
+def _model(model_id: str) -> str:
+    """One name for those that we, the provider and OpenRouter have for a model."""
+    name = _spelled(model_id)
+    return _ALIASES.get(name, name)
+
+
+def _listed_rates(pricing: object) -> Iterator[tuple[str, Decimal]]:
+    """Every rate in OpenRouter's price of an endpoint: of any length, discount and override."""
+    if isinstance(pricing, list):
+        for part in pricing:
+            yield from _listed_rates(part)
+    for name, value in pricing.items() if isinstance(pricing, dict) else ():
+        if isinstance(value, (dict, list)):
+            yield from _listed_rates(value)
+        elif name in ("prompt", "completion", "input_cache_read"):
+            with suppress(ArithmeticError):
+                rate = Decimal(str(value))
+                if rate.is_finite() and rate >= 0:
+                    yield name, rate
+
+
+def _lowest_listed(models: Iterable[object]) -> dict[tuple[str, str | None, str], Decimal]:
+    """The lowest rate that OpenRouter lists for a model at a provider, in any
+    region or variant. It can only stop a rise, so one that is not for our
+    route costs an approval at most."""
+    lowest: dict[tuple[str, str | None, str], Decimal] = {}
+    for model in models:
+        if not isinstance(model, dict) or not isinstance(model.get("id"), str):
+            continue
+        for endpoint in model.get("endpoints") or []:
+            if isinstance(endpoint, dict):
+                for dim, rate in _listed_rates(endpoint.get("pricing")):
+                    key = (_model(model["id"]), str(endpoint.get("tr_provider_slug")), dim)
+                    lowest[key] = min(rate, lowest.get(key, rate))
+    return lowest
+
+
+def _load(path: Path) -> dict[Change, tuple[datetime, datetime]]:
+    try:
+        return {(str(route), str(dim), Decimal(old), Decimal(new)): (_utc(since), _utc(last))
+                for route, dim, old, new, since, last in json.loads(path.read_text(encoding="utf-8"))}
+    except (OSError, ValueError, TypeError, ArithmeticError):
+        return {}
+
+
+def _utc(text: str) -> datetime:
+    return datetime.fromisoformat(text).astimezone(UTC)
