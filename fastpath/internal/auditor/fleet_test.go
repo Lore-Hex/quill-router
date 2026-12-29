@@ -563,19 +563,26 @@ func TestAStaleLeasedWorkspaceIsTold(t *testing.T) {
 
 // TestEveryStaleWorkspaceIsTold: a pass that finds several workspaces stale, as
 // when no read of any is answered, tells each of them, one that has a lease and
-// one that has none, once the allowance configured is over and not before.
+// one that has none, one that was turned off since, once the allowance configured
+// is over and not before; a read of the workspaces due that fails on the way
+// takes nothing from the hours they have.
 func TestEveryStaleWorkspaceIsTold(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		f := newFleetFixture()
 		f.members.serving([]string{"node-a"})
 		f.store.due = []store.FleetWorkspace{{Workspace: "w-idle", Enabled: true}, {Workspace: "w-leased", Enabled: true, Leased: true},
-			{Workspace: "w-more", Enabled: true}, {Workspace: "w-sound", Enabled: true, Leased: true}}
+			{Workspace: "w-more", ChangedAt: f.clock.now()}, {Workspace: "w-sound", Enabled: true, Leased: true}}
 		no := errors.New("unavailable")
 		f.store.failing = map[string]error{"w-idle": no, "w-leased": no, "w-more": no}
 		fl := f.fleet(t, "node-a", func(c *FleetConfig) { c.Stale = 2 * time.Hour })
 		const failing = "the fleet audit's checks of the workspace have not all run at any try for "
 		for pass, stale := range []int{0, 0, 3, 3} {
 			before := len(f.told())
+			if pass > 0 {
+				f.store.dueErr = no
+				fl.round(context.Background())
+				f.store.dueErr = nil
+			}
 			fl.round(context.Background())
 			told, hours := slices.Sorted(slices.Values(f.told()[before:])), fmt.Sprintf("%dh0m0s", pass)
 			if want := []string{"fleet_audit_stale w-idle: " + failing + hours, "fleet_audit_stale w-leased: the fleet audit has not " +
@@ -592,7 +599,9 @@ func TestEveryStaleWorkspaceIsTold(t *testing.T) {
 }
 
 // TestANodeThatLeavesWaitsForNoRead: whichever read of the audit is under way
-// when the node stops is ended with it, no other begins, and nothing is told.
+// when the node stops is ended with it, no other begins, and nothing is told or
+// logged but the pass's lines, whose last counts the workspace whose checks
+// were cut short among the failed, as it was not audited.
 func TestANodeThatLeavesWaitsForNoRead(t *testing.T) {
 	order := []string{"due", "identity", "booked_usage", "sums", "bookings", "winners"}
 	for i, last := range order {
@@ -624,6 +633,10 @@ func TestANodeThatLeavesWaitsForNoRead(t *testing.T) {
 			}
 			if len(f.told()) != 0 || len(f.lines) != len(f.audit()) {
 				t.Errorf("told %q and logged %q", f.told(), f.lines)
+			}
+			if sums := f.summaries(); i == 0 && len(sums) != 0 || i > 0 && (len(sums) != 1 ||
+				!says(sums[0], "due=2 audited=0 leased_due=0 leased_audited=0 faults=0 failed=1 stale=0 complete=false")) {
+				t.Errorf("summaries %q", sums)
 			}
 		}))
 	}
@@ -675,12 +688,18 @@ func TestTheAuditGoesByItsConfiguration(t *testing.T) {
 		}
 	}))
 	t.Run("Progress", inBubble(func(t *testing.T) {
-		f := fixture(one, two)
+		leased := one
+		leased.Leased = true
+		f := fixture(leased, two)
+		f.store.problems = map[string][]string{"a": {"p0"}}
 		f.store.took = 2 * m // each of a workspace's four checks but the winners'
 		f.fleet(t, "node-a", func(c *FleetConfig) { c.Progress, c.Deadline = 8*m, h }).round(ctx)
-		_, at := f.auditAt()
+		lines, at := f.auditAt()
 		if len(at) != 3 || at[1].Sub(at[0]) != 8*m || at[2].Sub(at[0]) != 16*m {
-			t.Errorf("wrote its lines at %v, want one between after eight minutes", at)
+			t.Fatalf("wrote its lines at %v, want one between after eight minutes", at)
+		}
+		if !says(lines[1], "due=2 audited=1 leased_due=1 leased_audited=1 faults=1 failed=0 stale=0 complete=false ended=false") {
+			t.Errorf("the line between: %q", lines[1])
 		}
 	}))
 	t.Run("Check", inBubble(func(t *testing.T) {
@@ -1176,6 +1195,10 @@ func TestAClosedLeasesWinnersAreReadOnce(t *testing.T) {
 			live[1], store.LeaseBooking{LeaseID: "live-c", Version: 1})
 		f.store.leases["w"] = grown
 		pass("one closed", []string{"live-b", "live-c", "live-a"})
+		// What is kept is the closed ones there, not the one that went.
+		if got, want := slices.Sorted(maps.Keys(fl.checked["w"])), slices.Sorted(slices.Values(append(ids(closed[1:]), "live-a"))); !slices.Equal(got, want) {
+			t.Fatalf("remembers %q, want %q", got, want)
+		}
 		pass("and is read once", []string{"live-b", "live-c"})
 		// A list that can't be read leaves what was checked as it was.
 		f.store.onCheck = func(_ context.Context, check, workspace string) error {
@@ -1191,6 +1214,12 @@ func TestAClosedLeasesWinnersAreReadOnce(t *testing.T) {
 		}
 		f.store.onCheck = nil
 		pass("the list back", []string{"live-b", "live-c"})
+		// So does a read of the workspaces due that fails.
+		f.store.dueErr = errors.New("unavailable")
+		f.clock.advance(time.Hour)
+		fl.round(ctx)
+		f.store.dueErr = nil
+		pass("the workspaces due read again", []string{"live-b", "live-c"})
 		for what, change := range map[string]func(*store.LeaseBooking){
 			"the version": func(l *store.LeaseBooking) { l.Version++ },
 			"consumed":    func(l *store.LeaseBooking) { l.Consumed++ },
@@ -1270,6 +1299,14 @@ func TestAWinnersFaultIsToldAtEveryPass(t *testing.T) {
 		// So is it when the read that fails had found nothing.
 		f.store.wrong = map[string]string{"closed-21": "p21"}
 		pass("a read that fails and finds nothing", "p21", "audited=0 leased_due=0 leased_audited=0 faults=1 failed=1 ", all[20:40], all[60:])
+		// And a problem that only the read that fails had found, before any other.
+		f.store.onRead = func(_ context.Context, leases []string) error {
+			if leases[0] == "closed-20" {
+				return errors.New("unavailable")
+			}
+			return nil
+		}
+		pass("the first read fails with what it found", "p21", "audited=0 leased_due=0 leased_audited=0 faults=1 failed=1 ", all[20:40])
 		f.store.onRead, f.store.wrong = nil, nil
 		pass("mended", "", "audited=1 leased_due=0 leased_audited=0 faults=0 failed=0 ", all[20:40], all[60:])
 		pass("and read once", "", "audited=1 leased_due=0 leased_audited=0 faults=0 failed=0 ")

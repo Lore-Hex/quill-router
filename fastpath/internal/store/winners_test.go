@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/spanner"
 	"cloud.google.com/go/spanner/apiv1/spannerpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -20,7 +21,8 @@ import (
 )
 
 // TestTheWinnersOfTheLeasesNamed, on the emulator: of a workspace's leases, an
-// open one and a closed one whose packs agree with their rows, one that
+// open one and a closed one whose packs agree with their rows, one closed and
+// retired whose row books more than they charge, one that
 // decides an authorization twice and one whose row books more than its packs
 // charge, CheckLeaseWinners finds the problems of those named and no other,
 // each whichever others are named with it and in whatever order; none for an
@@ -49,6 +51,19 @@ func TestTheWinnersOfTheLeasesNamed(t *testing.T) {
 	elsewhere := booked(seedWorkspace(t, 1000), 1, 1)
 	execLease(t, closed, closeIt)
 	execLease(t, closedMore, closeIt)
+	// Its work is done as well, so its row may go: it has closed and retired
+	// between two passes, and its packs are there to be checked all the same.
+	if ok, err := s.MarkPackDone(ctx, closedMore, 1); err != nil || !ok {
+		t.Fatalf("its pack marked: %v %v", ok, err)
+	}
+	var retiredAt spanner.NullTime
+	row, err := shared.Single().ReadRow(ctx, "tr_lease", closedMore.key(), []string{"retire_at"})
+	if err == nil {
+		err = row.Column(0, &retiredAt)
+	}
+	if err != nil || !retiredAt.Valid {
+		t.Fatalf("the closed lease with its work done: retired at %v, %v", retiredAt, err)
+	}
 	execLease(t, closedMore, `UPDATE tr_lease SET consumed = consumed + 1 WHERE workspace_id = @w AND lease_id = @l`)
 	execLease(t, more, `UPDATE tr_lease SET consumed = consumed + 2 WHERE workspace_id = @w AND lease_id = @l`)
 	// A lease that books, and has no pack at all.
