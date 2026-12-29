@@ -19,11 +19,11 @@
 <section class="content-section" id="setup"><h2>Add the connection</h2>
 <ol>
 <li>Create a key in <a href="/console/api-keys">Console → API Keys</a>. Set a spend limit on it, since agents run unattended.</li>
-<li>In Paperclip, open <strong>Connectors</strong>, find the connection from the table above, and choose <strong>Connect</strong>.</li>
-<li>Enter the base URL and paste your TrustedRouter key.</li>
-<li>Under <strong>Model IDs</strong>, list the models you want to offer, separated by commas. Paperclip does not load the model list from a custom connection, so copy the IDs from the <a href="/models">catalog</a>.</li>
-<li>Open <strong>Agents</strong>, choose the agent, then <strong>Harness / Runtime</strong>. Pick the new connection and a model.</li>
-<li>Choose <strong>Run test</strong>. Saving a connection does not check the key, so this is the first real request.</li>
+<li>In Paperclip, open <strong>Plugins</strong>, search for the connection from the table above, and choose <strong>Connect</strong>.</li>
+<li>Paste the base URL into <strong>Provider URL</strong>. Leave <strong>Authentication</strong> on <strong>Bearer token</strong>, paste your TrustedRouter key into <strong>API key</strong>, and choose <strong>Connect</strong>.</li>
+<li>Open <strong>Agents</strong>, choose the agent, then <strong>Harness / Runtime</strong>. Under <strong>Connection</strong>, pick the one named <strong>Company api.trustedrouter.com</strong>. If the agent already has its own login, choose <strong>Choose a managed connection</strong> first.</li>
+<li>Under <strong>Model</strong>, type a model ID from the <a href="/models">catalog</a>. Paperclip does not load the list from a custom connection, so it shows "No models found" until you type one.</li>
+<li>Choose <strong>Run test</strong>. Saving a connection does not check the key, so this is the first real request. When it passes, choose <strong>Save changes</strong>.</li>
 </ol>
 <p>To use more than one kind of agent, add one connection for each API format. They can share the same key.</p>
 </section>
