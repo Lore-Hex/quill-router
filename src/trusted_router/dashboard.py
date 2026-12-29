@@ -365,6 +365,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/freefall",
     "/docs/open-multi-agent",
     "/docs/capy",
+    "/docs/paperclip",
     "/docs/cline",
     "/docs/strix",
     "/docs/coder",
@@ -1875,6 +1876,20 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Can each open-multi-agent agent use a different TrustedRouter model?",
              "Yes. Set model on each agent, such as deepseek/deepseek-v4.1-flash for a writer and "
              "openai/gpt-6.1-terra for a reviewer. They share the TrustedRouter endpoint and key."),
+        ),
+    ),
+    "docs/paperclip": PublicPage(
+        template="public/paperclip_docs.html",
+        title="Paperclip with TrustedRouter: setup and models",
+        description="Connect Paperclip's Codex, Claude Code, OpenCode and Hermes agents to TrustedRouter: which connection to pick, the base URL for each, and model IDs.",
+        faq_items=(
+            ("How do I use TrustedRouter in Paperclip?",
+             "In Plugins, add a custom API connection with your TrustedRouter key: Responses API for "
+             "Codex or Chat Completions API for OpenCode and Hermes, both with base URL "
+             "https://api.trustedrouter.com/v1. Then pick that connection on the agent."),
+            ("Which base URL do Claude Code agents in Paperclip need?",
+             "Use the Messages API connection with https://api.trustedrouter.com and no /v1, because "
+             "Claude Code adds /v1/messages itself."),
         ),
     ),
     "docs/capy": PublicPage(
@@ -7772,6 +7787,8 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "OpenAI-compatible provider setup for the voice and screen agent, CLI and macOS app.",
         f"- [open-multi-agent with TrustedRouter](https://{domain}/docs/open-multi-agent): "
         "provider openai with a baseURL, per-agent models and an egress allowlist.",
+        f"- [Paperclip with TrustedRouter](https://{domain}/docs/paperclip): "
+        "custom connections for Codex, Claude Code, OpenCode and Hermes agents, with the base URL for each.",
         f"- [Capy with TrustedRouter](https://{domain}/docs/capy): "
         "custom endpoint setup for the hosted agent platform, adding models by ID, and privacy pools.",
         f"- [Cline with TrustedRouter](https://{domain}/docs/cline): "
