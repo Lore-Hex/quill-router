@@ -80,9 +80,9 @@ def test_a_refresh_that_failed_or_never_ran_starts_the_wait_again(tmp_path: Path
     assert _refreshes(tmp_path / "gap", [NEW] * 6, hours=[0, 1, 3, 4, 5, 6]) == [False] * 5 + [True]
     assert _refreshes(tmp_path / "late", [NEW] * 5, hours=[0, 1.1, 2.6, 2.7, 9]) == [False, False, True, True, False]
     # The limits: 100 minutes between two readings, two and a half hours in all.
-    assert _refreshes(tmp_path / "just", [NEW] * 3, hours=[0, 1, 2.65]) == [False, False, True]
-    assert _refreshes(tmp_path / "over", [NEW] * 3, hours=[0, 1, 2.7]) == [False] * 3
-    assert _refreshes(tmp_path / "soon", [NEW] * 3, hours=[0, 1, 2.45]) == [False] * 3
+    for minutes, published in (([0, 50, 150], True), ([0, 50, 149], False), ([0, 60, 161], False)):
+        directory = tmp_path / str(minutes[-1])
+        assert _refreshes(directory, [NEW] * 3, hours=[minute / 60 for minute in minutes]) == [False, False, published]
     # Refreshes started by hand do not shorten the wait.
     assert _refreshes(tmp_path / "hand", [NEW] * 4, hours=[0, 0.1, 0.2, 0.3]) == [False] * 4
 
@@ -150,6 +150,7 @@ def test_a_lower_price_on_openrouter_stops_the_rise(tmp_path: Path, listed: list
     ("mistralai/mistral-small-3.2-24b-instruct-2506", "mistralai/mistral-small-3.2-24b-instruct"),
     ("deepseek-ai/DeepSeek-V3.2", "deepseek/deepseek-v3.2"),
     ("deepseek/deepseek-v4-1-flash-1214", "deepseek/deepseek-v4.1-flash-1214"),
+    ("mistralai/mistral-small-3-2-24b-instruct", "mistralai/mistral-small-3.2-24b-instruct"),
 ])
 def test_openrouters_other_name_for_a_model_counts_too(tmp_path: Path, ours: str, theirs: str) -> None:
     waiting = PriceRises(_listed({"prompt": str(OLD)}, model=theirs), tmp_path, START).waits(
@@ -167,7 +168,9 @@ def test_openrouters_output_and_cached_prices_stop_a_rise_too(
 ) -> None:
     read = _read(ModelPrice(77_000, 300_000, prompt_cached_micro_per_m=5_000))
     others = {"prompt": "0", "completion": "0", "input_cache_read": "0"}
-    for pricing, stops in ((listed, True), ({dim: rate for dim, rate in others.items() if dim not in listed}, False)):
+    unrelated = {dim: rate for dim, rate in others.items() if dim not in listed}
+    for pricing, stops in ((listed, True), (unrelated, False),
+                           ({"prompt_tiers": [unrelated, listed]}, True), ({"completion_tiers": [listed]}, True)):
         waiting = PriceRises(_listed(pricing), tmp_path, START).waits("together", read, route)
         assert waiting is not None and ("OpenRouter lists" in waiting.reasons[-1]) is stops
 
@@ -391,7 +394,7 @@ def test_a_held_provider_publishes_its_whole_list_once_the_rise_has_lasted(
     assert not together.passes_without_confirmation
     out = capsys.readouterr().out
     assert refresh.HELD_FOR_REVIEW_HEADING not in out
-    assert ("Price rises published without an approval (scripts/pricing/price_rises.py):\n"
+    assert ("Price rises confirmed without an approval (scripts/pricing/price_rises.py):\n"
             f"  {MODEL} [together::{MODEL}] prompt: 3.1E-8 → 7.7E-8; "
             "its price API has said so since 2026-12-29T12:40Z\n") in out
     # It is the published price now, and nothing waits.

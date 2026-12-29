@@ -2163,7 +2163,7 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
         if _result_slug_for_provider(route_provider(change[0]) or "", change[0].partition(" [")[0]) not in held
     ):
         print()
-        print("Price rises published without an approval (scripts/pricing/price_rises.py):")
+        print("Price rises confirmed without an approval (scripts/pricing/price_rises.py):")
         for (route, dim, old, new), why in published:
             print(f"  {route} {dim}: {old} → {new}; {why}")
     review_holds = _price_review_holds(results, held)

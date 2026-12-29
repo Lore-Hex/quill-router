@@ -38,11 +38,12 @@ import re
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from itertools import product
 from pathlib import Path
 
 from scripts.check_price_spike import CACHED_SUFFIX, Change, SpikingRoute, route_provider
 from scripts.pricing.base import ProviderPricingResult
-from trusted_router.model_aliases import canonical_openrouter_model_id, canonical_router_model_id
+from trusted_router.model_aliases import _OPENROUTER_MODEL_ID_ALIASES, _ROUTER_MODEL_ID_ALIASES
 
 # Refreshes start about an hour apart, some of them early: the fourth reading.
 CONFIRM_AFTER = timedelta(hours=2, minutes=30)
@@ -100,7 +101,7 @@ class PriceRises:
         model_id = base.partition(" [")[0]
         dim = "input_cache_read" if base != route else dim
         if slug not in PRICE_FEEDS or _just_read(result, model_id).get(dim) != new:
-            return "waits for an approval: no price API states this price"
+            return "waits for an approval: no price API confirms it"
         listed = self._listed.get((_model(model_id), route_provider(base), dim))
         if listed is not None and listed < new:
             return f"waits for an approval: OpenRouter lists {listed}"
@@ -143,16 +144,24 @@ def _just_read(result: ProviderPricingResult, model_id: str) -> dict[str, Decima
     return {dim: rate / MICRODOLLARS_PER_M for dim, rate in rates.items() if rate is not None}
 
 
+def _spelled(model_id: str) -> str:
+    """A model's name without its publisher, which has several names too, and separators."""
+    return re.sub(r"[^a-z0-9]", "", model_id.rpartition("/")[2].lower())
+
+
+_ALIASES = {_spelled(alias): _spelled(model_id)
+            for table in (_OPENROUTER_MODEL_ID_ALIASES, _ROUTER_MODEL_ID_ALIASES) for alias, model_id in table.items()}
+
+
 def _model(model_id: str) -> str:
-    """One name for the names that we, the provider and OpenRouter have for a
-    model: without the publisher, which has several too, and separators."""
-    name = canonical_router_model_id(canonical_openrouter_model_id(model_id)).rpartition("/")[2]
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    """One name for those that we, the provider and OpenRouter have for a model."""
+    name = _spelled(model_id)
+    return _ALIASES.get(name, name)
 
 
 def _lowest_listed(models: Iterable[object]) -> dict[tuple[str, str | None, str], Decimal]:
     """The lowest rate that OpenRouter lists for a model at a provider, in any
-    region or variant and with any discount. It can only stop a rise, so one
+    region or variant, at any length and with any discount. It can only stop a rise, so one
     that is not for our route costs an approval at most."""
     lowest: dict[tuple[str, str | None, str], Decimal] = {}
     for model in models:
@@ -160,9 +169,12 @@ def _lowest_listed(models: Iterable[object]) -> dict[tuple[str, str | None, str]
             continue
         for endpoint in model.get("endpoints") or []:
             pricing = endpoint.get("pricing") if isinstance(endpoint, dict) else None
-            for dim in ("prompt", "completion", "input_cache_read") if isinstance(pricing, dict) else ():
+            if not isinstance(pricing, dict):
+                continue
+            tiers = [*(pricing.get("prompt_tiers") or ()), *(pricing.get("completion_tiers") or ())]
+            for stated, dim in product((pricing, *tiers), ("prompt", "completion", "input_cache_read")):
                 try:
-                    rate = Decimal(str(pricing.get(dim)))
+                    rate = Decimal(str(stated.get(dim)))
                 except ArithmeticError:
                     continue
                 key = (_model(model["id"]), str(endpoint.get("tr_provider_slug")), dim)
