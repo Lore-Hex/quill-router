@@ -423,7 +423,9 @@ jobs:
             done
             cp /tmp/price-quarantine-previous/price-quarantine.json /tmp/price-quarantine.json
             mkdir -p /tmp/price-rises
-            if [ -f /tmp/price-quarantine-previous/price-rises.json ]; then
+            # A second attempt at this run may follow a first one that read
+            # another price, which its own artifact would say.
+            if [ "${GITHUB_RUN_ATTEMPT}" = 1 ] && [ -f /tmp/price-quarantine-previous/price-rises.json ]; then
               cp /tmp/price-quarantine-previous/price-rises.json /tmp/price-rises/pending.json
             fi
             echo "Loaded the provider quarantine saved by run ${run}"

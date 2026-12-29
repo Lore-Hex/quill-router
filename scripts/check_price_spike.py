@@ -51,6 +51,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from collections.abc import Collection, Iterator
 from decimal import Decimal
@@ -1178,6 +1179,7 @@ PricePair = tuple[RoutePrices, RoutePrices]
 # One rate's change: its route, "prompt" or "completion", and the exact values.
 Change = tuple[str, str, Decimal, Decimal]
 CACHED_SUFFIX = " cached-input"
+_TOKEN_ROUTE = re.compile(r"\S+ \[\S+\]")
 # A manifest row's token prices, each compared with its own side or tier.
 TOKEN_PRICES = frozenset(
     {"input_token_price_per_m", "output_token_price_per_m", "cached_input_token_price_per_m", "price_tiers"})
@@ -1646,8 +1648,10 @@ def _failures(
                 if all(cur in also for cur in now):
                     yield route, now, []
                     continue
-        # A confirmation is for a route's one price, as its provider states it.
-        plain = not tier and base not in before_tiers and base not in after_tiers and route in after
+        # A confirmation is for a route's one price per token, as its provider
+        # states it. A price per request, image and so on has its name after the route.
+        plain = (_TOKEN_ROUTE.fullmatch(base) is not None and route in after
+                 and base not in before_tiers and base not in after_tiers)
         found = [failure for cur in now
                  for failure in _compare(route, prev, cur, spike, drop, confirmed if plain else None)]
         yield route, now, list(dict.fromkeys(found))

@@ -23,16 +23,18 @@ meanwhile.
 The refresh runs once an hour in a new job, so what it has read so far travels
 in a file, beside the quarantine state in the ``price-quarantine`` workflow
 artifact, which only workflow runs can write. TR_PRICE_RISES names the
-directory: ``pending.json`` is read at the start and replaced at the end, and
-``confirmed.json`` tells the workflow's price gate what this run confirmed.
-Without that directory nothing is confirmed. A lost, unreadable or old file
-starts the three hours again.
+directory: ``pending.json`` is taken away at the start and written at the end,
+so a refresh that fails in between passes nothing on, and ``confirmed.json``
+tells the workflow's price gate what this run confirmed. Without that directory
+nothing is confirmed. A lost, unreadable or old file starts the three hours
+again.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -66,7 +68,7 @@ class PriceRises:
         self._directory = directory
         self._now = now
         # Since when every refresh has read a rise, and when the last one did.
-        self._before = _load(directory / "pending.json") if directory else {}
+        self._before = _take(directory / "pending.json") if directory else {}
         self._pending: dict[Change, tuple[datetime, datetime]] = {}
         self.confirmed: dict[Change, str] = {}
 
@@ -80,24 +82,24 @@ class PriceRises:
             now = datetime.now(UTC)
         return cls(listed_models, Path(directory) if directory else None, now if now.tzinfo else datetime.now(UTC))
 
-    def waits(self, result: ProviderPricingResult, route: SpikingRoute) -> SpikingRoute | None:
+    def waits(self, slug: str, result: ProviderPricingResult, route: SpikingRoute) -> SpikingRoute | None:
         """ROUTE with what it waits for added to its reasons, or None when every
-        one of its rises is confirmed. RESULT is what this refresh read."""
+        one of its rises is confirmed. SLUG is the reader, RESULT what it just read."""
         if not route.rises or self._directory is None:
             return route
-        waiting = [why for change in route.rises if (why := self._waits(result, change))]
+        waiting = [f"{change[1]} {why}" for change in route.rises if (why := self._waits(slug, result, change))]
         return SpikingRoute(route, (*route.reasons, *waiting), route.rises) if waiting else None
 
-    def _waits(self, result: ProviderPricingResult, change: Change) -> str | None:
+    def _waits(self, slug: str, result: ProviderPricingResult, change: Change) -> str | None:
         route, dim, _old, new = change
         base = route.removesuffix(CACHED_SUFFIX)
         model_id = base.partition(" [")[0]
         dim = "input_cache_read" if base != route else dim
-        if _read_from_a_feed(result, model_id).get(dim) != new:
+        if slug not in PRICE_FEEDS or _just_read(result, model_id).get(dim) != new:
             return "waits for an approval: no price API states this price"
         listed = self._listed.get((_model(model_id), route_provider(base), dim))
         if listed is not None and listed < new:
-            return f"waits for an approval: OpenRouter lists {dim} {listed}"
+            return f"waits for an approval: OpenRouter lists {listed}"
 
         since, last = self._before.get(change, (self._now, self._now))
         if not timedelta(0) <= self._now - last <= MAX_GAP:
@@ -126,11 +128,10 @@ def _stated(change: Change) -> list[str]:
     return [str(part) for part in change]
 
 
-def _read_from_a_feed(result: ProviderPricingResult, model_id: str) -> dict[str, Decimal]:
-    """The rates per token that the provider's price API just stated for a model."""
+def _just_read(result: ProviderPricingResult, model_id: str) -> dict[str, Decimal]:
+    """The rates per token that the provider's API just stated for a model."""
     price = result.prices.get(model_id)
-    if (result.source != "api" or result.slug not in PRICE_FEEDS or model_id in result.price_holds
-            or price is None or len(price.tiers) != 1):
+    if result.source != "api" or model_id in result.price_holds or price is None or len(price.tiers) != 1:
         return {}
     tier = price.tiers[0]
     rates = {"prompt": tier.prompt_micro_per_m, "completion": tier.completion_micro_per_m,
@@ -140,8 +141,9 @@ def _read_from_a_feed(result: ProviderPricingResult, model_id: str) -> dict[str,
 
 def _model(model_id: str) -> str:
     """One name for the names that we, the provider and OpenRouter have for a
-    model. Publishers have several too, and one provider sells one such model."""
-    return canonical_router_model_id(canonical_openrouter_model_id(model_id)).rpartition("/")[2].lower()
+    model: without the publisher, which has several too, and separators."""
+    name = canonical_router_model_id(canonical_openrouter_model_id(model_id)).rpartition("/")[2]
+    return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
 def _lowest_listed(models: Iterable[object]) -> dict[tuple[str, str | None, str], Decimal]:
@@ -165,10 +167,12 @@ def _lowest_listed(models: Iterable[object]) -> dict[tuple[str, str | None, str]
     return lowest
 
 
-def _load(path: Path) -> dict[Change, tuple[datetime, datetime]]:
+def _take(path: Path) -> dict[Change, tuple[datetime, datetime]]:
     try:
+        text = path.read_text(encoding="utf-8")
+        path.unlink()
         return {(str(route), str(dim), Decimal(old), Decimal(new)): (_utc(since), _utc(last))
-                for route, dim, old, new, since, last in json.loads(path.read_text(encoding="utf-8"))}
+                for route, dim, old, new, since, last in json.loads(text)}
     except (OSError, ValueError, TypeError, ArithmeticError):
         return {}
 

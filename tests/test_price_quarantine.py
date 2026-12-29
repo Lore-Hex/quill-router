@@ -2692,8 +2692,10 @@ def test_quarantine_runs_only_after_a_failed_snapshot_ci_and_resaves_state() -> 
     assert recompute["run"].startswith("gh workflow run refresh-prices.yml --ref main")
 
 
-@pytest.mark.parametrize("rises", [True, False], ids=["rises", "none"])
-def test_the_waiting_price_rises_travel_with_the_quarantine_to_the_next_run(tmp_path: Path, rises: bool) -> None:
+@pytest.mark.parametrize(("rises", "attempt"), [(True, 1), (True, 2), (False, 1)], ids=["rises", "rerun", "none"])
+def test_the_waiting_price_rises_travel_with_the_quarantine_to_the_next_run(
+    tmp_path: Path, rises: bool, attempt: int,
+) -> None:
     steps = workflow_steps()
     keep, save = (step(steps, name)["run" if name.startswith("Keep") else "with"] for name in (
         "Keep the active provider quarantine", "Save the provider quarantine for the next run"))
@@ -2725,9 +2727,10 @@ def test_the_waiting_price_rises_travel_with_the_quarantine_to_the_next_run(tmp_
     assert {path.parent for path in saved} == {first / "price-quarantine-save"}
     assert [path.name for path in saved if path.exists()] == ["price-rises.json"] * rises
     (first / "price-quarantine-save/price-quarantine.json").write_text('{"quarantined": []}')
-    bash(load, second, SAVED=str(first / "price-quarantine-save"), PREVIOUS=str(second / "price-quarantine-previous"))
+    bash(load, second, GITHUB_RUN_ATTEMPT=str(attempt), SAVED=str(first / "price-quarantine-save"), PREVIOUS=str(second / "price-quarantine-previous"))
     pending = second / "price-rises/pending.json"
-    assert pending.exists() is rises and (not rises or pending.read_text() == "[1]")
+    # A run's second attempt starts without them.
+    assert pending.exists() is (rises and attempt == 1) and (not pending.exists() or pending.read_text() == "[1]")
 
 
 def test_the_price_gate_reads_the_rises_the_refresh_confirmed() -> None:

@@ -52,7 +52,8 @@ def _refreshes(directory: Path | None, prices: list[Decimal | None], *, slug: st
     published = []
     for hour, price in zip(hours or range(len(prices)), prices, strict=True):
         rises = PriceRises(listed or [], directory, START + timedelta(hours=hour))
-        waiting = price and rises.waits(_read(ModelPrice(_micro(price), 1), slug=slug, source=source), _spike(price))
+        read = _read(ModelPrice(_micro(price), 1), slug=slug.replace("_", "-"), source=source) if price else None
+        waiting = read and price and rises.waits(slug, read, _spike(price))
         published.append(price is not None and waiting is None)
         assert set(rises.confirmed) == ({(ROUTE, "prompt", OLD, price)} if published[-1] else set())
         rises.record()
@@ -65,13 +66,20 @@ def test_a_price_api_that_repeats_the_rise_for_about_three_hours_confirms_it(tmp
     assert _refreshes(tmp_path, [NEW] * 5) == [False, False, False, True, True]
 
 
+def test_a_reader_goes_by_the_name_of_its_module(tmp_path: Path) -> None:
+    # What it returns has the provider's name: io-net, aion-labs and so on.
+    assert _refreshes(tmp_path, [NEW] * 4, slug="io_net") == [False, False, False, True]
+
+
 @pytest.mark.parametrize("between", [None, NEW * 2, NEW * Decimal("1.01"), OLD * 2])
 def test_an_hour_without_exactly_this_price_starts_the_wait_again(tmp_path: Path, between: Decimal | None) -> None:
     assert _refreshes(tmp_path, [NEW, NEW, NEW, between, NEW, NEW, NEW, NEW]) == [False] * 7 + [True]
 
 
 def test_a_refresh_that_failed_or_never_ran_starts_the_wait_again(tmp_path: Path) -> None:
-    # A failed refresh saves the state it was given, so nothing in it changes.
+    assert _refreshes(tmp_path / "failed", [NEW] * 3) == [False] * 3
+    PriceRises([], tmp_path / "failed", START + timedelta(hours=2.5))  # It ended before it could record.
+    assert _refreshes(tmp_path / "failed", [NEW], hours=[3]) == [False]
     assert _refreshes(tmp_path / "gap", [NEW] * 6, hours=[0, 1, 3, 4, 5, 6]) == [False] * 5 + [True]
     assert _refreshes(tmp_path / "late", [NEW] * 5, hours=[0, 1.1, 2.6, 2.7, 9]) == [False, False, True, True, False]
     # Refreshes started by hand do not shorten the wait.
@@ -81,7 +89,7 @@ def test_a_refresh_that_failed_or_never_ran_starts_the_wait_again(tmp_path: Path
 def test_nothing_changes_without_the_state_between_runs() -> None:
     assert _refreshes(None, [NEW] * 5) == [False] * 5
     route = _spike()
-    assert PriceRises([], None, START).waits(_read(ModelPrice(77_000, 1)), route) is route
+    assert PriceRises([], None, START).waits("together", _read(ModelPrice(77_000, 1)), route) is route
 
 
 @pytest.mark.parametrize(("slug", "source"), [
@@ -132,11 +140,27 @@ def test_a_lower_price_on_openrouter_stops_the_rise(tmp_path: Path, listed: list
 @pytest.mark.parametrize(("ours", "theirs"), [
     ("mistralai/mistral-small-3.2-24b-instruct-2506", "mistralai/mistral-small-3.2-24b-instruct"),
     ("deepseek-ai/DeepSeek-V3.2", "deepseek/deepseek-v3.2"),
+    ("deepseek/deepseek-v4-1-flash-1214", "deepseek/deepseek-v4.1-flash-1214"),
 ])
 def test_openrouters_other_name_for_a_model_counts_too(tmp_path: Path, ours: str, theirs: str) -> None:
     waiting = PriceRises(_listed({"prompt": str(OLD)}, model=theirs), tmp_path, START).waits(
-        _read(ModelPrice(77_000, 1), model=ours), _spike(route=f"{ours} [together:together:x]"))
-    assert waiting is not None and waiting.reasons == ("reason", f"waits for an approval: OpenRouter lists prompt {OLD}")
+        "together", _read(ModelPrice(77_000, 1), model=ours), _spike(route=f"{ours} [together:together:x]"))
+    assert waiting is not None and waiting.reasons == (
+        "reason", f"prompt waits for an approval: OpenRouter lists {OLD}")
+
+
+@pytest.mark.parametrize(("route", "listed"), [
+    (_spike(Decimal("3E-7"), dim="completion"), {"completion": "2.9E-7"}),
+    (_spike(Decimal("5E-9"), route=CACHED), {"input_cache_read": "4E-9"}),
+])
+def test_openrouters_output_and_cached_prices_stop_a_rise_too(
+    tmp_path: Path, route: SpikingRoute, listed: dict[str, str],
+) -> None:
+    read = _read(ModelPrice(77_000, 300_000, prompt_cached_micro_per_m=5_000))
+    others = {"prompt": "0", "completion": "0", "input_cache_read": "0"}
+    for pricing, stops in ((listed, True), ({dim: rate for dim, rate in others.items() if dim not in listed}, False)):
+        waiting = PriceRises(_listed(pricing), tmp_path, START).waits("together", read, route)
+        assert waiting is not None and ("OpenRouter lists" in waiting.reasons[-1]) is stops
 
 
 def test_a_contradicted_price_waits_the_full_time_once_openrouter_is_silent(tmp_path: Path) -> None:
@@ -149,9 +173,9 @@ def test_a_contradicted_price_waits_the_full_time_once_openrouter_is_silent(tmp_
 # --- It has to be the price that the API just stated ---------------------------
 
 def _waits_for_a_person(directory: Path, result: ProviderPricingResult, route: SpikingRoute) -> bool:
-    waiting = PriceRises([], directory, START).waits(result, route)
+    waiting = PriceRises([], directory, START).waits("together", result, route)
     assert waiting is not None
-    assert waiting.reasons[-1].startswith(("waits for an approval: no price API", "waits about three hours"))
+    assert "waits for an approval: no price API" in waiting.reasons[-1] or "waits about three hours" in waiting.reasons[-1]
     return "no price API" in waiting.reasons[-1]
 
 
@@ -182,11 +206,11 @@ def test_every_rise_of_a_route_has_to_be_confirmed_and_other_failures_never_are(
     assert _refreshes(tmp_path, [NEW] * 3) == [False] * 3
     rises = PriceRises([], tmp_path, START + timedelta(hours=3))
     read = _read(ModelPrice(77_000, 300_000))
-    waiting = rises.waits(read, both)
+    waiting = rises.waits("together", read, both)
     assert waiting is not None and waiting == ROUTE and waiting.reasons == (
-        "a", "b", "waits about three hours: its price API has said so since 2026-12-29T15:40Z")
+        "a", "b", "completion waits about three hours: its price API has said so since 2026-12-29T15:40Z")
     unknown = SpikingRoute(ROUTE, ("both prompt and completion went to 0",))
-    assert rises.waits(read, unknown) is unknown
+    assert rises.waits("together", read, unknown) is unknown
 
 
 def test_every_price_feed_is_a_reader_that_reads_no_page() -> None:
@@ -248,6 +272,12 @@ def test_only_the_one_price_that_a_route_states_can_be_confirmed() -> None:
     assert _rises_of(flat, risen) == [(ROUTE, "prompt", Decimal("1.4E-7"), Decimal("3E-7"))]
     # OpenRouter's price and our reading say nothing about the prompt's length.
     for before, after in ((flat, {**flat, **tiers}), ({**flat, **tiers}, {**risen, **dearer}), ({**flat, **tiers}, risen)):
+        assert check_price_spike.check(before, after)[0] and _rises_of(before, after) == []
+
+
+def test_a_price_per_request_is_not_confirmed_as_one_per_token() -> None:
+    for name in ("fixed_request_price_microdollars", "prices.sizes[0]"):
+        before, after = ({f"{ROUTE} {name}": {"prompt": rate, "completion": "0"}} for rate in ("0.000001", "0.000003"))
         assert check_price_spike.check(before, after)[0] and _rises_of(before, after) == []
 
 
@@ -365,7 +395,7 @@ def test_a_price_that_openrouter_contradicts_stays_held(
     together.listed[MODEL] = {"prompt": "0.000000031", "completion": "0.000004"}
     for _ in range(5):
         assert together.refreshed(77_000, 1_100_000)[MODEL] == "0.000000031"
-    assert "waits for an approval: OpenRouter lists prompt 3.1E-8" in capsys.readouterr().out
+    assert "prompt waits for an approval: OpenRouter lists 3.1E-8" in capsys.readouterr().out
     # From here on nothing speaks against it.
     del together.listed[MODEL]
     assert [together.refreshed(77_000, 1_100_000)[MODEL] for _ in range(4)] == ["0.000000031"] * 3 + ["0.000000077"]
