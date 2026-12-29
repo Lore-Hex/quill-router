@@ -29,8 +29,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const reserveEndpoint = 'https://trustedrouter.com/token-exchange/reserve';
   const cents = new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'});
+  const dollars = value => (Number.isInteger(value) ? money : cents).format(value);
   let reserveQuote = null;
   let reserveKey = '';
+  let reserveRun = 0; // Only the newest quote request may change the page.
   let reserveTimer;
   let checkingOut = false;
   const reserveEligible = () => selected('unit').value === 'blocks' && selected('underlying').value === 'index';
@@ -43,13 +45,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const key = eligible ? currentReserveKey() : '';
     if (key !== reserveKey) {
       reserveKey = key;
+      const run = ++reserveRun;
       reserveQuote = null;
       get('reserve-terms').checked = false;
       get('reserve-error').textContent = '';
       clearTimeout(reserveTimer);
       if (eligible) {
         get('reserve-price').textContent = 'Loading the current reservation quote…';
-        reserveTimer = setTimeout(() => void loadReservationQuote(key), 250);
+        reserveTimer = setTimeout(() => void loadReservationQuote(run), 250);
       }
     }
     get('reserve-button').disabled = !eligible || !reserveQuote || !get('reserve-terms').checked || checkingOut;
@@ -67,28 +70,42 @@ document.addEventListener('DOMContentLoaded', () => {
   // The index moves daily and this page is not rebuilt with it. The server that
   // charges the card holds the current prices, so when they differ from the ones
   // here, show its date and all four grades: together, or not at all.
-  async function showServerIndex(quote, key) {
-    const grades = ['AAA', 'A', 'B', 'C'];
-    const rows = await Promise.all(grades.map(grade => grade === quote.grade ? quote : fetchQuote(grade, 1)));
-    const day = new Date(`${quote.index_as_of}T00:00:00Z`);
-    // A release in progress can answer from two index days; never mix them.
-    if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== quote.index_as_of ||
-        rows.some((row, index) => row.grade !== grades[index] || row.index_as_of !== quote.index_as_of ||
-          !Number.isSafeInteger(row.list_price_cents) || row.list_price_cents <= 0)) {
+  const grades = ['AAA', 'A', 'B', 'C'];
+  let serverIndex = null; // One request for the four prices of a day, however often the choice changes.
+  function readServerIndex(day) {
+    if (!serverIndex || serverIndex.day !== day) {
+      const prices = Promise.all(grades.map(grade => fetchQuote(grade, 1)));
+      const reading = serverIndex = {day, prices};
+      prices.catch(() => { if (serverIndex === reading) serverIndex = null; });
+    }
+    return serverIndex.prices;
+  }
+
+  async function showServerIndex(quote, run) {
+    const iso = quote.index_as_of;
+    const rows = await readServerIndex(iso);
+    if (run !== reserveRun) return;
+    const day = new Date(`${iso}T00:00:00Z`);
+    // Everything is checked before anything changes. A release in progress can answer
+    // from two index days, and a cached page can lack the price labels.
+    const labels = grades.map(grade => get(`price-${grade}`));
+    if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== iso || labels.some(label => !label) ||
+        rows.some((row, index) => row.grade !== grades[index] || row.index_as_of !== iso ||
+          !Number.isSafeInteger(row.list_price_cents) || row.list_price_cents <= 0 ||
+          (row.grade === quote.grade && row.list_price_cents !== quote.list_price_cents))) {
+      serverIndex = null;
       throw new Error('Index prices are being updated. Reload this page in a few minutes, or book a call.');
     }
-    if (key !== reserveKey) return;
-    const labels = grades.map(grade => get(`price-${grade}`));
     rows.forEach((row, index) => {
       const price = row.list_price_cents / 100;
       flow.querySelector(`input[name="grade"][value="${row.grade}"]`).dataset.price = String(price);
-      labels[index].textContent = `$${price.toLocaleString('en-US')}`;
+      labels[index].textContent = dollars(price);
     });
-    get('as-of').dateTime = quote.index_as_of;
+    get('as-of').dateTime = iso;
     get('as-of').textContent = new Intl.DateTimeFormat('en-US', {dateStyle:'long', timeZone:'UTC'}).format(day);
   }
 
-  async function loadReservationQuote(key) {
+  async function loadReservationQuote(run) {
     const lots = get('blocks').valueAsNumber;
     if (!Number.isInteger(lots) || lots < 1) {
       get('reserve-price').textContent = 'Choose a positive whole number of lots.';
@@ -96,10 +113,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     try {
       const quote = await fetchQuote(selected('grade').value, lots);
-      if (key !== reserveKey) return;
+      if (run !== reserveRun) return;
       if (!showsIndexOf(quote)) {
-        await showServerIndex(quote, key);
-        if (key !== reserveKey) return;
+        await showServerIndex(quote, run);
+        if (run !== reserveRun) return;
       }
       const listCents = Math.round(Number(selected('grade').dataset.price) * 100);
       // Published prices are whole cents. Integer arithmetic mirrors the server's
@@ -127,7 +144,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const billedBy = document.documentElement?.dataset.billedBy;
       get('reserve-price').textContent = `${cents.format(perLot / 100)} per lot · ${quote.discount_bps / 100}% early-reservation discount · ${lots} lot${lots === 1 ? '' : 's'}: ${cents.format(subtotal / 100)} + ${cents.format(exchangeFee / 100)} NYTE exchange fee (${quote.exchange_fee_bps / 100}%) + ${cents.format(processingFee / 100)} card processing fee = ${cents.format(total / 100)} USD total${billedBy ? `, billed by ${billedBy}` : ''}. Index as of ${quote.index_as_of}. Up to ${quote.max_lots} lots by card; larger orders by call.`;
     } catch (error) {
-      if (key !== reserveKey) return;
+      if (run !== reserveRun) return;
       reserveQuote = null;
       get('reserve-price').textContent = error.message;
     }
@@ -235,7 +252,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     get('total').hidden = !showPrices || !get('blocks').validity.valid;
     if (!get('total').hidden) {
-      get('total').textContent = `Indicative total: ${money.format(quantity * Number(selected('grade').dataset.price))} USD · ${quantity.toLocaleString('en-US')} × 1B-token blocks over the selected term. As of ${get('as-of').textContent}. Indicative, not an executable quote.`;
+      get('total').textContent = `Indicative total: ${dollars(quantity * Number(selected('grade').dataset.price))} USD · ${quantity.toLocaleString('en-US')} × 1B-token blocks over the selected term. As of ${get('as-of').textContent}. Indicative, not an executable quote.`;
     } else {
       get('total').textContent = 'Pricing is discussed on the call. No indicative total is shown for throughput, a specific model, or an undecided request.';
     }

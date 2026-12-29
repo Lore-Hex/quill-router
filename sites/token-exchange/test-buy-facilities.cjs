@@ -104,7 +104,7 @@ function setup(search = '', options = {}) {
   const input = value => { get('blocks').value = value; handlers.input({target:get('blocks')}); };
   const click = attr => handlers.click({target: {closest: () => ({hasAttribute: key => key === attr})}});
   const delta = value => handlers.click({target: {closest: () => ({hasAttribute: key => key === 'data-block-delta', dataset:{blockDelta:String(value)}})}});
-  return {get, radio, change, input, click, delta, prices, steps, events, location, buttons, timers, handlers};
+  return {nodes, get, radio, change, input, click, delta, prices, steps, events, location, buttons, timers, handlers};
 }
 
 for (const query of ['', '?facility=unlisted', '?facility=__proto__', '?facility=underwater%22%5D']) {

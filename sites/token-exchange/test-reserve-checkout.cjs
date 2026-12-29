@@ -132,6 +132,62 @@ const flush = async s => {
   moved.get('reserve-terms').checked=true;moved.handlers.change();
   await moved.get('reserve-button').click();
   assert.equal(moved.location.redirect,'https://checkout.stripe.com/c/pay/moved');
+  // A price with cents reads the same in the label and the total.
+  const withCents=setup('?step=2&unit=blocks&grade=A', {fetch:async url=>({ok:true,json:async()=>{
+    const saved=listed.A;listed.A=67855;
+    try { return newer(withCents,url); } finally { listed.A=saved; }
+  }})});
+  await settle(withCents);
+  assert.equal(withCents.get('price-A').textContent,'$678.55');
+  assert(withCents.get('total').textContent.includes('$678.55 USD'));
+  // A cached page without the price labels changes nothing and sells nothing.
+  const cached=setup('?step=2&unit=blocks&grade=A', {fetch:async url=>({ok:true,json:async()=>newer(cached,url)})});
+  const builtPrices=grades.map(grade=>cached.radio('grade',grade).dataset.price);
+  cached.nodes.delete('buy-price-C');
+  cached.get('reserve-terms').checked=true;
+  await settle(cached);
+  assert.deepEqual(grades.map(grade=>cached.radio('grade',grade).dataset.price),builtPrices);
+  assert.equal(cached.get('reserve-button').disabled,true);
+  assert(cached.get('reserve-price').textContent.includes('Reload'));
+  // An answer to an earlier visit to the same choice cannot replace the newer one, nor turn it off.
+  for (const late of ['older day','failure']) {
+    const held=[];
+    const again=setup('?step=2&unit=blocks&grade=A', {fetch:url=>new Promise(resolve=>held.push({url,resolve}))});
+    const answer=(request,day)=>request.resolve({ok:day!==null,json:async()=>{
+      const grade=new URL(request.url).searchParams.get('grade');
+      return newer(again,request.url,{[grade]:{index_as_of:day}});
+    }});
+    await flush(again); // The first A quote waits.
+    answer(held.shift(),'2031-02-27');
+    await settle(again);
+    const old=held.splice(0);
+    assert.equal(old.length,4);
+    again.change('grade','B');again.change('grade','A');
+    await flush(again);
+    answer(held.shift(),'2031-03-01');
+    await settle(again);
+    held.splice(0).forEach(request=>answer(request,'2031-03-01'));
+    await settle(again);
+    again.get('reserve-terms').checked=true;again.handlers.change();
+    assert.equal(again.get('reserve-button').disabled,false,late);
+    old.forEach(request=>answer(request,late==='failure'?null:'2031-02-27'));
+    await settle(again);
+    assert.equal(again.get('as-of').dateTime,'2031-03-01',late);
+    assert.equal(again.get('reserve-button').disabled,false,late);
+  }
+  // Changing the choice while the four prices load asks for them once.
+  const waiting=[];let asked=0;
+  const busy=setup('?step=2&unit=blocks&grade=A', {fetch:url=>{
+    asked+=1;
+    const answer={ok:true,json:async()=>newer(busy,url)};
+    return new URL(url).searchParams.get('lots')==='1'&&asked>1 ? new Promise(resolve=>waiting.push(()=>resolve(answer))) : Promise.resolve(answer);
+  }});
+  await settle(busy);
+  for (let lots=2;lots<=31;lots+=1) { busy.input(String(lots));await settle(busy); }
+  assert.equal(asked,31+4);
+  waiting.forEach(release=>release());
+  await settle(busy);
+  assert(busy.get('reserve-price').textContent.includes('31 lots'));
   // Mixed days, a bad price or an impossible day change nothing on the page and sell nothing.
   const everyGrade=change=>Object.fromEntries(grades.map(grade=>[grade,change]));
   for (const change of [{C:{index_as_of:'2031-02-28'}},{B:{list_price_cents:undefined}},{AAA:{list_price_cents:0}},
