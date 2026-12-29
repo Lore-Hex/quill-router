@@ -1,6 +1,7 @@
 package routingsnapshot
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -10,7 +11,7 @@ import (
 // each such id among the snapshot's alias targets. The evaluator does not
 // follow the listing; it hands the request to Python, in the primary model,
 // under a variant suffix and in the fallback list. Unlisted, the same id is
-// one Go refuses, so a listing is what keeps the two from disagreeing.
+// an unknown model, which Go hands to Python too, for a different reason.
 func TestAListedNativeIDPassesToPython(t *testing.T) {
 	const native, target = "claude-fixture-9-5", "deepseek/deepseek-v4-flash"
 	requests := map[string]func(*Request){
@@ -24,9 +25,8 @@ func TestAListedNativeIDPassesToPython(t *testing.T) {
 		req := baseRequest()
 		change(&req)
 		got := unlisted.Evaluate(req)
-		if got.Outcome != Refused || got.Refusal == nil || got.Refusal.Status != 400 ||
-			got.Refusal.Type != "model_not_supported" {
-			t.Errorf("%s, unlisted: want the 400 for an unknown model, got %+v %+v", name, got, got.Refusal)
+		if want := pass("model %q is not in the snapshot", native); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s, unlisted: want %+v, got %+v %+v", name, want, got, got.Refusal)
 		}
 		got = listed.Evaluate(req)
 		if got.Outcome != PassToPython || !strings.Contains(got.Reason, "resolves through a rule or alias outside the cohort") {

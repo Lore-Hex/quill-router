@@ -2,6 +2,7 @@ package routingsnapshot
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"testing"
@@ -80,6 +81,12 @@ func init() {
 		// A slug missing from the snapshot is not proof Python refuses it.
 		outsideTheCohort[model+"+group_alias"] = `provider "google-vertex" is not in the snapshot`
 		outsideTheCohort[model+"+unknown_provider"] = `provider "nope-provider" is not in the snapshot`
+	}
+	// Python's refusal can name the model an unknown ID was meant to be.
+	for _, model := range []string{"nope/unknown-model", "gpt-4.1"} {
+		for _, at := range []string{"@off_peak", "@peak", "@late"} {
+			outsideTheCohort[model+at] = fmt.Sprintf("model %q is not in the snapshot", model)
+		}
 	}
 	outsideTheCohort["route:images"] = `route type "images"`
 	// Python validates the whole list before looking up any item, so a blank

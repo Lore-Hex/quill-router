@@ -178,7 +178,7 @@ func withFields(t *testing.T, request json.RawMessage, fields map[string]any) []
 // estimate, the Stage D reason, or the refusal's status, type, message and
 // param) or is passed to Python for a reason with no request value in it;
 // none differs. The counts are the evaluator's (routing-snapshot-v1.md,
-// "What Go evaluates"): 180 answered and 71 refused alike, 19 passed.
+// "What Go evaluates"): 205 answered and 78 refused alike, 36 passed.
 func TestEveryRoutingCaseAgreesOrPasses(t *testing.T) {
 	h := goldenHeld(t)
 	classes := map[string]int{}
@@ -197,8 +197,8 @@ func TestEveryRoutingCaseAgreesOrPasses(t *testing.T) {
 			t.Errorf("%s: %+v", c.Name, r)
 		}
 	}
-	if classes[ClassAgree] != 289 || classes[ClassPassed] != 30 {
-		t.Fatalf("classes %v, want 289 agree and 30 passed", classes)
+	if classes[ClassAgree] != 283 || classes[ClassPassed] != 36 {
+		t.Fatalf("classes %v, want 283 agree and 36 passed", classes)
 	}
 	// BYOK presence decides some cases (Gemini's BYOK endpoint) and not others.
 	if byok["determined"] == 0 || byok["consistent"] == 0 {
