@@ -71,20 +71,25 @@ def test_no_deploy_has_the_strict_streams() -> None:
 
 PERCENT = "TR_FASTPATH_NOT_STREAMING_PERCENT"
 ANSWERS = "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"
+# The same two of step 15.
+MESSAGES_PERCENT = "TR_FASTPATH_MESSAGES_PERCENT"
+MESSAGES_ANSWERS = "TR_FASTPATH_EDGE_SETTLE_MESSAGES"
 
 
 def _wrong(rollout: str, lists: str, policy: str) -> list[str]:
-    """What is wrong with step 17 in a deploy, by rollout.sh, by fastpath_lists.sh
+    """What is wrong with steps 15 and 17 in a deploy, by rollout.sh, by fastpath_lists.sh
     and by the source of the policy that the nodes read, which has to have each
     member that the deploy publishes."""
     settings = env_vars_of(rollout)
     given = [value for name, value in settings if name == IMAGES]
     if len(re.findall(IMAGES, code_of(rollout), re.I)) != len(given) or len(given) > 1 or not set(given) <= {"true", "false"}:
         return ["it is not one element of ENV_VARS, true or false"]
-    percent = re.findall(rf'^{PERCENT}="(\d+)"$', lists, re.M)
+    percent, messages = (re.findall(rf'^{name}="(\d+)"$', lists, re.M) for name in (PERCENT, MESSAGES_PERCENT))
     published = {
         "fastpath_not_streaming_percent": percent not in ([], ["0"]),
         "fastpath_edge_settle_not_streaming": (ANSWERS, "true") in settings,
+        "fastpath_messages_percent": messages not in ([], ["0"]),
+        "fastpath_edge_settle_messages": (MESSAGES_ANSWERS, "true") in settings,
         "image_input": given == ["true"],
     }
     return ["some workspace is not marked"] * (published["image_input"] and percent != ["100"]) + [
@@ -99,13 +104,17 @@ def test_a_deploy_has_images_only_once_it_may() -> None:
     [pinned] = re.findall(r'^\s*fastpath_release\s*=\s*"([0-9a-f]{40})"', (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"), re.M)
     given = any(name == IMAGES for name, _ in env_vars_of(text))
     assert _named_in(DEPLOY, IMAGES) == [rollout] * given
+    # Each name that is looked for here is the one that the deploy has.
+    assert {ANSWERS, MESSAGES_ANSWERS} <= dict(env_vars_of(text)).keys()
+    assert all(len(re.findall(rf'^{name}="\d+"$', lists, re.M)) == 1 for name in (PERCENT, MESSAGES_PERCENT))
     assert _wrong(text, lists, _source_at(pinned, "fastpath/internal/routingsnapshot/edgepolicy.go")) == []
 
     # And of a deploy that has this step on, whatever this one has.
     beside = '  "TR_ASYNC_SETTLE_DECIDE_ROUTE=true"\n'
-    bare = "".join(line for line in text.splitlines(keepends=True) if IMAGES not in line and ANSWERS not in line)
+    bare = "".join(line for line in text.splitlines(keepends=True) if not any(name in line for name in (IMAGES, ANSWERS, MESSAGES_ANSWERS)))
     assert bare.count(beside) == 1
-    members = ("fastpath_not_streaming_percent", "fastpath_edge_settle_not_streaming", "image_input")
+    members = ("fastpath_not_streaming_percent", "fastpath_edge_settle_not_streaming", "image_input",
+               "fastpath_messages_percent", "fastpath_edge_settle_messages")
 
     def wrong(added: str, percent: str = f'{PERCENT}="100"\n', without: str = "", instead: str = "") -> list[str]:
         policy = "".join(f'`json:"{instead if member == without else member},omitempty"`\n' for member in members)
@@ -113,7 +122,12 @@ def test_a_deploy_has_images_only_once_it_may() -> None:
 
     none, half = f'{PERCENT}="0"\n', f'{PERCENT}="50"\n'
     on, off, answers = f'  "{IMAGES}=true"\n', f'  "{IMAGES}=false"\n', f'  "{ANSWERS}=true"\n'
+    # Step 15 has no part in what images need.
+    messages_none, messages_half = f'{none}{MESSAGES_PERCENT}="0"\n', f'{none}{MESSAGES_PERCENT}="50"\n'
+    messages_answers = f'  "{MESSAGES_ANSWERS}=true"\n'
     assert wrong(on) == wrong(off, none) == wrong("", none) == wrong(on + answers) == wrong("", half) == []
+    assert wrong("", messages_none) == wrong("", messages_half) == wrong(messages_answers, messages_half) == []
+    assert wrong(on, messages_half) == ["some workspace is not marked"]
     # A remark may name it, on its line or on one of its own.
     assert wrong(f"  # {on}{off.rstrip()}  # not {IMAGES}=true\n", none) == []
     assert wrong(on, half) == ["some workspace is not marked"] == wrong(on, "") == wrong(on, none)
@@ -122,9 +136,10 @@ def test_a_deploy_has_images_only_once_it_may() -> None:
     # Each member that is published is one that the pinned release reads: a release from
     # before them is no way back for the nodes while its setting is on, and is one after.
     for member, added, percent in ((members[0], "", half), (members[0], on, f'{PERCENT}="100"\n'),
-                                   (members[1], answers, none), (members[2], on, f'{PERCENT}="100"\n')):
+                                   (members[1], answers, none), (members[2], on, f'{PERCENT}="100"\n'),
+                                   (members[3], "", messages_half), (members[4], messages_answers, messages_none)):
         # One of a longer name, or of one that ends in it, is another member.
         for instead in ("", f"{member}s", f"{member}_percent", f"a_{member}"):
             assert wrong(added, percent, member, instead) == [f"the nodes refuse a policy with {member}"], instead
     for member in members:
-        assert wrong(off + answers.replace("true", "false"), none, member) == []
+        assert wrong(off + (answers + messages_answers).replace("true", "false"), messages_none, member) == []

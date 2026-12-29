@@ -54,7 +54,6 @@ FRIENDLI_DEEPSEEK_V32_RETIREMENT_AT = datetime(2026, 10, 24, 0, 0, tzinfo=UTC)
 CRUSOE_NEMOTRON_3_ULTRA_RETIREMENT_AT = datetime(2026, 7, 28, 18, 0, tzinfo=UTC)
 CRUSOE_SEPTEMBER_2026_RETIREMENT_AT = datetime(2026, 9, 13, 4, 0, tzinfo=UTC)
 WAFER_AUGUST_2026_RETIREMENT_AT = datetime(2026, 8, 17, 0, 0, tzinfo=UTC)
-WAFER_GLM52_RETIREMENT_AT = datetime(2026, 9, 5, 6, 59, tzinfo=UTC)
 WAFER_KIMI_K26_RETIREMENT_AT = datetime(2026, 9, 18, 19, 0, tzinfo=UTC)
 DEEPINFRA_TERMINUS_RETIREMENT_AT = datetime(2026, 8, 17, 0, 0, tzinfo=UTC)
 DEEPINFRA_QWEN3_235B_THINKING_RETIREMENT_AT = datetime(
@@ -200,6 +199,9 @@ TOGETHER_DECEMBER_9_RETIREMENT_AT = datetime(2026, 12, 9, 0, 0, tzinfo=UTC)
 # Databricks' November 10 notice retires GLM 5.2 on 4 Feb 2027 (date only, so
 # 00:00 UTC conservatively); GLM 5.3 is the recommended replacement.
 DATABRICKS_GLM_52_RETIREMENT_AT = datetime(2027, 2, 4, 0, 0, tzinfo=UTC)
+# Databricks' December 29 notice retires "Llama-3-8b" on 31 Jan 2027 (date only,
+# so 00:00 UTC conservatively); gpt-oss-20b is the recommended replacement.
+DATABRICKS_LLAMA_31_8B_RETIREMENT_AT = datetime(2027, 1, 31, 0, 0, tzinfo=UTC)
 # OpenAI's November 11 reminder shuts down GPT-5, GPT-5 mini, GPT-5 nano, GPT-5
 # pro, o3 and o3-pro on 11 Dec 2026 (date only, so 00:00 UTC conservatively).
 OPENAI_GPT5_O3_RETIREMENT_AT = datetime(2026, 12, 11, 0, 0, tzinfo=UTC)
@@ -2254,6 +2256,20 @@ _RETIREMENTS = (
         effective_at=DATABRICKS_GLM_52_RETIREMENT_AT,
         replacement_model_ids=("z-ai/glm-5.3",),
     ),
+    # Databricks' December 29 Foundation Model retirement notice: "Llama-3-8b will
+    # be retired from Databricks Foundation Model APIs Pay-per-token / PT (FMAPI)
+    # and Batch Inference (ai_query) on January 31st, 2027", to workspaces that
+    # used it in the last 30 days. The only Llama 8B we call there is Llama 3.1
+    # 8B, and Databricks already retired Llama 3 8B on February 27, 2026.
+    # "Migrate to gpt-oss-20b" is a different model, so it is only quoted. Other
+    # providers' Llama 3.1 8B routes stay.
+    _Retirement(
+        provider="databricks",
+        model_ids=frozenset({"meta-llama/llama-3.1-8b-instruct"}),
+        upstream_ids=frozenset({"databricks-meta-llama-3-1-8b-instruct"}),
+        effective_at=DATABRICKS_LLAMA_31_8B_RETIREMENT_AT,
+        replacement_model_ids=("openai/gpt-oss-20b",),
+    ),
     # OpenAI's November 11 reminder (Gmail thread 1a1c82abbb803be6, subject
     # "Reminder: GPT-5, GPT-5 mini, GPT-5 nano, GPT-5 pro, o3, and o3-pro will
     # shut down on Dec 11"). The email body listed GPT 5.5/5.4 mini/5.4 nano/
@@ -2809,16 +2825,8 @@ _RETIREMENTS = (
         ),
         effective_at=WAFER_AUGUST_2026_RETIREMENT_AT,
     ),
-    # Wafer announced that standard GLM 5.2 retires from Serverless on Friday,
-    # 2026-09-04 at 23:59 Pacific. Pacific daylight time is UTC-7 on that date,
-    # so the exact announced cutoff is 2026-09-05 06:59 UTC. Retire only the
-    # Wafer route; equivalent GLM 5.2 routes on other providers are unaffected.
-    _Retirement(
-        provider="wafer",
-        model_ids=frozenset({"z-ai/glm-5.2"}),
-        upstream_ids=frozenset({"GLM-5.2"}),
-        effective_at=WAFER_GLM52_RETIREMENT_AT,
-    ),
+    # Wafer's GLM 5.2 retired on 2026-09-05 and is back on Serverless: its model
+    # API lists and serves it again (checked 2026-12-29), so it has no entry.
     # Wafer Serverless: September 18 at noon PDT (19:00 UTC). No replacement
     # was announced; preserve K2.6 identity on other providers.
     _Retirement(

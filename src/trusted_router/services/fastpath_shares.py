@@ -31,6 +31,9 @@ STEP_ANSWERS = 11
 STEP_HEARTBEATS = 12
 # The number of the step where the edge answers heartbeats (section 8).
 STEP_HEARTBEAT_ANSWERS = 14
+# The number of the step that freezes and marks leased /v1/messages requests
+# (docs/design/fast-admission-messages.md, section 4).
+STEP_MESSAGES = 15
 # The number of the step that freezes and marks leased requests that do not
 # stream (docs/design/fast-admission-not-streaming.md, section 4).
 STEP_NOT_STREAMING = 17
@@ -80,3 +83,10 @@ def freezes_not_streaming_of(workspace_id: str, *, percent: int) -> bool:
     prices and have their settles marked: it is one of the percent of all
     workspaces at step 17."""
     return share(workspace_id, STEP_NOT_STREAMING) < percent
+
+
+def freezes_messages_of(workspace_id: str, *, percent: int) -> bool:
+    """Whether a workspace's leased messages requests freeze their prices and
+    have their settles marked: it is one of the percent of all workspaces at
+    step 15."""
+    return share(workspace_id, STEP_MESSAGES) < percent

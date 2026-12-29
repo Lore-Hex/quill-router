@@ -237,7 +237,7 @@ func falseOnly(reason string) Async {
 // input Go cannot answer as Python would (an unpublished billing_valid,
 // admission on without edge tickets, an instant before every epoch): Stage refuses and the
 // caller passes.
-func asyncAdditions(in *AsyncInput, candidates []Candidate, at int64) (Async, error) {
+func asyncAdditions(in *AsyncInput, candidates []Candidate, at int64, messagesFrozen bool) (Async, error) {
 	if in == nil || !in.Request.V1 {
 		return Async{Shape: AsyncNone}, nil
 	}
@@ -249,6 +249,7 @@ func asyncAdditions(in *AsyncInput, candidates []Candidate, at int64) (Async, er
 	case r.Undeclared:
 		return falseOnly(AsyncReasonUndeclared), nil
 	case r.RouteType == nil || (*r.RouteType != "chat.completions" && *r.RouteType != "responses" &&
+		!(*r.RouteType == "messages" && messagesFrozen) &&
 		!(*r.RouteType == "decide" && in.Policy.SupportsDecide())):
 		return falseOnly(AsyncReasonRouteType), nil
 	case r.InputModalities && !(in.Policy.TakesImages() && r.TextAndImages && *r.RouteType != "decide"):

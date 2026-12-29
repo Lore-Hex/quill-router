@@ -35,7 +35,7 @@ from trusted_router.async_settle_ticket import verify_lookup_ticket
 from trusted_router.catalog_data import Model, ModelEndpoint, Provider
 from trusted_router.pricing import PriceTier
 from trusted_router.services import async_settle_handler, edge_policy_publisher
-from trusted_router.stage_d import frozen_pricing_text
+from trusted_router.stage_d import MESSAGES_SNAPSHOT_REASON, frozen_pricing_text
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
 
@@ -159,7 +159,7 @@ def _case_row(
         # Python's not_admitted_so and Go's parseOpenMarkedRow require Stage D
         # fields and canonical frozen pricing on every open marked row.
         stage_d_boot_kid=edge_settle_vectors.BOOT_KID,
-        stage_d_reason="ok",
+        stage_d_reason=MESSAGES_SNAPSHOT_REASON if parsed.terminal.route_type == "messages" else "ok",
         stage_d_prompt_tokens=40,
         stage_d_max_output_tokens=30,
         pricing_snapshot=frozen_pricing_text(parsed.snapshot.model_dump(mode="json")),

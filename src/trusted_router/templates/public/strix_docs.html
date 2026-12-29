@@ -31,10 +31,10 @@ strix --target ./my-app</code></pre>
 <section class="content-section" id="privacy"><h2>Choose providers by price and privacy</h2>
 <p>Several providers serve each open-weight model, at different prices. This variable tries the cheapest first and uses only providers with zero data retention (ZDR). Strix sends it with every model request.</p>
 <pre><code>export LLM_EXTRA_BODY='{"provider": {"sort": "price", "min_privacy": "zdr"}}'</code></pre>
-<p>If no provider of that model qualifies, the request fails before any provider sees it. Without this variable, a scan can cost several times more, because speed and reliability come before price.</p>
+<p>If no provider of that model qualifies, the request fails before any provider sees it. Without this variable, a scan can cost several times more.</p>
 </section>
 <section class="content-section" id="budget"><h2>Cap the cost of a scan</h2>
-<p>Set a daily <a href="/docs/spend-controls">spend limit</a> on the key before you scan. Even a quick scan of one small file can send close to a million input tokens.</p>
+<p>Set a daily <a href="/docs/spend-controls">spend limit</a> on the key before you scan. Our test, a quick scan of one small file on DeepSeek V4.1 Flash, sent close to a million input tokens and cost $0.49 without sorting providers by price.</p>
 <p>Don't rely on Strix's own <code>--max-budget</code> here. It uses one fixed price for the model, and what you pay depends on which provider answers.</p>
 </section>
 <section class="content-section" id="check"><h2>Check that Strix uses TrustedRouter</h2>

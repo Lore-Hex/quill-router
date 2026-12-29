@@ -836,8 +836,9 @@ the shadow, admission on, and Stage D off.
 - **An admission carrying e beside r**, so a stream whose budget passes
   `HOLD_OUTPUT_TOKENS` can be leased at its lowered reservation (done
   2026-11-05) without being cut at it.
-- Streaming `/v1/messages` (never heartbeated), service tiers, markups,
-  keys with caps: unchanged exclusions.
+- Streaming `/v1/messages` (never heartbeated; leased without heartbeats by
+  step 15, `fast-admission-messages.md`), service tiers, markups, keys with
+  caps: unchanged Stage D exclusions.
 
 ## 10. Increments
 

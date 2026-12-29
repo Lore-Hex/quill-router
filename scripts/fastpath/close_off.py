@@ -208,13 +208,14 @@ HELD_BACK_LINE = re.compile(
     r"last=(?P<last>[01]) at_ms=(?P<at_ms>0|[1-9][0-9]{0,14}) totals=(?P<totals>\{.*\})"
 )
 # src/trusted_router/services/leased_wire.py, settled: the step and the hour of admission.
-HELD_BACK_NAME = re.compile(r"(step=(?:8|17)) admitted=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})")
+HELD_BACK_NAME = re.compile(r"(step=(?:8|15|17)) admitted=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})")
 HELD_BACK_STEP = "step=8"
+HELD_BACK_MESSAGES_STEP = "step=15"
 HELD_BACK_NOT_STREAMING_STEP = "step=17"
 # src/trusted_router/services/shape_counts.py, HELD_BACK_NAMES: how many names a
-# process keeps, and HELD_BACK_NAMES_OF_TWO, while step 17 has a share too.
+# process keeps, and HELD_BACK_NAMES_OF_MORE, while step 15 or 17 has a share too.
 HELD_BACK_KEEP = 48
-HELD_BACK_KEEP_OF_TWO = 72
+HELD_BACK_KEEP_OF_MORE = 72
 # How far a router's clock may be from the store's, and more.
 CLOCK_SECONDS = 600
 # Section 8.1: what a gate's day compared, and what a size's hundredth did.
@@ -758,8 +759,8 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, bool, dict
             type(count) is int and count > 0 for count in totals.values()
         ):
             raise Refused(f"line {number}: totals that are not positive counts by name")
-        if len(totals) > HELD_BACK_KEEP_OF_TWO:
-            raise Refused(f"line {number}: more than {HELD_BACK_KEEP_OF_TWO} hours in totals")
+        if len(totals) > HELD_BACK_KEEP_OF_MORE:
+            raise Refused(f"line {number}: more than {HELD_BACK_KEEP_OF_MORE} hours in totals")
         for name in totals:
             _held_back_hour(name, f"line {number}")
         # As text, so that the same line read twice is one.
@@ -771,19 +772,20 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, bool, dict
         # RunningTotals only grows each kept count and evicts strictly older
         # names once it is full. It has one keep for its life, which is the
         # larger if any line has more names than the smaller, or a name of step
-        # 17's, whose hundredth a process has only while its percent is above 0
-        # (fastpath_marks.not_streaming_held_back_of, start_held_back). last_lines
+        # 15's or 17's, whose hundredth a process has only while its percent is
+        # above 0 (fastpath_marks.held_back_of, start_held_back). last_lines
         # sets last=True only once after the server drains and never resets it
         # (shape_counts.py, last_lines; serve.py, _drain_completed). For any
         # valid transition between distinct snapshots, (last, len, sorted keys,
         # sum) strictly increases, so sorting by it places same-millisecond
         # lines in their unique valid order when one exists.
         keep = HELD_BACK_KEEP
+        extra_steps = (f"{HELD_BACK_NOT_STREAMING_STEP} ", f"{HELD_BACK_MESSAGES_STEP} ")
         if any(
-            len(totals) > keep or any(name.startswith(f"{HELD_BACK_NOT_STREAMING_STEP} ") for name in totals)
+            len(totals) > keep or any(name.startswith(extra_steps) for name in totals)
             for totals in (json.loads(text) for _, _, text in seen)
         ):
-            keep = HELD_BACK_KEEP_OF_TWO
+            keep = HELD_BACK_KEEP_OF_MORE
         ordered = sorted(
             ((at, is_last, json.loads(text)) for at, is_last, text in seen),
             key=lambda line: (
@@ -820,7 +822,10 @@ def close_held_back(
     short: int = 0,
     need: int = HELD_BACK_NEED,
     not_streaming: bool = False,
+    messages: bool = False,
 ) -> dict[str, Any]:
+    if not_streaming and messages:
+        raise Refused("--not-streaming and --messages cannot be used together")
     if window_of(start) != start:
         raise Refused("--from is not the start of a window: a tenth minute, and no seconds")
     if end <= start:
@@ -832,7 +837,13 @@ def close_held_back(
     first = dt.datetime.fromtimestamp(guarded + -guarded % 3600, tz=dt.UTC)
     start_ms = (start - _EPOCH) // dt.timedelta(milliseconds=1)
     last_ms = (end - _EPOCH) // dt.timedelta(milliseconds=1)
-    step = HELD_BACK_NOT_STREAMING_STEP if not_streaming else HELD_BACK_STEP
+    step = (
+        HELD_BACK_NOT_STREAMING_STEP
+        if not_streaming
+        else HELD_BACK_MESSAGES_STEP
+        if messages
+        else HELD_BACK_STEP
+    )
     held = counted = 0
     gap_faults: list[str] = []
     in_window_times: list[int] = []
@@ -873,7 +884,7 @@ def close_held_back(
         "from": _stamp(start),
         "to": _stamp(end),
         "hours_from": _stamp(first),
-        **({"of": step} if not_streaming else {}),
+        **({"of": step} if not_streaming or messages else {}),
         "processes": len(processes),
         "counted_processes": counted,
         "held_back_at_least": held,
@@ -3422,6 +3433,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     held.add_argument("--short", type=_count, default=0)
     held.add_argument("--need", type=_count, default=HELD_BACK_NEED)
     held.add_argument("--not-streaming", action="store_true")
+    held.add_argument("--messages", action="store_true")
     held.add_argument("file")
     hb_apart = commands.add_parser("heartbeat-apart")
     hb_apart.add_argument("--start", required=True)
@@ -3470,6 +3482,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 short=args.short,
                 need=args.need,
                 not_streaming=args.not_streaming,
+                messages=args.messages,
             )
         else:
             want_start = _boundary_moment(args.start, error="invalid --start timestamp")

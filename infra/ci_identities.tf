@@ -167,7 +167,6 @@ locals {
     "trustedrouter-boundless-api-key",
     "trustedrouter-zro-api-key",
     "trustedrouter-byteplus-api-key",
-    "trustedrouter-system1models-global-api-key",
     "trustedrouter-system1models-eu-api-key",
     "trustedrouter-privatemode-api-key",
     "trustedrouter-featherless-api-key",

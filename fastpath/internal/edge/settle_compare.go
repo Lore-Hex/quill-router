@@ -286,7 +286,15 @@ func (s *settles) compare(job *settleJob) {
 		marked bool
 	)
 	note := func() { // once the row was read
-		if marked && !parsed.Streamed {
+		if !marked {
+			return
+		}
+		if parsed.RouteType == "messages" {
+			job.req.messages = true
+			if !job.pol.AnswersMessagesSettles() {
+				job.req.heldBack = false // the edge answers none of these, so it holds none back
+			}
+		} else if !parsed.Streamed {
 			job.req.notStreaming = true
 			if !job.pol.AnswersNotStreamingSettles() {
 				job.req.heldBack = false // the edge answers none of these, so it holds none back

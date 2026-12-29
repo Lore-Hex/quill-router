@@ -357,7 +357,7 @@ func EvaluatePure(
 	if row.Settled {
 		return Verdict{Status: http.StatusConflict, Reason: ReasonAlreadyTerminal}
 	}
-	if row.PricingSnapshot == nil || row.StageDReason == gwauth.StageDLeasedNotStreaming || !stream {
+	if row.PricingSnapshot == nil || gwauth.LeasedSnapshot(row.StageDReason) || !stream {
 		return Verdict{Status: http.StatusConflict, Reason: ReasonOutOfCohort, NeedsOpenRow: true}
 	}
 	if seq == nil || seq.Cmp(bigOne) < 0 || seq.Cmp(bigMaxInt64) > 0 {

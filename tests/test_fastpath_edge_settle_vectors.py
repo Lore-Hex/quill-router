@@ -70,6 +70,10 @@ REQUIRED_CASES: frozenset[str] = frozenset(
         "stage_d_prompt_zero_output_one",
         "endpoint_at_128_chars",
         "leased_not_streaming_chat",
+        "leased_messages_non_stream_includes_cache",
+        "leased_messages_non_stream_excludes_cache",
+        "leased_messages_stream_includes_cache",
+        "leased_messages_stream_excludes_cache",
         "refuse_unmarked_row",
         "refuse_settled_normal",
         "refuse_settled_refunded",
@@ -136,6 +140,7 @@ REQUIRED_CASES: frozenset[str] = frozenset(
         "refuse_usage_type_byok",
         "refuse_stage_d_reason_not_ok",
         "refuse_leased_not_streaming_second_mark",
+        "refuse_leased_messages_second_mark",
         "refuse_pricing_snapshot_absent",
         "refuse_pricing_snapshot_non_canonical",
         "refuse_pricing_snapshot_extra_candidate",
@@ -209,7 +214,7 @@ def test_edge_settle_vectors_cover_good_and_refused_shapes() -> None:
     assert len(refused) >= 90
 
     routes = {case["settle"]["route_type"] for case in good}
-    assert routes == {"chat.completions", "responses", "decide"}
+    assert routes == {"chat.completions", "responses", "decide", "messages"}
     assert {case["settle"]["streamed"] for case in good} == {True, False}
     assert any(case["settle"]["charge"] == 0 for case in good)
     assert any(case["settle"]["charge"] > 0 for case in good)
@@ -344,6 +349,43 @@ def test_refusal_stage_comes_from_python_execution(vectors: Any) -> None:
     stage = vectors._observed_refusal_stage("early_401", trace, 401, None)
     assert stage == "verify"
     assert "not_the_tickets" not in vectors.READ_STAGE_REASONS[stage]
+
+
+def test_messages_money_vectors_match_independent_calculation() -> None:
+    """Money parity for /v1/messages (stream and non-stream, includes_cache and
+    excludes_cache with cached tokens): check Python billing_snapshot.evaluate
+    and the shared edge_settles_v1.json cases (which Go tests verify identically)
+    against independent hand-computed microdollar totals."""
+    from trusted_router import billing_snapshot
+
+    by_name = {case["name"]: case for case in json.loads(FIXTURE.read_text(encoding="utf-8"))}
+    expected_cases = [
+        # includes_cache: 100*1.0 + 40*0.5 + 10*1.25 + 60*2.0 = 252.5 -> 253
+        ("leased_messages_non_stream_includes_cache", False, 100, 150, 253),
+        ("leased_messages_stream_includes_cache", True, 100, 150, 253),
+        # excludes_cache: 120*1.0 + 40*0.5 + 15*1.25 + 80*2.0 = 318.75 -> 319
+        ("leased_messages_non_stream_excludes_cache", False, 120, 175, 319),
+        ("leased_messages_stream_excludes_cache", True, 120, 175, 319),
+    ]
+    for name, streamed, want_uncached, want_total_prompt, want_charge in expected_cases:
+        case = by_name[name]
+        body = json.loads(case["body"])
+        snapshot = billing_snapshot.parse_snapshot(json.dumps(body["billing_snapshot"]))
+        raw = billing_snapshot.RawUsage.model_validate(body["raw_usage"])
+        observed = billing_snapshot.Eligibility.model_validate(body["observed"])
+        evaluated = billing_snapshot.evaluate(snapshot, body["terminal"]["selected_endpoint"], raw, observed)
+        assert evaluated.charge_micro == want_charge, name
+        assert evaluated.usage.uncached_input_tokens == want_uncached, name
+        assert evaluated.usage.total_prompt_tokens == want_total_prompt, name
+        assert case["expect"]["ask"]["charge"] == want_charge, name
+        full = json.loads(case["expect"]["ask"]["full"])
+        assert full["charge"] == want_charge, name
+        assert json.loads(full["authorization"]["payload"])["stage_d_reason"] == "leased_messages", name
+        assert json.loads(full["generation"]["payload"])["route_type"] == "messages", name
+        assert json.loads(full["generation"]["payload"])["streamed"] is streamed, name
+        assert json.loads(full["activity"]["payload"])["streamed"] is streamed, name
+        assert json.loads(full["benchmark"]["payload"])["route_type"] == "messages", name
+        assert json.loads(full["benchmark"]["payload"])["streamed"] is streamed, name
 
 
 def test_refusal_rule_comes_from_python_checks(vectors: Any) -> None:

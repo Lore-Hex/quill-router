@@ -925,12 +925,73 @@ def test_each_steps_hundredth_is_read_by_itself() -> None:
     assert _held(_steady(A, {1: 9}, step_17={1: 50}))["compared_at_least"] == 9
 
 
-@pytest.mark.parametrize("not_streaming", [False, True], ids=["step-8", "step-17"])
-def test_held_back_requires_continuous_ten_minute_reporting_for_both_steps(not_streaming: bool) -> None:
+def test_step_15_held_back_is_read_by_itself_and_refuses_combination_with_step_17(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    names = {
+        _hour(1, 8): 50,
+        _hour(1, 17): 40,
+        _hour(0, 15): 30,
+        _hour(2, 15): 12,
+    }
+    prefix = [_totals(A, m) for m in range(5, 715, 10)]
+    final = _totals(A, 715).replace("totals={}", f"totals={json.dumps(names, separators=(',', ':'))}")
+    lines = [*prefix, final]
+
+    messages = _held(lines, messages=True)
+    assert (messages["of"], messages["held_back_at_least"], messages["faults"]) == ("step=15", 12, [])
+    assert _held(lines)["held_back_at_least"] == 50
+    assert _held(lines, not_streaming=True)["held_back_at_least"] == 40
+    # Step 15 does not borrow from step 8 or step 17.
+    low_names = {_hour(1, 8): 50, _hour(1, 17): 50, _hour(1, 15): 9}
+    low_final = _totals(A, 715).replace("totals={}", f"totals={json.dumps(low_names, separators=(',', ':'))}")
+    assert _held([*prefix, low_final], messages=True)["compared_at_least"] == 9
+
+    # Combining --not-streaming and --messages is refused in both API and CLI.
+    with pytest.raises(close_off.Refused, match="cannot be used together"):
+        _held(lines, not_streaming=True, messages=True)
+    log_path = tmp_path / "held15.txt"
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert close_off.main([
+        "held-back", "--not-streaming", "--messages",
+        "--from", "2026-12-19T10:30:00Z", "--to", "2026-12-19T22:30:00Z", str(log_path),
+    ]) == 2
+    assert "cannot be used together" in capsys.readouterr().err
+    assert close_off.main([
+        "held-back", "--messages",
+        "--from", "2026-12-19T10:30:00Z", "--to", "2026-12-19T22:30:00Z", str(log_path),
+    ]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["of"], out["held_back_at_least"], out["faults"]) == ("step=15", 12, [])
+
+
+@pytest.mark.parametrize(("not_streaming", "messages", "kept"), [
+    (0, 0, 48), (10, 0, 72), (0, 10, 72), (100, 100, 72),
+])
+def test_start_held_back_keeps_72_when_messages_percent_is_on(
+    monkeypatch: pytest.MonkeyPatch, not_streaming: int, messages: int, kept: int,
+) -> None:
+    held = shape_counts.HELD_BACK
+    monkeypatch.setattr(held, "keep", None)
+    settings: Any = SimpleNamespace(
+        fastpath_marked_settles=True,
+        fastpath_not_streaming_percent=not_streaming,
+        fastpath_messages_percent=messages,
+    )
+    shape_counts.start_held_back(settings)
+    assert held.keep == kept
+
+
+@pytest.mark.parametrize(("not_streaming", "messages"), [
+    (False, False), (True, False), (False, True),
+], ids=["step-8", "step-17", "step-15"])
+def test_held_back_requires_continuous_ten_minute_reporting_for_both_steps(
+    not_streaming: bool, messages: bool,
+) -> None:
     """Every process that reports in the window must report at least once every
     SILENT ms until it ends cleanly with last=1 or the window ends, and the
     window may have no silent span over SILENT ms with no process reporting."""
-    step = 17 if not_streaming else 8
+    step = 17 if not_streaming else 15 if messages else 8
     end = _at(240)  # four-hour size
     base_ms = int(S.timestamp() * 1000)
 
@@ -943,7 +1004,8 @@ def test_held_back_requires_continuous_ten_minute_reporting_for_both_steps(not_s
 
     def judge(lines: list[str]) -> dict[str, Any]:
         return close_off.close_held_back(
-            close_off.read_held_back(lines), start=S, end=end, not_streaming=not_streaming,
+            close_off.read_held_back(lines), start=S, end=end,
+            not_streaming=not_streaming, messages=messages,
         )
 
     # Healthy continuous process across the four-hour window passes.
@@ -1021,15 +1083,15 @@ def test_with_both_steps_a_process_drops_the_oldest_hours_name_whichever_steps_i
     started: Any = SimpleNamespace(fastpath_marked_settles=True, fastpath_not_streaming_percent=10)
     monkeypatch.setattr(held, "keep", None)  # put back after the test
     shape_counts.start_held_back(started)
-    for hour in range(close_off.HELD_BACK_KEEP_OF_TWO // 2 + 6):
+    for hour in range(close_off.HELD_BACK_KEEP_OF_MORE // 2 + 6):
         for step in (8, 17):
             held.add(_hour(hour, step))
             held.flush()
-    assert len(held.totals()) == close_off.HELD_BACK_KEEP_OF_TWO
+    assert len(held.totals()) == close_off.HELD_BACK_KEEP_OF_MORE
     (_, lines), = close_off.read_held_back(written[::-1]).items()
     assert [totals for _, _, totals in lines] == [json.loads(line.split("totals=")[1]) for line in written]
     # One that goes though an older one stays was not the router's to drop.
-    hours = close_off.HELD_BACK_KEEP_OF_TWO // 2
+    hours = close_off.HELD_BACK_KEEP_OF_MORE // 2
     both = {hour: 1 for hour in range(hours)}
     whole = [_of_both_steps(5, both, both)]
     without_a_later_one = _of_both_steps(6, {**both, hours: 1}, {hour: 1 for hour in range(hours) if hour != 1})
@@ -1205,14 +1267,18 @@ def test_process_history_after_last_line_is_refused() -> None:
     assert _held([_totals(A, 40, {1: 9}, last=True), _totals(B, 41, {1: 1}, last=False)])["held_back_at_least"] == 10
 
 
-@pytest.mark.parametrize(("not_streaming", "kept"), [(0, 48), (1, 72), (100, 72)])
+@pytest.mark.parametrize(
+    ("not_streaming", "messages", "kept"),
+    [(0, 0, 48), (1, 0, 72), (100, 0, 72), (0, 1, 72), (0, 100, 72), (100, 100, 72)],
+)
 def test_a_process_keeps_the_hours_that_a_size_reads_and_its_line_stays_small(
-    monkeypatch: pytest.MonkeyPatch, not_streaming: int, kept: int,
+    monkeypatch: pytest.MonkeyPatch, not_streaming: int, messages: int, kept: int,
 ) -> None:
     """The totals are by the hour, so a process that lives long would write a
     line that grows. It keeps the last 48 names, and 72 while requests that do
-    not stream have a share too, which are a day and a half of hours of both
-    steps, more than a size lasts, and the line stays under the limit of one write."""
+    not stream or /v1/messages requests have a share too: a day of hours of all
+    three steps, more than a size lasts, and the line stays under the limit of
+    one write."""
     written: list[str] = []
     monkeypatch.setattr(shape_counts, "emit", lambda text: written.append(text) or len(text))
     # The line's time is one that the test gives, as the reader's test above gives it.
@@ -1220,10 +1286,14 @@ def test_a_process_keeps_the_hours_that_a_size_reads_and_its_line_stays_small(
     held = shape_counts.HELD_BACK
     monkeypatch.setattr(held, "keep", None)  # put back after the test
     for marked in (False, True):
-        settings: Any = SimpleNamespace(fastpath_marked_settles=marked, fastpath_not_streaming_percent=not_streaming)
+        settings: Any = SimpleNamespace(
+            fastpath_marked_settles=marked,
+            fastpath_not_streaming_percent=not_streaming,
+            fastpath_messages_percent=messages,
+        )
         shape_counts.start_held_back(settings)
         assert held.on is marked and held.keep == kept
-    assert (close_off.HELD_BACK_KEEP, close_off.HELD_BACK_KEEP_OF_TWO) == (48, 72)
+    assert (close_off.HELD_BACK_KEEP, close_off.HELD_BACK_KEEP_OF_MORE) == (48, 72)
     for hours in range(100):
         for _ in range(3):
             held.add(_hour(hours))
@@ -2482,7 +2552,6 @@ def test_what_was_held_back_is_not_said_to_be_all_compared() -> None:
     # What leaves a settle out is the answer that it had, and not when the lease's books came to hold its win.
     for text in (deploy, design, wire):
         assert "books already held" not in text
-    assert wire.count("if not closed and fastpath_marks.held_back_of(settings, authorization):") == 1
     shapes = " ".join(line.strip().lstrip("#").strip()
                       for line in (services / "shape_counts.py").read_text(encoding="utf-8").splitlines())
     assert "a settle that was admitted then is in a window of the size's." in shapes

@@ -22,6 +22,7 @@ from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_marks, fastpath_shares
 from trusted_router.stage_d import (
+    MESSAGES_SNAPSHOT_REASON,
     NOT_STREAMING_SNAPSHOT_REASON,
     canonical_pricing_snapshot,
     endpoint_pricing_document,
@@ -124,10 +125,10 @@ def test_the_hundredth_is_what_would_be_marked_but_for_its_id(marks: bool, held:
     row = _authorization(_first_of_share(zero=held), **changes)
     mark = fastpath_marks.lease_mark(settings, row)
     assert (mark == "settle") is (marks and not held and not changes)
-    assert fastpath_marks.held_back_of(settings, row) is (marks and held and not changes)
+    assert fastpath_marks.held_back_of(settings, row) == (8 if marks and held and not changes else None)
     # A row keeps the mark that it was admitted with: one that has it is the auditor's,
     # whatever its id is said to be by then.
-    assert not fastpath_marks.held_back_of(settings, dataclasses.replace(row, lease_mark="settle"))
+    assert fastpath_marks.held_back_of(settings, dataclasses.replace(row, lease_mark="settle")) is None
 
 
 def test_a_share_is_a_hundredth_and_each_step_has_its_own() -> None:
@@ -203,7 +204,7 @@ def test_the_settle_drains_worker_takes_the_marks_without_the_pilots_lists() -> 
     assert settings.fastpath_marks_settles_of(WORKSPACE) and not settings.fastpath_marks_settles_of(OTHER)
     assert not settings.fastpath_covers(WORKSPACE)
     held, kept = _authorization(_first_of_share(True)), _authorization(_first_of_share(False))
-    assert fastpath_marks.held_back_of(settings, held) and not fastpath_marks.held_back_of(settings, kept)
+    assert fastpath_marks.held_back_of(settings, held) == 8 and fastpath_marks.held_back_of(settings, kept) is None
     assert _settings(**worker, fastpath_settle_mark_workspaces="", fastpath_settle_mark_percent=100
                      ).fastpath_marks_settles_of(OTHER)
     # Every other check is the worker's too, and no other surface is let off.
@@ -850,7 +851,7 @@ def test_leased_not_streaming_gets_no_mark_and_is_not_held_back() -> None:
         assert fastpath_marks.lease_mark(cfg, row) is None
 
         held8_row = _authorization(held8_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
-        assert fastpath_marks.held_back_of(cfg, held8_row) is False
+        assert fastpath_marks.held_back_of(cfg, held8_row) is None
 
     held12_row = _authorization(
         held12_num,
@@ -989,28 +990,180 @@ def test_leased_not_streaming_mark_and_step_17_hundredth() -> None:
     # Held back at step 8 only: still marked at step 17!
     row_step8_held = _authorization(ns_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
     assert fastpath_marks.lease_mark(cfg, row_step8_held) == fastpath_marks.SETTLES
-    assert fastpath_marks.not_streaming_held_back_of(cfg, row_step8_held) is False
-    assert fastpath_marks.held_back_of(cfg, row_step8_held) is False
+    assert fastpath_marks.held_back_of(cfg, row_step8_held) is None
 
-    # Held back at step 17: not marked, and counted by not_streaming_held_back_of.
+    # Held back at step 17: not marked, and counted as step 17 alone.
     row_step17_held = _authorization(held17_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
     assert fastpath_marks.lease_mark(cfg, row_step17_held) is None
-    assert fastpath_marks.not_streaming_held_back_of(cfg, row_step17_held) is True
-    assert fastpath_marks.held_back_of(cfg, row_step17_held) is False
+    assert fastpath_marks.held_back_of(cfg, row_step17_held) == 17
     # Already marked rows are not held back.
-    assert fastpath_marks.not_streaming_held_back_of(
+    assert fastpath_marks.held_back_of(
         cfg, dataclasses.replace(row_step17_held, lease_mark="settle"),
-    ) is False
+    ) is None
     # Failed not_admitted_so is neither marked nor held back.
     bad_fee = _authorization(ns_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON, receipt_fee_basis_points=100)
     assert fastpath_marks.lease_mark(cfg, bad_fee) is None
     bad_held = _authorization(held17_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON, receipt_fee_basis_points=100)
-    assert fastpath_marks.not_streaming_held_back_of(cfg, bad_held) is False
+    assert fastpath_marks.held_back_of(cfg, bad_held) is None
     # Uncovered workspace at step 17 gets neither mark nor held-back.
     ws_share = fastpath_shares.share(WORKSPACE, fastpath_shares.STEP_NOT_STREAMING)
     uncovered = _not_streaming_settings(fastpath_not_streaming_percent=ws_share)
     assert fastpath_marks.lease_mark(uncovered, row_step8_held) is None
-    assert fastpath_marks.not_streaming_held_back_of(uncovered, row_step17_held) is False
+    assert fastpath_marks.held_back_of(uncovered, row_step17_held) is None
     # Step-8 stream rows are never counted as step 17 held back.
     stream_row = _authorization(held17_num, stage_d_reason="ok")
-    assert fastpath_marks.not_streaming_held_back_of(cfg, stream_row) is False
+    assert fastpath_marks.held_back_of(cfg, stream_row) is None
+
+
+def _messages_settings(**changes: Any) -> Settings:
+    options: dict[str, Any] = {
+        "environment": "test",
+        "fastpath_full_record": True,
+        "fastpath_marked_settles": True,
+        "fastpath_settle_followups": True,
+        "fastpath_pilot_enabled": True,
+        "fastpath_pilot_workspaces": f"{WORKSPACE},{OTHER}",
+        "fastpath_settle_mark_workspaces": "",
+        "fastpath_settle_mark_percent": 100,
+        "fastpath_messages_percent": 100,
+    }
+    return Settings(_env_file=None, **{**options, **changes})
+
+
+def test_step_15_shares_are_independent_and_monotonic() -> None:
+    assert fastpath_shares.STEP_MESSAGES == 15
+    ids = [f"gwa-{n:032x}" for n in range(10_000)]
+    msg = {i for i in ids if fastpath_shares.held_back(i, fastpath_shares.STEP_MESSAGES)}
+    assert 60 < len(msg) < 140
+    assert {fastpath_shares.share(i, fastpath_shares.STEP_MESSAGES) for i in ids} == set(range(100))
+    for other_step in (
+        fastpath_shares.STEP_SETTLES,
+        fastpath_shares.STEP_ANSWERS,
+        fastpath_shares.STEP_HEARTBEATS,
+        fastpath_shares.STEP_HEARTBEAT_ANSWERS,
+        fastpath_shares.STEP_NOT_STREAMING,
+    ):
+        other = {i for i in ids if fastpath_shares.held_back(i, other_step)}
+        assert len(msg & other) < 10
+    workspaces = [f"ws-{n}" for n in range(500)]
+    covered = [
+        {w for w in workspaces if fastpath_shares.freezes_messages_of(w, percent=percent)}
+        for percent in (0, 1, 10, 50, 100)
+    ]
+    assert all(a < b for a, b in zip(covered, covered[1:], strict=False))
+    assert not covered[0] and covered[-1] == set(workspaces)
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"fastpath_settle_mark_percent": 0}, "fastpath_settle_mark_percent of 100"),
+    ({"fastpath_settle_mark_percent": 99}, "fastpath_settle_mark_percent of 100"),
+    ({"fastpath_messages_percent": -1}, "greater than or equal to 0"),
+    ({"fastpath_messages_percent": 101}, "less than or equal to 100"),
+])
+def test_messages_percent_settings_that_cannot_hold_do_not_start(
+    changes: dict[str, Any], message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _messages_settings(**changes)
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"fastpath_edge_settles": False, "fastpath_edge_settle_workspaces": "", "fastpath_edge_settle_percent": 0,
+      "fastpath_edge_settle_messages": True}, "fastpath_edge_settle_messages requires"),
+    ({"fastpath_edge_settle_workspaces": "", "fastpath_edge_settle_percent": 0,
+      "fastpath_edge_settle_messages": True}, "fastpath_edge_settle_messages requires"),
+    ({"fastpath_edge_settle_workspaces": "", "fastpath_edge_settle_percent": 99,
+      "fastpath_edge_settle_messages": True}, "fastpath_edge_settle_messages requires"),
+    ({"fastpath_edge_settle_workspaces": WORKSPACE, "fastpath_edge_settle_percent": 50,
+      "fastpath_edge_settle_messages": True}, "fastpath_edge_settle_messages requires"),
+])
+def test_edge_settle_messages_settings_that_cannot_hold_do_not_start(
+    changes: dict[str, Any], message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _edge_settle_settings(**changes)
+
+
+def test_messages_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("TR_FASTPATH_MESSAGES_PERCENT", "TR_FASTPATH_EDGE_SETTLE_MESSAGES"):
+        monkeypatch.delenv(name, raising=False)
+    defaults = Settings(_env_file=None, environment="test")
+    assert defaults.fastpath_messages_percent == 0
+    assert defaults.fastpath_edge_settle_messages is False
+    assert not any(defaults.fastpath_freezes_messages_of(w) for w in edge_policy_vectors.MARKS_ASKED)
+
+    monkeypatch.setenv("TR_FASTPATH_MESSAGES_PERCENT", "10")
+    monkeypatch.setenv("TR_FASTPATH_EDGE_SETTLE_MESSAGES", "true")
+    loaded = Settings(
+        _env_file=None,
+        environment="test",
+        read_only=False,
+        async_settle_enabled=True,
+        async_settle_protection=True,
+        fastpath_full_record=True,
+        fastpath_marked_settles=True,
+        fastpath_settle_followups=True,
+        fastpath_pilot_enabled=True,
+        fastpath_pilot_workspaces=f"{WORKSPACE},{OTHER}",
+        fastpath_settle_mark_percent=100,
+        fastpath_edge_settles=True,
+        fastpath_edge_settle_percent=100,
+    )
+    assert loaded.fastpath_messages_percent == 10
+    assert loaded.fastpath_edge_settle_messages is True
+    in_ten = next(w for w in edge_policy_vectors.MARKS_ASKED if fastpath_shares.share(w, 15) < 10)
+    out_ten = next(w for w in edge_policy_vectors.MARKS_ASKED if fastpath_shares.share(w, 15) >= 10)
+    assert loaded.fastpath_freezes_messages_of(in_ten) and not loaded.fastpath_freezes_messages_of(out_ten)
+
+
+def test_leased_messages_mark_and_step_15_hundredth() -> None:
+    """A row with MESSAGES_SNAPSHOT_REASON gets 'settle' (never 'settle,hb')
+    by step 15's workspace share and step 15's hundredth, ignoring steps 8 and 17."""
+    msg_num = next(
+        n for n in range(10_000)
+        if fastpath_shares.held_back(f"gwa-{n:032x}", fastpath_shares.STEP_SETTLES)
+        and not fastpath_shares.held_back(f"gwa-{n:032x}", fastpath_shares.STEP_MESSAGES)
+    )
+    held15_num = next(
+        n for n in range(10_000)
+        if not fastpath_shares.held_back(f"gwa-{n:032x}", fastpath_shares.STEP_SETTLES)
+        and not fastpath_shares.held_back(f"gwa-{n:032x}", fastpath_shares.STEP_NOT_STREAMING)
+        and fastpath_shares.held_back(f"gwa-{n:032x}", fastpath_shares.STEP_MESSAGES)
+    )
+    # Even with heartbeat marks at 100%, a messages row gets "settle" alone.
+    cfg = _heartbeat_mark_settings(
+        fastpath_settle_mark_workspaces="",
+        fastpath_settle_mark_percent=100,
+        fastpath_heartbeat_mark_workspaces="",
+        fastpath_heartbeat_mark_percent=100,
+        fastpath_not_streaming_percent=100,
+        fastpath_messages_percent=100,
+    )
+    # Held back at step 8 only: still marked at step 15.
+    row_step8_held = _authorization(msg_num, stage_d_reason=MESSAGES_SNAPSHOT_REASON)
+    assert fastpath_marks.lease_mark(cfg, row_step8_held) == fastpath_marks.SETTLES
+    assert fastpath_marks.held_back_of(cfg, row_step8_held) is None
+
+    # Held back at step 15: not marked, and counted as step 15 alone.
+    row_step15_held = _authorization(held15_num, stage_d_reason=MESSAGES_SNAPSHOT_REASON)
+    assert fastpath_marks.lease_mark(cfg, row_step15_held) is None
+    assert fastpath_marks.held_back_of(cfg, row_step15_held) == 15
+    # Already marked rows are not held back.
+    assert fastpath_marks.held_back_of(
+        cfg, dataclasses.replace(row_step15_held, lease_mark="settle"),
+    ) is None
+    # Failed not_admitted_so is neither marked nor held back.
+    bad_fee = _authorization(msg_num, stage_d_reason=MESSAGES_SNAPSHOT_REASON, receipt_fee_basis_points=100)
+    assert fastpath_marks.lease_mark(cfg, bad_fee) is None
+    bad_held = _authorization(held15_num, stage_d_reason=MESSAGES_SNAPSHOT_REASON, receipt_fee_basis_points=100)
+    assert fastpath_marks.held_back_of(cfg, bad_held) is None
+    # Uncovered workspace at step 15 gets neither mark nor held-back.
+    ws_share = fastpath_shares.share(WORKSPACE, fastpath_shares.STEP_MESSAGES)
+    uncovered = _messages_settings(fastpath_messages_percent=ws_share)
+    assert fastpath_marks.lease_mark(uncovered, row_step8_held) is None
+    assert fastpath_marks.held_back_of(uncovered, row_step15_held) is None
+    # Step-8 stream and step-17 non-streaming rows are never counted as step 15.
+    assert fastpath_marks.held_back_of(cfg, _authorization(held15_num, stage_d_reason="ok")) is None
+    assert fastpath_marks.held_back_of(
+        cfg, _authorization(held15_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON),
+    ) is None

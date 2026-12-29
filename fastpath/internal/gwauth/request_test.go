@@ -492,7 +492,7 @@ func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	rows := map[string]bool{"AuthorizationRow": true, "ReservationRow": true}
 	written := map[string]bool{
 		"ScopeOf": true, "EndOfLifeText": true, "StageDOK": true,
-		"StageDLeasedNotStreaming": true, "FrozenEndpoints": true,
+		"StageDLeasedNotStreaming": true, "StageDLeasedMessages": true, "LeasedSnapshot": true, "FrozenEndpoints": true,
 	}
 	root := filepath.Join("..", "..")
 	edgeDir := filepath.Join(root, "internal", "edge")

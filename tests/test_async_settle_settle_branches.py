@@ -941,3 +941,63 @@ def test_decide_catalog_input_only_price_matches_settle(tokens: int) -> None:
         assert frozen.charge_micro == gateway._endpoint_cost_microdollars(candidate, tokens, 0)
         # The vendor does not meter output; its zero rate remains zero.
         assert frozen.charge_micro == gateway._endpoint_cost_microdollars(candidate, tokens, 1)
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["non-stream", "stream"])
+def test_messages_authorize_additions_and_image_modalities(
+    monkeypatch: pytest.MonkeyPatch, streamed: bool,
+) -> None:
+    """authorize_additions issues a ticket for messages only when the row's own
+    stage_d_reason is MESSAGES_SNAPSHOT_REASON, sets streamed from the request,
+    and treats messages like chat for image input modalities."""
+    from trusted_router.async_settle_ticket import verify_ticket
+    from trusted_router.detached_jws import b64decode
+    from trusted_router.services import async_settle as async_settle_mod
+    from trusted_router.services.async_settle import modalities_keep_a_ticket
+    from trusted_router.stage_d import MESSAGES_SNAPSHOT_REASON
+
+    pinned_now = 1_792_368_000
+    monkeypatch.setattr(async_settle_mod.time, "time", lambda: pinned_now)
+    model = ORDINARY.model_id
+    body = _body(model, route_type="messages", stream=streamed)
+
+    # Without MESSAGES_SNAPSHOT_REASON, messages gets async_eligible=False only.
+    for reason in (None, "route", "not_streaming", "ok", "leased_not_streaming"):
+        auth_off = _authorization(model, stage_d_reason=reason)
+        assert _answer(body, auth_off, [ORDINARY]) == FALSE_ONLY, reason
+
+    # With MESSAGES_SNAPSHOT_REASON, a ticket is issued with streamed matching the request.
+    auth_on = _authorization(model, stage_d_reason=MESSAGES_SNAPSHOT_REASON)
+    ans = _answer(body, auth_on, [ORDINARY])
+    assert ans["async_eligible"] is True and "settlement_ticket" in ans
+    raw_claims = json.loads(b64decode(ans["settlement_ticket"].split(".")[1]))
+    claims = verify_ticket(
+        ans["settlement_ticket"],
+        [RUNTIME.signer.trusted],
+        {
+            **raw_claims,
+            "authorization_id": auth_on.id,
+            "workspace_id": auth_on.workspace_id,
+            "key_id": auth_on.key_hash,
+            "reservation_id": auth_on.credit_reservation_id,
+            "invocation_nonce": auth_on.invocation_nonce,
+            "route_type": "messages",
+            "streamed": streamed,
+            "snapshot_hash": billing.canonical_hash(billing.parse_snapshot(json.dumps(ans["billing_snapshot"]))),
+            "journal_region": RUNTIME.effective_journal_region,
+            "epoch": RUNTIME.epoch,
+            "iss": RUNTIME.signer.trusted.iss,
+            "aud": "router-settlement",
+            "async_eligible": True,
+        },
+        now=pinned_now,
+    )
+    assert claims.route_type == "messages" and claims.streamed is streamed
+
+    # modalities_keep_a_ticket treats messages as chat (False = keeps a ticket allowed).
+    img_off = SETTINGS.model_copy(update={"async_settle_image_input": False})
+    img_on = SETTINGS.model_copy(update={"async_settle_image_input": True})
+    assert modalities_keep_a_ticket(_body(model, route_type="messages"), img_off) is False
+    assert modalities_keep_a_ticket(_body(model, route_type="messages", input_modalities=["text", "image"]), img_off) is True
+    assert modalities_keep_a_ticket(_body(model, route_type="messages", input_modalities=["text", "image"]), img_on) is False
+    assert modalities_keep_a_ticket(_body(model, route_type="messages", input_modalities=["text", "audio"]), img_on) is True

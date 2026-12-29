@@ -66,10 +66,11 @@ type ComposeInput struct {
 	// MarksHeartbeats is whether the workspace's leased streams are also to
 	// carry the second mark (EdgePolicy.MarksHeartbeats).
 	MarksHeartbeats bool
-	// FreezesNotStreaming is whether a leased chat or responses request that
-	// does not stream freezes its candidates' prices on its row and is marked
-	// at step 17 (EdgePolicy.FreezesNotStreaming).
-	FreezesNotStreaming bool
+	// LeasedSnapshotReason is the row's stage_d_reason when a leased request
+	// freezes its candidates' prices without heartbeats:
+	// StageDLeasedNotStreaming (step 17) or StageDLeasedMessages (step 15),
+	// or "" for none.
+	LeasedSnapshotReason string
 
 	// Async is the async-v1 additions' input (async.go), nil for a request
 	// whose 200 adds nothing: Stage then writes the 200 it wrote before G15.

@@ -502,6 +502,26 @@ func (d Decided) Admit() (*Decision, bool) {
 // alone, and never admitted (Admit is).
 func (d Decided) ForShadow() *Decision { return d.shadowOnly }
 
+// withoutLease is d with the decision as it is for a /v1/messages request that
+// no lease admits, and true; d and false for any other decision. Only a lease
+// freezes the prices of one (docs/design/fast-admission-messages.md section 2),
+// so without one its answer carries no snapshot. A chat or Responses request's
+// answer carries one either way.
+func (d Decided) withoutLease() (Decided, bool) {
+	if d.shadowOnly == nil || d.shadowOnly.Input.LeasedSnapshotReason != gwauth.StageDLeasedMessages {
+		return d, false
+	}
+	un := *d.shadowOnly
+	un.Input.LeasedSnapshotReason = ""
+	staged, err := gwauth.Stage(un.Input)
+	if err != nil {
+		return d, false
+	}
+	un.Staged = staged
+	d.shadowOnly = &un
+	return d, true
+}
+
 // Decide runs the pipeline: the boot, the request, the caches, the key's
 // and workspace's facts, the policy, the evaluator, the identity and the
 // compose, in §3's order (the boot first: the edge reads nothing else of a
@@ -773,7 +793,30 @@ func Decide(in DecideInputs) Decided {
 		CreditsOnly: true, StandardPricing: true, ServiceTier: res.ServiceTier,
 		TypedSettlement: typedSettlement,
 	})
-	if r.Streamed() {
+	// Steps 15 and 17 (fast-admission-messages.md and
+	// fast-admission-not-streaming.md, section 2): every other condition of
+	// the rule is held by the gates above: credits-only candidates
+	// (snap.CreditsOnly), standard pricing (request cohort and
+	// PassCandidatesPrivate), no receipt fee, rampart or extra cost (request
+	// cohort), no app markup (key.At / PassKeyApp), no service_tier (request
+	// cohort and res.ServiceTier), accepted verified boot (bootPass and
+	// PassDigestNotAccepted), no Abliterate estimated usage
+	// (PassCandidatesEstimated), no Featherless quote (absent from routing
+	// snapshot, PassEvaluate), and leased (Decided.Admit). The request
+	// cohort still permits messages, embeddings, decide and omitted
+	// route_type, and fastpath_edge_streams permits streams, so route type,
+	// streaming and typed records are checked here.
+	var leasedSnapshotReason string
+	if typedSettlement {
+		if gwauth.IsMessagesRoute(r.Routing.RouteType) && policy.FreezesMessages(key.WorkspaceID) {
+			leasedSnapshotReason = gwauth.StageDLeasedMessages
+		} else if !r.Streamed() && gwauth.IsChatOrResponsesRoute(r.Routing.RouteType) &&
+			policy.FreezesNotStreaming(key.WorkspaceID) {
+			leasedSnapshotReason = gwauth.StageDLeasedNotStreaming
+		}
+	}
+	admitStream := r.Streamed() && leasedSnapshotReason != gwauth.StageDLeasedMessages
+	if admitStream {
 		if reason := streamGate(stageD, in.Request.Boot.Boot.DeclaresUsageHeartbeat, res,
 			policy.StreamCeiling()); reason != "" {
 			return pass(reason)
@@ -805,21 +848,7 @@ func Decide(in DecideInputs) Decided {
 		BootKid:                in.Request.Boot.Kid,
 		MarksSettles:           policy.MarksSettles(key.WorkspaceID),
 		MarksHeartbeats:        policy.MarksHeartbeats(key.WorkspaceID),
-		// Step 17 (docs/design/fast-admission-not-streaming.md section 2):
-		// every other condition of the rule is held by the gates above:
-		// credits-only candidates (snap.CreditsOnly), standard pricing
-		// (request cohort and PassCandidatesPrivate), no receipt fee, rampart
-		// or extra cost (request cohort), no app markup (key.At / PassKeyApp),
-		// no service_tier (request cohort and res.ServiceTier), accepted
-		// verified boot (bootPass and PassDigestNotAccepted), no Abliterate
-		// estimated usage (PassCandidatesEstimated), no Featherless quote
-		// (absent from routing snapshot, PassEvaluate), and leased
-		// (Decided.Admit). The request cohort still permits messages,
-		// embeddings, decide and omitted route_type, and fastpath_edge_streams
-		// permits streams, so route type, non-streaming and typed records are
-		// checked here.
-		FreezesNotStreaming: !r.Streamed() && gwauth.IsChatOrResponsesRoute(r.Routing.RouteType) &&
-			typedSettlement && policy.FreezesNotStreaming(key.WorkspaceID),
+		LeasedSnapshotReason:   leasedSnapshotReason,
 	}
 	if r.Async.V1 {
 		// The additions Python splices in (shape A or B). Edge tickets
@@ -837,8 +866,8 @@ func Decide(in DecideInputs) Decided {
 		Staged: staged, Input: compose, Identity: identity, Estimate: res.ModelEstimate, Reservation: res.Reservation,
 		Workspace: key.WorkspaceID, KeyHash: key.Hash, LookupHash: r.APIKeyLookupHash, Kid: in.Request.Boot.Kid,
 		Region: region, Candidates: slices.Clone(res.Candidates),
-		Affinity: r.CacheAffinity, Routing: req, Snapshot: snap, Stream: r.Streamed(),
-		Ceiling:         streamCeiling(r.Streamed(), res, policy.StreamCeiling()),
+		Affinity: r.CacheAffinity, Routing: req, Snapshot: snap, Stream: admitStream,
+		Ceiling:         streamCeiling(admitStream, res, policy.StreamCeiling()),
 		LeasedAnswer:    leased,
 		StrictLimitless: key.StrictLimitless,
 	}

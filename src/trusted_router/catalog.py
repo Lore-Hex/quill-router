@@ -232,7 +232,7 @@ from trusted_router.gateway_confidential_routes import listing_provider, local_g
 from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS, IMAGE_JOB_COUNTS
 from trusted_router.managed_retention import provider_retention_notice
 from trusted_router.media_discovery import media_discovery, video_list_fields
-from trusted_router.model_aliases import router_model_aliases
+from trusted_router.model_aliases import DECISION_EU_MIGRATION, router_model_aliases
 from trusted_router.money import (
     MICRODOLLARS_PER_DOLLAR,
     TOKENS_PER_MILLION,
@@ -354,6 +354,10 @@ def is_publicly_listed(model: Model, *, include_internal: bool = False) -> bool:
     The regional directory historically includes internal models; its explicit
     opt-in preserves that output while sharing capability visibility here.
     """
+    # Legacy Global records remain available for settlement. The request
+    # aliases are public, not internal programs, but only EU gets a listing.
+    if model.id in DECISION_EU_MIGRATION:
+        return False
     return (include_internal or not model.internal_only) and (
         not model.supports_rerank
         or bool((provider := PROVIDERS.get(model.provider)) and provider.supports_rerank)

@@ -104,7 +104,7 @@ takes a row out and writes none (from step 4 on, once the old index is dropped).
   (`storage_gcp_authorize.py`), the four of the backfill
   (`fastpath/internal/store/backfill.go`), the identity check's
   (`fastpath/internal/store/identity.go`), `scripts/consolidate_starter_credit.py`,
-  and the queries in `docs/runbook.md` and `fast-admission-messages.md`.
+  and the queries in `docs/runbook.md`.
 - **Those that do not name it, and need it all the same.** They ask for
   `settled = false` of a workspace, a key or everyone, and this is the one index
   that spares them the whole table: the counts of open holds and the repairs in

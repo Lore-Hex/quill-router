@@ -75,6 +75,7 @@ from trusted_router.schemas import GatewayAuthorizeRequest, GatewayHeartbeatRequ
 from trusted_router.services import fastpath_frontdoor as fd  # noqa: E402
 from trusted_router.services import fastpath_heartbeat as fh  # noqa: E402
 from trusted_router.stage_d import (  # noqa: E402
+    MESSAGES_SNAPSHOT_REASON,
     NOT_STREAMING_SNAPSHOT_REASON,
     canonical_pricing_snapshot,
     endpoint_pricing_document,
@@ -1772,6 +1773,12 @@ def _build_pure_cases() -> list[dict[str, Any]]:
         stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
         stream=True,
     )
+    add_pure(
+        "leased_messages_refused",
+        pricing_snapshot=legacy_snap,
+        stage_d_reason=MESSAGES_SNAPSHOT_REASON,
+        stream=True,
+    )
     return cases
 
 
@@ -1994,6 +2001,29 @@ def _build_row_cases() -> list[dict[str, Any]]:
         settled_base,
         base_payload,
         set_fields={"stage_d_reason": NOT_STREAMING_SNAPSHOT_REASON},
+    )
+
+    msg_open_settle = _auth(
+        "gwa-row-msg-settle",
+        endpoints=[OPENAI_EP],
+        stage_d_reason=MESSAGES_SNAPSHOT_REASON,
+        lease_mark="settle",
+    )
+    check_case("open_not_marked_leased_messages", _db_row_tuple(msg_open_settle), "not_marked")
+
+    msg_open_hb = _auth(
+        "gwa-row-msg-hb",
+        endpoints=[OPENAI_EP],
+        stage_d_reason=MESSAGES_SNAPSHOT_REASON,
+        lease_mark="settle,hb",
+    )
+    check_case("open_unreadable_leased_messages_second_mark", _db_row_tuple(msg_open_hb), "unreadable")
+
+    mutate_settled(
+        "settled_unreadable_leased_messages_second_mark",
+        settled_base,
+        base_payload,
+        set_fields={"stage_d_reason": MESSAGES_SNAPSHOT_REASON},
     )
 
     return cases

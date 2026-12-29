@@ -161,6 +161,9 @@ _NATIVE_HOSTED_MODEL_EXCEPTIONS = frozenset({
 # key passed streamed chat on every model it lists. W&B, now CoreWeave Forge
 # (held December 19), was cleared on December 21 with a CoreWeave key.
 PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
+    # Global access ends 2027-01-16 23:00 UTC. Preserve the old settlement
+    # tariffs during cutover, but never admit Global, even on a stale feed.
+    "decisionmodelsio": "migrated-to-decisionmodelsio-eu",
     # November 6: direct API HTTP 429 / code 1102, "Account balance not
     # enough". Joseph requested the managed route stay unavailable. Clear
     # only after funding and a successful paid-path recovery canary.

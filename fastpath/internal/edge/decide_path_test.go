@@ -370,11 +370,17 @@ func TestEveryGoldenCaseThroughTheDecidePath(t *testing.T) {
 					t.Errorf("%s: %d inserts", c.Name, len(rows))
 				}
 				// The lease is asked for the reservation, not the rows' estimate,
-				// for a stream's hold as a stream, and with the Ceiling Python's
-				// pilot sent (none but a stream's estimate above its hold, with
-				// the policy's fastpath_stream_ceiling).
+				// for a stream's hold as a stream (except step 15 messages streams,
+				// which are admitted with Stream false and Ceiling 0), and with the
+				// Ceiling Python's pilot sent (none but a stream's estimate above
+				// its hold, with the policy's fastpath_stream_ceiling).
+				wantStream := bodyStreams(t, c.body())
+				if payload, ok := c.Expect.AuthorizationRow["payload"].(string); ok &&
+					strings.Contains(payload, `"stage_d_reason":"`+gwauth.StageDLeasedMessages+`"`) {
+					wantStream = false
+				}
 				want := frontdoor.AuthorizeOf{Workspace: c.Facts.Key.WorkspaceID, Request: c.IDs.AuthorizationID,
-					Estimate: c.Expect.Reservation, Stream: bodyStreams(t, c.body()), Boot: []byte(c.Boot.Kid),
+					Estimate: c.Expect.Reservation, Stream: wantStream, Boot: []byte(c.Boot.Kid),
 					Ceiling: c.Expect.Ceiling, Admission: c.Expect.Admission}
 				if len(asked) != 1 || asked[0].Workspace != want.Workspace || asked[0].Request != want.Request ||
 					asked[0].Estimate != want.Estimate || string(asked[0].Boot) != string(want.Boot) ||
@@ -457,9 +463,11 @@ func TestEveryGoldenCaseThroughTheDecidePath(t *testing.T) {
 	// 12.4, PR 4) the same two are answered with their ceilings, and one at
 	// the bound and one request that does not stream with none. The settle
 	// marks' nine are answered, eight of them streams, the step-12 heartbeat
-	// marks' eleven are answered, ten of them streams, and the step-17
-	// non-streaming marks' eleven are answered, none of them streams.
-	if answered != 203+31+9+11+11 || streams != 31+8+10 || ceilings != 2 || affinity != 18 || unavailable != 3+1 || refunded != 7+1 {
+	// marks' eleven are answered, ten of them streams, the step-17
+	// non-streaming marks' eleven are answered, none of them streams, and the
+	// step-15 messages marks' fourteen are answered, none of them admitted as
+	// streams.
+	if answered != 203+31+9+11+11+14 || streams != 31+8+10 || ceilings != 2 || affinity != 18 || unavailable != 3+1 || refunded != 7+1 {
 		t.Fatalf("answered %d (%d streams, %d with a ceiling, %d with a cache affinity key), unavailable %d, refunded %d: "+
 			"not the goldens' counts", answered, streams, ceilings, affinity, unavailable, refunded)
 	}

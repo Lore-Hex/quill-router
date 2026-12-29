@@ -342,8 +342,8 @@ func TestStrictLimitlessNotStreamingFreezesAndMarksOnEdge(t *testing.T) {
 	if !ok || !dec.StrictLimitless {
 		t.Fatalf("enforce: Pass = %q, Admit = %v", d.Pass, ok)
 	}
-	if dec.Input.StageDReason != "stage_d_disabled" || !dec.Input.FreezesNotStreaming {
-		t.Fatalf("StageDReason = %q FreezesNotStreaming = %v", dec.Input.StageDReason, dec.Input.FreezesNotStreaming)
+	if dec.Input.StageDReason != "stage_d_disabled" || dec.Input.LeasedSnapshotReason != gwauth.StageDLeasedNotStreaming {
+		t.Fatalf("StageDReason = %q LeasedSnapshotReason = %q", dec.Input.StageDReason, dec.Input.LeasedSnapshotReason)
 	}
 	s := c.Expect.Shadow
 	if s == nil || c.Expect.Python.Leased || c.Expect.Python.Status != http.StatusOK {
