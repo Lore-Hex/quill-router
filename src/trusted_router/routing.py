@@ -47,9 +47,14 @@ from trusted_router.catalog import (
     meta_candidate_models,
     request_model,
 )
-from trusted_router.catalog_aliases import canonical_listing_id
+from trusted_router.catalog_aliases import is_listing_alias
 from trusted_router.catalog_capabilities import union_supported_parameters
-from trusted_router.catalog_data import DECIDE_MODEL_ALIASES, PROVIDER_JURISDICTION_CN
+from trusted_router.catalog_data import (
+    DECIDE_MODEL_ALIASES,
+    MONITOR_MODEL_ID,
+    NAMED_DECISION_MODEL_PROVIDERS,
+    PROVIDER_JURISDICTION_CN,
+)
 from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slugs
 from trusted_router.config import Settings, get_settings
 from trusted_router.errors import api_error
@@ -327,26 +332,36 @@ def chat_route_candidates(
     return candidates
 
 
-def _model_id_letters(model_id: str) -> str:
-    """The ID without case and punctuation, which is where most typos are."""
-    return re.sub(r"[^a-z0-9/]", "", model_id.casefold())
+def _loose_spelling(model_id: str) -> str:
+    """The ID without case and without the separators people mix up (v4.1, v4-1)."""
+    return re.sub(r"[._-]", "", model_id.casefold())
 
 
-def _unknown_model_error(model_id: str, supported: Callable[[Model], bool]) -> HTTPException:
-    """Say that no model has this ID, and name the one it was probably meant to be.
+def _is_offered(model: Model) -> bool:
+    """Whether GET /v1/models lists this ID and something serves it now."""
+    return (
+        is_publicly_listed(model)
+        and model.id != MONITOR_MODEL_ID
+        and not is_listing_alias(model.id, MODELS)
+        and (
+            # A pool or a named decision model is served by other models' routes.
+            model.id in META_MODEL_IDS or model.id in NAMED_DECISION_MODEL_PROVIDERS
+            or bool(endpoints_for_model(model.id))
+        )
+    )
 
-    Only a hint: the request is still refused. It names a model only when
-    exactly one that is listed, on sale and able to serve the request differs
-    from the ID in nothing but case and punctuation (v4.1 for v4-1).
+
+def _unknown_model_error(model_id: str) -> HTTPException:
+    """Refuse an ID that is no model, and name the one it was probably meant to be.
+
+    The hint is about the name alone: the one offered ID that differs only in
+    case and separators. Whether that model fits the request is for the next
+    request to find out, which gets its own answer. Two such IDs are not
+    chosen between.
     """
-    letters = _model_id_letters(model_id)
-    meant = {
-        canonical_listing_id(model.id, MODELS)
-        for model in MODELS.values()
-        if _model_id_letters(model.id) == letters
-        and is_publicly_listed(model) and supported(model) and endpoints_for_model(model.id)
-    }
-    hint = f"Did you mean {meant.pop()}?" if len(meant) == 1 else "GET /v1/models lists the exact IDs"
+    spelling = _loose_spelling(model_id)
+    meant = [model.id for model in MODELS.values() if _loose_spelling(model.id) == spelling and _is_offered(model)]
+    hint = f"Did you mean {meant[0]}?" if len(meant) == 1 else "GET /v1/models lists the exact IDs"
     return api_error(400, f"Unknown model: {model_id}. {hint}", ErrorType.MODEL_NOT_SUPPORTED)
 
 
@@ -358,7 +373,7 @@ def _unsupported_model_error(model_id: str, model: Model | None, *, decide: bool
     if not decide:
         # An on-demand Featherless ID can be right and only lack a price now.
         if model is None and not model_id.startswith(FEATHERLESS_PREFIX):
-            return _unknown_model_error(model_id, _supports_chat)
+            return _unknown_model_error(model_id)
         return api_error(
             400,
             f"Model does not support chat completions: {model_id}",
@@ -771,7 +786,7 @@ def embeddings_route_endpoint_candidates(
     for model_id in raw_ids:
         model = MODELS.get(model_id)
         if model is None:
-            raise _unknown_model_error(model_id, lambda known: known.supports_embeddings)
+            raise _unknown_model_error(model_id)
         if not model.supports_embeddings or model.supports_rerank:
             raise api_error(
                 400,
@@ -813,7 +828,7 @@ def rerank_route_endpoint_candidates(
     for model_id in raw_ids:
         model = MODELS.get(model_id)
         if model is None:
-            raise _unknown_model_error(model_id, lambda known: known.supports_rerank)
+            raise _unknown_model_error(model_id)
         if not model.supports_rerank:
             raise api_error(
                 400,

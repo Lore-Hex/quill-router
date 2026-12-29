@@ -16,7 +16,9 @@ from fastapi import HTTPException
 
 from trusted_router import routing
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, Model
+from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
 from trusted_router.config import Settings
+from trusted_router.routes import catalog as catalog_routes
 
 SETTINGS = Settings(environment="test")
 CHAT = "openai/gpt-oss-20b"
@@ -63,7 +65,8 @@ def test_a_near_miss_is_refused_and_names_the_listed_id(
 
 
 @pytest.mark.parametrize("resolver", CHAT_RESOLVERS)
-@pytest.mark.parametrize("typed", ["nope/unknown-model", "vendor/solar-v4-2-flash", "other/solar-v4-1-flash", "solar-v4.1-flash"])
+@pytest.mark.parametrize("typed", ["nope/unknown-model", "vendor/solar-v4-2-flash", "other/solar-v4-1-flash", "solar-v4.1-flash",
+                                   "vendor/solar-v4-1-flash版", "vendor/solar-v4-1 -flash"])
 def test_any_other_name_points_to_the_list(
     add: Callable[..., Model], resolver: Resolver, typed: str,
 ) -> None:
@@ -71,17 +74,26 @@ def test_any_other_name_points_to_the_list(
     assert _refusal(resolver, typed) == f"Unknown model: {typed}. {LIST}"
 
 
-@pytest.mark.parametrize("hidden", [
-    {"internal_only": True},
-    {"on_sale": False},
-    {"supports_chat": False, "supports_embeddings": True},
-])
-def test_only_a_listed_model_that_can_serve_the_request_is_named(
-    add: Callable[..., Model], hidden: dict[str, Any],
-) -> None:
+@pytest.mark.parametrize("hidden", [{"internal_only": True}, {"on_sale": False}])
+def test_only_an_offered_model_is_named(add: Callable[..., Model], hidden: dict[str, Any]) -> None:
     add("vendor/solar-v4-1-flash", **hidden)
     typed = "vendor/solar-v4.1-flash"
     assert _refusal(routing.chat_route_endpoint_candidates, typed) == f"Unknown model: {typed}. {LIST}"
+
+
+def test_a_listing_alias_is_not_named_and_does_not_hide_the_listed_id(
+    add: Callable[..., Model], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add("vendor/solar-v4.1-flash")
+    add("vendor/solar-v4-1-flash")
+    monkeypatch.setitem(MODEL_LISTING_ALIASES, "vendor/solar-v4-1-flash", "vendor/solar-v4.1-flash")
+    # Another vendor's alias of the same model is not a spelling of it.
+    add("other/sun-41")
+    monkeypatch.setitem(MODEL_LISTING_ALIASES, "other/sun-41", "vendor/solar-v4.1-flash")
+    resolver = routing.chat_route_endpoint_candidates
+    typed = "vendor/solar_v4_1_flash"
+    assert _refusal(resolver, typed) == f"Unknown model: {typed}. Did you mean vendor/solar-v4.1-flash?"
+    assert _refusal(resolver, "other/sun-4.1") == f"Unknown model: other/sun-4.1. {LIST}"
 
 
 def test_two_equally_near_models_are_not_guessed_between(add: Callable[..., Model]) -> None:
@@ -89,6 +101,23 @@ def test_two_equally_near_models_are_not_guessed_between(add: Callable[..., Mode
     add("vendor/solar-v4_1-flash")
     typed = "vendor/solar-v4.1-flash"
     assert _refusal(routing.chat_route_endpoint_candidates, typed) == f"Unknown model: {typed}. {LIST}"
+
+
+@pytest.mark.parametrize("typed,meant", [
+    # A pool and a named decision model have no route of their own.
+    ("trustedrouter/Auto", "trustedrouter/auto"),
+    ("trustedrouter/trev-1-0", "trustedrouter/trev-1.0"),
+])
+def test_a_model_served_by_others_is_named(typed: str, meant: str) -> None:
+    assert _refusal(routing.chat_route_endpoint_candidates, typed) == f"Unknown model: {typed}. Did you mean {meant}?"
+
+
+def test_every_named_model_is_on_the_public_list() -> None:
+    public = {shape["id"] for shape in catalog_routes._current_catalog_payload().shapes}
+    offered = {model.id for model in MODELS.values() if routing._is_offered(model)}
+    assert offered <= public
+    # Positive control: nearly all of the list can be named, the pools included.
+    assert len(offered) > 0.9 * len(public) and "trustedrouter/auto" in offered
 
 
 def test_a_model_that_exists_keeps_the_old_answer() -> None:
@@ -106,11 +135,13 @@ def test_an_on_demand_featherless_id_is_not_called_unknown() -> None:
     )
 
 
-def test_embeddings_and_rerank_call_it_unknown_too() -> None:
+@pytest.mark.parametrize("resolver", [
+    # Authorize resolves an unknown embeddings name on the chat path.
+    routing.chat_route_endpoint_candidates,
+    routing.embeddings_route_endpoint_candidates,
+    routing.rerank_route_endpoint_candidates,
+])
+def test_the_hint_is_about_the_name_whatever_the_request(resolver: Resolver) -> None:
     typed = "openai/text-embedding-3.small"
-    assert _refusal(routing.embeddings_route_endpoint_candidates, typed) == (
-        f"Unknown model: {typed}. Did you mean {EMBEDDING}?"
-    )
-    # The near miss is no help to a chat request, so it is not offered there.
-    assert _refusal(routing.chat_route_endpoint_candidates, typed) == f"Unknown model: {typed}. {LIST}"
-    assert _refusal(routing.rerank_route_endpoint_candidates, "nope/unknown") == f"Unknown model: nope/unknown. {LIST}"
+    assert _refusal(resolver, typed) == f"Unknown model: {typed}. Did you mean {EMBEDDING}?"
+    assert _refusal(resolver, "nope/unknown") == f"Unknown model: nope/unknown. {LIST}"
