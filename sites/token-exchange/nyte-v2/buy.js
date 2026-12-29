@@ -71,30 +71,35 @@ document.addEventListener('DOMContentLoaded', () => {
   // charges the card holds the current prices, so when they differ from the ones
   // here, show its date and all four grades: together, or not at all.
   const grades = ['AAA', 'A', 'B', 'C'];
-  let serverIndex = null; // One request for the four prices of a day, however often the choice changes.
-  function readServerIndex(day) {
-    if (!serverIndex || serverIndex.day !== day) {
-      const prices = Promise.all(grades.map(grade => fetchQuote(grade, 1)));
-      const reading = serverIndex = {day, prices};
-      prices.catch(() => { if (serverIndex === reading) serverIndex = null; });
+  const updating = 'Index prices are being updated. Reload this page in a few minutes, or book a call.';
+  // The four prices of each index day, asked for once however often the choice changes.
+  // Only a complete, valid day is kept; a release in progress can answer from two.
+  const serverDays = new Map();
+  function readServerDay(iso) {
+    if (!serverDays.has(iso)) {
+      const reading = Promise.all(grades.map(grade => fetchQuote(grade, 1))).then(rows => {
+        const day = new Date(`${iso}T00:00:00Z`);
+        if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== iso ||
+            rows.some((row, index) => row?.grade !== grades[index] || row.index_as_of !== iso ||
+              !Number.isSafeInteger(row.list_price_cents) || row.list_price_cents <= 0)) throw new Error(updating);
+        return {day, rows};
+      });
+      serverDays.set(iso, reading);
+      reading.catch(() => serverDays.delete(iso));
     }
-    return serverIndex.prices;
+    return serverDays.get(iso);
   }
 
   async function showServerIndex(quote, run) {
     const iso = quote.index_as_of;
-    const rows = await readServerIndex(iso);
+    const {day, rows} = await readServerDay(iso);
     if (run !== reserveRun) return;
-    const day = new Date(`${iso}T00:00:00Z`);
-    // Everything is checked before anything changes. A release in progress can answer
-    // from two index days, and a cached page can lack the price labels.
+    // Everything is checked before anything changes: a cached page can lack the price labels.
     const labels = grades.map(grade => get(`price-${grade}`));
-    if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== iso || labels.some(label => !label) ||
-        rows.some((row, index) => row.grade !== grades[index] || row.index_as_of !== iso ||
-          !Number.isSafeInteger(row.list_price_cents) || row.list_price_cents <= 0 ||
-          (row.grade === quote.grade && row.list_price_cents !== quote.list_price_cents))) {
-      serverIndex = null;
-      throw new Error('Index prices are being updated. Reload this page in a few minutes, or book a call.');
+    if (labels.some(label => !label)) throw new Error(updating);
+    if (rows[grades.indexOf(quote.grade)]?.list_price_cents !== quote.list_price_cents) {
+      serverDays.delete(iso); // That day was corrected after it was read.
+      throw new Error(updating);
     }
     rows.forEach((row, index) => {
       const price = row.list_price_cents / 100;

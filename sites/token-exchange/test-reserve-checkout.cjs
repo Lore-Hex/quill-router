@@ -188,6 +188,58 @@ const flush = async s => {
   waiting.forEach(release=>release());
   await settle(busy);
   assert(busy.get('reserve-price').textContent.includes('31 lots'));
+  // A release can answer from two days in turn: each day's four prices are asked for once,
+  // while they load and after.
+  for (const slow of [true,false]) {
+    let turn=0,count=0;const slowAnswers=[];
+    const rolling=setup('?step=2&unit=blocks&grade=A', {fetch:url=>{
+      count+=1;
+      const query=new URL(url).searchParams, single=query.get('lots')==='1';
+      const day=single ? (turn%2 ? '2031-03-01' : '2031-02-28') : (++turn%2 ? '2031-03-01' : '2031-02-28');
+      const answer={ok:true,json:async()=>newer(rolling,url,{[query.get('grade')]:{index_as_of:day}})};
+      return single&&slow ? new Promise(resolve=>slowAnswers.push(()=>resolve(answer))) : Promise.resolve(answer);
+    }});
+    for (let lots=2;lots<=31;lots+=1) { rolling.input(String(lots));await settle(rolling); }
+    assert.equal(count,30+8,slow?'loading':'loaded');
+    slowAnswers.forEach(release=>release());
+    await settle(rolling);
+    assert.equal(rolling.get('as-of').dateTime,'2031-02-28');
+    assert(rolling.get('reserve-price').textContent.includes('Index as of 2031-02-28'));
+  }
+  // An empty answer or a failure is not kept: the next choice asks again and can sell.
+  for (const fault of ['empty','failed','corrected']) {
+    let broken=true;
+    const recovers=setup('?step=2&unit=blocks&grade=A', {fetch:async url=>{
+      const query=new URL(url).searchParams, faulty=broken&&query.get('lots')==='1';
+      if (fault==='failed'&&faulty&&query.get('grade')==='C') return {ok:false};
+      return {ok:true,json:async()=>fault==='empty'&&faulty&&query.get('grade')==='C' ? null
+        : newer(recovers,url,fault==='corrected'&&faulty ? {A:{list_price_cents:1}} : {})};
+    }});
+    recovers.input('2');
+    await settle(recovers);
+    recovers.get('reserve-terms').checked=true;recovers.handlers.change();
+    assert.equal(recovers.get('reserve-button').disabled,true,fault);
+    assert(!/undefined|null|not a function/.test(recovers.get('reserve-price').textContent),fault);
+    broken=false;
+    recovers.input('3');
+    await settle(recovers);
+    recovers.get('reserve-terms').checked=true;recovers.handlers.change();
+    assert.equal(recovers.get('reserve-button').disabled,false,fault);
+  }
+  // A first answer that arrives after a newer choice is ignored.
+  const firsts=[];
+  const outrun=setup('?step=2&unit=blocks&grade=A', {fetch:url=>new Promise(resolve=>firsts.push({url,resolve}))});
+  await flush(outrun);
+  outrun.input('2');outrun.input('1');
+  await flush(outrun);
+  const [slowFirst,fastSecond]=firsts;
+  fastSecond.resolve({ok:true,json:async()=>quoteFor(outrun,fastSecond.url)});
+  await settle(outrun);
+  outrun.get('reserve-terms').checked=true;outrun.handlers.change();
+  assert.equal(outrun.get('reserve-button').disabled,false);
+  slowFirst.resolve({ok:true,json:async()=>({...quoteFor(outrun,slowFirst.url),total_cents:1})});
+  await settle(outrun);
+  assert.equal(outrun.get('reserve-button').disabled,false,'late first answer');
   // Mixed days, a bad price or an impossible day change nothing on the page and sell nothing.
   const everyGrade=change=>Object.fromEntries(grades.map(grade=>[grade,change]));
   for (const change of [{C:{index_as_of:'2031-02-28'}},{B:{list_price_cents:undefined}},{AAA:{list_price_cents:0}},
