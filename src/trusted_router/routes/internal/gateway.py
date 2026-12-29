@@ -3278,7 +3278,10 @@ def register(router: APIRouter) -> None:
         with spanner_rpc_until(caller_waits_until(request)):
             reply = await authorize_gateway(request, body, settings)
             if settings.managed_key_generations and "peanut_delivery_v1" not in reply:
-                cutovers = await run_in_threadpool(managed_key_cutovers.decisions, settings, STORE, reply["data"])
+                decide = functools.partial(managed_key_cutovers.decisions, settings, STORE, reply["data"])
+                # Another wait for a worker is of no use once the time is over.
+                over = shared_rpc_budget_remaining() == 0
+                cutovers = decide(in_time=False) if over else await run_in_threadpool(decide)
                 if cutovers:
                     reply = {**reply, "data": {**reply["data"], "managed_key_cutovers": cutovers}}
             return reply

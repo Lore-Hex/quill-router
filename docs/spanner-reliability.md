@@ -441,9 +441,13 @@ belonged to no request: two hours later it paged as "TR Holds: released at
 expiry". A gateway says how long it still waits in `X-TR-Time-Left-Ms`, and
 the reserve's Spanner budget ends half a second before that, counted from the
 request's arrival at the process. The client's own second attempt of a call has
-what is left of that budget. A commit whose time is over is not sent: its
-transaction is rolled back at once, whoever's budget it was, and a lease's hold
-is given back. With less time left than a front door may take
+what is left of that budget, and the time is read once more as the call goes
+out on its channel. A commit whose time is over is not sent: its transaction is
+rolled back at once, whoever's budget it was, and a lease's hold is given back.
+That rollback has two seconds, for all the tries the client makes of it. A
+refusal for credit with no time left to look at the workspace's leases is a 503
+and no 402: the gateway remembers a 402 for the key, and the credit may only be
+held in leases. With less time left than a front door may take
 (`TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS`) none is asked, since its owner holds
 before it answers and nobody could give a late answer's hold back; the reserve
 then makes its own. A gateway that does not say so gets the whole budget, as

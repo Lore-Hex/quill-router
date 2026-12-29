@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, ParamSpec, TypeVar, cast
 
-from google.api_core.exceptions import GoogleAPIError, InternalServerError
+from google.api_core.exceptions import DeadlineExceeded, GoogleAPIError, InternalServerError
 
 T = TypeVar("T")
 P = ParamSpec("P")
@@ -71,9 +71,20 @@ _SPANNER_RPC_DEADLINE: contextvars.ContextVar[float | None] = contextvars.Contex
     "trusted_router_spanner_rpc_deadline",
     default=None,
 )
-# The transaction whose Commit was the last to go out in this context.
-_COMMIT_SENT: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "trusted_router_spanner_commit_sent", default=None,
+
+
+@dataclass
+class _Run:
+    """What one ``run_in_transaction`` has sent, over all of its transactions."""
+
+    # Those of which a Commit may have gone out.
+    commits: set[bytes] = field(default_factory=set)
+    # When (monotonic) the first try of each one's Rollback began.
+    rollbacks: dict[bytes, float] = field(default_factory=dict)
+
+
+_RUN: contextvars.ContextVar[_Run | None] = contextvars.ContextVar(
+    "trusted_router_spanner_run", default=None,
 )
 _SPANNER_RPC_MAX_SECONDS: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "trusted_router_spanner_rpc_max_seconds", default=None,
@@ -192,8 +203,6 @@ def spanner_rpc_budget(max_seconds: float) -> Callable[[Callable[P, T]], Callabl
 
 def remaining_rpc_budget(max_seconds: float) -> float:
     """Cap an operation to the caller's deadline."""
-    from google.api_core.exceptions import DeadlineExceeded
-
     deadline = _SPANNER_RPC_DEADLINE.get()
     remaining = max_seconds if deadline is None else min(max_seconds, deadline - time.monotonic())
     if remaining <= 0:
@@ -210,6 +219,55 @@ def shared_rpc_budget_remaining() -> float | None:
     return None if deadline is None else max(0.0, deadline - time.monotonic())
 
 
+def _call_not_sent() -> DeadlineExceeded:
+    """The failure of a call whose time was over before it went out: Spanner
+    never saw it. A mark and no class of its own, since logs name the class."""
+    error = DeadlineExceeded("TrustedRouter Spanner transaction deadline exceeded")
+    cast(Any, error).tr_call_not_sent = True
+    return error
+
+
+class TimeLeft(float):
+    """The seconds until ``end`` (monotonic), for a call on its way out.
+
+    A timeout counts from when the network takes it, so a pause before that
+    would lengthen it. What sends the call at last asks for ``now()``.
+    """
+
+    end: float
+
+    def __new__(cls, end: float) -> TimeLeft:
+        left = end - time.monotonic()
+        if left <= 0:
+            raise _call_not_sent()
+        made = super().__new__(cls, left)
+        made.end = end
+        return made
+
+    def now(self) -> TimeLeft:
+        return TimeLeft(self.end)
+
+
+def _noted(rpc: Callable[..., T], went_out: Callable[[], object] | None) -> Callable[..., T]:
+    """``rpc``, with ``went_out`` told of every call but one that was not sent."""
+    if went_out is None:
+        return rpc
+
+    @functools.wraps(rpc)
+    def noted(*args: Any, **kwargs: Any) -> T:
+        sent = True
+        try:
+            return rpc(*args, **kwargs)
+        except DeadlineExceeded as error:
+            sent = not getattr(error, "tr_call_not_sent", False)
+            raise
+        finally:
+            if sent:
+                went_out()
+
+    return noted
+
+
 class _Until:
     """The time of a call that the client may try again: each attempt has what
     is left until ``end`` (monotonic), and none begins after it.
@@ -219,21 +277,15 @@ class _Until:
     left, so a Commit tried again could land long after its caller had gone.
     """
 
-    def __init__(self, end: float, sends: Callable[[], object] | None = None) -> None:
-        # ``sends`` is told of each attempt that goes out, just before it does.
-        self.end, self.sends = end, sends
+    def __init__(self, end: float, went_out: Callable[[], object] | None = None) -> None:
+        self.end, self.went_out = end, went_out
 
     def __call__(self, rpc: Callable[..., Any]) -> Callable[..., Any]:
-        from google.api_core.exceptions import DeadlineExceeded
+        send = _noted(rpc, self.went_out)
 
         @functools.wraps(rpc)
         def attempt(*args: Any, **kwargs: Any) -> Any:
-            left = self.end - time.monotonic()
-            if left <= 0:
-                raise DeadlineExceeded("TrustedRouter Spanner call deadline exceeded")
-            if self.sends is not None:
-                self.sends()
-            return rpc(*args, **{**kwargs, "timeout": left})
+            return send(*args, **{**kwargs, "timeout": TimeLeft(self.end)})
 
         return attempt
 
@@ -267,7 +319,9 @@ def configure_spanner_rpc_deadlines(
     A Commit whose time is over before it goes out is not sent, and its failure
     says so (``commit_never_sent``). A Rollback has ``_ROLLBACK_FLOOR_SECONDS``
     whatever is left: the client's own, after a callback that refused, would
-    else not go out and hide the refusal.
+    else not go out and hide the refusal. It has them once, for all the tries
+    that the client makes of it after a transport reset: one more that would
+    begin after them is not waited for.
     """
     if max_seconds <= 0:
         raise ValueError("Spanner RPC deadline must be positive")
@@ -275,26 +329,14 @@ def configure_spanner_rpc_deadlines(
         return
 
     from google.api_core import gapic_v1
-    from google.api_core.exceptions import DeadlineExceeded
 
     api = database.spanner_api
     transport = getattr(api, "_transport", None)
     wrapped_methods = getattr(transport, "_wrapped_methods", {})
 
-    def remaining_seconds(method_name: str, began: float) -> float:
-        deadline = _SPANNER_RPC_DEADLINE.get()
-        remaining = max_seconds if deadline is None else min(deadline - began, max_seconds)
-        if method_name == "rollback" and not _STRICT_RPC_DEADLINE.get():
-            remaining = max(remaining, _ROLLBACK_FLOOR_SECONDS)
-        if remaining <= 0:
-            raise DeadlineExceeded(
-                "TrustedRouter Spanner transaction deadline exceeded"
-            )
-        return remaining
-
-    def tell_if_never_sent(error: Any, commit: Any) -> None:
+    def tell_if_never_sent(error: Any, went_out: Any, run: _Run | None, ends: Any) -> None:
         """Mark the failure of a transaction's Commit, if none of them went out."""
-        if commit is not None and _COMMIT_SENT.get() != commit.transaction_id:
+        if went_out is not None and run is not None and ends not in run.commits:
             error.tr_commit_never_sent = True
 
     for method_name in SPANNER_RPC_METHODS:
@@ -311,21 +353,35 @@ def configure_spanner_rpc_deadlines(
             *args: Any,
             _original: Callable[..., Any] = original_method,
             _default_retry: Any = default_retry,
+            _wrapped: bool = wrapped_method is not None,
             _method_name: str = method_name,
             **kwargs: Any,
         ) -> Any:
-            # The Commit of a transaction that was begun, not one of mutations alone.
-            commit = kwargs.get("request", args[0] if args else None) if _method_name == "commit" else None
-            if not getattr(commit, "transaction_id", None):
-                commit = None
+            run = _RUN.get()
+            # Which transaction a Commit or a Rollback ends; none for a Commit
+            # of mutations alone.
+            ends = getattr(kwargs.get("request", args[0] if args else None), "transaction_id", None) or kwargs.get(
+                "transaction_id")
             # One reading for the time left and for when it is over: a pause
             # between two would lengthen it.
             began = time.monotonic()
-            try:
-                remaining = remaining_seconds(_method_name, began)
-            except DeadlineExceeded as error:
-                tell_if_never_sent(error, commit)
-                raise
+            deadline = _SPANNER_RPC_DEADLINE.get()
+            remaining = max_seconds if deadline is None else min(deadline - began, max_seconds)
+            own_cleanup = _method_name == "rollback" and not _STRICT_RPC_DEADLINE.get()
+            first_try = began
+            if own_cleanup:
+                if run is not None and ends:
+                    first_try = run.rollbacks.setdefault(ends, began)
+                remaining = max(remaining, first_try + _ROLLBACK_FLOOR_SECONDS - began)
+            went_out = None
+            if _method_name == "commit" and run is not None and ends:
+                went_out = functools.partial(run.commits.add, ends)
+            if remaining <= 0:
+                late = _call_not_sent()
+                tell_if_never_sent(late, went_out, run, ends)
+                raise late
+            # Of all its tries. A cap is of each, and ends none of the others.
+            over = began + remaining
             rpc_max = _SPANNER_RPC_MAX_SECONDS.get()
             if rpc_max is not None:
                 remaining = min(remaining, rpc_max)
@@ -344,34 +400,41 @@ def configure_spanner_rpc_deadlines(
                 if requested_retry is gapic_v1.method.DEFAULT
                 else requested_retry
             )
-            sends = None if commit is None else functools.partial(_COMMIT_SENT.set, commit.transaction_id)
-            if retry is not None and hasattr(retry, "with_timeout"):
+            send = _original
+            tried_again = retry is not None and hasattr(retry, "with_timeout")
+            if tried_again:
                 kwargs["retry"] = retry.with_timeout(remaining)
-                kwargs["timeout"] = _Until(began + kwargs["timeout"], sends)
-            elif sends is not None:
-                sends()
+            # The generated client asks a timeout that is a function at every
+            # attempt, also of a stream, which it never tries again.
+            if tried_again or _wrapped:
+                kwargs["timeout"] = _Until(began + kwargs["timeout"], went_out)
+            else:
+                send = _noted(_original, went_out)
             counter = _SPANNER_RPC_COUNTER.get()
             if counter is not None:
                 counter.increment()
             started = time.monotonic()
             try:
-                return _original(*args, **kwargs)
+                return send(*args, **kwargs)
             except GoogleAPIError as error:
-                tell_if_never_sent(error, commit)
+                tell_if_never_sent(error, went_out, run, ends)
                 cast(Any, error).tr_spanner_rpc_method = _method_name
                 cast(Any, error).tr_spanner_rpc_elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
-                deadline = _SPANNER_RPC_DEADLINE.get()
                 # Billing sets no per-RPC cap and keeps the SDK's reset
                 # retries, including its private, unbounded sleep. A caller
                 # that caps each call (the starter credit gate) is optional
                 # work that fails open, and never takes that two-second sleep,
-                # whatever its deadline has room for. Match _helpers._retry's
+                # whatever its deadline has room for. Nor does a Rollback whose
+                # own time it would outlast: the client waits twice as long
+                # each time, so at most what went by since the first try and
+                # two seconds more. Match _helpers._retry's
                 # exact class and _check_rst_stream_error's two markers; never
                 # carry the transport's text into diagnostics.
+                now = time.monotonic()
                 transport_reset = (
                     _method_name in ("commit", "begin_transaction", "rollback")
-                    and rpc_max is not None
-                    and deadline is not None
+                    and (rpc_max is not None and deadline is not None
+                         or own_cleanup and now + (now - first_try) + 2 >= over)
                     and type(error) is InternalServerError
                     and any(marker in (getattr(error, "message", None) or "") for marker in (
                         "RST_STREAM", "Received unexpected EOS on DATA frame from server",
@@ -406,9 +469,11 @@ def configure_spanner_rpc_deadlines(
         if existing_deadline is not None:
             deadline = min(deadline, existing_deadline)
         token = _SPANNER_RPC_DEADLINE.set(deadline)
+        run = _RUN.set(_Run())
         try:
             return original_run_in_transaction(func, *args, **kwargs)
         finally:
+            _RUN.reset(run)
             _SPANNER_RPC_DEADLINE.reset(token)
 
     database.run_in_transaction = bounded_run_in_transaction
@@ -473,7 +538,7 @@ def run_in_transaction_with_retry(
     no locks; Spanner checks at commit that they are unchanged and aborts (and
     this wrapper retries) otherwise.
     """
-    from google.api_core.exceptions import Aborted, DeadlineExceeded
+    from google.api_core.exceptions import Aborted
 
     lock_options = {} if read_lock_mode is None else {"read_lock_mode": read_lock_mode}
     if transaction_tag is None:
@@ -594,17 +659,20 @@ def _rollback_discarded_transaction(transaction: Any) -> None:
     # Independent floor for the Rollback RPC: the failing statement typically
     # exhausted the shared ContextVar budget, and the bounded RPC wrappers
     # would otherwise raise DeadlineExceeded before the request is even sent.
+    # With no budget at all a Rollback would have the store's whole one.
     floor = time.monotonic() + (0.05 if _STRICT_RPC_DEADLINE.get() else _ROLLBACK_FLOOR_SECONDS)
     existing_deadline = _SPANNER_RPC_DEADLINE.get()
     token = None
-    if existing_deadline is not None and existing_deadline < floor:
+    if existing_deadline is None or existing_deadline < floor:
         token = _SPANNER_RPC_DEADLINE.set(floor)
+    run = _RUN.set(_RUN.get() or _Run())
     try:
         # Best effort: the transaction is discarded either way and the original
         # API error is what propagates to the caller.
         with contextlib.suppress(Exception):
             rollback()
     finally:
+        _RUN.reset(run)
         if token is not None:
             _SPANNER_RPC_DEADLINE.reset(token)
 

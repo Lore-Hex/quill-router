@@ -42,6 +42,8 @@ from typing import Any
 
 import grpc
 
+from trusted_router.storage_gcp_io import TimeLeft
+
 logger = logging.getLogger(__name__)
 
 ENABLED_ENV = "TR_SPANNER_CHANNEL_FAILOVER"
@@ -139,6 +141,13 @@ def _schedule(delay: float, target: Callable[[], None]) -> None:
     timer = threading.Timer(delay, target)
     timer.daemon = True
     timer.start()
+
+
+def _in_time(options: dict[str, Any]) -> dict[str, Any]:
+    """A call's options with the time it has now. The channel's own work before
+    the call goes out is part of the call's time: with none left it is not sent."""
+    timeout = options.get("timeout")
+    return {**options, "timeout": timeout.now()} if isinstance(timeout, TimeLeft) else options
 
 
 _Key = tuple[str, str, Any, Any, bool]
@@ -552,15 +561,17 @@ class _SingleResponse(grpc.UnaryUnaryMultiCallable, grpc.StreamUnaryMultiCallabl
         self._key = key
 
     def __call__(self, request: Any, *args: Any, **kwargs: Any) -> Any:
-        return self._channel._blocking(self._key, lambda call: call(request, *args, **kwargs))
+        return self._channel._blocking(self._key, lambda call: call(request, *args, **_in_time(kwargs)))
 
     def with_call(self, request: Any, *args: Any, **kwargs: Any) -> Any:
         return self._channel._blocking(
-            self._key, lambda call: call.with_call(request, *args, **kwargs)
+            self._key, lambda call: call.with_call(request, *args, **_in_time(kwargs))
         )
 
     def future(self, request: Any, *args: Any, **kwargs: Any) -> Any:
-        return self._channel._tracked(self._key, lambda call: call.future(request, *args, **kwargs))
+        return self._channel._tracked(
+            self._key, lambda call: call.future(request, *args, **_in_time(kwargs))
+        )
 
 
 class _StreamingResponse(grpc.UnaryStreamMultiCallable, grpc.StreamStreamMultiCallable):
@@ -571,7 +582,9 @@ class _StreamingResponse(grpc.UnaryStreamMultiCallable, grpc.StreamStreamMultiCa
         self._key = key
 
     def __call__(self, request: Any, *args: Any, **kwargs: Any) -> Any:
-        return self._channel._tracked(self._key, lambda call: call(request, *args, **kwargs))
+        return self._channel._tracked(
+            self._key, lambda call: call(request, *args, **_in_time(kwargs))
+        )
 
 
 def install_spanner_channel_failover(

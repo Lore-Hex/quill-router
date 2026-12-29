@@ -202,6 +202,7 @@ from trusted_router.storage_gcp_io import (
     commit_never_sent,
     configure_spanner_rpc_deadlines,
     run_in_transaction_with_retry,
+    shared_rpc_budget_remaining,
     spanner_rpc_budget,
 )
 from trusted_router.storage_gcp_keys import SpannerApiKeys
@@ -7804,7 +7805,10 @@ class SpannerStore(OperationalAnalyticsReads):
         EXHAUSTED with the amounts read when only the floor keeps it from
         that. One snapshot, under a strict key's budget when the transaction
         ran under one (its deadline, not a fresh one). DEFER on any failure.
-        Every verdict but LEASE_HELD keeps today's 402."""
+        Every verdict but LEASE_HELD keeps today's 402, except a DEFER with the
+        request's whole time over: nobody looked, so nothing says that the
+        credit is spent, and the gateway, which remembers a 402 for the key, is
+        told to try again (StoreUnavailable)."""
         from contextlib import nullcontext
 
         from trusted_router.storage_gcp_authorize import DEFER, credit_exhaustion_precheck
@@ -7812,7 +7816,7 @@ class SpannerStore(OperationalAnalyticsReads):
 
         try:
             with spanner_rpc_deadline(strict_deadline) if strict_deadline is not None else nullcontext():
-                return credit_exhaustion_precheck(
+                verdict = credit_exhaustion_precheck(
                     self._database,
                     self._param_types,
                     workspace_id=workspace_id,
@@ -7826,7 +7830,10 @@ class SpannerStore(OperationalAnalyticsReads):
                 workspace_id,
                 exc_info=True,
             )
-            return DEFER
+            verdict = DEFER
+        if verdict == DEFER and shared_rpc_budget_remaining() == 0:
+            raise StoreUnavailable("no time left to tell spent credit from credit in leases; retry")
+        return verdict
 
     def reap_expired_reservations(self, *, now: Any, limit: int = 100) -> int:
         from trusted_router.storage_gcp_authorize import (

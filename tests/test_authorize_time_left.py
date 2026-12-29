@@ -42,7 +42,10 @@ from google.cloud.spanner_v1.types import (
     CommitResponse,
     ExecuteBatchDmlRequest,
     ExecuteBatchDmlResponse,
+    ExecuteSqlRequest,
     PartialResultSet,
+    ReadRequest,
+    ResultSet,
     ResultSetMetadata,
     RollbackRequest,
     StructType,
@@ -51,7 +54,9 @@ from google.cloud.spanner_v1.types import (
 from google.protobuf.empty_pb2 import Empty
 from starlette.requests import Request
 
+from tests.fakes import spanner as spanner_fake
 from tests.fakes.spanner import _FakeTransaction
+from tests.test_fastpath_lease_headroom_503 import LEASE_MARKER, _seed_leases
 from tests.test_fastpath_lease_id import (
     _HARNESSES,
     ADMIT_WITH_LEASE,
@@ -76,9 +81,11 @@ from trusted_router.auth import settings_from_request
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.internal import gateway
+from trusted_router.storage_gcp_channel_failover import ChannelProbe, FailoverChannel
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_gcp_io import (
     commit_never_sent,
+    run_in_transaction_with_retry,
     shared_rpc_budget_remaining,
     spanner_rpc_deadline,
     spanner_rpc_until,
@@ -214,27 +221,42 @@ def test_the_callers_time_runs_from_the_requests_arrival(
     assert seen == [pytest.approx(4.0)]
 
 
+@pytest.mark.parametrize("provider", ["minimax", "anthropic"])
 @pytest.mark.parametrize(("takes", "read"), [(6.0, True), (7.0, False)])
 def test_the_managed_key_is_read_in_the_same_time(
-    seeded: Any, clock: Clock, monkeypatch: pytest.MonkeyPatch, takes: float, read: bool
+    seeded: Any, clock: Clock, monkeypatch: pytest.MonkeyPatch, takes: float, read: bool, provider: str
 ) -> None:
-    """The one read after the hold: with no time left it isn't sent, and the
-    authorize is answered all the same, naming no key."""
+    """The one read after the hold: with no time left it isn't sent and waits
+    for no worker, and the authorize is answered all the same, naming no key."""
     store, database, _key = seeded
     sdk = _timed_sdk(store, database, monkeypatch, clock)
     monkeypatch.setattr(database, "snapshot", lambda **options: nullcontext(Snapshot(sdk.session, **options)))
 
     def work(*_args: Any) -> dict[str, Any]:
         clock.now += takes
-        return {"data": {"provider": "minimax", "usage_type": "Credits"}}
+        return {"data": {"provider": provider, "usage_type": "Credits"}}
+
+    dispatch, workers = gateway.run_in_threadpool, []
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        workers.append(args[0])
+        return await dispatch(*args, **kwargs)
 
     monkeypatch.setattr(gateway, "_authorize_gateway_sync_impl", work)
+    monkeypatch.setattr(gateway, "run_in_threadpool", counted)
+    looks, look = [], store.managed_key_promoted
+    monkeypatch.setattr(store, "managed_key_promoted", lambda *of: looks.append(of) or look(*of))
     generation = "0" * 64
     answer = _post(_app(managed_key_generations={"minimax": generation}), "key", "7500")
     assert answer.status_code == 200, answer.text
-    named = f"primary:{generation}" if read else "unavailable"
-    assert answer.json()["data"]["managed_key_cutovers"] == {"minimax": named}
-    assert sdk.calls == (["read"] if read else [])
+    managed = provider == "minimax"
+    named = {"minimax": f"primary:{generation}" if read else "unavailable"} if managed else None
+    assert answer.json()["data"].get("managed_key_cutovers") == named
+    assert looks == ([(provider, generation)] if read and managed else [])
+    assert sdk.calls == (["read"] if read and managed else [])
+    # What was left of the seven, and not the store's own twenty.
+    assert sdk.given == ([pytest.approx(1.0)] if read and managed else [])
+    assert len(workers) == 1 + read
 
 
 def test_a_request_whose_arrival_nobody_noted_counts_from_now(clock: Clock) -> None:
@@ -317,9 +339,12 @@ class _TimedSdkDatabase(_SdkLeasedDatabase):
     statements that change rows."""
 
     hooks: dict[str, list[Callable[[], None]]]
+    # How long each read had.
+    given: list[float]
 
     def _execute_streaming_sql(self, **kwargs: Any) -> Any:
         request = kwargs["request"]
+        self.given.append(kwargs["timeout"])
         if request.sql == _SELECT_LEASE_ADMIT_GUARD_SQL:
             return super()._execute_streaming_sql(**kwargs)
         self.calls.append("read")
@@ -353,7 +378,7 @@ def _timed_sdk(
     store: Any, database: Any, monkeypatch: pytest.MonkeyPatch, clock: Clock, *, multiplexed: bool = False,
 ) -> _TimedSdkDatabase:
     sdk = _TimedSdkDatabase(database, monkeypatch, multiplexed=multiplexed)
-    sdk.hooks = {"batch_dml": [], "update": []}
+    sdk.hooks, sdk.given = {"batch_dml": [], "update": []}, []
     _HARNESSES.append(sdk)
     # The client's own waits and deadlines go by the same clock.
     for module in (sdk_helpers, sdk_session):
@@ -506,6 +531,83 @@ def test_a_refusal_as_the_time_ends_is_still_the_answer(
     assert database.reservations == {}
 
 
+@pytest.mark.parametrize("known", [False, True], ids=["first asked", "remembered as spent"])
+@pytest.mark.parametrize(
+    ("reads", "ends", "says"),
+    [
+        # Of a balance that leases hold: come again.
+        ("held", False, gateway.LEASE_HEADROOM_MESSAGE),
+        # No time to look at the leases, or none left once they had not answered.
+        ("fail", True, None),
+        # They did answer: nothing is held, and the credit is spent.
+        ("spent", True, 402),
+        # As before the gateway told its time: a failed look keeps the refusal.
+        ("fail", False, 402),
+    ],
+)
+def test_a_refusal_with_no_time_to_look_at_the_leases_is_none(
+    seeded: Any, clock: Clock, monkeypatch: pytest.MonkeyPatch, reads: str, ends: bool, says: str | int | None, known: bool,
+) -> None:
+    """The gateway remembers a 402 for the key, so it must not say that credit
+    is spent which is only held in leases, when nobody had the time to look."""
+    store, database, key = seeded
+    balance = database.typed[CREDIT_BALANCE_TABLE][(WORKSPACE, 0)]
+    balance.update(total_credits=1_000_000, reserved=1_000_000)
+    if reads != "spent":
+        _seed_leases(database, WORKSPACE, (("open", ((0, 1_000_000, 0),)),))
+    sdk = _timed_sdk(store, database, monkeypatch, clock)
+    _freeze_gateway_clock(monkeypatch, FIXED_NOW)
+    client = _app(Settings(environment="test", settle_outbox_enabled=True, fastpath_lease_headroom_503=True))
+    if known:
+        store._insufficient_credit_workspaces.add(WORKSPACE)
+    end, execute, looked = clock.now + 7, spanner_fake._execute_sql, []
+
+    def looks(db: Any, txn: Any, sql: str, params: dict[str, Any]) -> Any:
+        if LEASE_MARKER not in sql:
+            return execute(db, txn, sql, params)
+        looked.append(sql)
+        clock.now = end if ends else clock.now
+        if reads == "fail":
+            raise ServiceUnavailable("the leases are not answered")
+        return execute(db, txn, sql, params)
+
+    monkeypatch.setattr(spanner_fake, "_execute_sql", looks)
+    answer = _post(client, key.hash, "7500", idempotency_key=ENCLAVE_KEY)
+    assert len(looked) == 1
+    error = answer.json()["error"]
+    if says == 402:
+        assert (answer.status_code, error["type"]) == (402, "insufficient_credits")
+    else:
+        assert (answer.status_code, answer.headers["Retry-After"], error["type"]) == (503, "1", "service_unavailable")
+        assert (error["message"] == gateway.LEASE_HEADROOM_MESSAGE) == (says is not None)
+    assert database.reservations == {} and balance["reserved"] == 1_000_000
+    assert "commit" not in sdk.calls
+
+
+def test_a_refusal_whose_time_ends_with_it_is_none_either(
+    seeded: Any, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Then not even the credit's own rows are read again."""
+    store, database, key = seeded
+    balance = database.typed[CREDIT_BALANCE_TABLE][(WORKSPACE, 0)]
+    balance.update(total_credits=1_000_000, reserved=1_000_000)
+    _seed_leases(database, WORKSPACE, (("open", ((0, 1_000_000, 0),)),))
+    sdk = _timed_sdk(store, database, monkeypatch, clock)
+    _freeze_gateway_clock(monkeypatch, FIXED_NOW)
+    client = _app(Settings(environment="test", settle_outbox_enabled=True, fastpath_lease_headroom_503=True))
+    end = clock.now + 7
+
+    def runs_out() -> None:
+        clock.now = end
+
+    sdk.hooks["update"].append(runs_out)
+    answer = _post(client, key.hash, "7500", idempotency_key=ENCLAVE_KEY)
+    assert (answer.status_code, answer.headers["Retry-After"]) == (503, "1"), answer.text
+    assert answer.json()["error"]["message"] != gateway.LEASE_HEADROOM_MESSAGE
+    assert sdk.calls == ["read", "batch_dml", "rollback", "read", "update", "rollback"]
+    assert database.reservations == {}
+
+
 @pytest.mark.parametrize(
     ("told", "door_waits", "asked"),
     [
@@ -555,9 +657,25 @@ def test_a_front_door_is_asked_only_with_its_whole_time_left(
 
 
 _ANSWERS: dict[str, Any] = {
-    "Commit": CommitResponse(), "ExecuteBatchDml": ExecuteBatchDmlResponse(),
-    "BeginTransaction": Transaction(), "Rollback": Empty(),
+    "Commit": CommitResponse(), "ExecuteBatchDml": ExecuteBatchDmlResponse(), "ExecuteSql": ResultSet(),
+    "BeginTransaction": Transaction(), "Rollback": Empty(), "Read": ResultSet(),
+    "ExecuteStreamingSql": PartialResultSet(), "StreamingRead": PartialResultSet(),
 }
+
+
+class _Stream:
+    """A stream's call: its one answer, and nobody told when it ends."""
+
+    def __init__(self, answer: Any) -> None:
+        self.answers = iter([answer])
+
+    def __iter__(self) -> Any:
+        return self.answers
+
+    def __next__(self) -> Any:
+        return next(self.answers)
+
+    def add_done_callback(self, _told: Any) -> None: ...
 
 
 class _Channel(grpc.Channel):
@@ -569,10 +687,10 @@ class _Channel(grpc.Channel):
         # Each attempt: its method, when it began, and how long it was given.
         self.attempts: list[tuple[str, float, float]] = []
 
-    def unary_unary(self, method: str, *_args: Any, **_kwargs: Any) -> Any:
+    def _answer(self, method: str) -> Callable[..., Any]:
         name = method.removeprefix("/google.spanner.v1.Spanner/")
 
-        def call(_request: Any, *, timeout: float, **_kwargs: Any) -> tuple[Any, Any]:
+        def call(_request: Any, *, timeout: float, **_kwargs: Any) -> Any:
             self.attempts.append((name, self.clock.now, timeout))
             takes, error = self.answers.pop(0)
             self.clock.now += min(takes, timeout)
@@ -580,14 +698,22 @@ class _Channel(grpc.Channel):
                 raise DeadlineExceeded("the attempt's own time")
             if error is not None:
                 raise error
-            return _ANSWERS[name], None
+            return _ANSWERS[name]
 
-        return SimpleNamespace(with_call=call)
+        return call
 
-    def unary_stream(self, *_args: Any, **_kwargs: Any) -> Any:
-        return lambda *_args, **_kwargs: pytest.fail("a stream")
+    def unary_unary(self, method: str, *_args: Any, **_kwargs: Any) -> Any:
+        call = self._answer(method)
+        return SimpleNamespace(with_call=lambda *args, **kwargs: (call(*args, **kwargs), None))
 
-    stream_unary = stream_stream = unary_stream
+    def unary_stream(self, method: str, *_args: Any, **_kwargs: Any) -> Any:
+        call = self._answer(method)
+        return lambda *args, **kwargs: _Stream(call(*args, **kwargs))
+
+    def stream_unary(self, *_args: Any, **_kwargs: Any) -> Any:
+        return lambda *_args, **_kwargs: pytest.fail("a stream of requests")
+
+    stream_stream = stream_unary
 
     def subscribe(self, *_args: Any, **_kwargs: Any) -> None: ...
 
@@ -601,17 +727,51 @@ class _Channel(grpc.Channel):
     def __exit__(self, *_args: Any) -> None: ...
 
 
-def _generated_client(clock: Clock, channel: _Channel, monkeypatch: pytest.MonkeyPatch, oversleeps: float = 0) -> Any:
-    """The generated client on this network, under the storage's deadlines."""
-    api = SpannerClient(transport=SpannerGrpcTransport(channel=channel))
-    storage_gcp_io.configure_spanner_rpc_deadlines(
-        SimpleNamespace(spanner_api=api, run_in_transaction=lambda *_args, **_kwargs: None)
-    )
-    monkeypatch.setattr(retry_base, "time", clock)
-    monkeypatch.setattr(retry_unary, "time", SimpleNamespace(
-        monotonic=clock.monotonic, sleep=lambda seconds: clock.sleep(seconds + oversleeps),
-    ))
-    return api
+class _Client:
+    """The generated client on this network, under the storage's deadlines, and
+    a transaction's run around whatever it is given. ``pauses`` puts the
+    channel of production between the two, whose own work before each call
+    (here the start of its timer) takes so long."""
+
+    def __init__(
+        self, clock: Clock, network: _Channel, monkeypatch: pytest.MonkeyPatch, *,
+        oversleeps: float = 0, pauses: list[float] | None = None,
+    ) -> None:
+        self.due: list[Callable[[], None]] = []
+
+        def starts_its_timer(_delay: float, look: Callable[[], None]) -> None:
+            assert pauses is not None
+            self.due.append(look)
+            clock.now += pauses.pop(0)
+
+        def waits(seconds: float) -> None:
+            clock.sleep(seconds + oversleeps)
+            self.timer_ends()
+
+        channel: grpc.Channel = network
+        if pauses is not None:
+            channel = FailoverChannel(
+                lambda: network, ChannelProbe("a probe", None), clock=clock.monotonic,
+                spawn=lambda _probe: pytest.fail("a probe"), schedule=starts_its_timer,
+            )
+        self.api = SpannerClient(transport=SpannerGrpcTransport(channel=channel))
+        database = SimpleNamespace(
+            spanner_api=self.api, run_in_transaction=lambda work, **_options: work(),
+        )
+        storage_gcp_io.configure_spanner_rpc_deadlines(database)
+        self.run = database.run_in_transaction
+        monkeypatch.setattr(retry_base, "time", clock)
+        monkeypatch.setattr(retry_unary, "time", SimpleNamespace(monotonic=clock.monotonic, sleep=waits))
+
+    def timer_ends(self) -> None:
+        while self.due:
+            self.due.pop()()
+
+
+def _refused(call: Callable[[], Any]) -> DeadlineExceeded:
+    with pytest.raises(DeadlineExceeded) as refused:
+        call()
+    return refused.value
 
 
 def _commit() -> CommitRequest:
@@ -620,11 +780,22 @@ def _commit() -> CommitRequest:
 
 
 # The calls of a transaction that the generated client tries again by itself.
-TRIED_AGAIN = pytest.mark.parametrize(("name", "method", "asks"), [
+_TRIED_AGAIN: list[tuple[str, str, Callable[[], Any]]] = [
     ("Commit", "commit", _commit),
     ("ExecuteBatchDml", "execute_batch_dml", lambda: ExecuteBatchDmlRequest(session="a session")),
+    ("ExecuteSql", "execute_sql", lambda: ExecuteSqlRequest(session="a session")),
     ("BeginTransaction", "begin_transaction", lambda: BeginTransactionRequest(session="a session")),
-], ids=["commit", "batch", "begin"])
+    ("Read", "read", lambda: ReadRequest(session="a session")),
+]
+TRIED_AGAIN = pytest.mark.parametrize(("name", "method", "asks"), _TRIED_AGAIN, ids=[method for _, method, _ in _TRIED_AGAIN])
+# And those it sends once.
+_STREAMS: list[tuple[str, str, Callable[[], Any]]] = [
+    ("ExecuteStreamingSql", "execute_streaming_sql", lambda: ExecuteSqlRequest(session="a session")),
+    ("StreamingRead", "streaming_read", lambda: ReadRequest(session="a session")),
+]
+EVERY_CALL = pytest.mark.parametrize(
+    ("name", "method", "asks"), _TRIED_AGAIN + _STREAMS, ids=[method for _, method, _ in _TRIED_AGAIN + _STREAMS],
+)
 
 
 @TRIED_AGAIN
@@ -656,12 +827,12 @@ def test_a_call_tried_again_has_what_is_left_and_no_more(
     Unavailable, and gives it all of the first one's time again when under a
     second is left. Here it has what is left of the caller's."""
     channel = _Channel(clock, list(answers))
-    api = _generated_client(clock, channel, monkeypatch, oversleeps)
+    client = _Client(clock, channel, monkeypatch, oversleeps=oversleeps)
     end = clock.now + 7
     failed = None
     with spanner_rpc_until(end):
         try:
-            getattr(api, method)(asks())
+            client.run(lambda: getattr(client.api, method)(asks()))
         except DeadlineExceeded as error:
             failed = error
     assert (failed is None) == answered
@@ -674,70 +845,196 @@ def test_a_call_tried_again_has_what_is_left_and_no_more(
     assert clock.now <= end or oversleeps
 
 
-@TRIED_AGAIN
+@EVERY_CALL
 @pytest.mark.parametrize(("pause", "sent"), [(0.0, True), (6.75, True), (7.0, False), (8.0, False)])
+@pytest.mark.parametrize("where", ["in the client", "in the channel"])
 def test_a_pause_before_a_call_is_part_of_its_time(
-    clock: Clock, monkeypatch: pytest.MonkeyPatch, name: str, method: str, asks: Callable[[], Any], pause: float, sent: bool
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, name: str, method: str, asks: Callable[[], Any], pause: float,
+    sent: bool, where: str,
 ) -> None:
-    """The process may stand still between the look at the clock and the call."""
-    channel = _Channel(clock, [(0.0, None)])
-    api = _generated_client(clock, channel, monkeypatch)
-    with_timeout = retry_base._BaseRetry.with_timeout
+    """The process may stand still between the look at the clock and the call,
+    and the channel has work of its own before it: a lock, a timer's thread."""
+    network = _Channel(clock, [(0.0, None)])
+    client = _Client(clock, network, monkeypatch, pauses=[pause if where == "in the channel" else 0.0])
+    if where == "in the client":
+        until = storage_gcp_io._Until.__init__
 
-    def paused(self: Any, timeout: float | None) -> Any:
-        clock.now += pause
-        return with_timeout(self, timeout)
+        def paused(self: Any, *args: Any) -> None:
+            until(self, *args)
+            clock.now += pause
 
-    monkeypatch.setattr(retry_base._BaseRetry, "with_timeout", paused)
+        monkeypatch.setattr(storage_gcp_io._Until, "__init__", paused)
     began = clock.now
     with spanner_rpc_until(began + 7):
         if sent:
-            getattr(api, method)(asks())
+            client.run(lambda: getattr(client.api, method)(asks()))
         else:
-            with pytest.raises(DeadlineExceeded) as refused:
-                getattr(api, method)(asks())
-            assert commit_never_sent(refused.value) == (name == "Commit")
-    assert channel.attempts == ([(name, began + pause, pytest.approx(7 - pause))] if sent else [])
+            error = _refused(lambda: client.run(lambda: getattr(client.api, method)(asks())))
+            assert commit_never_sent(error) == (name == "Commit")
+    assert network.attempts == ([(name, began + pause, pytest.approx(7 - pause))] if sent else [])
+
+
+@pytest.mark.parametrize(("pause", "sent"), [(0.0, True), (1.75, True), (2.0, False)])
+def test_a_pause_before_a_rollback_is_part_of_its_two_seconds(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, pause: float, sent: bool
+) -> None:
+    """Which it has though the caller's time ends sooner."""
+    network = _Channel(clock, [(0.0, None)])
+    client = _Client(clock, network, monkeypatch, pauses=[pause])
+    began = clock.now
+    request = RollbackRequest(session="a session", transaction_id=uuid4().bytes)
+    with spanner_rpc_until(began + 1):
+        if sent:
+            client.run(lambda: client.api.rollback(request))
+        else:
+            _refused(lambda: client.run(lambda: client.api.rollback(request)))
+    assert network.attempts == ([("Rollback", began + pause, pytest.approx(2 - pause))] if sent else [])
+
+
+@TRIED_AGAIN
+@pytest.mark.parametrize(("pause", "sent"), [(5.5, True), (6.0, False)])
+def test_so_is_a_pause_before_the_call_is_tried_again(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, name: str, method: str, asks: Callable[[], Any], pause: float, sent: bool,
+) -> None:
+    """The first took a second, and the wait for the next is a quarter at most.
+    The first commit went out, whatever became of the second."""
+    network = _Channel(clock, [(1.0, ServiceUnavailable("reset")), (0.0, None)])
+    client = _Client(clock, network, monkeypatch, pauses=[0.0, pause])
+    end = clock.now + 7
+    with spanner_rpc_until(end):
+        if sent:
+            client.run(lambda: getattr(client.api, method)(asks()))
+        else:
+            assert not commit_never_sent(_refused(lambda: client.run(lambda: getattr(client.api, method)(asks()))))
+    assert [made for made, _began, _given in network.attempts] == [name] * (1 + sent)
+    for _made, began, given in network.attempts:
+        assert given > 0 and began + given == pytest.approx(end)
 
 
 def test_only_a_transaction_that_sent_no_commit_says_so(clock: Clock, monkeypatch: pytest.MonkeyPatch) -> None:
     """A commit may be answered with a token for one more, and the client sends
-    one again after a reset: the first may have applied."""
-    channel = _Channel(clock, [(1.0, None)])
-    api = _generated_client(clock, channel, monkeypatch)
-
-    def refused(request: CommitRequest) -> bool:
-        with pytest.raises(DeadlineExceeded) as error:
-            api.commit(request)
-        return commit_never_sent(error.value)
-
+    one again after a reset: the first may have applied. Another run knows
+    nothing of it, and outside of one nobody does."""
+    network = _Channel(clock, [(1.0, None)])
+    client = _Client(clock, network, monkeypatch)
     one = _commit()
-    with spanner_rpc_until(clock.now + 1):
-        api.commit(one)
-        assert refused(one) is False
-        assert refused(_commit()) is True
+
+    def never_sent(request: CommitRequest) -> bool:
+        return commit_never_sent(_refused(lambda: client.api.commit(request)))
+
+    def run() -> None:
+        client.api.commit(one)
+        assert not never_sent(one)
+        assert never_sent(_commit())
         # One of no transaction has nothing to roll back, and nobody to tell.
-        assert refused(CommitRequest(session="a session")) is False
+        assert not never_sent(CommitRequest(session="a session"))
+
+    with spanner_rpc_until(clock.now + 1):
+        client.run(run)
+        assert not never_sent(one) and not never_sent(_commit())
+    clock.now += 1
+
+    def another() -> None:
+        # The same ID, as another database's transaction may have it.
+        clock.now += 20
+        assert never_sent(one)
+
+    client.run(another)
     assert not commit_never_sent(ValueError("another error"))
-    assert len(channel.attempts) == 1
+    assert len(network.attempts) == 1
 
 
 def test_a_rollback_has_its_floor_whatever_is_left(clock: Clock, monkeypatch: pytest.MonkeyPatch) -> None:
-    channel = _Channel(clock, [(0.0, None)] * 3)
-    api = _generated_client(clock, channel, monkeypatch)
-    rollback = RollbackRequest(session="a session", transaction_id=b"a transaction")
+    network = _Channel(clock, [(0.0, None)] * 3)
+    api = _Client(clock, network, monkeypatch).api
+
+    def rollback() -> RollbackRequest:
+        return RollbackRequest(session="a session", transaction_id=uuid4().bytes)
+
     with spanner_rpc_until(clock.now + 7):
-        api.rollback(rollback)
+        api.rollback(rollback())
         clock.now += 5.5
-        api.rollback(rollback)
+        api.rollback(rollback())
         clock.now += 8
-        api.rollback(rollback)
+        api.rollback(rollback())
         assert shared_rpc_budget_remaining() == 0
-    assert [given for _name, _began, given in channel.attempts] == [pytest.approx(7), pytest.approx(2), pytest.approx(2)]
+    assert [given for _name, _began, given in network.attempts] == [pytest.approx(7), pytest.approx(2), pytest.approx(2)]
     # The asynchronous settle counts its rollbacks into its own time.
-    another = RollbackRequest(session="a session", transaction_id=b"another transaction")
-    with spanner_rpc_deadline(clock.now + 1), pytest.raises(DeadlineExceeded) as refused:
+    with spanner_rpc_deadline(clock.now + 1):
         clock.now += 1
-        api.rollback(another)
-    assert not commit_never_sent(refused.value)
-    assert len(channel.attempts) == 3
+        assert not commit_never_sent(_refused(lambda: api.rollback(rollback())))
+    assert len(network.attempts) == 3
+
+
+@pytest.mark.parametrize(
+    ("left", "takes", "tries", "over"),
+    [
+        # Two seconds of its own: the client's first wait would take them all.
+        (-1.0, 0.0, [2.0], 0.0),
+        (0.0, 0.0, [2.0], 0.0),
+        (1.5, 0.25, [2.0], 0.25),
+        # What is left of the caller's: a try at once, after two seconds and
+        # after four more, and none at the fourteenth.
+        (7.0, 0.0, [7.0, 5.0, 1.0], 6.0),
+        (6.0, 0.0, [6.0, 4.0], 2.0),
+        (7.0, 0.5, [7.0, 4.5], 3.0),
+        (20.0, 0.0, [20.0, 18.0, 14.0, 6.0], 14.0),
+    ],
+)
+def test_all_the_tries_of_a_rollback_share_its_time(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, left: float, takes: float, tries: list[float], over: float,
+) -> None:
+    """The client tries a rollback again that the transport reset, and waits 2,
+    4, 8, 16 and 32 seconds in between, whatever its time is."""
+    network = _Channel(clock, [(takes, InternalServerError("RST_STREAM"))] * 6)
+    client = _Client(clock, network, monkeypatch)
+    monkeypatch.setattr(sdk_helpers, "time", clock)
+    request = RollbackRequest(session="a session", transaction_id=uuid4().bytes)
+    end = clock.now + 20
+
+    def run() -> None:
+        clock.now = end - left
+        sdk_helpers._retry(
+            lambda: client.api.rollback(request),
+            allowed_exceptions={InternalServerError: sdk_helpers._check_rst_stream_error},
+        )
+
+    with spanner_rpc_until(end), pytest.raises(InternalServerError):
+        client.run(run)
+    assert [given for _name, _began, given in network.attempts] == [pytest.approx(given) for given in tries]
+    assert clock.now - (end - left) == pytest.approx(over)
+
+
+def _discarded(client: _Client, budget: str, clock: Clock) -> None:
+    """A transaction whose commit is not sent, since a statement took the time."""
+
+    def run_in_transaction(work: Callable[[Any], None], **options: Any) -> None:
+        begun = SimpleNamespace(rollback=lambda: client.api.rollback(
+            RollbackRequest(session="a session", transaction_id=uuid4().bytes)))
+
+        def whole() -> None:
+            work(begun)
+            client.api.commit(_commit())
+
+        client.run(whole, **options)
+
+    def work(_transaction: Any) -> None:
+        clock.now += 1
+
+    database = SimpleNamespace(run_in_transaction=run_in_transaction)
+    within = {"nobody's": nullcontext, "the caller's": lambda: spanner_rpc_until(clock.now + 1),
+              "the asynchronous settle's": lambda: spanner_rpc_deadline(clock.now + 1)}[budget]
+    with within():
+        _refused(lambda: run_in_transaction_with_retry(database, work, total_budget_seconds=1.0))
+
+
+@pytest.mark.parametrize(
+    ("budget", "given"), [("nobody's", 2.0), ("the caller's", 2.0), ("the asynchronous settle's", 0.05)])
+def test_a_transaction_that_sent_no_commit_is_rolled_back_in_little_time(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, budget: str, given: float
+) -> None:
+    """Also when nobody's budget is around it, as at the release of a claim,
+    which has a second of its own."""
+    network = _Channel(clock, [(0.0, None)])
+    _discarded(_Client(clock, network, monkeypatch), budget, clock)
+    assert network.attempts == [("Rollback", clock.now, pytest.approx(given))]
