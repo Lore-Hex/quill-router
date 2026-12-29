@@ -364,3 +364,93 @@ func TestTheMemberLetsAStreamPastItsHoldWithItsCeiling(t *testing.T) {
 		t.Errorf("dark with the ceiling: passed %q", d.Pass)
 	}
 }
+
+// TestMessagesStreamAdmittedWithStreamFalseAndNoCeiling verifies step 15 on the
+// edge decide path:
+//   - With fastpath_messages_percent off, a messages stream passes stream.stage_d:route.
+//   - With fastpath_messages_percent on and fastpath_edge_streams on, a messages
+//     stream skips streamGate, admits with Decision.Stream=false and Ceiling=0
+//     (even with fastpath_stream_ceiling on and max_output_tokens > 16384),
+//     composes with StageDLeasedMessages, keeps stage_d reason "route" in the
+//     200 answer, and stays unaffected by Stage D settings or boot declaration.
+//   - Without fastpath_edge_streams, the request cohort's body.stream rule stays.
+//   - Each exclusion (additional_cost, inference_receipt, service_tier) stays out.
+func TestMessagesStreamAdmittedWithStreamFalseAndNoCeiling(t *testing.T) {
+	base, _ := baseInputs(t)
+	withMessages := func(in DecideInputs, pct int64, edgeStreams, ceiling bool) DecideInputs {
+		in = streamsOn(t, in, edgeStreams)
+		in = withBody(t, in, map[string]any{"route_type": "messages", "stream": true})
+		policy := *in.Policy
+		if pct > 0 {
+			settlePct := int64(100)
+			policy.FastpathSettleMarkPercent = &settlePct
+			p := pct
+			policy.FastpathMessagesPercent = &p
+		} else {
+			policy.FastpathMessagesPercent = nil
+		}
+		if ceiling {
+			yes := true
+			policy.FastpathStreamCeiling = &yes
+		} else {
+			policy.FastpathStreamCeiling = nil
+		}
+		in.Policy = &policy
+		return in
+	}
+
+	// Off: messages stream passes stream.stage_d:route.
+	if d := Decide(withMessages(base, 0, true, false)); d.Pass != PassStreamStageD+"route" || d.ForShadow() != nil {
+		t.Fatalf("percent 0: Pass=%q ForShadow=%v, want %q", d.Pass, d.ForShadow() != nil, PassStreamStageD+"route")
+	}
+
+	// Baseline on: admitted with Stream=false, Ceiling=0, LeasedSnapshotReason=leased_messages, StageDReason="route".
+	admittedIn := withMessages(base, 100, true, true)
+	admittedIn = withBody(t, admittedIn, map[string]any{"max_output_tokens": json.Number("131072")})
+	got := Decide(admittedIn)
+	dec, ok := got.Admit()
+	if got.Pass != "" || !ok {
+		t.Fatalf("covered messages stream: Pass=%q Admit=%v", got.Pass, ok)
+	}
+	if dec.Stream || dec.Ceiling != 0 {
+		t.Fatalf("covered messages stream: Stream=%v Ceiling=%d, want false and 0", dec.Stream, dec.Ceiling)
+	}
+	if dec.Input.StageDReason != "route" || dec.Input.LeasedSnapshotReason != gwauth.StageDLeasedMessages {
+		t.Fatalf("StageDReason=%q LeasedSnapshotReason=%q, want route and leased_messages",
+			dec.Input.StageDReason, dec.Input.LeasedSnapshotReason)
+	}
+	// Stage D settings and heartbeat declaration are not asked for covered messages streams.
+	noStageD := admittedIn
+	polNoStageD := *noStageD.Policy
+	polNoStageD.StageD.EligibilityEnabled = false
+	polNoStageD.StageD.HeartbeatEnabled = false
+	polNoStageD.StageD.RequireHeartbeatDeclaration = true
+	noStageD.Policy = &polNoStageD
+	noStageD.Request.Boot.Boot.DeclaresUsageHeartbeat = false
+	if d2, ok2 := Decide(noStageD).Admit(); !ok2 || d2.Stream || d2.Ceiling != 0 || d2.Input.LeasedSnapshotReason != gwauth.StageDLeasedMessages {
+		t.Fatalf("stage_d off: Admit=%v Stream=%v Ceiling=%d Reason=%q", ok2, d2.Stream, d2.Ceiling, d2.Input.LeasedSnapshotReason)
+	}
+
+	// Policy fastpath_edge_streams off keeps body.stream even when messages percent is 100.
+	if dDark := Decide(withMessages(base, 100, false, false)); dDark.Pass != gwauth.ReasonStream {
+		t.Fatalf("edge_streams off: Pass=%q, want %q", dDark.Pass, gwauth.ReasonStream)
+	}
+
+	// Single-condition refusals from the admitted baseline: web search extra cost, receipt, service tier.
+	for _, tc := range []struct {
+		name   string
+		change map[string]any
+		want   string
+	}{
+		{"web_search_extra_cost", map[string]any{"additional_cost_reservation_microdollars": json.Number("5000")}, gwauth.ReasonPricedExtra},
+		{"inference_receipt", map[string]any{"inference_receipt": true}, gwauth.ReasonPricedExtra},
+		{"service_tier", map[string]any{"service_tier": "priority"}, gwauth.ReasonServiceTier},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := withBody(t, admittedIn, tc.change)
+			if d := Decide(in); d.Pass != tc.want || d.ForShadow() != nil {
+				t.Errorf("%s: Pass=%q ForShadow=%v, want %q", tc.name, d.Pass, d.ForShadow() != nil, tc.want)
+			}
+		})
+	}
+}

@@ -1241,11 +1241,13 @@ def _resolve_endpoints(
     return ep_tuple, (selected_endpoint if selected_endpoint is not None else ep_tuple[0].id)
 
 
-def _route_literal(route_type: str) -> Literal["chat.completions", "responses", "decide"]:
+def _route_literal(route_type: str) -> Literal["chat.completions", "responses", "messages", "decide"]:
     if route_type == "chat.completions":
         return "chat.completions"
     if route_type == "responses":
         return "responses"
+    if route_type == "messages":
+        return "messages"
     if route_type == "decide":
         return "decide"
     raise ValueError(f"unsupported async-v1 route_type: {route_type!r}")

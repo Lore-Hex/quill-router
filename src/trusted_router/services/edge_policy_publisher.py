@@ -320,8 +320,10 @@ def settings_facts(
         **settle_marks(settings),
         **heartbeat_marks(settings),
         **not_streaming_marks(settings),
+        **messages_marks(settings),
         **edge_settles(settings, runtime),
         **edge_settle_not_streaming(settings, runtime),
+        **edge_settle_messages(settings, runtime),
         **edge_heartbeats(settings),
     }
 
@@ -428,6 +430,15 @@ def not_streaming_marks(settings: Settings) -> dict[str, Any]:
     return {"fastpath_not_streaming_percent": settings.fastpath_not_streaming_percent}
 
 
+def messages_marks(settings: Settings) -> dict[str, Any]:
+    """Whose leased /v1/messages requests freeze their prices and have their
+    settles marked (docs/design/fast-admission-messages.md section 4, step 15).
+    Absent at 0, so the default body stays byte-identical."""
+    if not settings.fastpath_messages_percent:
+        return {}
+    return {"fastpath_messages_percent": settings.fastpath_messages_percent}
+
+
 def edge_settle_not_streaming(settings: Settings, runtime: Runtime | None) -> dict[str, Any]:
     """Whether the edge also answers marked settles that did not stream
     (docs/design/fast-admission-not-streaming.md section 4). Published only as
@@ -443,6 +454,23 @@ def edge_settle_not_streaming(settings: Settings, runtime: Runtime | None) -> di
     ):
         return {}
     return {"fastpath_edge_settle_not_streaming": True}
+
+
+def edge_settle_messages(settings: Settings, runtime: Runtime | None) -> dict[str, Any]:
+    """Whether the edge also answers marked /v1/messages settles (docs/design/
+    fast-admission-messages.md section 4). Published only as true beside
+    fastpath_edge_settles with answer_percent 100, so it is omitted while
+    read_only is on or ticket authority is missing."""
+    if not (
+        settings.fastpath_edge_settle_messages
+        and settings.fastpath_edge_settles
+        and settings.async_settle_admission_enabled
+        and ticket_authority(runtime)
+        and not settings.read_only
+        and settings.fastpath_edge_settle_percent == 100
+    ):
+        return {}
+    return {"fastpath_edge_settle_messages": True}
 
 
 def edge_streams_on(settings: Settings) -> bool:

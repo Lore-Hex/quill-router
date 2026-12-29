@@ -459,12 +459,17 @@ INFO trusted_router.services.shape_counts metric=settle_held_back process=<hex> 
 Step 17's hundredth ("Requests that do not stream" in `fastpath-deploy.md`) is
 counted in the same line under names of its own, `step=17 admitted=2026-12-28T14`:
 the rows of requests that do not stream, which had their prices frozen and would
-have been marked but for their id.
+have been marked but for their id. Step 15's hundredth ("Claude-style requests
+(/v1/messages)" in `fastpath-deploy.md`) is counted in the same line under
+`step=15 admitted=2026-12-29T14`, covering both streaming and non-streaming
+`/v1/messages` rows.
 
 A process keeps its last 48 names, by the hour that they say, and drops the ones
 before: the line stays under its limit however long the process lives. While
-requests that do not stream have a share too (`TR_FASTPATH_NOT_STREAMING_PERCENT`),
-it keeps 72, which are 36 hours or more of each step's. A size that
+requests that do not stream (`TR_FASTPATH_NOT_STREAMING_PERCENT`) or
+`/v1/messages` requests (`TR_FASTPATH_MESSAGES_PERCENT`) have a share too,
+it keeps 72, which are 36 hours of each when two steps run together or 24 hours
+of each when all three do. A size that
 lasts longer than that counts too few of its first hours, and never too many. A row
 that says no time of admission is counted under no hour.
 
@@ -477,8 +482,8 @@ size's deploy of the routers and of the worker it counts by the list before,
 which leaves some out and adds none.
 
 A size of step 8 needs ten of them compared (`fastpath-deploy.md`, "A size has
-its numbers"), and one of step 17 ten of its own, by the same command with
-`--not-streaming`: each reads its step's names alone. The comparer's windows are by when a lease's pack was done, and
+its numbers"), one of step 17 ten of its own with `--not-streaming`, and one of
+step 15 ten of its own with `--messages`: each reads its step's names alone. The comparer's windows are by when a lease's pack was done, and
 a settle's row may be written long after that, so the time at which a settle
 was counted says nothing of the window that it is in. Its admission does:
 a lease lets a settle win only after it admitted the request, so one admitted

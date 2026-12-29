@@ -52,7 +52,7 @@ from trusted_router.spend_windows import (
     utcnow,
     window_floors,
 )
-from trusted_router.stage_d import NOT_STREAMING_SNAPSHOT_REASON, parse_pricing_snapshot
+from trusted_router.stage_d import LEASED_SNAPSHOT_REASONS, parse_pricing_snapshot
 from trusted_router.storage_gcp_batch_dml import DmlStatement, execute_batch_dml
 from trusted_router.storage_gcp_counter_dml import (
     KEY_ACCEPTED,
@@ -1883,7 +1883,7 @@ def _finalize_reaped_reservation_atomic(
         started_marker = authorization.started_at is not None
         out_of_cohort = (
             authorization.pricing_snapshot is None
-            or authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+            or authorization.stage_d_reason in LEASED_SNAPSHOT_REASONS
         )
         if authorization.fastpath_envelope is not None:
             # A leased authorization's hold belongs to its lease, never to the

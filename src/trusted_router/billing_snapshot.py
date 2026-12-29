@@ -188,7 +188,7 @@ def exclusion(context: Eligibility, *, allow_decide: bool = True) -> str | None:
         return "non_credits"
     if context.authority != "local":
         return "settlement_authority"
-    if context.route_type not in ("chat.completions", "responses") and not (
+    if context.route_type not in ("chat.completions", "responses", "messages") and not (
             allow_decide and context.route_type == "decide" and not context.streamed):
         return "unsupported_route"
     if context.service_tier not in (None, "default"):
@@ -324,7 +324,7 @@ class TerminalEnvelope(Frozen):
     usage: NormalizedUsage
     charge_micro: UInt
     terminal_kind: Literal["settle", "refund"]
-    route_type: Literal["chat.completions", "responses", "decide"]
+    route_type: Literal["chat.completions", "responses", "messages", "decide"]
     streamed: Annotated[bool, Field(strict=True)]
 
     @model_validator(mode="after")

@@ -576,9 +576,9 @@ func TestEveryGoldenCaseThroughTheDecideShadow(t *testing.T) {
 	// unavailable; the two past the hold bound pass as stream.hold. With the
 	// policy's fastpath_stream_ceiling (section 12.4, PR 4) three more
 	// streams and one request that does not stream are answered, and so are the
-	// settle marks' nine, the step-12 heartbeat marks' eleven, and the step-17
-	// non-streaming marks' eleven.
-	if classes[ClassAgreeFull] != 203+31+1+5+2+9+11+11+notLeasedRows || rowsAgree != 203+31+1+9+11+11 || notLeasedRows != 1 ||
+	// settle marks' nine, the step-12 heartbeat marks' eleven, the step-17
+	// non-streaming marks' eleven, and the step-15 messages marks' fourteen.
+	if classes[ClassAgreeFull] != 203+31+1+5+2+9+11+11+14+notLeasedRows || rowsAgree != 203+31+1+9+11+11+14 || notLeasedRows != 1 ||
 		affinityAgree != 18 || readBack != 1 ||
 		classes[ClassPythonUnavailable] != 2+1 || classes[ClassPythonAnsweredGoPassed+"."+PassEvaluate] != 1 ||
 		classes[ClassPythonAnsweredGoPassed+"."+PassStreamHold] != 2 {
@@ -3037,4 +3037,25 @@ func TestWindowRaceAlertsOnlyWhenTheHourChanges(t *testing.T) {
 			t.Fatalf("quiet minute after second repeat alert: %q", again)
 		}
 	})
+}
+
+func TestFrozenByLeaseAcceptsMessagesReason(t *testing.T) {
+	prices := `{"v":1}`
+	for _, tc := range []struct {
+		name string
+		row  gwauth.AuthorizationRow
+		want bool
+	}{
+		{"leased_messages", gwauth.AuthorizationRow{PricingSnapshot: &prices, Payload: `{"stage_d_reason":"leased_messages"}`}, true},
+		{"leased_not_streaming", gwauth.AuthorizationRow{PricingSnapshot: &prices, Payload: `{"stage_d_reason":"leased_not_streaming"}`}, true},
+		{"stage_d_ok", gwauth.AuthorizationRow{PricingSnapshot: &prices, Payload: `{"stage_d_reason":"ok"}`}, false},
+		{"route", gwauth.AuthorizationRow{PricingSnapshot: &prices, Payload: `{"stage_d_reason":"route"}`}, false},
+		{"missing_reason", gwauth.AuthorizationRow{Payload: `{}`}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := frozenByLease(tc.row); got != tc.want {
+				t.Errorf("frozenByLease = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

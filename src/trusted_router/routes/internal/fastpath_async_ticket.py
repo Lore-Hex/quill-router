@@ -27,7 +27,7 @@ class EdgeTicketRequest(BaseModel):
     key_hash: str
     reservation_id: str
     invocation_nonce: str
-    route_type: Literal["chat.completions", "responses", "decide"]
+    route_type: Literal["chat.completions", "responses", "messages", "decide"]
     streamed: bool
     region: str
     candidate_endpoint_ids: Annotated[list[str], Field(min_length=1, max_length=64)]

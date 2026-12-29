@@ -51,8 +51,9 @@ in either order, and a switch can move between them at any time.
 6. **AWS and Azure:** stay on Python until Google is finished.
 7. **Brand-new accounts:** stay on Python.
 8. **Strictly capped keys:** stay on Python.
-9. **`/v1/messages` streams:** the gateway gains heartbeats for them, so they
-   can join.
+9. **`/v1/messages` streams:** they join without heartbeats, as requests that do
+   not stream do (2026-12-29; before that, the gateway was to gain heartbeats
+   for them).
 10. **Regions:** one billing region per customer.
 11. **Proof before scaling up:** synthetic first (2026-12-12: weeks, not
     months): the synthetic match of §8.1, then a day of real traffic at each
@@ -1674,9 +1675,9 @@ the gateway's copy is the only one. The second release makes things better:
   and the kinds that are not queued today. A settle whose outcome is unknown
   is never followed by a refund. `async-v1` settles state their times, once
   the router accepts the field.
-- **`/v1/messages` (decision 9).** The router and the edge learn that route's
-  streams, tickets and usage first, behind a capability the new gateway
-  declares, so an old gateway's streams stay on Python.
+- **`/v1/messages` (decision 9).** It asks for a ticket on that route too
+  (`fast-admission-messages.md`). The router gives one once the route is
+  switched on.
 
 Decision 2 needs the first before any workspace is marked; step 8 waits for
 it (step 5).
@@ -1705,7 +1706,7 @@ it (step 5).
 | | **Gate: match** | | |
 | 14 | Go answers heartbeats, the same way | router (the policy's workspaces) | the policy's workspaces, then the route |
 | 17 | Chat and responses requests that do not stream freeze their prices, are marked and are answered by the edge, and requests with an image get a ticket (`fast-admission-not-streaming.md`). It is turned on before 15 and does not wait for 12 to 14 | Go, then router (the policy's fields) | the percent, then the release |
-| 15 | `/v1/messages` (§7) | all | the capability |
+| 15 | `/v1/messages`, streamed or not, as step 17 has requests that do not stream (`fast-admission-messages.md`). It does not wait for 17 | Go and router in one change, the gateway beside it, then the policy's fields | the percent |
 | 16 | Stage C's design | - | - |
 
 Steps 1 to 4 and 7a can be built at once. The rest are turned on in order,
@@ -2145,6 +2146,7 @@ gate read goes on for it:
 | 12 | the marked rows it would give the second mark | not given it: Python writes its heartbeats to the row before it asks the owner | step 12's gate |
 | 14 | the second-marked heartbeats the edge would answer | passed through by the edge, which checks and prices it beside Python | step 13 |
 | 17 | the leased requests that do not stream which it would mark | their prices frozen and not marked: Python writes their rows, and the auditor compares | step 7 |
+| 15 | the leased `/v1/messages` requests, streams or not, which it would mark | as step 17's | step 7 |
 
 Each step's hundredth is its own: a hash of the row's authorization id
 (not the lease's own, §3) with the step's number, which Python, the edge
@@ -2234,7 +2236,7 @@ day is twenty-four hours in a row, and it counts when:
   the lease says won, by its id. Which of them are step 8's hundredth the
   routers count as they write them, under the hour in which each one's
   request was admitted (`step=8 admitted=<hour>` in the totals of
-  `metric=settle_held_back`, `services/leased_wire.py`; step 17's as `step=17`), and not one whose
+  `metric=settle_held_back`, `services/leased_wire.py`; step 17's as `step=17` and step 15's as `step=15`), and not one whose
   answer was the authorization's disposition and no win of its own
   (`settle_already_decided`), so the count is of no more than were written
   and can be of fewer: the comparer keeps

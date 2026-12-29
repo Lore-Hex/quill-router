@@ -135,8 +135,8 @@ func pythonSettles(t *testing.T) []pythonSettle {
 			out = append(out, p)
 		}
 	}
-	if len(all) != 24 || len(out) != 20 {
-		t.Fatalf("%d golden settles of %d authorizations, want 24 of 20", len(all), len(out))
+	if len(all) != 26 || len(out) != 22 {
+		t.Fatalf("%d golden settles of %d authorizations, want 26 of 22", len(all), len(out))
 	}
 	if len(marked) != 1 || !strings.Contains(marked[0].Settle[0].text("payload"), `"lease_mark":"settle"`) {
 		t.Fatalf("%d golden settles of rows that Python marks", len(marked))

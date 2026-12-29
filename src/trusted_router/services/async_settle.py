@@ -43,6 +43,7 @@ from trusted_router.partner_billing import partner_billing_mode
 from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
 from trusted_router.provider_contracts import provider_model_has_private_price_tier_basis
 from trusted_router.speech import SPEECH_MODELS
+from trusted_router.stage_d import MESSAGES_SNAPSHOT_REASON
 from trusted_router.storage_models import (
     GatewayAuthorization,
     SettleOutboxRow,
@@ -435,6 +436,9 @@ def edge_ticket(*, body: EdgeTicketRequest, settings: Settings, runtime: Runtime
         if body.route_type == "decide" and not settings.async_settle_decide_route:
             reason = "decide_route_off"
             return refused
+        if body.route_type == "messages" and not settings.fastpath_freezes_messages_of(body.workspace_id):
+            reason = "messages_off"
+            return refused
         if not settings.fastpath_edge_async_ticket_allows(body.workspace_id):
             reason = "workspace"
             return refused
@@ -628,7 +632,7 @@ def modalities_keep_a_ticket(body: Any, settings: Settings) -> bool:
     if "input_modalities" not in body.model_fields_set:
         return False
     named = set(body.input_modalities or ())
-    return not (settings.async_settle_image_input and body.route_type in {"chat.completions", "responses"}
+    return not (settings.async_settle_image_input and body.route_type in {"chat.completions", "responses", "messages"}
                 and named and named <= {"text", "image"})
 
 
@@ -645,6 +649,9 @@ def authorize_additions(*, request: Any, body: Any, authorization: GatewayAuthor
         # newer catalog against an older authorization. PR C owns retry storage.
         supported_route = body.route_type in {"chat.completions", "responses"} or (
             body.route_type == "decide" and settings.async_settle_decide_route
+        ) or (
+            body.route_type == "messages"
+            and authorization.stage_d_reason == MESSAGES_SNAPSHOT_REASON
         )
         if replay or has_authorize_feature_extras(body) or not supported_route:
             return {"async_eligible": False}

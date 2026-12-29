@@ -38,7 +38,11 @@ from trusted_router.catalog_data import MONITOR_MODEL_ID
 from trusted_router.catalog_registry import MODELS
 from trusted_router.gateway_boot import BOOT_AUTH_DOMAIN
 from trusted_router.receipt_keys import b64url_encode
-from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_MODELS, NOT_STREAMING_SNAPSHOT_REASON
+from trusted_router.stage_d import (
+    ESTIMATED_USAGE_SNAPSHOT_MODELS,
+    LEASED_SNAPSHOT_REASONS,
+    MESSAGES_SNAPSHOT_REASON,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / "fastpath" / "testdata" / "authorize_cases_v1.json"
@@ -252,7 +256,7 @@ def test_the_cases_name_their_snapshot_and_policy() -> None:
     optional = {"fastpath_edge_streams", "async_settle", "fastpath_stream_ceiling", "fastpath_strict_streams",
                 "fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent",
                 "fastpath_heartbeat_mark_workspaces", "fastpath_heartbeat_mark_percent",
-                "fastpath_not_streaming_percent"}
+                "fastpath_not_streaming_percent", "fastpath_messages_percent"}
     for case in vectors["cases"]:
         assert set(case["policy_patch"]) <= set(policy) | optional, case["name"]
         assert case["policy_patch"].get("fastpath_edge_streams", True) is True, case["name"]
@@ -331,7 +335,7 @@ def test_every_answer_agrees_with_its_rows_and_inputs() -> None:
         assert payload["candidate_endpoint_ids"] == [c["endpoint_id"] for c in data["route_candidates"]], name
         assert payload["endpoint_id"] == data["endpoint_id"] == data["route_candidates"][0]["endpoint_id"], name
         assert expect["decide_region"] == data["region"] == payload["region"], name
-        if payload["stage_d_reason"] == NOT_STREAMING_SNAPSHOT_REASON:
+        if payload["stage_d_reason"] in LEASED_SNAPSHOT_REASONS:
             assert data["stage_d"]["eligible"] is False and data["stage_d"]["reason"] != "ok", name
         else:
             assert payload["stage_d_reason"] == data["stage_d"]["reason"], name
@@ -360,10 +364,10 @@ def _stage_d_members(name: str, body: dict[str, Any], data: dict[str, Any], auth
     none of them (docs/design/fast-admission-streams.md section 8.4)."""
     eligible = data["stage_d"]["reason"] == "ok"
     assert data["stage_d"]["eligible"] is eligible and data["candidate_cost_reporting"] is eligible, name
-    assert eligible is (body.get("stream") is True), name
+    assert eligible is (body.get("stream") is True and payload["stage_d_reason"] != MESSAGES_SNAPSHOT_REASON), name
     if not eligible:
         assert "candidate_prices" not in data and "cap_micro" not in data, name
-        if payload["stage_d_reason"] == NOT_STREAMING_SNAPSHOT_REASON:
+        if payload["stage_d_reason"] in LEASED_SNAPSHOT_REASONS:
             snapshot = authorization["pricing_snapshot"]
             assert snapshot == payload["pricing_snapshot"], name
             document = json.loads(snapshot)
@@ -1331,8 +1335,8 @@ def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
     in its Stage D members, and its rows are a stream's."""
     by_name = {case["name"]: case for case in _load(ASYNC_CASES)["cases"]}
     plain = json.loads(by_name["answer:async.B:single:openai/gpt-4.1"]["expect"]["response"])["data"]
-    streamed_bodies = [case for case in by_name.values() if json.loads(case["request"]["body"]).get("stream") is True]
-    assert len(streamed_bodies) == 16
+    streamed_bodies = [body for case in by_name.values() if (body := json.loads(case["request"]["body"])).get("stream") is True]
+    assert len([body for body in streamed_bodies if body.get("route_type") != "messages"]) == 16
     # And for a leased answer's stream (G15 "Leased answers"): Python's
     # leased answer to it in a workspace admission covers is the same.
     for name in ("answer:async.B:stream", "pass:body.stream:async.B:member_absent", "answer:async.B:leased:stream",
@@ -1359,6 +1363,16 @@ def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
     assert {k: v for k, v in ticketed.items() if k not in per_request} == {
         k: v for k, v in plain.items() if k not in per_request}
     assert list(ticketed_stream).index("cap_micro") + 1 == list(ticketed_stream).index("async_eligible")
+    # And of a messages request, whose prices only a lease freezes, so that one
+    # without has neither a snapshot nor a ticket (fast-admission-messages.md section 2).
+    for name, leased in (("answer:async.B:messages", True), ("pass:key.key_cap:async.A:messages", False)):
+        one, stream = (json.loads((expect.get("shadow") or expect)["response"])["data"]
+                       for expect in (by_name[name]["expect"], by_name[f"{name}:stream"]["expect"]))
+        assert (one["stage_d"]["reason"], stream["stage_d"]["reason"]) == ("not_streaming", "route"), name
+        members = [member for member in one if member.startswith(("async_", "billing_snapshot", "settlement_"))]
+        assert members == [member for member in stream if member.startswith(("async_", "billing_snapshot", "settlement_"))]
+        assert members == (["async_eligible", "billing_snapshot", "billing_snapshot_hash"] if leased else ["async_eligible"]), name
+        assert one["async_eligible"] is stream["async_eligible"] is False
     member_absent = by_name["pass:body.stream:async.B:member_absent"]["expect"]
     assert member_absent["python"]["leased"] and member_absent["shadow"]["status"] == 200
     shadow_row = json.loads(member_absent["shadow"]["authorization_row"]["payload"])

@@ -14,7 +14,7 @@ import pytest
 from google.cloud.spanner_v1 import param_types
 
 from trusted_router.services import fastpath_settle
-from trusted_router.stage_d import NOT_STREAMING_SNAPSHOT_REASON, billing_pricing_snapshot
+from trusted_router.stage_d import LEASED_SNAPSHOT_REASONS, billing_pricing_snapshot
 from trusted_router.storage_codec import json_body
 from trusted_router.storage_gcp_request_records import read_gateway_authorization
 from trusted_router.types import UsageType
@@ -46,6 +46,13 @@ def test_the_rows_that_python_takes_are_the_ones_that_the_auditor_is_held_to(vec
     ns_payload = json.loads(not_streaming[0]["payload"])
     assert ns_payload["stage_d_reason"] == "leased_not_streaming"
     assert ns_payload["lease_mark"] == "settle" and ns_payload["heartbeat_seq"] == 0
+    for name in ("leased messages non-stream", "leased messages stream"):
+        matched = [case for case in json.loads(text) if case["name"] == name]
+        assert len(matched) == 1, name
+        assert matched[0]["columns"]["lease_mark"] == "settle", name
+        msg_payload = json.loads(matched[0]["payload"])
+        assert msg_payload["stage_d_reason"] == "leased_messages", name
+        assert msg_payload["lease_mark"] == "settle" and msg_payload["heartbeat_seq"] == 0, name
 
 
 @pytest.mark.parametrize("beats", [{}, {
@@ -91,7 +98,7 @@ def _admitted() -> list[Any]:
     for name in ("authorize_cases_v1.json", "authorize_async_cases_v1.json"):
         for case in json.loads((TESTDATA / name).read_text(encoding="utf-8"))["cases"]:
             row = (case.get("expect") or {}).get("authorization_row")
-            if row and json.loads(row["payload"]).get("stage_d_reason") in {"ok", NOT_STREAMING_SNAPSHOT_REASON}:
+            if row and json.loads(row["payload"]).get("stage_d_reason") in ({"ok"} | LEASED_SNAPSHOT_REASONS):
                 found.append(pytest.param(row, id=case["name"]))
     return found
 

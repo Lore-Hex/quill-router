@@ -329,8 +329,8 @@ func loadFullRecordVectors(t *testing.T) []vectorCase {
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(out) != 24 {
-		t.Fatalf("loaded %d full record vectors, want 24", len(out))
+	if len(out) != 26 {
+		t.Fatalf("loaded %d full record vectors, want 26", len(out))
 	}
 	return out
 }
@@ -2398,6 +2398,14 @@ func TestCompareHoldsAStreamToStageD(t *testing.T) {
 		{"leased_not_streaming_served_by_its_second", false, with(with(twoCandidates(two(candidate, other)), "stage_d_reason", gwauth.StageDLeasedNotStreaming), "finalized_provider", "other"), nil},
 		{"leased_not_streaming_served_elsewhere", false, with(with(ok(prices), "stage_d_reason", gwauth.StageDLeasedNotStreaming), "finalized_provider", "other"), []string{"candidate_endpoint_ids"}},
 		{"leased_not_streaming_with_a_receipt_served_elsewhere", false, with(with(with(ok(prices), "stage_d_reason", gwauth.StageDLeasedNotStreaming), "finalized_provider", "other"), "receipt_fee_basis_points", receiptFee), nil},
+		{"leased_messages", false, with(ok(prices), "stage_d_reason", gwauth.StageDLeasedMessages), nil},
+		{"leased_messages_as_stream", true, with(ok(prices), "stage_d_reason", gwauth.StageDLeasedMessages), []string{"stage_d_reason"}},
+		{"leased_messages_with_no_prices", false, with(ok(nil), "stage_d_reason", gwauth.StageDLeasedMessages), []string{"pricing_snapshot"}},
+		{"leased_messages_with_anothers_prices", false, with(ok(strings.Replace(prices, first, second, 1)), "stage_d_reason", gwauth.StageDLeasedMessages), []string{"pricing_snapshot"}},
+		{"leased_messages_with_a_videos_prices_too", false, with(with(ok(prices), "stage_d_reason", gwauth.StageDLeasedMessages), "video_pricing_snapshot", `{"v":1}`), []string{"video_pricing_snapshot"}},
+		{"leased_messages_served_by_its_second", false, with(with(twoCandidates(two(candidate, other)), "stage_d_reason", gwauth.StageDLeasedMessages), "finalized_provider", "other"), nil},
+		{"leased_messages_served_elsewhere", false, with(with(ok(prices), "stage_d_reason", gwauth.StageDLeasedMessages), "finalized_provider", "other"), []string{"candidate_endpoint_ids"}},
+		{"leased_messages_with_a_receipt_served_elsewhere", false, with(with(with(ok(prices), "stage_d_reason", gwauth.StageDLeasedMessages), "finalized_provider", "other"), "receipt_fee_basis_points", receiptFee), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
@@ -3958,8 +3966,8 @@ func loadPythonRows(t *testing.T) map[string]pythonRows {
 	for _, rows := range all {
 		out[rows.Name] = rows
 	}
-	if len(out) != 24 {
-		t.Fatalf("loaded the rows of %d cases, want 24", len(out))
+	if len(out) != 26 {
+		t.Fatalf("loaded the rows of %d cases, want 26", len(out))
 	}
 	return out
 }
@@ -4163,7 +4171,7 @@ func (v *vectorDB) compare(t *testing.T) (lines []string, alerts []compareAlert)
 // writes them: three have no elapsed time, and the others differ in the
 // generation's time alone, for the named reason.
 func vectorsAlike() string {
-	return counted{settles: 19, compared: 19, equal: 3, harmless: 16, timed: 19, p99: 5000, maxLag: 5000}.line()
+	return counted{settles: 21, compared: 21, equal: 3, harmless: 18, timed: 21, p99: 5000, maxLag: 5000}.line()
 }
 
 // Python's own statements write the rows here, so a rule of the comparer's

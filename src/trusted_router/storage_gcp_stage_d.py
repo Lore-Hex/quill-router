@@ -12,7 +12,7 @@ from trusted_router.app_markup_billing import app_markup_microdollars
 from trusted_router.catalog import endpoint_provider_and_model
 from trusted_router.pricing import signed_receipt_price_microdollars
 from trusted_router.stage_d import (
-    NOT_STREAMING_SNAPSHOT_REASON,
+    LEASED_SNAPSHOT_REASONS,
     billing_pricing_snapshot,
     endpoint_cost_microdollars_from_document,
     parse_pricing_snapshot,
@@ -71,7 +71,7 @@ def evaluate_heartbeat_pure(
         return HeartbeatResult(accepted=False, reason="already_terminal")
     if (
         authorization.pricing_snapshot is None
-        or authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+        or authorization.stage_d_reason in LEASED_SNAPSHOT_REASONS
         or not stream
     ):
         return HeartbeatResult(accepted=False, reason="out_of_cohort")
@@ -164,7 +164,7 @@ def heartbeat_gateway_atomic(
             return reject("already_terminal")
         if (
             authorization.pricing_snapshot is None
-            or authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+            or authorization.stage_d_reason in LEASED_SNAPSHOT_REASONS
             or not stream
         ):
             return reject("out_of_cohort")

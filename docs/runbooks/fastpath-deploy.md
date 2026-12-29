@@ -3180,13 +3180,14 @@ is not a day that counts:
 
 To stop, set `TR_FASTPATH_SETTLE_MARK_WORKSPACES` and
 `TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES` to `""`, and
-`TR_FASTPATH_SETTLE_MARK_PERCENT`, `TR_FASTPATH_HEARTBEAT_MARK_PERCENT` and
-`TR_FASTPATH_NOT_STREAMING_PERCENT` to `"0"`, in
+`TR_FASTPATH_SETTLE_MARK_PERCENT`, `TR_FASTPATH_HEARTBEAT_MARK_PERCENT`,
+`TR_FASTPATH_MESSAGES_PERCENT` and `TR_FASTPATH_NOT_STREAMING_PERCENT` to `"0"`, in
 `scripts/deploy/fastpath_lists.sh`. In the same change
-`TR_ASYNC_SETTLE_IMAGE_INPUT` goes to `false`, and
-`TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` goes to `false`, in
-`scripts/deploy/rollout.sh` (the second where `tests/test_fastpath_lists.py` has it
-too), whichever of the two is `true` there. Then deploy every region: a router does
+`TR_ASYNC_SETTLE_IMAGE_INPUT` goes to `false`,
+`TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` goes to `false`, and
+`TR_FASTPATH_EDGE_SETTLE_MESSAGES` goes to `false`, in
+`scripts/deploy/rollout.sh` (the last two where `tests/test_fastpath_lists.py` has them
+too), whichever of the three is `true` there. Then deploy every region: a router does
 not start with a heartbeat's mark, or with step 17's ("Requests that do not
 stream"), where settles have none, but it does start with step 17's answers and image
 tickets on. The answers are for marked requests alone. The tickets are not: a
@@ -3247,7 +3248,7 @@ and in this order:
    way back of its own section. Nor does it start with `TR_FASTPATH_EDGE_SETTLES`
    off and `TR_FASTPATH_EDGE_SETTLE_PERCENT` other than `0`, or a workspace in
    `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`, or with
-   `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` on: step 11 is stopped before that ("To stop"
+   `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` or `TR_FASTPATH_EDGE_SETTLE_MESSAGES` on: step 11 is stopped before that ("To stop"
    in "Answering settles"), as step 14 is before the third goes off
    (`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT`, `TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES`;
    "To stop" in "Answering heartbeats"). Then set `TR_FASTPATH_MARKED_SETTLES` to false
@@ -3584,18 +3585,20 @@ weight"). Then, with the deploy lock still held by the run that ended:
    was for is over ("Holding regional traffic during an incident" of
    `docs/runbook.md`), and deploy again, this size or the stop.
 
-**To stop**, one change gives `ENV_VARS` in `scripts/deploy/rollout.sh` these two
+**To stop**, one change gives `ENV_VARS` in `scripts/deploy/rollout.sh` these three
 values, and `tests/test_fastpath_lists.py` the same, since CI refuses the one without
 the other:
 
 ```text
   "TR_FASTPATH_EDGE_SETTLE_PERCENT=0"
   "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=false"
+  "TR_FASTPATH_EDGE_SETTLE_MESSAGES=false"
 ```
 
 The second has that value already unless step 17's answers are on ("Requests that do
-not stream"). A router does not start with it on and the percent below `100`, so the
-two are never two deploys. Deploy every region, until the look at the routers
+not stream"), and the third unless step 15's are ("Claude-style requests
+(/v1/messages)"). A router does not start with either of them on and the percent below
+`100`, so the three are never more than one deploy. Deploy every region, until the look at the routers
 above prints `[[], ['true'], [], ['0']]` of each: a list of workspaces, the third,
 would go on being answered. A deploy
 whose billing gate rolls it back, since the edge itself answers with a 5xx, is no
@@ -5313,9 +5316,11 @@ python3 scripts/fastpath/comparison_day.py --of settle --size --not-streaming an
   --served served.txt --passes passes.log --apart apart.txt settles.log
 ```
 
-A `compared_beside_the_hundredth` in `wrong` is of settles that the edge compared
-though they are not of the hundredth: some router or node still has the setting off,
-and the window begins again, with a new S, once none has. And in what it printed, the
+A `compared_beside_the_hundredth` in `wrong` is of settles of these that the edge
+compared though they are not of the hundredth, by its own count of those that are
+(`held_back.same` in `not_streaming_ends`): some router or node still has the setting
+off, and the window begins again, with a new S, once none has. Those of
+`/v1/messages`, which step 15 answers or not by a setting of its own, are not in it. And in what it printed, the
 `asked.<reason>` of `not_streaming_ends` together are no more than one in a hundred of
 its `answered`.
 
@@ -5378,7 +5383,81 @@ release"), between a floor's From and its To.
    node of it refuses the whole policy, and answers nobody. A stop of the settles'
    answers, or of the heartbeats', leaves this step's percent on, and so this floor.
 
-A fault in what reads the rows is mended by a newer release.
+A fault in what reads the rows is mended by a newer release. Step 15 has two floors of
+the same kind, by its own rows and settings: "Stopping and release floors" in
+"Claude-style requests (/v1/messages)".
+
+## Claude-style requests (/v1/messages)
+
+Step 15 (`docs/design/fast-admission-messages.md`): a leased `/v1/messages`
+request, whether it streams or not, has its candidates' prices frozen on its row
+with reason `leased_messages` and is marked `settle`, never `settle,hb`. The
+lease is told `Stream` false and no `Ceiling`, and the edge gives a ticket with a
+request that it leases when the gateway asks for one (`X-TR-Settlement-Mode`). One
+that Python leases itself, since the edge passed it on, is frozen and marked too and
+gets no ticket, as with chat: it settles on the older wire and is in none of the
+edge's counts. Two settings do it, one after the other (section 5 of the design):
+
+1. `TR_FASTPATH_MESSAGES_PERCENT`, in `scripts/deploy/fastpath_lists.sh`: the
+   share of workspaces at step 15 whose leased `/v1/messages` requests freeze
+   their prices and are marked (all but step 15's hundredth), and get tickets
+   from the edge. Requires
+   `TR_FASTPATH_SETTLE_MARK_PERCENT="100"`. Copied by the settle drain worker.
+2. `TR_FASTPATH_EDGE_SETTLE_MESSAGES`, in `scripts/deploy/rollout.sh`: the edge
+   answers their marked settles, streams and non-streams alike. Requires
+   `TR_FASTPATH_EDGE_SETTLES=true` and `TR_FASTPATH_EDGE_SETTLE_PERCENT=100`.
+
+Everything else follows "Requests that do not stream" above, with these
+differences:
+
+- **Images stay as they are.** Images on `/v1/messages` follow
+  `TR_ASYNC_SETTLE_IMAGE_INPUT`, the one setting for all three routes. It is step
+  17's to turn on, and no size of step 15 waits for it or changes it. So the
+  five-service look, before the first size and after every deploy of step 15, wants
+  in its last place what it showed there before step 15's first deploy, whether that
+  is `[]`, `['false']` or `['true']`. "Then images" is no part of step 15, and "images
+  are live" no condition of its answers: while they are off, a request with an image
+  settles on the older wire.
+- **Gateway tickets.** The gateway asks for tickets on `/v1/messages` with
+  `X-TR-Settlement-Mode: async-v1`. That release may go out before or after the
+  router and node release; while the percent is `0`, authorize answers
+  `async_eligible: false`.
+- **Node policy check.** Before raising either setting, verify that every node
+  and the pinned release read `fastpath_messages_percent` and
+  `fastpath_edge_settle_messages` in
+  `fastpath/internal/routingsnapshot/edgepolicy.go`:
+
+  ```bash
+  git grep -l --all-match -e 'json:"fastpath_messages_percent[,"]' -e 'json:"fastpath_edge_settle_messages[,"]' HEAD -- fastpath/internal/routingsnapshot/edgepolicy.go
+  ```
+
+- **Router and settle drain check.** Check `TR_FASTPATH_MESSAGES_PERCENT` and
+  `TR_FASTPATH_EDGE_SETTLE_MESSAGES` in place of step 17's two settings in the
+  five-service look of "Requests that do not stream".
+- **Gate commands.** Pass `--messages` in place of `--not-streaming` to
+  `comparison_day.py --of settle --size` (`compared` for the percent sizes,
+  `answered` for the edge answer size) and to `close_off.py held-back`. The edge
+  counts these settles in `messages={...}` (never in `not_streaming={...}`), and
+  Python counts step 15's hundredth as `step=15`. In `comparison_day.py` output,
+  check `messages_ends` and `wrong` (`messages.answered`,
+  `messages.asked.<reason>`, `compared_beside_the_hundredth`).
+- **Stopping and release floors.** Stopping sets
+  `TR_FASTPATH_EDGE_SETTLE_MESSAGES=false` in `scripts/deploy/rollout.sh` and in
+  `tests/test_fastpath_lists.py`, and, for a fault in the marks or in what reads
+  them, `TR_FASTPATH_MESSAGES_PERCENT="0"` in
+  `scripts/deploy/fastpath_lists.sh` in the same change. The stop of step 11
+  ("To stop" in "Answering settles") takes the first off too, and leaves the
+  percent. Once
+  `TR_FASTPATH_MESSAGES_PERCENT` has been above `0`, neither routers, nodes nor
+  the settle drain go back below a release that reads `leased_messages`:
+
+  ```bash
+  git grep -qw leased_messages HEAD -- src/trusted_router/stage_d.py \
+    && git grep -qw leased_messages HEAD -- fastpath/internal/gwauth/stage_d.go
+  ```
+
+  While either setting is on, no node goes back below a release that passes the
+  policy check above.
 
 ## Holds: the backfill, the arm, the pause and rolling back below them
 

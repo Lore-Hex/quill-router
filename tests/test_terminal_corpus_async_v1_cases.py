@@ -940,7 +940,7 @@ def test_pairwise_properties_hold_on_generated_corpus_checked_independently(
     corpus_signatures: tuple[str, ...],
 ) -> None:
     expected_accepted = _independent_feasible_pairs(accepted_only=True)
-    assert len(expected_accepted) == 6_759
+    assert len(expected_accepted) == 6_875
     pair_sigs: list[str] = []
     accepted_sigs: list[str] = []
     for case, sig in zip(corpus, corpus_signatures, strict=True):
@@ -962,7 +962,7 @@ def test_pairwise_properties_hold_on_generated_corpus_checked_independently(
     assert _pairs_from_signatures(accepted_sigs) == expected_accepted
 
     expected_counted = _independent_feasible_pairs(accepted_only=False)
-    assert len(expected_counted) == 10_725
+    assert len(expected_counted) == 10_870
     assert _pairs_from_signatures(corpus_signatures) == expected_counted
 
 

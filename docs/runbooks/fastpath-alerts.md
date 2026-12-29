@@ -599,10 +599,11 @@ is one of the reference hundredth or one of a workspace that the edge does not
 answer yet, which is compared all the same.
 Read the named authorization row and its lease record by primary key at low
 priority; if step 11 is answering settles and the cause is not immediately
-cleared, stop edge settle answers first by clearing
-`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and setting
-`TR_FASTPATH_EDGE_SETTLE_PERCENT=0` (`fastpath-deploy.md`, "6. The way back"),
-then add the cause to the synthetic match corpus before restarting the hold.
+cleared, stop edge settle answers first, by the whole change that "To stop" in
+"Answering settles" of `fastpath-deploy.md` has, with
+`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` cleared: with
+`TR_FASTPATH_EDGE_SETTLE_PERCENT=0` alone a router does not start while the
+answers of a later step are on. Then add the cause to the synthetic match corpus before restarting the hold.
 
 ## Edge heartbeat differences (`heartbeat_differs`)
 
