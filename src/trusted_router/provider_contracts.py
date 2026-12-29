@@ -628,6 +628,15 @@ OPENAI_ULTRAFAST_BASE_MODELS = {
     "openai/gpt-6-astra-ultrafast": "openai/gpt-6-astra",
     "openai/gpt-6.2-astra-ultrafast": "openai/gpt-6.2-astra",
 }
+
+
+def openai_lowered_ultrafast(endpoint_id: str, service_tier: str | None) -> bool:
+    """Whether a settlement on this endpoint owes less than its Ultrafast price:
+    it names the tier OpenAI served, which it does only for another tier."""
+    model_id, _, host = endpoint_id.partition("@")
+    return service_tier is not None and model_id in OPENAI_ULTRAFAST_BASE_MODELS and host.startswith("openai/")
+
+
 OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
 ATLAS_IMAGES = {
     f"midjourney/{version}": f"midjourney/{version}/text-to-image"

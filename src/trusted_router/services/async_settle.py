@@ -41,10 +41,7 @@ from trusted_router.model_aliases import (
 )
 from trusted_router.partner_billing import partner_billing_mode
 from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
-from trusted_router.provider_contracts import (
-    OPENAI_ULTRAFAST_BASE_MODELS,
-    provider_model_has_private_price_tier_basis,
-)
+from trusted_router.provider_contracts import provider_model_has_private_price_tier_basis
 from trusted_router.speech import SPEECH_MODELS
 from trusted_router.storage_models import (
     GatewayAuthorization,
@@ -560,9 +557,6 @@ def requested_facts(*, body: Any, authorization: GatewayAuthorization, endpoints
 
     usage_type, authority: the authorization's (a BYOK route, or a federated
         or deferred settlement, is not ordinary local Credits).
-    service_tier: the tier the caller named, or Ultrafast when a candidate is
-        sold at that tier: the settle path charges another price when OpenAI
-        reports that a lower one served (openai_lowered_ultrafast_endpoint).
     app_markup, custom_markup, receipt_fee: the authorization's basis points;
         a requested receipt counts even when its fee is zero.
     custom_model, user_model: the authorization's creator ids, which
@@ -589,12 +583,7 @@ def requested_facts(*, body: Any, authorization: GatewayAuthorization, endpoints
         typed=typed, usage_type=authorization.usage_type.value,
         authority="federated" if federated else authorization.settlement,
         route_type=body.route_type, streamed=body.stream is True and body.route_type != "decide",
-        service_tier=(
-            "ultrafast" if any(
-                candidate.provider == "openai" and candidate.model_id in OPENAI_ULTRAFAST_BASE_MODELS
-                for candidate in candidates
-            ) else body.service_tier
-        ),
+        service_tier=body.service_tier,
         app_markup=authorization.app_markup_basis_points,
         custom_markup=authorization.custom_model_markup_basis_points,
         receipt_fee=max(int(body.inference_receipt), authorization.receipt_fee_basis_points,

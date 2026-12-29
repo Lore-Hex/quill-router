@@ -2087,7 +2087,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
 _PINNED_GATEWAY_REGION_FINGERPRINTS: tuple[tuple[str, str, str, str], ...] = (
     ("gateway.replay_tags_and_attribution", "zero_reap_pending = authorization.settled", "settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)", "6866141a11c9320a"),
     ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "c46b9439fb127c1e"),
-    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "b2d9788459883613"),
+    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "0d00d403e9d8ca37"),
     ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "a00acdfeeddcc006"),
     ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "075e2a260fc50268"),
     ("gateway.routing_observation", "if success and (not held_route) and (body.route_type in ", "if success and (not held_route) and (body.route_type in ", "3b347d976349adbf"),

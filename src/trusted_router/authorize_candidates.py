@@ -37,7 +37,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from trusted_router import catalog as model_catalog
-from trusted_router import design_billing, openai_service_tiers
+from trusted_router import catalog_registry, design_billing, openai_service_tiers
 from trusted_router.catalog import (
     DECIDE_PATH,
     MODELS,
@@ -64,6 +64,7 @@ from trusted_router.provider_contracts import (
     OPENAI_ULTRAFAST_BASE_MODELS,
     credential_available_from_gateway_region,
     explicit_gateway_regions,
+    openai_lowered_ultrafast,
     provider_model_available_from_gateway_region,
     provider_model_uses_passthrough_retail_price,
 )
@@ -732,18 +733,19 @@ def openai_priority_applies(
 def openai_lowered_ultrafast_endpoint(
     endpoint: ModelEndpoint, service_tier: str | None
 ) -> ModelEndpoint | None:
-    """The standard route whose price a settled Ultrafast request owes when
-    OpenAI served it at another tier, or None when its own price stands.
+    """The standard route whose price, at the tier reported, a settled Ultrafast
+    request owes when OpenAI served it at another tier, or None when its own
+    price stands.
 
     ``service_tier`` is the tier OpenAI reported: the gateway leaves it out of
     the settlement when that was Ultrafast. It is never the caller's request,
     so authorization must not ask: a hold is always at the Ultrafast price."""
-    if service_tier is None or endpoint.provider != "openai":
+    if not openai_lowered_ultrafast(endpoint.id, service_tier):
         return None
-    base = OPENAI_ULTRAFAST_BASE_MODELS.get(endpoint.model_id)
-    if base is None:
-        return None
-    return endpoint_for_id(f"{base}@{endpoint.id.partition('@')[2]}")
+    base = f"{OPENAI_ULTRAFAST_BASE_MODELS[endpoint.model_id]}@{endpoint.id.partition('@')[2]}"
+    # A base route that takes no new requests still has the lower price.
+    held = catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES.get(base)
+    return endpoint_for_id(base) or (held[1] if held else None)
 
 
 def endpoint_cost_microdollars(

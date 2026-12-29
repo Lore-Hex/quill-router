@@ -5293,7 +5293,7 @@ def _settle_gateway_authorization(
             cache_creation_1h_tokens=cache_creation_1h,
             price_tier_input_tokens=price_tier_input_tokens,
             effective_at=authorization.created_at,
-            service_tier=None,
+            service_tier=service_tier,
         )
         if lowered_endpoint is not None
         else _endpoint_cost_microdollars_from_document(

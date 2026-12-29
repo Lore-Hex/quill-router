@@ -16,6 +16,7 @@ from scripts.pricing.base import (
     emit_workflow_warning,
     fetch_provider,
     runtime_required_models,
+    validate,
 )
 from scripts.pricing.base import (
     fetch_catalog_json as fetch_json,
@@ -185,11 +186,14 @@ def _ultrafast_prices(document: str) -> dict[str, ModelPrice]:
         rates = [int(Decimal(row[column][1:]) * 1_000_000) for column in columns]
         if min(rates) <= 0:
             continue
-        prices[model_id] = ModelPrice(tiers=[
+        price = ModelPrice(tiers=[
             PriceTier(max_prompt_tokens=limit, prompt_micro_per_m=prompt,
                       completion_micro_per_m=completion, prompt_cached_micro_per_m=cached)
             for limit, (prompt, completion, cached) in ((272_000, rates[:3]), (None, rates[3:]))
         ])
+        # The shared check of every other price: these are read after it ran.
+        if not validate({model_id: price}, []):
+            prices[model_id] = price
     return prices
 
 
@@ -206,7 +210,13 @@ def probe_openai_ultrafast(*, api_key: str, model: str) -> bool:
         )
         response.raise_for_status()
         data = response.json()
-        return data.get("status") == "completed" and data.get("service_tier") == "ultrafast"
+        usage = data.get("usage") or {}
+        return (
+            data.get("status") == "completed" and data.get("service_tier") == "ultrafast"
+            and re.fullmatch(re.escape(model) + r"(-\d{4}-\d{2}-\d{2})?", str(data.get("model"))) is not None
+            and any(item.get("type") == "message" for item in data.get("output") or [])
+            and all(type(usage.get(name)) is int and usage[name] > 0 for name in ("input_tokens", "output_tokens"))
+        )
     except (httpx.HTTPError, ValueError, TypeError, AttributeError):
         return False
 

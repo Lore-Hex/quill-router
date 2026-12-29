@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from scripts.pricing import base
 from scripts.pricing.providers import openai
 from tests.pinned_manifests import serve_manifest_rows
+from tests.test_async_settle_handler import env as env
 from trusted_router.catalog import endpoint_for_id
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -70,6 +71,7 @@ def test_the_price_is_the_ultrafast_table_and_no_other() -> None:
     PAGE.replace(NEW_ROW, ""),
     PAGE.replace(NEW_ROW, NEW_ROW.replace("$120.00", "-", 1)),
     PAGE.replace(NEW_ROW, NEW_ROW.replace("$24.00", "$0.00")),
+    PAGE.replace(NEW_ROW, NEW_ROW.replace("$120.00", "$99999", 1)),
     PAGE.replace(NEW_ROW, NEW_ROW.replace("| $24.00 ", "")),
     PAGE.replace("Short context output", "Short context something"),
     PAGE.replace("Short context 30m write", "Short context input"),
@@ -140,11 +142,20 @@ def test_a_failed_call_a_missing_price_or_a_missing_model_is_not_sold(monkeypatc
     assert ULTRA not in rows and calls == ["gpt-6-astra"]
 
 
+ANSWER = {"status": "completed", "service_tier": "ultrafast", "model": "gpt-6.2-astra", "output": [{"type": "message"}],
+           "usage": {"input_tokens": 9, "output_tokens": 5}}
+
+
 @pytest.mark.parametrize(("answer", "works"), [
-    ({"status": "completed", "service_tier": "ultrafast"}, True),
-    ({"status": "completed", "service_tier": "default"}, False),
-    ({"status": "incomplete", "service_tier": "ultrafast"}, False),
-    ({"status": "completed"}, False),
+    (ANSWER, True),
+    (ANSWER | {"model": "gpt-6.2-astra-2026-11-02"}, True),
+    (ANSWER | {"model": "gpt-6.2-sol"}, False),
+    (ANSWER | {"service_tier": "default"}, False),
+    (ANSWER | {"status": "incomplete"}, False),
+    (ANSWER | {"output": []}, False),
+    (ANSWER | {"usage": None}, False),
+    (ANSWER | {"usage": {"input_tokens": 9, "output_tokens": 0}}, False),
+    ({"status": "completed", "service_tier": "ultrafast"}, False),
     ([], False),
 ])
 def test_the_test_call_must_be_served_at_the_tier(monkeypatch, answer: Any, works: bool) -> None:
@@ -223,20 +234,42 @@ def test_a_request_is_charged_at_the_tier_that_served_it(
     assert settled.json()["data"]["cost_microdollars"] == _cost(charged, prompt=1_000, cached=400, output=1_000)
 
 
-@pytest.mark.parametrize(("models", "tier"), [((ULTRA,), "service_tier"), ((STANDARD, OLDER), "service_tier"), ((STANDARD,), None)])
-def test_an_authorization_that_can_end_ultrafast_never_settles_asynchronously(
-    on_sale: None, models: tuple[str, ...], tier: str | None,
-) -> None:
-    """The async wire charges the price frozen at authorize, and a lowered tier owes another."""
-    from tests.test_async_settle_admission import body as authorize_body
-    from tests.test_async_settle_ticket import authorization
-    from trusted_router import billing_snapshot
-    from trusted_router.services.async_settle import requested_facts
+@pytest.mark.parametrize(("reported", "status"), [(None, "accepted"), ("default", "sync_required")])
+def test_the_async_wire_hands_back_a_lowered_tier(env: Any, reported: str | None, status: str, monkeypatch) -> None:
+    """Its snapshot holds the Ultrafast price alone."""
+    from tests.test_async_settle_handler import call, prepare
 
-    endpoints = [endpoint_for_id(f"{model}@openai/prepaid") for model in models]
-    body = authorize_body()
-    facts = requested_facts(body=body, authorization=authorization(), endpoints=endpoints, typed=True, federated=False)
-    assert billing_snapshot.exclusion(facts) == tier
+    body = prepare(env)[0]
+    chosen = body["terminal"]["selected_endpoint"]
+    monkeypatch.setitem(OPENAI_ULTRAFAST_BASE_MODELS, chosen.partition("@")[0], STANDARD)
+    assert chosen.partition("@")[2].startswith("openai/")
+    body["observed"]["service_tier"] = reported
+    assert json.loads(call(env, body).body)["data"]["acceptance"]["status"] == status
+
+
+def test_the_base_price_outlives_the_base_route(on_sale: None, monkeypatch) -> None:
+    from trusted_router import authorize_candidates, catalog_registry
+
+    ultra, standard = (endpoint_for_id(f"{model}@openai/prepaid") for model in (ULTRA, STANDARD))
+    assert ultra is not None and standard is not None
+    lowered = authorize_candidates.openai_lowered_ultrafast_endpoint
+    assert lowered(ultra, "default") == standard and lowered(ultra, None) is None and lowered(standard, "default") is None
+    monkeypatch.setattr(authorize_candidates, "endpoint_for_id", lambda _id: None)
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {standard.id: (None, standard)})
+    assert lowered(ultra, "default") == standard
+
+
+def test_a_catalog_without_the_tier_does_not_list_it(on_sale: None) -> None:
+    from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
+    from trusted_router.catalog_deployment import apply_gateway_admission_holds
+
+    for region, listed in (("us-central1", True), ("aws-eu-west-1", False), ("azure-uaenorth", False)):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("TR_SERVING_REGION", region)
+            models, endpoints = dict(MODELS), dict(MODEL_ENDPOINTS)
+            apply_gateway_admission_holds(models, endpoints)
+        for model_id in OPENAI_ULTRAFAST_BASE_MODELS:
+            assert any(e.model_id == model_id for e in endpoints.values()) is listed, (region, model_id)
 
 
 def test_only_gateways_that_know_the_tier_serve_it() -> None:
@@ -255,3 +288,10 @@ def test_the_long_speed_test_never_picks_a_route_it_cannot_afford(on_sale: None)
     affordable = {route for route, cost in costs.items() if cost and cost <= long_rounds.MAX_ROUND}
     assert ("openai", OLDER) not in affordable and ("openai", STANDARD) in affordable
     assert set(fast_routes.eligible(routes)) == affordable
+
+
+def test_the_regular_speed_sweep_leaves_them_out(monkeypatch: pytest.MonkeyPatch, on_sale: None) -> None:
+    from trusted_router.synthetic import throughput
+
+    monkeypatch.setattr(throughput, "rotation_candidates", lambda **_kwargs: {"openai": [ULTRA, OLDER, STANDARD]})
+    assert throughput._text_routes() == {"openai": [STANDARD]}
