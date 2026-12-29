@@ -446,6 +446,7 @@ jobs:
             /tmp/before-provider-models/
 
       - name: Refresh provider-direct prices (with self-heal)
+        id: provider_prices
         # `set -o pipefail` so the script's exit code propagates through
         # the `| tee` and an exit-1 from refresh.py (too many providers
         # failed entirely) actually fails the step. Without pipefail
@@ -1694,6 +1695,7 @@ jobs:
           PUBLISHED: ${{ steps.publication.outputs.validated }}
           ACCEPTED_SHA: ${{ steps.publication.outputs.accepted_sha }}
           ACCEPTED_CI: ${{ steps.accepted_ci.outcome }}
+          REFRESHED: ${{ steps.provider_prices.outcome }}
         run: |
           set -euo pipefail
           state=/tmp/price-quarantine.json
@@ -1707,7 +1709,8 @@ jobs:
           # "${lifted[@]}" unbound under set -u.
           uv run python -m scripts.pricing.quarantine prune "${state}" /tmp/price-quarantine-save/price-quarantine.json \
             ${lifted[@]+"${lifted[@]}"}
-          if [ -f /tmp/price-rises/pending.json ]; then
+          # A refresh that failed may have read another price than the last one.
+          if [ "${REFRESHED}" = success ] && [ -f /tmp/price-rises/pending.json ]; then
             cp /tmp/price-rises/pending.json /tmp/price-quarantine-save/price-rises.json
           fi
 

@@ -23,11 +23,11 @@ meanwhile.
 The refresh runs once an hour in a new job, so what it has read so far travels
 in a file, beside the quarantine state in the ``price-quarantine`` workflow
 artifact, which only workflow runs can write. TR_PRICE_RISES names the
-directory: ``pending.json`` is taken away at the start and written at the end,
-so a refresh that fails in between passes nothing on, and ``confirmed.json``
-tells the workflow's price gate what this run confirmed. Without that directory
-nothing is confirmed. A lost, unreadable or old file starts the three hours
-again.
+directory: ``pending.json`` is read at the start and replaced at the end, and
+``confirmed.json`` tells the workflow's price gate what this run confirmed.
+Without that directory nothing is confirmed. A lost, unreadable or old file
+starts the three hours again, and so does a refresh that failed: the workflow
+saves nothing of it.
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ class PriceRises:
         self._directory = directory
         self._now = now
         # Since when every refresh has read a rise, and when the last one did.
-        self._before = _take(directory / "pending.json") if directory else {}
+        self._before = _load(directory / "pending.json") if directory else {}
         self._pending: dict[Change, tuple[datetime, datetime]] = {}
         self.confirmed: dict[Change, str] = {}
 
@@ -87,8 +87,12 @@ class PriceRises:
         one of its rises is confirmed. SLUG is the reader, RESULT what it just read."""
         if not route.rises or self._directory is None:
             return route
-        waiting = [f"{change[1]} {why}" for change in route.rises if (why := self._waits(slug, result, change))]
-        return SpikingRoute(route, (*route.reasons, *waiting), route.rises) if waiting else None
+        waiting = {change: self._waits(slug, result, change) for change in route.rises}
+        if not any(waiting.values()):
+            return None
+        said = [f"{dim}{' cached' * name.endswith(CACHED_SUFFIX)} {why or 'needs no approval'}"
+                for (name, dim, _, _), why in waiting.items()]
+        return SpikingRoute(route, (*route.reasons, *said), route.rises)
 
     def _waits(self, slug: str, result: ProviderPricingResult, change: Change) -> str | None:
         route, dim, _old, new = change
@@ -167,12 +171,10 @@ def _lowest_listed(models: Iterable[object]) -> dict[tuple[str, str | None, str]
     return lowest
 
 
-def _take(path: Path) -> dict[Change, tuple[datetime, datetime]]:
+def _load(path: Path) -> dict[Change, tuple[datetime, datetime]]:
     try:
-        text = path.read_text(encoding="utf-8")
-        path.unlink()
         return {(str(route), str(dim), Decimal(old), Decimal(new)): (_utc(since), _utc(last))
-                for route, dim, old, new, since, last in json.loads(text)}
+                for route, dim, old, new, since, last in json.loads(path.read_text(encoding="utf-8"))}
     except (OSError, ValueError, TypeError, ArithmeticError):
         return {}
 

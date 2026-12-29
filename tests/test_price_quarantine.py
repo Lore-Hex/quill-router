@@ -2692,11 +2692,15 @@ def test_quarantine_runs_only_after_a_failed_snapshot_ci_and_resaves_state() -> 
     assert recompute["run"].startswith("gh workflow run refresh-prices.yml --ref main")
 
 
-@pytest.mark.parametrize(("rises", "attempt"), [(True, 1), (True, 2), (False, 1)], ids=["rises", "rerun", "none"])
+@pytest.mark.parametrize(("rises", "attempt", "refreshed"), [
+    (True, 1, "success"), (True, 2, "success"), (False, 1, "success"), (True, 1, "failure"), (True, 1, "skipped"),
+], ids=["rises", "rerun", "none", "failed", "skipped"])
 def test_the_waiting_price_rises_travel_with_the_quarantine_to_the_next_run(
-    tmp_path: Path, rises: bool, attempt: int,
+    tmp_path: Path, rises: bool, attempt: int, refreshed: str,
 ) -> None:
     steps = workflow_steps()
+    assert step(steps, "Keep the active provider quarantine")["env"]["REFRESHED"] == "${{ steps.provider_prices.outcome }}"
+    assert step(steps, "Refresh provider-direct prices (with self-heal)")["id"] == "provider_prices"
     keep, save = (step(steps, name)["run" if name.startswith("Keep") else "with"] for name in (
         "Keep the active provider quarantine", "Save the provider quarantine for the next run"))
     load = step(steps, "Load provider quarantine")["run"]
@@ -2722,7 +2726,8 @@ def test_the_waiting_price_rises_travel_with_the_quarantine_to_the_next_run(
     second.mkdir()
     if rises:
         (first / "price-rises/pending.json").write_text("[1]")
-    bash(keep, first)
+    bash(keep, first, REFRESHED=refreshed)
+    rises = rises and refreshed == "success"
     saved = [Path(line.replace("/tmp", str(first), 1)) for line in save["path"].split()]  # noqa: S108
     assert {path.parent for path in saved} == {first / "price-quarantine-save"}
     assert [path.name for path in saved if path.exists()] == ["price-rises.json"] * rises
@@ -2822,7 +2827,7 @@ def test_a_lift_is_saved_for_the_next_run_only_when_this_runs_snapshot_was_publi
     script = keep["run"].replace("/tmp/", f"{tmp_path}/")  # noqa: S108 -- the workflow's paths, moved
     subprocess.run([bash, "-c", script], check=True, timeout=240,  # noqa: S603
                    env={"PATH": f"{bin_dir}:/usr/bin:/bin", "PUBLISHED": published, "UV_ARGS": str(tmp_path / "args"),
-                        "ACCEPTED_SHA": accepted, "ACCEPTED_CI": outcome})
+                        "ACCEPTED_SHA": accepted, "ACCEPTED_CI": outcome, "REFRESHED": "success"})
     state = tmp_path / ("price-quarantine-next.json" if diagnosed else "price-quarantine.json")
     expected = ["run", "python", "-m", "scripts.pricing.quarantine", "prune", str(state),
                 str(tmp_path / "price-quarantine-save/price-quarantine.json")]

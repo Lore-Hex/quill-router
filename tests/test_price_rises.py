@@ -77,13 +77,22 @@ def test_an_hour_without_exactly_this_price_starts_the_wait_again(tmp_path: Path
 
 
 def test_a_refresh_that_failed_or_never_ran_starts_the_wait_again(tmp_path: Path) -> None:
-    assert _refreshes(tmp_path / "failed", [NEW] * 3) == [False] * 3
-    PriceRises([], tmp_path / "failed", START + timedelta(hours=2.5))  # It ended before it could record.
-    assert _refreshes(tmp_path / "failed", [NEW], hours=[3]) == [False]
     assert _refreshes(tmp_path / "gap", [NEW] * 6, hours=[0, 1, 3, 4, 5, 6]) == [False] * 5 + [True]
     assert _refreshes(tmp_path / "late", [NEW] * 5, hours=[0, 1.1, 2.6, 2.7, 9]) == [False, False, True, True, False]
+    # The limits: 100 minutes between two readings, two and a half hours in all.
+    assert _refreshes(tmp_path / "just", [NEW] * 3, hours=[0, 1, 2.65]) == [False, False, True]
+    assert _refreshes(tmp_path / "over", [NEW] * 3, hours=[0, 1, 2.7]) == [False] * 3
+    assert _refreshes(tmp_path / "soon", [NEW] * 3, hours=[0, 1, 2.45]) == [False] * 3
     # Refreshes started by hand do not shorten the wait.
     assert _refreshes(tmp_path / "hand", [NEW] * 4, hours=[0, 0.1, 0.2, 0.3]) == [False] * 4
+
+
+def test_a_rise_from_another_price_waits_for_itself(tmp_path: Path) -> None:
+    assert _refreshes(tmp_path, [NEW] * 3) == [False] * 3
+    for hour, old, published in ((3, Decimal("3E-8"), False), (3, OLD, True)):
+        waiting = PriceRises([], tmp_path, START + timedelta(hours=hour)).waits(
+            "together", _read(ModelPrice(77_000, 1)), SpikingRoute(ROUTE, ("reason",), ((ROUTE, "prompt", old, NEW),)))
+        assert (waiting is None) is published
 
 
 def test_nothing_changes_without_the_state_between_runs() -> None:
@@ -208,7 +217,8 @@ def test_every_rise_of_a_route_has_to_be_confirmed_and_other_failures_never_are(
     read = _read(ModelPrice(77_000, 300_000))
     waiting = rises.waits("together", read, both)
     assert waiting is not None and waiting == ROUTE and waiting.reasons == (
-        "a", "b", "completion waits about three hours: its price API has said so since 2026-12-29T15:40Z")
+        "a", "b", "prompt needs no approval",
+        "completion waits about three hours: its price API has said so since 2026-12-29T15:40Z")
     unknown = SpikingRoute(ROUTE, ("both prompt and completion went to 0",))
     assert rises.waits("together", read, unknown) is unknown
 
