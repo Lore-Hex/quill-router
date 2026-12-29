@@ -160,7 +160,7 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
             rows = []
         response = _short_page(rows, number)
         if number == 2 and case == ("next-scoped" if scoped else "next"):
-            response.headers["Link"] = '<https://example.test/search?page=3>; rel="Next last"'
+            response.headers["Link"] = '<https://example.test/search?page=3>; Rel="Next last"'
         if case == "count":
             body = response.json()
             body["result_info"]["count"] += 1

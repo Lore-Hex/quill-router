@@ -108,7 +108,8 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
 def http_next(response: object) -> str | None:
     links = getattr(response, "links", None)
     for link in links.values() if isinstance(links, dict) else ():
-        if "next" in link.get("rel", "").lower().split():  # RFC 8288: in any case, and one of several.
+        # RFC 8288: the parameter and its values in any case, and one of several.
+        if any(name.lower() == "rel" and "next" in value.lower().split() for name, value in link.items()):
             return link.get("url")
     return None
 
