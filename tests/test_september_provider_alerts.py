@@ -1,6 +1,6 @@
+import contextlib
 import json
-import warnings
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +10,7 @@ from scripts.pricing.base import ModelPrice
 from scripts.pricing.providers import _direct_openai, inceptron
 from tests import provider_holds
 from tests.provider_holds import assert_still_served
-from trusted_router.catalog import MODEL_ENDPOINTS
+from trusted_router.catalog import MODEL_ENDPOINTS, endpoints_for_model
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.catalog_ingest import _filter_unserved_provider_endpoints
 from trusted_router.provider_contracts import provider_model_operator_held
@@ -60,61 +60,88 @@ def test_confirmed_unavailable_routes_models_remain_served_elsewhere(
 ) -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    if any(
-        endpoint.provider != provider and endpoint.model_id == model
-        for endpoint in MODEL_ENDPOINTS.values()
-    ):
+    _assert_served_elsewhere(provider, model)
+
+
+def _assert_served_elsewhere(provider: str, model: str) -> None:
+    """Another provider serves the model, or would but for the refresh's timed
+    hold, which ends by itself: that is a warning. A provider that is dropping the
+    model (missing_since) or has no price for it does not come back by itself."""
+    if any(endpoint.provider != provider for endpoint in endpoints_for_model(model)):
         return
-    held = _timed_holds_elsewhere(provider, model)
-    assert held, "An unavailable reseller must not retire the model on other providers"
-    warnings.warn(f"{model} is not served: {'; '.join(held)}", stacklevel=1)
+    for path in sorted(provider_holds._PROVIDER_MODELS_DIR.glob("*.json")):
+        rows = provider_holds.committed_rows(path.stem, model)
+        if path.stem != provider and rows and all(
+            not row.get("missing_since") and row.get("input_token_price_per_m") for row in rows
+        ):
+            with contextlib.suppress(AssertionError):
+                assert_still_served(f"{model}@{path.stem}/prepaid", timed_hold_only=True)
+                return
+    pytest.fail("An unavailable reseller must not retire the model on other providers")
 
 
-def _timed_holds_elsewhere(provider: str, model: str) -> list[str]:
-    """The model's other providers that the refresh holds for a time and then
-    tries again. One that dropped the model does not count: it does not come back
-    by itself."""
-    return [
-        f"{path.stem} {reason}"
-        for path in sorted(provider_holds._PROVIDER_MODELS_DIR.glob("*.json"))
-        if path.stem != provider
-        for row in provider_holds.committed_rows(path.stem, model)
-        if row.get("routable_reason") != provider_holds.DELISTED_REASON
-        and (reason := provider_holds.why_dark(row))
-    ]
+def _held_row(**fields: Any) -> dict[str, Any]:
+    return {
+        "id": "vendor/model", "routable": False, "input_token_price_per_m": 1,
+        "routable_reason": "provider-route-unserved",
+        "unserved_prior_routable": True, "unserved_hold_count": 1,
+        "unserved_held_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    } | fields
+
+
+def _write_rows(folder: Path, monkeypatch: pytest.MonkeyPatch, **providers: list[dict[str, Any]]) -> None:
+    for name, rows in providers.items():
+        (folder / f"{name}.json").write_text(json.dumps({"provider": name, "models": rows}))
+    monkeypatch.setattr(provider_holds, "_PROVIDER_MODELS_DIR", folder)
+
+
+def test_a_timed_hold_at_the_last_host_is_a_warning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _write_rows(tmp_path, monkeypatch, reseller=[_held_row()], other=[_held_row()])
+    with pytest.warns(UserWarning, match="vendor/model@other/prepaid is not served: .*held until"):
+        _assert_served_elsewhere("reseller", "vendor/model")
 
 
 @pytest.mark.parametrize(
-    ("elsewhere", "explained"),
+    "rows",
     [
-        ({"routable_reason": "provider-route-unserved", "unserved_hold_count": 1}, True),
-        ({"routable_reason": "provider-route-unserved", "unserved_hold_count": 1, "hours_ago": 24 * 40}, False),
-        ({"routable_reason": "delisted-upstream", "missing_since": "2026-11-01"}, False),
-        ({"routable_reason": "missing-price"}, False),
-        (None, False),
+        [],
+        [_held_row(id="vendor/another")],
+        [_held_row(unserved_held_at="2026-01-01T00:00:00Z")],
+        [_held_row(missing_since="2026-11-01")],
+        [_held_row(routable_reason="delisted-upstream", missing_since="2026-11-01")],
+        [_held_row(input_token_price_per_m=None)],
+        [_held_row(routable_reason="price-unavailable")],
+        [_held_row(), _held_row(routable_reason="price-unavailable")],
     ],
+    ids=["none", "another-model", "overdue", "going", "gone", "no-price", "price-reason", "one-of-two"],
 )
-def test_only_a_timed_hold_explains_a_model_served_nowhere(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    elsewhere: dict[str, Any] | None, explained: bool,
+def test_nothing_else_explains_a_model_served_nowhere(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rows: list[dict[str, Any]],
 ) -> None:
-    held = {
-        "id": "vendor/model", "routable": False,
-        "unserved_prior_routable": True, "unserved_hold_count": 1,
-        "unserved_held_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "routable_reason": "provider-route-unserved",
-    }
     # The reseller's own hold says nothing of the others.
-    rows = {"reseller": held}
-    if elsewhere is not None:
-        fields = dict(elsewhere)
-        since = datetime.now(UTC) - timedelta(hours=fields.pop("hours_ago", 1))
-        rows["other"] = held | {"unserved_held_at": since.strftime("%Y-%m-%dT%H:%M:%SZ")} | fields
-    for name, row in rows.items():
-        (tmp_path / f"{name}.json").write_text(json.dumps({"provider": name, "models": [row]}))
-    monkeypatch.setattr(provider_holds, "_PROVIDER_MODELS_DIR", tmp_path)
+    _write_rows(tmp_path, monkeypatch, reseller=[_held_row()], other=rows)
+    with pytest.raises(pytest.fail.Exception, match="must not retire"):
+        _assert_served_elsewhere("reseller", "vendor/model")
 
-    assert bool(_timed_holds_elsewhere("reseller", "vendor/model")) is explained
+
+def test_an_endpoint_counts_only_while_it_is_served(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _write_rows(tmp_path, monkeypatch)
+    route = ModelEndpoint(
+        id="vendor/model@other/prepaid", model_id="vendor/model", provider="other",
+        usage_type="Credits", upstream_id="model",
+    )
+    # endpoints_for_model leaves out a route whose list has expired, which
+    # MODEL_ENDPOINTS still holds.
+    monkeypatch.setitem(MODEL_ENDPOINTS, route.id, route)
+    monkeypatch.setitem(globals(), "endpoints_for_model", lambda _model: [route])
+    _assert_served_elsewhere("reseller", "vendor/model")
+    monkeypatch.setitem(globals(), "endpoints_for_model", lambda _model: [])
+    with pytest.raises(pytest.fail.Exception, match="must not retire"):
+        _assert_served_elsewhere("reseller", "vendor/model")
 
 
 def test_morph_shared_edit_models_are_not_held() -> None:
