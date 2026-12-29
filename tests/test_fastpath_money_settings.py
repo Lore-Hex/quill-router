@@ -18,6 +18,7 @@ from tests.terraform_eval import Infra
 from tests.test_fastpath_p1 import _command_flags, _source_at, _unit_flags
 from trusted_router import authorize_candidates, catalog
 from trusted_router.pricing import _flat_tier
+from trusted_router.provider_contracts import OPENAI_ULTRAFAST_BASE_MODELS
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "infra" / "fastpath_node_startup.sh.tftpl"
@@ -42,6 +43,13 @@ REQUIRED_TIER = 1
 ALLOWANCE_TIER2 = 250_000_000
 ALLOWANCE_TIER1 = 100_000_000
 FLOOR = 2_000_000
+# OpenAI's Ultrafast tier costs up to six times its model's price, so one hold
+# of these passes the floor (reviewed 2026-12-29). A workspace near the end of
+# its credit may be answered 503 with Retry-After while its leases hold the
+# rest, as for a long prompt, which no floor covers either; no charge or
+# admission is wrong. A floor for them would keep every small workspace off the
+# fast path. Each still fits in the largest lease top-up.
+PAST_THE_FLOOR = frozenset(OPENAI_ULTRAFAST_BASE_MODELS)
 # A hold's output budget, which the floor must leave room for once:
 # authorize_candidates.HOLD_OUTPUT_TOKENS, the most output a catalog
 # request's credit hold prices.
@@ -269,15 +277,16 @@ def test_the_runbook_names_the_designs_values_in_order() -> None:
     assert "never an attribute removed" in " ".join(section.split())
 
 
-def _largest_credit_output_hold() -> tuple[int, int, str]:
+def _largest_credit_output_hold(models: frozenset[str] | None = None) -> tuple[int, int, str]:
     """The largest hold (rate x tokens before division), rate and endpoint
     in the runtime catalog: every model's endpoints
     as routing serves them (endpoints_for_model: current entries, retirements
     applied, announced prices in effect), credit endpoints only, the headline
     and every price tier. The catalog's prices are customer prices, the
-    standard markup applied at ingest."""
+    standard markup applied at ingest. MODELS alone, or all but PAST_THE_FLOOR."""
     best = (0, 0, "")
-    for model_id in sorted({endpoint.model_id for endpoint in catalog.MODEL_ENDPOINTS.values()}):
+    listed = {endpoint.model_id for endpoint in catalog.MODEL_ENDPOINTS.values()}
+    for model_id in sorted(listed - PAST_THE_FLOOR if models is None else listed & models):
         for endpoint in catalog.endpoints_for_model(model_id):
             if endpoint.usage_type != "Credits":
                 continue
@@ -329,6 +338,15 @@ def test_the_largest_ordinary_hold_fits_under_the_floor() -> None:
     # fits, and a microdollar per million tokens more, whose hold does not.
     at_the_floor = FLOOR * 1_000_000 // HOLD_OUTPUT_TOKENS
     assert not _hold_passes_the_floor(at_the_floor) and _hold_passes_the_floor(at_the_floor + 1)
+
+
+@pytest.mark.live_catalog
+def test_a_hold_past_the_floor_still_fits_in_one_top_up() -> None:
+    """The reviewed exceptions, while listed: about $7.78 for GPT-6 Astra
+    Ultrafast on 2026-12-29, under the $10 top-up. A price past it is reviewed."""
+    top_up, _least_floor, _most = _bounds()
+    hold, _rate, endpoint = _largest_credit_output_hold(PAST_THE_FLOOR)
+    assert hold <= top_up * 1_000_000, f"{endpoint} holds {hold // 1_000_000} microdollars, past the top-up {top_up}"
 
 
 def test_the_floor_check_counts_a_current_credit_endpoint_and_nothing_retired(monkeypatch: Any) -> None:
