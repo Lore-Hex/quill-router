@@ -250,6 +250,9 @@ TELNYX_NOVEMBER_2_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
 # Telnyx announced January 15 only; midnight UTC is our conservative assumption.
 TELNYX_KIMI_K3_RETIREMENT_AT = datetime(2027, 1, 15, tzinfo=UTC)
 INCEPTION_MERCURY_2_RETIREMENT_AT = datetime(2026, 11, 15, 0, 0, tzinfo=UTC)
+# Inception shut down its whole API "after December 28, 2026" (date only). Its
+# last answer to our key was at 17:08 UTC on the 29th; every call since got 401.
+INCEPTION_SHUTDOWN_AT = datetime(2026, 12, 29, 0, 0, tzinfo=UTC)
 DEEPINFRA_LLAMA_31_70B_TURBO_RETIREMENT_AT = datetime(2026, 11, 3, 0, 0, tzinfo=UTC)
 DEEPINFRA_STEP_5_PREVIEW_RETIREMENT_AT = datetime(2026, 11, 4, 0, 0, tzinfo=UTC)
 # 2027-01-19 10:00 UTC+8: Model Studio stops serving legacy Qwen3.5 models.
@@ -2509,6 +2512,15 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"mercury-2.5"}),
         effective_at=INCEPTION_MERCURY_2_RETIREMENT_AT,
         replacement_model_ids=("inception/mercury-3",),
+    ),
+    # "The Mercury API is winding down": "API requests stop being served" after
+    # 28 December 2026. No other host serves Mercury and Inception names no
+    # replacement. https://docs.inceptionlabs.ai/support/wind-down.md
+    _Retirement(
+        provider="inception",
+        model_ids=frozenset({"inception/mercury-3"}),
+        upstream_ids=frozenset({"mercury-3"}),
+        effective_at=INCEPTION_SHUTDOWN_AT,
     ),
     # Telnyx Inference will silently serve K3.1 Pro for K3 requests.
     # Retire the old identity rather than accepting a different checkpoint.
