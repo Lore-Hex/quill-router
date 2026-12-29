@@ -7599,20 +7599,15 @@ def _held_settlement_endpoint(
     implies may not be the one. A heartbeat must have recorded that endpoint,
     unless it is the only one authorized: the first heartbeat can commit after
     this read, and the endpoint it records never changes. A request that does not
-    stream has no heartbeat to wait for, and neither has one that froze no
-    prices, whose heartbeats are all refused. A settlement also
+    stream has no heartbeat to wait for. A settlement also
     needs prices frozen at authorization: the refresh can reprice a held row,
-    so its own tariff is not evidence of what was authorized, unless the provider
-    no longer lists the row. Priority is priced from
-    the catalog even with a snapshot. Without a price that is known the settlement
+    so its own tariff is not evidence of what was authorized. Priority is priced from
+    the catalog even with a snapshot. Without frozen prices the settlement
     stays retryable, for a revision that still serves the route.
 
     _endpoint_for_id_compat leaves these routes out because an idempotent
     authorize replay also reads it, and a replay must not offer a held route."""
-    from trusted_router.catalog_registry import (
-        HELD_CHAT_SETTLEMENT_ROUTES,
-        UNLISTED_CHAT_SETTLEMENT_ENDPOINTS,
-    )
+    from trusted_router.catalog_registry import HELD_CHAT_SETTLEMENT_ROUTES
 
     if missing_here is None or (held := HELD_CHAT_SETTLEMENT_ROUTES.get(missing_here)) is None:
         return None
@@ -7621,15 +7616,11 @@ def _held_settlement_endpoint(
         body.selected_endpoint_id != endpoint.id
         or (
             recorded is None
-            and authorization.pricing_snapshot is not None
             and authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
             and _authorized_endpoint_ids(authorization) != {endpoint.id}
         )
         or recorded not in {None, endpoint.id}
-        or (
-            billing_pricing_snapshot(authorization) is None
-            and endpoint.id not in UNLISTED_CHAT_SETTLEMENT_ENDPOINTS
-        )
+        or billing_pricing_snapshot(authorization) is None
         or openai_priority_applies(
             endpoint, _actual_service_tier_or_error(body.service_tier), at=authorization.created_at
         )
