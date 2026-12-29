@@ -55,6 +55,39 @@ document.addEventListener('DOMContentLoaded', () => {
     get('reserve-button').disabled = !eligible || !reserveQuote || !get('reserve-terms').checked || checkingOut;
   }
 
+  async function fetchQuote(grade, lots) {
+    const response = await fetch(`${reserveEndpoint}/quote?${new URLSearchParams({grade, lots:String(lots)})}`,
+      {mode:'cors', credentials:'omit'});
+    if (!response.ok) throw new Error('Card reservations are unavailable for this quantity. Book a call or try again later.');
+    return response.json();
+  }
+  const showsIndexOf = quote => quote.index_as_of === get('as-of').dateTime &&
+    quote.list_price_cents === Math.round(Number(selected('grade').dataset.price) * 100);
+
+  // The index moves daily and this page is not rebuilt with it. The server that
+  // charges the card holds the current prices, so when they differ from the ones
+  // here, show its date and all four grades: together, or not at all.
+  async function showServerIndex(quote, key) {
+    const grades = ['AAA', 'A', 'B', 'C'];
+    const rows = await Promise.all(grades.map(grade => grade === quote.grade ? quote : fetchQuote(grade, 1)));
+    const day = new Date(`${quote.index_as_of}T00:00:00Z`);
+    // A release in progress can answer from two index days; never mix them.
+    if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== quote.index_as_of ||
+        rows.some((row, index) => row.grade !== grades[index] || row.index_as_of !== quote.index_as_of ||
+          !Number.isSafeInteger(row.list_price_cents) || row.list_price_cents <= 0)) {
+      throw new Error('Index prices are being updated. Reload this page in a few minutes, or book a call.');
+    }
+    if (key !== reserveKey) return;
+    const labels = grades.map(grade => get(`price-${grade}`));
+    rows.forEach((row, index) => {
+      const price = row.list_price_cents / 100;
+      flow.querySelector(`input[name="grade"][value="${row.grade}"]`).dataset.price = String(price);
+      labels[index].textContent = `$${price.toLocaleString('en-US')}`;
+    });
+    get('as-of').dateTime = quote.index_as_of;
+    get('as-of').textContent = new Intl.DateTimeFormat('en-US', {dateStyle:'long', timeZone:'UTC'}).format(day);
+  }
+
   async function loadReservationQuote(key) {
     const lots = get('blocks').valueAsNumber;
     if (!Number.isInteger(lots) || lots < 1) {
@@ -62,13 +95,11 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     try {
-      const response = await fetch(`${reserveEndpoint}/quote?${new URLSearchParams({grade:selected('grade').value,lots:String(lots)})}`,
-        {mode:'cors', credentials:'omit'});
-      if (!response.ok) throw new Error('Card reservations are unavailable for this quantity. Book a call or try again later.');
-      const quote = await response.json();
+      const quote = await fetchQuote(selected('grade').value, lots);
       if (key !== reserveKey) return;
-      if (quote.index_as_of !== get('as-of').dateTime || quote.list_price_cents !== Math.round(Number(selected('grade').dataset.price) * 100)) {
-        throw new Error('The index snapshot has changed. Reload this page before reserving, or book a call.');
+      if (!showsIndexOf(quote)) {
+        await showServerIndex(quote, key);
+        if (key !== reserveKey) return;
       }
       const listCents = Math.round(Number(selected('grade').dataset.price) * 100);
       // Published prices are whole cents. Integer arithmetic mirrors the server's
@@ -100,7 +131,7 @@ document.addEventListener('DOMContentLoaded', () => {
       reserveQuote = null;
       get('reserve-price').textContent = error.message;
     }
-    updateReservation();
+    update(); // The indicative total follows the prices shown.
   }
 
   get('reserve-button').addEventListener('click', async () => {

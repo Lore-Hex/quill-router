@@ -37,6 +37,7 @@ function setup(search = '', options = {}) {
     removeAttribute(key) { delete this[key]; }
     addEventListener(event, handler) { this[event] = handler; }
     get dateTime() { return this.datetime; }
+    set dateTime(value) { this.datetime = value; }
     focus() {}
     scrollIntoView() {}
     replaceChildren(...children) { this.children = children; }
@@ -47,7 +48,7 @@ function setup(search = '', options = {}) {
     for (const match of tag.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) attrs[match[1]] = match[2] || '';
     return attrs;
   }
-  for (const match of html.matchAll(/<(?:input|select|fieldset|p|div|label|h2|time|a|button|section)\b([^>]*)>/g)) {
+  for (const match of html.matchAll(/<(?:input|select|fieldset|p|div|label|h2|time|a|button|section|span)\b([^>]*)>/g)) {
     const attrs = attributes(match[1]);
     const node = new Node(attrs);
     if (attrs.id) nodes.set(attrs.id, node);

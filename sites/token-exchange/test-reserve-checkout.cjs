@@ -101,8 +101,49 @@ const flush = async s => {
   await flush(failure);
   assert.equal(failure.get('reserve-button').disabled,true);
   assert(failure.get('reserve-price').textContent.includes('Book a call'));
-  const stale=setup('?step=2', {fetch:async()=>({ok:true,json:async()=>({index_as_of:'2000-01-01'})})});
-  await flush(stale);
-  assert.equal(stale.get('reserve-button').disabled,true);
-  assert(stale.get('reserve-price').textContent.includes('Reload'));
+  // The server's index moved on after this page was built: show its day and prices, then sell.
+  const grades=['AAA','A','B','C'];
+  const listed={AAA:1234500,A:67800,B:9100,C:2300};
+  const newer=(state,url,change={})=>{
+    const query=new URL(url).searchParams, grade=query.get('grade'), lots=Number(query.get('lots'));
+    const perLot=Math.floor((listed[grade]*9000+5000)/10000),subtotal=perLot*lots;
+    const exchangeFee=Math.floor((subtotal*10+5000)/10000);
+    const processingFee=Math.ceil((subtotal+exchangeFee+30)*10000/9710)-subtotal-exchangeFee;
+    return {...quoteFor(state,url),index_as_of:'2031-03-01',list_price_cents:listed[grade],per_lot_cents:perLot,
+      subtotal_cents:subtotal,exchange_fee_cents:exchangeFee,processing_fee_cents:processingFee,
+      total_cents:subtotal+exchangeFee+processingFee,...change[grade]};
+  };
+  const settle=async state=>{await flush(state);await new Promise(setImmediate);await new Promise(setImmediate);};
+  const moved=setup('?step=2&unit=blocks&grade=A', {fetch:async url=>({ok:true,json:async()=>url.includes('/quote?')
+    ? newer(moved,url) : {url:'https://checkout.stripe.com/c/pay/moved'}})});
+  moved.input('2');
+  await settle(moved);
+  assert.equal(moved.get('as-of').dateTime,'2031-03-01');
+  assert.equal(moved.get('as-of').textContent,'March 1, 2031');
+  for (const [grade,price,label] of [['AAA','12345','$12,345'],['A','678','$678'],['B','91','$91'],['C','23','$23']]) {
+    assert.equal(moved.radio('grade',grade).dataset.price,price);
+    assert.equal(moved.get(`price-${grade}`).textContent,label);
+  }
+  assert(moved.get('total').textContent.includes('$1,356 USD'));
+  assert(moved.get('total').textContent.includes('As of March 1, 2031'));
+  assert(moved.get('reserve-price').textContent.startsWith('$610.20 per lot'));
+  assert(moved.get('reserve-price').textContent.includes('Index as of 2031-03-01'));
+  assert.equal(moved.get('reserve-button').disabled,true,'terms still required');
+  moved.get('reserve-terms').checked=true;moved.handlers.change();
+  await moved.get('reserve-button').click();
+  assert.equal(moved.location.redirect,'https://checkout.stripe.com/c/pay/moved');
+  // Mixed days, a bad price or an impossible day change nothing on the page and sell nothing.
+  const everyGrade=change=>Object.fromEntries(grades.map(grade=>[grade,change]));
+  for (const change of [{C:{index_as_of:'2031-02-28'}},{B:{list_price_cents:undefined}},{AAA:{list_price_cents:0}},
+                        {C:{grade:'B'}},everyGrade({index_as_of:'2031-02-30'}),everyGrade({index_as_of:undefined})]) {
+    const mixed=setup('?step=2&unit=blocks&grade=A', {fetch:async url=>({ok:true,json:async()=>newer(mixed,url,change)})});
+    const prices=()=>grades.map(grade=>mixed.radio('grade',grade).dataset.price);
+    const before=prices(), day=mixed.get('as-of').dateTime;
+    mixed.get('reserve-terms').checked=true;
+    await settle(mixed);
+    assert.deepEqual(prices(),before,JSON.stringify(change));
+    assert.equal(mixed.get('as-of').dateTime,day);
+    assert.equal(mixed.get('reserve-button').disabled,true);
+    assert(mixed.get('reserve-price').textContent.includes('Reload'));
+  }
 })().catch(error=>{console.error(error);process.exitCode=1;});
