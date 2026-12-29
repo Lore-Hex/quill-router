@@ -84,16 +84,19 @@ OTHER = "the account list has another name or kind for a model: @cf/cloudflare/a
 @pytest.mark.parametrize(("case", "error"), [
     ("healthy", None),
     ("three-missing", None),
+    ("order", None),
     ("four-missing", "too many models are missing from the account list: @cf/cloudflare/a, @cf/cloudflare/b, "),
     ("empty", "too many models|the two account"),
     ("price", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("price-and-missing", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("true-price", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
+    ("id", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
+    ("two-prices", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("context", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("task", DISAGREE + "@cf/cloudflare/clef .1 in all.$"),
     ("only-in-one", DISAGREE + "none of ours .1 in all.$"),
     ("respelled", OTHER),
-    ("publisher", OTHER),
+    ("publisher", OTHER.replace("cloudflare/a", "meta/a")),
     ("other-kind", OTHER),
     ("respelled-delisted", OTHER),
     ("extra", "unexpected rows after short page"),
@@ -110,6 +113,8 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
         # One that left long ago is not missing.
         {"id": "cloudflare/old", "upstream_id": "@cf/cloudflare/old", "routable": False, "routable_reason": "delisted-upstream"},
     ]}))
+    if case == "publisher":
+        manifest.write_text(manifest.read_text().replace("@cf/cloudflare/a", "@cf/meta/a"))
     if case == "respelled-delisted":
         manifest.write_text(manifest.read_text().replace("cloudflare/a", "cloudflare/b").replace("cloudflare/old", "cloudflare/a"))
 
@@ -119,6 +124,15 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
         rows = [] if case == "empty" else [_row("clef", 0.15 if case.startswith("price") and scoped else 0.24)]
         if case == "true-price":
             rows = [_row("clef", True if scoped else 1)]
+        if case == "id" and scoped:
+            rows[0]["id"] = "another"
+        if case in ("two-prices", "order"):
+            stated = [{"property_id": name, "value": value} for name, value in rows[0]["properties"].items()]
+            if case == "order" and scoped:
+                stated.reverse()
+            if case == "two-prices" and not scoped:
+                stated.insert(0, {"property_id": "price", "value": []})
+            rows[0]["properties"] = stated
         if case == "context" and scoped:
             rows[0]["context_window"] = 65536
         if case == "task" and scoped:
@@ -128,7 +142,7 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
         if case.startswith("respelled"):
             rows.append(_row("A"))
         if case == "publisher":
-            rows.append({**_row("a"), "name": "@cf/Cloudflare/a"})
+            rows.append({**_row("a"), "name": "@cf/meta-llama/a"})
         if case == "other-kind" and not scoped:
             rows.append({**_row("a"), "task": None if number == 2 else {"name": "Embeddings"}})
         if not scoped:

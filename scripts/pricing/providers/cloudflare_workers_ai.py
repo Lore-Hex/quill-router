@@ -368,9 +368,16 @@ def _account_catalog(client: httpx.Client, url: str) -> tuple[dict[str, Any], di
     text_rows = page(client.get(scoped), 1)
     if page(client.get(url + "&page=2"), 2) or page(client.get(scoped + "&page=2"), 2):
         raise ValueError("cloudflare: unexpected rows after short page")
-    # Every field that fetch() reads, as text: to Python, true is 1.
-    stated = {id(r): json.dumps([r["id"], r["task"]["name"], _properties(r), r.get("context_window")], sort_keys=True)
-              for r in (*all_rows, *text_rows)}
+    def text(value: object) -> str:  # To Python, true is 1.
+        return json.dumps(value, sort_keys=True)
+
+    def fields(row: dict[str, Any]) -> str:
+        """Every field that fetch() reads. A property stated twice counts twice."""
+        properties = row.get("properties")
+        return text([row["id"], row["task"]["name"], row.get("context_window"),
+                     sorted(map(text, properties)) if isinstance(properties, list) else properties])
+
+    stated = {id(r): fields(r) for r in (*all_rows, *text_rows)}
     full = {r["name"]: stated[id(r)] for r in all_rows if r["task"]["name"] == "Text Generation"}
     filtered = {r["name"]: stated[id(r)] for r in text_rows}
     ours = {r["upstream_id"]: r for r in json.loads(MANIFEST_PATH.read_text())["models"]
