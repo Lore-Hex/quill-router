@@ -1,0 +1,41 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://cline.bot">Cline</a> is an open source coding agent for VS Code, JetBrains and the terminal. TrustedRouter is one of its built-in providers, so you need a key and a model, not a base URL. Steps follow Cline 4.1.30 and its command line app 3.0.77 as of <time datetime="2026-12-29">December 29, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Moving from Cline credits</h2>
+<p>Cline stopped selling credits on December 16, 2026, and its credits and ClinePass end on January 15, 2027. Cline keeps working with a key from another provider. Its <a href="https://docs.cline.bot/joining-replit">guide to the change</a> covers dates, refunds and your account data.</p>
+<p>TrustedRouter gives Cline one key for {{ public_catalog_claim() }} from 100+ providers. Cline sends your code to the model on every step, so you can also choose which providers may see it, by picking a <code>trustedrouter/</code> routing pool as the model. <a href="/who-can-see-your-data">Who can see your data</a> compares the privacy tiers. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>.</p>
+</section>
+<section class="content-section" id="config"><h2>Set it up</h2>
+<p>In VS Code or JetBrains:</p>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>Open Cline's settings and set <strong>API Provider</strong> to <strong>TrustedRouter</strong>.</li>
+<li>Paste your key, then choose a model.</li>
+</ol>
+<p>In the terminal, with your key in <code>TRUSTEDROUTER_API_KEY</code>:</p>
+<pre><code>cline auth -p trustedrouter -k "$TRUSTEDROUTER_API_KEY" -m z-ai/glm-5.3</code></pre>
+<p>If your version of Cline doesn't list TrustedRouter, update it. You can also choose <strong>OpenAI Compatible</strong> and set the base URL to <code>{{ api_base_url }}</code>.</p>
+</section>
+<section class="content-section" id="models"><h2>Choose a model</h2>
+<p>Use any model ID from the <a href="/models">catalog</a>, with its vendor prefix.</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>z-ai/glm-5.3</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>An open-weight coding model.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-sonnet-5.6</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>A strong general coding model for long tasks.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to providers with zero data retention (ZDR). It picks the model as well as the provider.</td></tr>
+</tbody></table></div>
+<p>Cline can show $0 for TrustedRouter models, because it doesn't have their prices. You are still charged. Each model's price is in the <a href="/models">catalog</a>, and what you spent is on the <a href="/console/activity">Observability</a> page.</p>
+</section>
+<section class="content-section" id="check"><h2>Check that Cline uses TrustedRouter</h2>
+<p>Send a short task. The request, its model and its cost show on the TrustedRouter <a href="/console/activity">Observability</a> page.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401 or "Invalid API key":</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>"Not a trusted folder" in the terminal:</strong> run <code>cline</code> in that folder once and trust it. Cline asks this for every provider.</li>
+<li><strong>The model isn't found:</strong> use the full ID with its vendor prefix, such as <code>z-ai/glm-5.3</code>.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

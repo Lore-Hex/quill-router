@@ -8,6 +8,10 @@ auto-refill) is credited so the trust ledger and any later refund stay
 consistent, but it is held: the abuse pause blocks every spend path (new
 authorizations, credit transfers out) until an operator clears it. An ops
 alert names the payment so the operator can refund it.
+
+One charge is allowed on purpose: the owner may pay the identity verification
+fee from whatever credit the workspace holds, held credit included, because that
+check is how the pause gets reviewed. A later refund can cost us that fee.
 """
 
 from __future__ import annotations
@@ -26,13 +30,29 @@ ABUSE_PAUSE_CAUSE = "abuse"
 CHECKOUT_GUARD_BILLING_PAUSED = "billing_paused"
 BILLING_PAUSED_MESSAGE = (
     "Billing for this workspace is paused pending an account review, so it cannot "
-    "add credits. Contact support."
+    "add credits. Once its owner has completed Level 4 identity verification "
+    "(Account, then Verification, in the console), contact support to have it reviewed."
 )
 HELD_TOPUP_FINGERPRINT = ["paused-topup", "held"]
 
 
 def abuse_paused(workspace: Any) -> bool:
     return ABUSE_PAUSE_CAUSE in (getattr(workspace, "billing_pause_causes", None) or ())
+
+
+def paused_notice(workspace: Any, user: Any) -> str | None:
+    """Which line the console shows about an abuse pause; None when there is none.
+
+    The review is of the owner, so nobody else is told to verify themselves. An
+    approval never lifts the pause: an operator still does.
+    """
+    if not abuse_paused(workspace):
+        return None
+    if workspace.owner_user_id != user.id:
+        return "member"
+    if user.identity_verified:
+        return "verified"
+    return "pending" if user.identity_status == "pending" else "verify"
 
 
 def refuse_topup_if_abuse_paused(workspace: Any) -> None:
