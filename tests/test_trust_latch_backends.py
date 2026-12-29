@@ -9,11 +9,13 @@ before the latch, so a latch failure also shows the money was unchanged.
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
 import itertools
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,7 +24,7 @@ from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
 from tests.test_federated_workspace import HOME_RECORD
 from trusted_router import storage as memory_storage
-from trusted_router import storage_gcp_trust, storage_postgres, trust_tiers
+from trusted_router import storage_gcp, storage_gcp_trust, storage_postgres, trust_tiers
 from trusted_router.routes.internal.webhook import _stripe_adverse_events
 from trusted_router.storage import InMemoryStore
 from trusted_router.storage_gcp_trust import TRUST_EVENT_COLUMNS
@@ -406,12 +408,34 @@ FACTS = (
 )
 
 
-def _live(name: str, order: tuple[AdverseTrustEvent, ...], before: int) -> tuple[Backend, list[Any]]:
-    """Deliver the events, with the payment after the first ``before``, noting the money at each step."""
+class _Arrival(datetime):
+    """The clock of the stores: what waits for its payment is applied in the
+    order it came in, by the second, and what came in one second by its id."""
 
+    moment = NOW
+
+    @classmethod
+    def now(cls, tz: dt.tzinfo | None = None) -> datetime:  # type: ignore[override]
+        return cls.moment.astimezone(tz)
+
+
+def _live(name: str, order: tuple[AdverseTrustEvent, ...], before: int, apart: int) -> tuple[Backend, list[Any]]:
+    """Deliver the events ``apart`` seconds after each other, with the payment
+    after the first ``before``, noting the money at each step."""
+
+    with pytest.MonkeyPatch.context() as patch:
+        for module in (memory_storage, storage_gcp):
+            patch.setattr(module, "dt", SimpleNamespace(**{**vars(dt), "datetime": _Arrival}))
+        return _delivered(name, order, before, apart, patch)
+
+
+def _delivered(
+    name: str, order: tuple[AdverseTrustEvent, ...], before: int, apart: int, patch: pytest.MonkeyPatch,
+) -> tuple[Backend, list[Any]]:
     backend = BACKENDS[name](funded=False)
     money: list[Any] = []
     for index in range(len(order) + 1):
+        patch.setattr(_Arrival, "moment", NOW + timedelta(hours=1, seconds=index * apart))
         if index == before:
             _credit(backend.store, backend.workspace_id)
         paused = backend.store.get_workspace(backend.workspace_id).billing_paused
@@ -424,6 +448,7 @@ def _live(name: str, order: tuple[AdverseTrustEvent, ...], before: int) -> tuple
 
 
 CASES = pytest.mark.parametrize("name", sorted(BACKENDS))
+#: How far apart the events happened, and came in.
 SPACING = pytest.mark.parametrize("apart", [0, 1], ids=["same second", "a second apart"])
 
 
@@ -433,7 +458,7 @@ SPACING = pytest.mark.parametrize("apart", [0, 1], ids=["same second", "a second
 def test_the_latch_does_not_depend_on_the_order_events_arrive_in(name: str, apart: int, story: str) -> None:
     wrong: list[str] = []
     for order, before in _histories(name, story, apart):
-        backend, _money_seen = _live(name, order, before)
+        backend, _money_seen = _live(name, order, before, apart)
         latched = backend.latched()
         assert latched
         if any(value is not STORIES[story] for value in latched):
@@ -451,10 +476,10 @@ def test_evidence_of_fraud_never_changes_the_money(
     a router that never sees evidence: the mark and the latch only latch."""
 
     histories = list(_histories(name, story, apart))
-    seeing = [_live(name, *history) for history in histories]
+    seeing = [_live(name, *history, apart) for history in histories]
     for module in (memory_storage, storage_gcp_trust, storage_postgres, trust_tiers):
         monkeypatch.setattr(module, "adverse_event_latches", lambda _event: False)
-    blind = [_live(name, *history) for history in histories]
+    blind = [_live(name, *history, apart) for history in histories]
 
     def comparable(runs: list[tuple[Backend, list[Any]]]) -> list[Any]:
         return [
