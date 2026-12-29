@@ -210,8 +210,8 @@ def was_sold_at(authorization: GatewayAuthorization, endpoint: Any) -> bool:
         except (ValueError, TypeError, KeyError, AttributeError):
             return False
     else:
-        ids, texts = authorization.candidate_endpoint_ids, authorization.candidate_tariffs or ""
-        if len(texts) != TARIFF_DIGITS * len(ids):
+        ids, texts = authorization.candidate_endpoint_ids, authorization.candidate_tariffs
+        if not isinstance(texts, str) or len(texts) != TARIFF_DIGITS * len(ids):
             return False
         sold = [texts[TARIFF_DIGITS * at:][:TARIFF_DIGITS] for at, each in enumerate(ids) if each == endpoint.id]
     return bool(sold) and set(sold) == {tariffs([endpoint])}

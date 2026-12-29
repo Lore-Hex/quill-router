@@ -2477,8 +2477,7 @@ def _authorize_gateway_sync_impl(
                         if admitted is not None and not_streaming_snapshot is not None
                         else pricing_snapshot
                     ),
-                    # The fast path's nodes write a leased row member by member as this does.
-                    candidate_tariffs=None if admitted is not None else candidate_tariffs,
+                    candidate_tariffs=candidate_tariffs,
                     video_pricing_snapshot=video_snapshot,
                     stage_d_reason=(
                         NOT_STREAMING_SNAPSHOT_REASON

@@ -2054,7 +2054,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     # both are held in tests/test_settle_held_chat_routes.py).
     ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "3d62a3fb0242c348"),
     ("stage_d.tariffs", stage_d.tariffs, _SD, "tariffs", "1f8e4f571938f88b"),
-    ("stage_d.was_sold_at", stage_d.was_sold_at, _SD, "was_sold_at", "1f5091b6217ae14c"),
+    ("stage_d.was_sold_at", stage_d.was_sold_at, _SD, "was_sold_at", "b8f735b770e52401"),
     ("gateway._actual_service_tier_or_error", gateway._actual_service_tier_or_error, _GW, "_actual_service_tier_or_error", "d326d4337e31b884"),
     ("gateway._provider_price_tier_input_tokens", gateway._provider_price_tier_input_tokens, _GW, "_provider_price_tier_input_tokens", "168a2e85e8788cbe"),
     ("gateway._partner_billing_mode_or_error", gateway._partner_billing_mode_or_error, _GW, "_partner_billing_mode_or_error", "30b13eb09a0e9484"),

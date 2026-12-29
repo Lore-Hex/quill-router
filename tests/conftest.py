@@ -488,6 +488,7 @@ _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_fastpath_soft_cap_settle.py', 'test_leased_key_usage_sharding.py', 'test_settle_outbox_drain.py',
     'test_fastpath_marked_settle.py', 'test_fastpath_marked_async_settle.py', 'test_fastpath_marked_reads.py',
     'test_settle_outbox_guard.py', 'test_fastpath_marks.py', 'test_fastpath_heartbeat.py', 'test_stage_d_heartbeat.py', 'test_resold_claude_cache_accounting.py',
+    'test_settle_held_chat_routes.py', 'test_async_settle_settle_branches.py',
 })
 
 

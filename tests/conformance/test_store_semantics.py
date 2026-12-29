@@ -3471,6 +3471,7 @@ def test_the_fingerprint_of_the_prices_persists_as_the_first_request_had_it(
     assert first.id == second.id  # type: ignore[attr-defined]
     stored = store.get_gateway_authorization(first.id)  # type: ignore[attr-defined]
     assert stored is not None and stored.candidate_tariffs == "0123456789ab"
+    assert second.candidate_tariffs == "0123456789ab"  # type: ignore[attr-defined]
     untold = _authorize(store, workspace_id, f"untold-{unique}")
     stored = store.get_gateway_authorization(untold.id)  # type: ignore[attr-defined]
     assert stored is not None and stored.candidate_tariffs is None

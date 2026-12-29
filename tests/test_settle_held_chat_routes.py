@@ -10,6 +10,7 @@ them shows that they are the ones it was sold at. Any other stays the retryable
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -45,7 +46,7 @@ from tests.test_settle_endpoint_missing_here import (
     _terminal,
     _unsettled,
 )
-from tests.test_settle_one_commit import INTERNAL, _money, _settle_body
+from tests.test_settle_one_commit import INTERNAL, CommitLog, _money, _settle_body
 from tests.test_settle_one_commit import MODEL as ONE_COMMIT_MODEL
 from tests.test_settle_one_commit import fixed_catalog as fixed_catalog
 from tests.test_settle_one_commit import prod_store as prod_store
@@ -139,7 +140,7 @@ def _freeze_prices(authorization: dict[str, Any], endpoint_id: str = LYCEUM_ENDP
     stored.pricing_snapshot = canonical_pricing_snapshot(
         endpoint_pricing_document((catalog.MODEL_ENDPOINTS[endpoint_id],))
     )
-    stored.stage_d_reason = "ok"
+    stored.candidate_tariffs, stored.stage_d_reason = None, "ok"
     assert billing_pricing_snapshot(stored) is not None
 
 
@@ -362,21 +363,35 @@ def test_a_price_that_may_not_be_what_the_request_was_sold_at_is_not_charged(
 def test_a_price_announced_for_a_day_is_the_one_of_the_requests_own_time(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    """Sold the day before the new price, and settled the day after: at the old
-    one, as on a route that is still sold."""
+    """The new price begins while the request is being authorized: it is held,
+    told and settled at the old one, as on a route that is still sold."""
     serve_manifest_rows(monkeypatch, tmp_path, "tinfoil", [TINFOIL_ROW])
     serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
-    announced, begins = catalog.provider_price_microdollars, datetime.now(UTC) + timedelta(days=1)
+    announced, begins = catalog.provider_price_microdollars, datetime(2026, 12, 1, tzinfo=UTC)
+    gateways = {"now": begins}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            return gateways["now"].astimezone(tz)
+
+    monkeypatch.setattr(gateway, "dt", SimpleNamespace(**{**vars(gateway.dt), "datetime": Clock}))
 
     def priced(provider: str, model_id: str, *, at: Any = None) -> Any:
         if model_id != TINFOIL_MODEL:
             return announced(provider, model_id, at=at)
-        # None is the time of the look itself, which is the day after.
+        # The day has come by the next look at any clock.
+        gateways["now"] = begins
         old = at is not None and (at if isinstance(at, datetime) else datetime.fromisoformat(at)) < begins
         return ProviderPrice(1_000_000, 2_000_000, 500_000) if old else ProviderPrice(3_000_000, 4_000_000, 1_000_000)
 
     monkeypatch.setattr(catalog, "provider_price_microdollars", priced)
-    before, prior = (_sold(client, inference_key, name) for name in ("before", "prior"))
+    sold = []
+    for name in ("before", "prior"):
+        gateways["now"] = begins - timedelta(microseconds=1)
+        sold.append(_sold(client, inference_key, name))
+        assert gateways["now"] == begins
+    before, prior = sold
     charged = _settle_tinfoil(client, before)
     _hold_tinfoil(monkeypatch, tmp_path)
     after = _settle_tinfoil(client, prior)
@@ -404,6 +419,21 @@ def test_a_release_starts_with_the_held_route_and_reads_the_same_fingerprint(tmp
     )
     assert ran.returncode == 0, ran.stderr
     assert json.loads(ran.stdout.splitlines()[-1]) == [tariffs([_TINFOIL]), False, False]
+
+
+def test_a_fingerprint_is_the_same_in_every_release() -> None:
+    """A row is read by a later release than the one that wrote it. One that makes
+    another fingerprint of the same price settles no earlier request on a held
+    route: it must go on reading this one too."""
+    text = (
+        '{"endpoint_id":"deepseek/deepseek-v4.1-flash-1017@tinfoil/prepaid","price_history_version":1,"rates":'
+        '{"cache_creation_micro_per_million":791250,"cached_input_micro_per_million":633000,'
+        '"input_micro_per_million":633000,"output_micro_per_million":1529750},"request_fee_micro":0,'
+        '"rounding":"half_up_per_million","tiers":[{"max_prompt_tokens":null,"rates":'
+        '{"cache_creation_micro_per_million":791250,"cached_input_micro_per_million":10550,'
+        '"input_micro_per_million":633000,"output_micro_per_million":1529750}}]}'
+    )
+    assert tariffs([_TINFOIL]) == hashlib.sha256(text.encode()).hexdigest()[:12] == "d0827d351e9a"
 
 
 _TINFOIL = ModelEndpoint(
@@ -447,6 +477,8 @@ def test_every_part_of_the_price_is_compared() -> None:
 
 @pytest.mark.parametrize("fields", [
     {}, {"candidate_tariffs": ""}, {"candidate_tariffs": tariffs([_TINFOIL])[1:]},
+    # Of the right length, and no text.
+    {"candidate_tariffs": [tariffs([_TINFOIL])] * TARIFF_DIGITS}, {"candidate_tariffs": 123456789012},
     {"candidate_tariffs": tariffs([_TINFOIL, _TINFOIL])},
     {"candidate_endpoint_ids": [], "candidate_tariffs": ""},
     # The route twice, at two prices.
@@ -676,16 +708,18 @@ def test_the_typed_row_tells_its_prices_and_every_settle_path_charges_them_once(
     body = _settle_body(authorized).model_copy(update={"route_type": "chat.completions", "selected_endpoint": endpoint_id})
     if path != "one commit":
         monkeypatch.setattr(type(store), "typed_settle_one_commit_result", lambda *_a, **_kw: None)
+    log = CommitLog(monkeypatch)
     with monkeypatch.context() as failing:
         if path in {"repair", "drain"}:
             failing.setattr(type(store), "typed_finalize_gateway_authorization_result", _fails)
         data = gateway._settle_gateway_authorization(body, success=True, settings=INTERNAL)["data"]
+    assert (log.take() == ["tr_settle_one_commit"]) is (path == "one commit")
     assert data["cost_microdollars"] == 49  # the price at authorize, as test_snapshot_billing has it
+    aid = authorized["authorization_id"]
     if path in {"repair", "drain"}:
         assert data["disposition"] == "intent_durable" and _money(db, "ws-one-commit", key.hash)[0] == 0
         # The route is gone from this release by the time the queue is worked off.
         monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
-        aid = authorized["authorization_id"]
         if path == "repair":
             row = SpannerSettleOutbox(db, _ParamTypes).get(aid, "settle")
             assert row is not None and apply_frozen_settle(row) == ApplyOutcome.SETTLED_NOW
@@ -693,6 +727,10 @@ def test_the_typed_row_tells_its_prices_and_every_settle_path_charges_them_once(
             db.settle_outbox[(aid, "settle")]["next_attempt_at"] = "2000-01-01T00:00:00Z"
             assert settle_outbox_drain.drain_settle_outbox(1)["outcomes"] == {"settled_now": 1}
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
+    # The end of a request leaves what tells its prices as it was.
+    booked = store.get_gateway_authorization(aid)
+    assert booked is not None and booked.settled
+    assert booked.candidate_tariffs == json.loads(db.gateway_authorizations[aid]["payload"]).get("candidate_tariffs") == told
     again = gateway._settle_gateway_authorization(body, success=True, settings=INTERNAL)["data"]
     assert again["already_settled"] is True and again["cost_microdollars"] == 49
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
@@ -719,7 +757,7 @@ def test_a_held_fallback_settles_a_request_without_a_heartbeat_at_its_own_price(
         stored = STORE.get_gateway_authorization(prior["authorization_id"])
         assert stored is not None and stored.endpoint_id == primary.id and stored.selected_endpoint_id is None
         stored.candidate_endpoint_ids = [primary.id, LYCEUM_ENDPOINT]
-        stored.stage_d_reason = reason
+        stored.candidate_tariffs, stored.stage_d_reason = None, reason
         stored.pricing_snapshot = canonical_pricing_snapshot(
             endpoint_pricing_document((primary, catalog.MODEL_ENDPOINTS[LYCEUM_ENDPOINT]))
         )

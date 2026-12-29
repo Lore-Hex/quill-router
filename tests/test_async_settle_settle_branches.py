@@ -473,6 +473,8 @@ def test_a_held_route_is_charged_alike(
     body, aid = _hold_after_authorize(env, monkeypatch, kind, frozen=frozen)
     expected = body["terminal"]["charge_micro"]
     assert (expected > 0) is (kind == "settle")
+    told = env[0].get_gateway_authorization(aid).candidate_tariffs
+    assert (told is None) is frozen
     if wire == "async":
         assert call(env, body).status_code == 202
         _drain_async()
@@ -480,6 +482,7 @@ def test_a_held_route_is_charged_alike(
         assert _settle_older_wire(env, body, kind)["cost_microdollars"] == expected
     booked = env[0].get_gateway_authorization(aid)
     assert booked.settled and booked.finalized_cost_microdollars == expected
+    assert booked.candidate_tariffs == told
 
 
 def test_neither_wire_settles_a_held_route_at_the_priority_tier(
