@@ -470,6 +470,8 @@ def not_admitted_so(row: GatewayAuthorization) -> list[str]:
         "gateway_request_id": row.gateway_request_id is None
         or parse_gateway_request_id(row.gateway_request_id) is not None,
         "stage_d_boot_kid": bool(row.stage_d_boot_kid),
+        # Its prices are frozen, and the nodes take no row that has this too.
+        "candidate_tariffs": row.candidate_tariffs is None,
         "fastpath_end_of_life": _is_end_of_life(row.fastpath_end_of_life or ""),
         "idempotency_key": not partners and not (row.idempotency_key or "").startswith(NATIVE_BATCH_IDEMPOTENCY_PREFIX),
         # Beside what billing_pricing_snapshot takes no row with (admittedAtNone).

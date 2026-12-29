@@ -29,6 +29,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 from starlette.types import Scope
@@ -156,7 +157,7 @@ from trusted_router.mcp_metadata import (
     MCP_SERVER_NAME,
     MCP_SERVER_TITLE,
 )
-from trusted_router.measured import leaderboard_evidence_snapshot
+from trusted_router.measured import leaderboard_evidence_snapshot, leaderboard_month_snapshot
 from trusted_router.og import OG_PNG_PATH
 from trusted_router.operational_analytics import (
     is_analytics_unavailable,
@@ -210,6 +211,7 @@ from trusted_router.services.trust_release import (
     validated_aws_metadata,
     validated_azure_metadata,
 )
+from trusted_router.services.twenty_enterprise import record_enterprise_request
 from trusted_router.storage import STORE
 from trusted_router.storage_models import (
     ProviderBenchmarkSample,
@@ -220,7 +222,11 @@ from trusted_router.storage_models import (
     utcnow,
 )
 from trusted_router.synthetic.fleet import fleet_peers, fleet_snapshot
-from trusted_router.synthetic.leaderboard import aggregate_leaderboard, current_leaderboard_samples
+from trusted_router.synthetic.leaderboard import (
+    PUBLIC_THROUGHPUT_MIN_TOKENS,
+    aggregate_leaderboard,
+    current_leaderboard_samples,
+)
 from trusted_router.synthetic.status import history_payload, status_snapshot
 from trusted_router.synthetic.video_leaderboard import aggregate_video_leaderboard
 from trusted_router.token_exchange import PROFILES as EXCHANGE_PROFILES
@@ -1000,11 +1006,17 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
                                          properties={"requester_domain": requester_domain})
     elif payload.get("tracking_disabled") is not True:
         log_browser_funnel_event(request, event, requester_domain=requester_domain)
+    crm = None
+    if settings.twenty_enterprise_enabled and settings.twenty_api_key:
+        # After the response: neither the lead, already mailed, nor the
+        # visitor's document waits for the CRM.
+        crm = BackgroundTask(record_enterprise_request, email, resource, api_key=settings.twenty_api_key)
     return FileResponse(
         asset,
         media_type=media_type,
         filename=asset.name,
         headers=headers,
+        background=crm,
     )
 
 
@@ -2598,10 +2610,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
 
     @public_html_route("/leaderboard")
     async def leaderboard_page(request: Request, background_tasks: BackgroundTasks) -> Response:
-        window = request.query_params.get("window", "24h")
-        if window not in {"24h", "7d"}:
+        window = request.query_params.get("window", "30d")
+        if window not in {"24h", "7d", "30d"}:
             return JSONResponse(
-                {"error": {"type": "bad_request", "message": "window must be 24h or 7d"}},
+                {"error": {"type": "bad_request", "message": "window must be 24h, 7d or 30d"}},
                 status_code=400,
             )
         return await _cached_public_response(
@@ -3565,9 +3577,11 @@ def _status_history_page_html(
 
 
 def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[str, Any]:
+    if window == "30d" and settings.environment != "test":
+        return leaderboard_month_snapshot()
     if window == "7d":
         return _leaderboard_evidence_snapshot(settings)
-    if window != "24h":
+    if window not in {"24h", "30d"}:
         raise ValueError("unsupported leaderboard window")
     global _LEADERBOARD_CACHE
     now = time.monotonic()
@@ -3589,7 +3603,7 @@ def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[st
     try:
         samples = public_benchmark_samples(
             limit=LEADERBOARD_SAMPLE_LIMIT,
-            recent_minutes=LEADERBOARD_RECENT_WINDOW_MINUTES,
+            recent_minutes=30 * 24 * 60 if window == "30d" else LEADERBOARD_RECENT_WINDOW_MINUTES,
         )
         payload = _leaderboard_payload(samples)
     except Exception as exc:
@@ -3613,9 +3627,11 @@ def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[st
         # empty table alone would read as "no provider has been measured".
         payload = _leaderboard_payload([])
         payload["data_unavailable"] = True
-        return payload
-    if settings.environment != "test":
-        _LEADERBOARD_CACHE = (now, payload)
+    else:
+        if settings.environment != "test":
+            _LEADERBOARD_CACHE = (now, payload)
+    if window == "30d":
+        payload.update(window=window, window_label="30-day window")
     return payload
 
 
@@ -3627,7 +3643,9 @@ def _leaderboard_payload(samples: list[ProviderBenchmarkSample]) -> dict[str, An
         model_rank_min_samples=LEADERBOARD_MODEL_RANK_MIN_SAMPLES,
         provider_rank_min_samples=LEADERBOARD_PROVIDER_RANK_MIN_SAMPLES,
         rank_min_ttft_samples=LEADERBOARD_RANK_MIN_TTFT_SAMPLES,
+        min_throughput_tokens=PUBLIC_THROUGHPUT_MIN_TOKENS,
     )
+    payload["min_throughput_tokens"] = PUBLIC_THROUGHPUT_MIN_TOKENS
     payload["rank_minimums"] = {
         "model_availability_samples": LEADERBOARD_MODEL_RANK_MIN_SAMPLES,
         "provider_availability_samples": LEADERBOARD_PROVIDER_RANK_MIN_SAMPLES,

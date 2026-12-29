@@ -51,7 +51,6 @@ from trusted_router.catalog import (
     PRIVACY_TIER_TRUSTED,
     PRIVACY_TIER_ZERO_RETENTION,
     PROVIDERS,
-    TRUSTED_PROVIDER_SLUGS,
     VARIABLE_PRICE_META_MODEL_IDS,
     Model,
     ModelEndpoint,
@@ -78,6 +77,7 @@ from trusted_router.catalog import (
     orchestration_primitive,
     orchestration_role,
     provider_confidential_inference,
+    provider_has_trusted_route,
     provider_is_routable,
     providers_for_display,
     published_context_length,
@@ -1796,7 +1796,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Which providers serve DeepSeek through TrustedRouter?",
              "A specific model ID can be served by any provider on its model page. For private "
              "work, choose trustedrouter/trusted: it runs only on Trusted-tier confidential "
-             "endpoints from Tinfoil and Privatemode, prefers DeepSeek V4.1 Flash, and fails "
+             "endpoints from Tinfoil, Privatemode and Maple, prefers DeepSeek V4.1 Flash, and fails "
              "instead of falling back to a less private provider. The trustedrouter/zdr and "
              "trustedrouter/e2e pools also restrict providers. All three choose the model too."),
         ),
@@ -5781,8 +5781,8 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     by_model = _canonical_performance_rows(hosts)
     # The recent sample often has only one timed probe per host. Prefer
     # weekly peers, but never mix windows or rank a weekly view against today.
-    if snapshot.get("window") == "7d" or percentile_window == "24h":
-        percentile_window = "7d" if snapshot.get("window") == "7d" else "24h"
+    if snapshot.get("window") in ("7d", "30d", "24h") or percentile_window == "24h":
+        percentile_window = str(snapshot.get("window", "24h"))
         if snapshot["models"] is not comparison["models"]:
             hosts = _performance_hosts_by_model(cast(list[dict[str, Any]], snapshot["models"]))
     hrefs = _indexable_performance_hrefs(by_model)
@@ -7682,7 +7682,8 @@ def _llms_models_by_task(domain: str) -> list[str]:
         f"when [long prompts cost more](https://{domain}/docs#model-capabilities).",
         "- Vision: there is no input filter. Keep rows whose `architecture.input_modalities` includes `image`.",
         "- Other output types: `output_modalities` takes `image`, `video`, `speech`, `transcription` or "
-        f"`embeddings`, for example [image models]({models}?output_modalities=image).",
+        f"`embeddings`, for example [image models]({models}?output_modalities=image). "
+        "A comma-separated list returns models with any of the types (`all` disables the filter).",
         f"- Open weights: [filter by open weights]({models}?open_weights=true), or read `trustedrouter.open_weights`.",
         "",
     ]
@@ -8549,7 +8550,7 @@ def _provider_view(provider: Provider) -> dict[str, object]:
         "provider_e2ee_label": _policy_label(provider.provider_e2ee),
         "verified_route_model": verified_route_model,
         "confidential_inference_verified": confidential_verified or verified_route_model is not None,
-        "trusted_provider": confidential_verified and provider.slug in TRUSTED_PROVIDER_SLUGS,
+        "trusted_provider": provider_has_trusted_route(provider),
         "confidential_inference_label": (
             f"Verified on one managed {route_kind} route" if verified_route_model
             else "Verified" if confidential_verified else "Not verified"
@@ -8681,7 +8682,7 @@ def _provider_privacy_tier(provider: Provider) -> str:
     if provider.slug == "trustedrouter":
         return "TR gateway"
     if provider_confidential_inference(provider, prepaid=True):
-        if provider.slug in TRUSTED_PROVIDER_SLUGS:
+        if provider_has_trusted_route(provider):
             return "Trusted"
         return "Verified"
     if provider.provider_zero_data_retention:

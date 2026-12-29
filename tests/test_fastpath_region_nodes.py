@@ -1,7 +1,7 @@
 """What a fast path node of each region is given (infra/fastpath.tf, infra/fastpath_second_region.tf),
 and what its startup script makes of it. The configuration's own expressions are
-worked out (tests/terraform_eval.py) for a fleet with nodes of both regions,
-which there is not yet, and the script runs with what comes of them."""
+worked out (tests/terraform_eval.py) for a made-up fleet with nodes of both
+regions, and the script runs with what comes of them."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ COMMAND = "fastpath/cmd/fastpath/main.go"
 # A fleet of this file's own, so that a hand-over of the real one changes nothing here.
 FLEET = {
     "one": {"zone": "us-central1-a", "machine_type": "e2-standard-4", "cache_wait": "100ms"},
-    "two": {"zone": "us-central1-c", "machine_type": "e2-standard-4", "cache_wait": "100ms"},
+    "two": {"zone": "us-central1-c", "machine_type": "e2-standard-8", "cache_wait": "100ms"},
     "leaving": {"zone": "us-central1-b", "machine_type": "e2-standard-4", "cache_wait": ""},
     "east": {"zone": "us-east4-b", "machine_type": "e2-standard-4", "cache_wait": "100ms"},
     "east-plain": {"zone": "us-east4-c", "machine_type": "e2-standard-4", "cache_wait": ""},
@@ -272,6 +272,15 @@ def test_the_routers_ask_the_nodes_of_every_region_that_the_balancer_sends_to() 
     assert asked == {region: subnets[region] for region in asked}
 
 
+def test_no_customers_request_reaches_the_region_on_trial() -> None:
+    """Step 8 of docs/design/fast-admission-regions.md: us-east4 may have nodes, and they
+    are in no router's list and behind no balancer. Step 10 changes both, and this."""
+    [cells] = [value for name, value in env_vars_of((ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8"))
+               if name == "TR_FASTPATH_CELLS"]
+    assert [part.strip().split("=")[0] for part in cells.split(",") if part.strip()] == ["us-central1"]
+    assert Infra().local("fastpath_edge_regions") == ["us-central1"]
+
+
 def test_the_policy_lets_the_edge_of_every_region_that_can_have_nodes_admit() -> None:
     """Before it has one, and before the balancer sends to it. A router still admits
     only where the list of cells says so too, whichever region it serves."""
@@ -334,9 +343,18 @@ def test_only_the_named_regions_nodes_that_stay_are_backends(
     infra = _fleet(fastpath_edge_retiring=retiring, **({} if regions is None else {"fastpath_edge_regions": regions}))
     group = "google_compute_instance_group.fastpath_edge"
     assert _backends(infra) == [f'{group}["{name}"].self_link' for name in serving]
-    # Each node has its group all the same, in its own zone.
+    # Each node is as its entry has it, and has its group all the same, in its own zone.
+    assert {name: {"zone": node.get("zone"), "machine_type": node.get("machine_type")} for name, node in infra.of(NODE).items()} == {
+        name: {"zone": node["zone"], "machine_type": node["machine_type"]} for name, node in FLEET.items()}
     assert {name: (one.get("zone"), one.get("instances")) for name, one in infra.of(group).items()} == {
         name: (node["zone"], [f'{NODE}["{name}"].self_link']) for name, node in FLEET.items()}
+
+
+def test_the_balancer_sends_to_the_pair_that_serves() -> None:
+    """The configuration as it is: a hand-over that names the wrong node as leaving would
+    take one that serves out, and leave one that is off in its place."""
+    assert _backends(Infra()) == [
+        f'google_compute_instance_group.fastpath_edge["{name}"].self_link' for name in ("tr-fastpath-23", "tr-fastpath-24")]
 
 
 def test_nothing_compared_is_said_of_the_nodes_that_the_balancer_sends_to() -> None:

@@ -199,8 +199,10 @@ from trusted_router.storage_gcp_generations import SpannerGenerations
 from trusted_router.storage_gcp_group_buy import SpannerBedrockGroupBuy
 from trusted_router.storage_gcp_io import (
     SpannerIO,
+    commit_never_sent,
     configure_spanner_rpc_deadlines,
     run_in_transaction_with_retry,
+    shared_rpc_budget_remaining,
     spanner_rpc_budget,
 )
 from trusted_router.storage_gcp_keys import SpannerApiKeys
@@ -1515,15 +1517,24 @@ class SpannerStore(OperationalAnalyticsReads):
         return self._run_in_transaction(txn)
 
     def _workspace_trust_events_tx(
-        self, transaction: Any, workspace_id: str
+        self, transaction: Any, workspace_id: str, *, limit: int | None = None,
     ) -> list[TrustEvent]:
+        params: dict[str, Any] = {"pk": workspace_id}
+        types = {"pk": self._param_types.STRING}
+        if limit is not None:
+            params["limit"] = limit
+            types["limit"] = self._param_types.INT64
         rows = transaction.execute_sql(
             "SELECT " + ", ".join(TRUST_EVENT_COLUMNS) + " FROM tr_trust_event "  # noqa: S608
-            "WHERE workspace_id=@pk",
-            params={"pk": workspace_id},
-            param_types={"pk": self._param_types.STRING},
+            "WHERE workspace_id=@pk" + (" LIMIT @limit" if limit is not None else ""),
+            params=params,
+            param_types=types,
         )
         return [TrustEvent(*row) for row in rows]
+
+    def list_workspace_trust_events(self, workspace_id: str, *, limit: int) -> list[TrustEvent]:
+        with self._database.snapshot() as snapshot:
+            return self._workspace_trust_events_tx(snapshot, workspace_id, limit=limit)
 
     def set_workspace_trust_override(
         self,
@@ -5668,6 +5679,7 @@ class SpannerStore(OperationalAnalyticsReads):
         native_batch_eligible: bool = False,
         video_pricing_snapshot: str | None = None,
         pricing_snapshot: str | None = None,
+        candidate_tariffs: str | None = None,
         stage_d_reason: str | None = None,
         settlement: str = "local",
         expires_at: str | None = None,
@@ -5716,6 +5728,7 @@ class SpannerStore(OperationalAnalyticsReads):
             video_pricing_snapshot=video_pricing_snapshot,
             settlement=settlement,
             pricing_snapshot=pricing_snapshot,
+            candidate_tariffs=candidate_tariffs,
             stage_d_reason=stage_d_reason,
             expires_at=expires_at,
             deferred_cap_microdollars=deferred_cap_microdollars,
@@ -6174,20 +6187,21 @@ class SpannerStore(OperationalAnalyticsReads):
         # nothing of ours can have applied and a failure is the request's
         # alone. Once one has, a commit may have applied whatever the error
         # (a lost answer, a resent commit refused, a code that leaves the
-        # outcome open), and a later run's error proves nothing about it. The
-        # mark is conservative: a run can finish its statements and still
-        # send no commit (the call's RPC budget spent first, refused by the
-        # client locally); that failure reads back too, and its 503 keeps a
-        # hold nothing used. The lease guard reads first in each run, so the
-        # same mark decides its refusals and its failed reads: before any run
-        # finished its statements they are the request's alone, and the
-        # caller gives the hold back; after one has, an earlier run's commit
-        # may have applied before a census raised admit_floor or the lease
-        # retired, so our row is read back before deciding.
-        commit_could_be_sent = False
+        # outcome open), and a later run's error proves nothing about it. One
+        # failure does: a run can finish its statements and still send no
+        # commit (the call's RPC budget spent first), and says so
+        # (commit_never_sent): then only the runs before it count. The lease
+        # guard reads first in each run, so the same mark decides its
+        # refusals and its failed reads: before any run finished its
+        # statements they are the request's alone, and the caller gives the
+        # hold back; after one has, an earlier run's commit may have applied
+        # before a census raised admit_floor or the lease retired, so our row
+        # is read back before deciding.
+        commit_could_be_sent = earlier_commit_could_be_sent = False
 
         def txn(transaction: Any) -> None:
-            nonlocal commit_could_be_sent
+            nonlocal commit_could_be_sent, earlier_commit_could_be_sent
+            earlier_commit_could_be_sent = commit_could_be_sent
             if fastpath_lease_id is not None:
                 refusal = check_lease_admit_tx(
                     transaction,
@@ -6279,7 +6293,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 raise
             return replayed
         except Exception as exc:
-            if not commit_could_be_sent:
+            if not commit_could_be_sent or commit_never_sent(exc) and not earlier_commit_could_be_sent:
                 # No commit was sent, so nothing of ours applied: the caller
                 # gives the hold back (a transient error answers 503). This
                 # covers a failed lease guard read too.
@@ -7086,6 +7100,7 @@ class SpannerStore(OperationalAnalyticsReads):
         window_limits: dict[str, int] | None = None,
         video_pricing_snapshot: str | None = None,
         pricing_snapshot: str | None = None,
+        candidate_tariffs: str | None = None,
         stage_d_reason: str | None = None,
         stage_d_prompt_tokens: int | None = None,
         stage_d_max_output_tokens: int | None = None,
@@ -7216,6 +7231,8 @@ class SpannerStore(OperationalAnalyticsReads):
                 video_pricing_snapshot=video_pricing_snapshot,
                 heartbeat_seq=0 if pricing_snapshot is not None else None,
                 pricing_snapshot=pricing_snapshot,
+                # The fast path's nodes write a leased row member by member as this does.
+                candidate_tariffs=candidate_tariffs if fastpath_envelope is None else None,
                 stage_d_reason=stage_d_reason,
                 stage_d_prompt_tokens=stage_d_prompt_tokens,
                 stage_d_max_output_tokens=stage_d_max_output_tokens,
@@ -7734,8 +7751,8 @@ class SpannerStore(OperationalAnalyticsReads):
             if lease_headroom_503:
                 # One snapshot, on the refusal path alone: the rows still
                 # cannot cover the hold and live leases hold the rest, for a
-                # workspace at or above the nodes' floor. Any other verdict,
-                # a read failure included, keeps today's 402.
+                # workspace at or above the nodes' floor. Any other verdict keeps
+                # today's 402, as does a read that failed with time left.
                 lease_verdict = self._lease_verdict_after_refusal(
                     workspace_id, hold, strict_deadline, lease_headroom_floor,
                 )
@@ -7793,7 +7810,10 @@ class SpannerStore(OperationalAnalyticsReads):
         EXHAUSTED with the amounts read when only the floor keeps it from
         that. One snapshot, under a strict key's budget when the transaction
         ran under one (its deadline, not a fresh one). DEFER on any failure.
-        Every verdict but LEASE_HELD keeps today's 402."""
+        Every verdict but LEASE_HELD keeps today's 402, except a DEFER with the
+        request's whole time over: nobody looked, so nothing says that the
+        credit is spent, and the gateway, which remembers a 402 for the key, is
+        told to try again (StoreUnavailable)."""
         from contextlib import nullcontext
 
         from trusted_router.storage_gcp_authorize import DEFER, credit_exhaustion_precheck
@@ -7801,7 +7821,7 @@ class SpannerStore(OperationalAnalyticsReads):
 
         try:
             with spanner_rpc_deadline(strict_deadline) if strict_deadline is not None else nullcontext():
-                return credit_exhaustion_precheck(
+                verdict = credit_exhaustion_precheck(
                     self._database,
                     self._param_types,
                     workspace_id=workspace_id,
@@ -7811,11 +7831,14 @@ class SpannerStore(OperationalAnalyticsReads):
                 )
         except Exception:
             log.warning(
-                "lease headroom read failed after a refusal; keeping the 402 workspace=%s",
+                "lease headroom read failed after a refusal; the refusal stands while the request has time workspace=%s",
                 workspace_id,
                 exc_info=True,
             )
-            return DEFER
+            verdict = DEFER
+        if verdict == DEFER and shared_rpc_budget_remaining() == 0:
+            raise StoreUnavailable("no time left to tell spent credit from credit in leases; retry")
+        return verdict
 
     def reap_expired_reservations(self, *, now: Any, limit: int = 100) -> int:
         from trusted_router.storage_gcp_authorize import (

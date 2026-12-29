@@ -402,8 +402,10 @@ class _CommitApi:
         self.fail = fail
         self.calls: list[dict[str, object]] = []
 
-    def commit(self, *args: object, **kwargs: object) -> str:
-        self.calls.append(dict(kwargs))
+    def commit(self, *args: object, timeout: Any, **kwargs: object) -> str:
+        # As the client's: a time that is no number makes each attempt's.
+        first = timeout(lambda *, timeout: timeout)() if callable(timeout) else timeout
+        self.calls.append({**kwargs, "timeout": first})
         if self.clock is not None:
             self.clock.now += 6.0
         if self.fail:

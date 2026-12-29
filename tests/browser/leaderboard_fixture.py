@@ -29,6 +29,14 @@ def render() -> str:
                     created_at="2026-09-05T12:00:00Z",
                 )
             )
+        for probe in range(1 if number == 60 else 3):
+            samples.append(ProviderBenchmarkSample(
+                id=f"rate-{number}-{probe}", model=f"demo/model-{number:02d}",
+                provider=provider, provider_name=provider, status="success",
+                usage_type="Credits", streamed=True, source="synthetic_throughput",
+                output_tokens=100 + number, elapsed_milliseconds=1000,
+                created_at="2026-09-05T12:00:00Z",
+            ))
     samples.append(
         ProviderBenchmarkSample(
             id="fixture-config",
@@ -46,6 +54,7 @@ def render() -> str:
         samples, model_rank_min_samples=10, provider_rank_min_samples=30, rank_min_ttft_samples=3
     )
     snapshot["generated_at"] = "2026-09-05T12:00:00Z"
+    snapshot["window"] = "30d"
     return public_leaderboard_html(Settings(environment="test"), snapshot)
 
 

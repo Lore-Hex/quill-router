@@ -17,7 +17,10 @@ from trusted_router import billing_snapshot as billing
 from trusted_router.async_settle_ticket import TicketClaims, verify_lookup_ticket, verify_ticket
 from trusted_router.config import Settings
 from trusted_router.errors import ExpectedHTTPException, api_error, expected_api_error
-from trusted_router.provider_contracts import provider_input_excludes_cache
+from trusted_router.provider_contracts import (
+    openai_lowered_ultrafast,
+    provider_input_excludes_cache,
+)
 from trusted_router.services import shape_counts
 from trusted_router.services.async_settle import CACHE_SECONDS, Runtime, admission_cap
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
@@ -749,6 +752,8 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
             excluded = billing.exclusion(value.observed)
             if not synchronous and claims.route_type == "decide" and not settings.async_settle_decide_route:
                 excluded = "unsupported_route"
+            if openai_lowered_ultrafast(value.terminal.selected_endpoint, value.observed.service_tier):
+                excluded = "service_tier"  # It owes that tier's price, not the frozen one.
             if synchronous or excluded:
                 timing.stop_validation()
                 existing = lookup(claims.authorization_id, kind)

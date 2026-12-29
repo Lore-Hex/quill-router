@@ -66,6 +66,7 @@ from trusted_router.authorize_candidates import (
     NamedChainRefusal,
     available_from_gateway,
     finish_candidates,
+    openai_lowered_ultrafast_endpoint,
     openai_priority_applies,
     plan_route,
     require_rerank_route,
@@ -77,6 +78,7 @@ from trusted_router.authorize_candidates import (
 from trusted_router.authorize_candidates import (
     endpoint_cost_microdollars_from_document as _endpoint_cost_microdollars_from_document,
 )
+from trusted_router.authorize_time_left import caller_waits_until
 from trusted_router.byok_crypto import byok_cache_key, encrypted_secret_payload
 from trusted_router.catalog import (
     MODELS,
@@ -159,6 +161,7 @@ from trusted_router.pricing import (
 )
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
+    OPENAI_ULTRAFAST_BASE_MODELS,
     SPONSORED_PROVIDER_MODELS,
     provider_model_has_private_price_tier_basis,
     provider_model_uses_passthrough_retail_price,
@@ -251,6 +254,8 @@ from trusted_router.stage_d import (
     endpoint_pricing_candidate,
     endpoint_pricing_document,
     parse_pricing_snapshot,
+    tariffs,
+    was_sold_at,
 )
 from trusted_router.standard_models import is_standard_route
 from trusted_router.storage import (
@@ -276,7 +281,11 @@ from trusted_router.storage_errors import (
     transient_store_error_types,
 )
 from trusted_router.storage_gcp_authorize import ReapPassResult
-from trusted_router.storage_gcp_io import spanner_rpc_budget
+from trusted_router.storage_gcp_io import (
+    shared_rpc_budget_remaining,
+    spanner_rpc_budget,
+    spanner_rpc_until,
+)
 from trusted_router.storage_gcp_request_records import AuthorizationDataError
 from trusted_router.storage_gcp_settle_outbox import (
     ENQ_EXISTS_TERMINAL,
@@ -637,7 +646,7 @@ async def authorize_gateway(
         continuation = worker_continuation() if settings.speculative_provider_shadow_enabled else None
         with observe_reserve_pressure(subject) if observe else nullcontext():
             return await run_in_threadpool(
-                cast(Any, _authorize_gateway_sync),  # wrapper consumes the private handoff keyword
+                _authorize_and_name_managed_keys,
                 request,
                 body,
                 settings,
@@ -646,6 +655,21 @@ async def authorize_gateway(
             )
     finally:
         _AUTHORIZE_ADMISSION.release(subject)
+
+
+def _authorize_and_name_managed_keys(
+    request: Request, body: GatewayAuthorizeRequest, settings: Settings, raw_body: bytes, **handoff: Any,
+) -> dict[str, Any]:
+    """An authorize in its one worker, and which key of each managed provider to
+    use. Another wait for a worker after the hold might outlast the caller."""
+    # The wrapper consumes the private handoff keyword.
+    reply = cast(Any, _authorize_gateway_sync)(request, body, settings, raw_body, **handoff)
+    if not settings.managed_key_generations or "peanut_delivery_v1" in reply:
+        return reply
+    in_time = shared_rpc_budget_remaining() != 0
+    if cutovers := managed_key_cutovers.decisions(settings, STORE, reply["data"], in_time=in_time):
+        return {**reply, "data": {**reply["data"], "managed_key_cutovers": cutovers}}
+    return reply
 
 
 @timed_gateway_async
@@ -2208,7 +2232,13 @@ def _authorize_gateway_sync_impl(
         if is_fetch_request:
             pricing_document["fetch_upstream_cost_microdollars"] = FETCH_UPSTREAM_COST_MICRODOLLARS
         pricing_snapshot = canonical_pricing_snapshot(pricing_document)
-
+    # What is not frozen is told by a fingerprint, so that a release that no longer
+    # sells a route can tell whether its price is still this request's.
+    candidate_tariffs = (
+        tariffs(effective_endpoint(candidate_endpoint, at=pricing_effective_at)
+                for _candidate_model, candidate_endpoint in endpoint_candidates)
+        if pricing_snapshot is None and video_snapshot is None else None
+    )
 
     credit_reservation_id: str | None = None
     idempotent_replay = False
@@ -2469,6 +2499,7 @@ def _authorize_gateway_sync_impl(
                         if admitted is not None and not_streaming_snapshot is not None
                         else pricing_snapshot
                     ),
+                    candidate_tariffs=candidate_tariffs,
                     video_pricing_snapshot=video_snapshot,
                     stage_d_reason=(
                         NOT_STREAMING_SNAPSHOT_REASON
@@ -2915,6 +2946,7 @@ def _authorize_gateway_sync_impl(
             additional_cost_reservation_microdollars=additional_cost_reservation,
             native_batch_eligible=native_batch_eligible,
             video_pricing_snapshot=video_snapshot,
+            candidate_tariffs=candidate_tariffs,
             settlement=settlement,
             **({"pricing_snapshot": pricing_snapshot, "stage_d_reason": stage_d_reason}
                if stage_d_reason in {SPEECH_SNAPSHOT_REASON, TRANSCRIPTION_SNAPSHOT_REASON, FETCH_SNAPSHOT_REASON, featherless_on_demand.SNAPSHOT_REASON} else {}),
@@ -3270,12 +3302,8 @@ def register(router: APIRouter) -> None:
         body: GatewayAuthorizeRequest,
         settings: SettingsDep,
     ) -> dict[str, Any]:
-        reply = await authorize_gateway(request, body, settings)
-        if settings.managed_key_generations and "peanut_delivery_v1" not in reply:
-            cutovers = await run_in_threadpool(managed_key_cutovers.decisions, settings, STORE, reply["data"])
-            if cutovers:
-                reply = {**reply, "data": {**reply["data"], "managed_key_cutovers": cutovers}}
-        return reply
+        with spanner_rpc_until(caller_waits_until(request)):
+            return await authorize_gateway(request, body, settings)
 
     @router.post("/internal/gateway/heartbeat")
     async def gateway_heartbeat(
@@ -5264,6 +5292,7 @@ def _settle_gateway_authorization(
         except ValueError as exc:
             raise api_error(400, str(exc), ErrorType.BAD_REQUEST) from exc
     billing_snapshot = billing_pricing_snapshot(authorization)
+    lowered_endpoint = openai_lowered_ultrafast_endpoint(selected_endpoint, service_tier)
     priced_by_snapshot = billing_snapshot is not None and not (
         selected_endpoint.id in _authorized_endpoint_ids(authorization)
         and openai_priority_applies(selected_endpoint, service_tier, at=authorization.created_at)
@@ -5282,6 +5311,18 @@ def _settle_gateway_authorization(
             output_tokens=output_tokens,
         )
         if partner_mode is not None
+        else _endpoint_cost_microdollars(
+            lowered_endpoint,
+            uncached_input,
+            output_tokens,
+            cache_read_tokens=cache_read,
+            cache_creation_tokens=cache_creation,
+            cache_creation_1h_tokens=cache_creation_1h,
+            price_tier_input_tokens=price_tier_input_tokens,
+            effective_at=authorization.created_at,
+            service_tier=service_tier,
+        )
+        if lowered_endpoint is not None
         else _endpoint_cost_microdollars_from_document(
             billing_snapshot,
             selected_endpoint.id,
@@ -6595,6 +6636,12 @@ def _fastpath_admission(
     if client is None:
         return None
     assert boot_kid is not None
+    left = shared_rpc_budget_remaining()
+    if left is not None and left < settings.fastpath_front_door_timeout_seconds:
+        # The caller may be gone before the answer comes, and the owner has made
+        # its hold by then: with the answer dropped, nobody could give it back.
+        logger.info("fastpath pilot passed over reason=time_left workspace_id=%s", workspace_id)
+        return None
     started = perf_counter()
     only_when_set: dict[str, Any] = {
         **({"ceiling": int(ceiling)} if ceiling else {}), **({"admission": admission} if admission else {})}
@@ -7596,14 +7643,12 @@ def _held_settlement_endpoint(
 
     A refund charges nothing, so the route is enough. A settlement must name
     the endpoint that served it, since the primary route the authorization
-    implies may not be the one. A heartbeat must have recorded that endpoint,
-    unless it is the only one authorized: the first heartbeat can commit after
-    this read, and the endpoint it records never changes. A request that does not
-    stream has no heartbeat to wait for. A settlement also
-    needs prices frozen at authorization: the refresh can reprice a held row,
-    so its own tariff is not evidence of what was authorized. Priority is priced from
-    the catalog even with a snapshot. Without frozen prices the settlement
-    stays retryable, for a revision that still serves the route.
+    implies may not be the one, and a heartbeat must not have recorded another.
+    It is charged from the prices frozen at authorization, or from the held
+    row's own when the authorization shows that they are the ones it was sold
+    at (stage_d.was_sold_at): the refresh can reprice a held row. Priority is
+    priced from the catalog even with a snapshot. Any other settlement stays
+    retryable, for a revision that still serves the route.
 
     _endpoint_for_id_compat leaves these routes out because an idempotent
     authorize replay also reads it, and a replay must not offer a held route."""
@@ -7611,16 +7656,14 @@ def _held_settlement_endpoint(
 
     if missing_here is None or (held := HELD_CHAT_SETTLEMENT_ROUTES.get(missing_here)) is None:
         return None
-    endpoint, recorded = held[1], authorization.selected_endpoint_id
+    endpoint = held[1]
     if success and (
         body.selected_endpoint_id != endpoint.id
-        or (
-            recorded is None
-            and authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
-            and _authorized_endpoint_ids(authorization) != {endpoint.id}
+        or authorization.selected_endpoint_id not in {None, endpoint.id}
+        or not (
+            billing_pricing_snapshot(authorization) is not None
+            or was_sold_at(authorization, effective_endpoint(endpoint, at=authorization.created_at))
         )
-        or recorded not in {None, endpoint.id}
-        or billing_pricing_snapshot(authorization) is None
         or openai_priority_applies(
             endpoint, _actual_service_tier_or_error(body.service_tier), at=authorization.created_at
         )
@@ -7759,6 +7802,9 @@ def _native_batch_eligibility(
         and not broadcast_destinations
         and not names_router_model(requested_model_id)
         and endpoint.provider.strip().lower() in _NATIVE_BATCH_BILLED_FRACTION_BPS
+        # OpenAI's Batch API has no Ultrafast tier. The gateway knows the names
+        # alone, not their dated aliases.
+        and endpoint.model_id not in OPENAI_ULTRAFAST_BASE_MODELS
     )
 
 

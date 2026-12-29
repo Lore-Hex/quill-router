@@ -416,6 +416,12 @@ class _ControlRowSpanner:
         return json.loads(self.rows[(HEALTH_KIND, identity)][0])
 
 
+def _first_attempts(timeout):
+    """The seconds of a call's first attempt: a time that is no number makes
+    each attempt's, as in the client."""
+    return timeout(lambda *, timeout: timeout)() if callable(timeout) else timeout
+
+
 @pytest.mark.parametrize('operation, tag', [
     (claim_housekeeping, 'tr_drain_control_claim'),
     (lambda db: claim_health_publish(db, 2), 'tr_drain_control_claim'),
@@ -437,8 +443,8 @@ def test_timed_out_control_read_rolls_back_its_transaction(fake_store, monkeypat
     # begin shares the transaction's 0.5 s deadline (a slow Spanner cannot
     # hold the drain thread on it); the rollback gets its own floor.
     [begin] = db.rpc['begin_transaction'].call_args_list
-    assert 0 < begin.kwargs['timeout'] <= .5
-    assert call.kwargs['timeout'] > 1
+    assert 0 < _first_attempts(begin.kwargs['timeout']) <= .5
+    assert _first_attempts(call.kwargs['timeout']) > 1
     assert db.tags == [tag]
 
 

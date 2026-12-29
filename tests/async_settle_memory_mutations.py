@@ -16,10 +16,10 @@ ADMISSION = 'src/trusted_router/services/async_settle.py'
 REFRESH = 'src/trusted_router/services/async_settle_admission_refresh.py'
 MUTATIONS = [
     ('accept-before-eligibility', HANDLER,
-     '            row = intent(value, claims, amount, refill=settings.service_surface == "internal")',
-     '            row = intent(value, claims, amount, refill=settings.service_surface == "internal")\n'
+     '            if synchronous or now >= claims.exp or not settings.async_settle_admission_enabled:',
      '            if memory_mode and memory is not None:\n'
-     '                return memory.accept(row)',
+     '                return memory.accept(row)\n'
+     '            if synchronous or now >= claims.exp or not settings.async_settle_admission_enabled:',
      'test_checks_before_acceptance[region]'),
     ('skip-queued-admission', 'src/trusted_router/services/async_settle.py',
      'value.pending_micro + queued_micro <=', 'value.pending_micro <=',
@@ -45,7 +45,9 @@ MUTATIONS = [
      '                    pass',
      'test_cold_cached_only_miss_warms_via_read_ahead'),
     ('restore-second-lookup', HANDLER,
-     '                    result = duplicate_response(existing, row, resolve=not memory_mode)',
+     '                    result = duplicate_response(\n'
+     '                        existing, row, resolve=not memory_mode, reconcile=reconcile_here,\n'
+     '                    )',
      '                    result = find_duplicate(row)',
      'test_duplicate_survives_writer_eviction[expired]'),
     ('full-health-failure-keeps-evidence', ADMISSION,

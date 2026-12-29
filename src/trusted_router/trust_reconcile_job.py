@@ -22,6 +22,7 @@ from trusted_router.trust_reconciliation import (
     reconcile_canonical_mappings,
     reconciliation_tail_start,
 )
+from trusted_router.trust_tiers import adverse_event_latches
 
 log = logging.getLogger(__name__)
 
@@ -331,7 +332,9 @@ def plan_historical_backfill(
     ``stripe_event`` marker exists, or derivable evidence) and the action the
     apply run would take. Per refund/dispute: the transition, the recovery
     debit the writer would take (derived target minus what is already
-    recovered) and whether the workspace latch is implied. Nothing is written.
+    recovered) and whether the workspace latch is implied (any observation of
+    a recorded payment that ``adverse_event_latches`` calls fraud, a replay
+    too). Nothing is written.
     """
 
     local_events = repository.list_provider_events(provider)
@@ -375,6 +378,11 @@ def plan_historical_backfill(
                 action=action,
             )
         )
+    # The payments that will have a fact when the refunds and disputes are
+    # written. Any observation of one latches when it is evidence, a replay too.
+    recorded = set(local_payments) | {
+        row.payment_ref for row in payments if row.action != "refuse_uncredited"
+    }
     adverse_plans: list[AdversePlan] = []
     source_adverse = {
         str(row.adverse_ref): row
@@ -426,7 +434,9 @@ def plan_historical_backfill(
                 action=action,
                 recovery_target_micro=target,
                 recovery_debit_micro=debit,
-                latch_implied=action == "apply",
+                latch_implied=(
+                    adverse.original_payment_ref in recorded and adverse_event_latches(adverse)
+                ),
             )
         )
     return BackfillPlan(
@@ -504,6 +514,9 @@ def run_recurring_reconciliation(
                 event = dataclasses.replace(
                     event,
                     lifecycle_status="terminal_by_horizon",
+                    # The status is ours and says nothing of the dispute. A
+                    # chargeback first seen here would leave no evidence.
+                    fraud_evidence=adverse_event_latches(event),
                     provider_ordering_watermark=(
                         event.provider_ordering_watermark + ":terminal_by_horizon"
                     ),

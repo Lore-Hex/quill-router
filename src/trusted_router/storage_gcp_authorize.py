@@ -80,6 +80,7 @@ from trusted_router.storage_gcp_io import (
     _rollback_discarded_transaction,
     remaining_rpc_budget,
     run_in_transaction_with_retry,
+    shared_rpc_budget_remaining,
     spanner_rpc_budget,
 )
 from trusted_router.storage_gcp_request_records import (
@@ -410,8 +411,9 @@ def credit_exhaustion_precheck(
     workspace remembered on LEASE_HELD, so each hit re-reads both. A failed
     lease read is EXHAUSTED, today's verdict for these rows, so the memory
     path stays lock-free and answers today's 402; a failed credit-row read
-    is DEFER, as before. Without it, no lease is read and every verdict is as
-    before.
+    is DEFER, as before, and so is a lease read that failed as the caller's
+    time ended: nobody looked, and nobody waits for a 402 any more. Without it,
+    no lease is read and every verdict is as before.
 
     ``lease_floor`` (fastpath_lease_headroom_503_floor_micro, the fast path
     nodes' floor) narrows LEASE_HELD to a workspace the fast path can still
@@ -488,6 +490,8 @@ def credit_exhaustion_precheck(
                         )
                     )
                 except Exception:
+                    if shared_rpc_budget_remaining() == 0:
+                        return DEFER
                     log.warning(
                         "lease headroom read failed; answering today's exhaustion workspace=%s",
                         workspace_id,
@@ -1744,9 +1748,7 @@ def snapshot_generation(authorization: Any, *, snapshot: Any) -> Generation:
     selected_provider, selected_model_id = selected_endpoint_identity(
         authorization, snapshot.endpoint
     )
-    _uncached_input, total_input = normalized_delivered_prompt(
-        selected_provider, usage, model_id=selected_model_id
-    )
+    _uncached_input, total_input = normalized_delivered_prompt(usage)
     provider = PROVIDERS.get(selected_provider)
     app_markup_micro = (
         app_markup_microdollars_from_charge(actual_micro, authorization.app_markup_basis_points)
@@ -1912,11 +1914,7 @@ def _finalize_reaped_reservation_atomic(
                 authorization.selected_endpoint_id,
                 usage,
             )
-            _uncached_input, total_input = normalized_delivered_prompt(
-                selected_provider,
-                usage,
-                model_id=selected_model_id,
-            )
+            _uncached_input, total_input = normalized_delivered_prompt(usage)
             provider = PROVIDERS.get(selected_provider)
             app_markup_micro = 0
             if authorization.app_markup_basis_points > 0:

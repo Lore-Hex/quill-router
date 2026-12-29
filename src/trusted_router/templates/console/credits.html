@@ -24,7 +24,7 @@
   'paypal': {'label': 'usually instant', 'summary': 'Usually instant', 'line': 'Credit is added when you return from PayPal, unless PayPal holds the payment for review.'},
   'adyen': {'label': 'usually within minutes', 'summary': 'Usually within minutes', 'line': 'Credit is added once Adyen confirms the payment, usually within minutes.'},
 } %}
-{% set default_timing = credit_timing['stablecoin' if wallet_only_billing else 'auto'] %}
+{% set default_timing = credit_timing['paypal' if paypal_retry else ('stablecoin' if wallet_only_billing else 'auto')] %}
 <div class="credits-page">
   <section class="credits-balance" aria-labelledby="credits-balance-title">
     <div class="credits-balance-main">
@@ -100,7 +100,7 @@
           <input type="number" name="other_amount" inputmode="decimal" min="1" max="{{ checkout_max_credit_dollars }}" step="0.01" aria-label="Amount in US dollars" data-checkout-amount>
         </span>
       </fieldset>
-      <p data-checkout-maximum-message>Maximum credit: ${{ checkout_max_credit_dollars }}. Stripe's $10,000 total includes processing fees.</p>
+      <p data-checkout-maximum-message>Maximum credit: ${{ checkout_max_credit_dollars }}.{% if not paypal_retry %} Stripe's $10,000 total includes processing fees.{% endif %}</p>
 
       {% if wallet_only_billing %}
       <input type="hidden" name="payment_method" value="stablecoin">
@@ -132,7 +132,7 @@
           <option value="ach">Bank account (ACH), {{ credit_timing.ach.label }}</option>
           <option value="stablecoin">USDC, {{ credit_timing.stablecoin.label }}</option>
           {% if paypal_enabled %}
-          <option value="paypal">PayPal, {{ credit_timing.paypal.label }}</option>
+          <option value="paypal"{% if paypal_retry %} selected{% endif %}>PayPal, {{ credit_timing.paypal.label }}</option>
           {% endif %}
           {% if adyen_enabled %}
           <option value="adyen">Adyen, {{ credit_timing.adyen.label }}</option>
@@ -162,7 +162,7 @@
       </dl>
 
       <div class="credits-actions">
-        <button class="credits-submit" type="submit" data-checkout-submit><span data-checkout-submit-label>Continue to checkout</span>{{ icons.svg('arrow', 18, 1.8) }}</button>
+        <button class="credits-submit" type="submit" data-checkout-submit><span data-checkout-submit-label>{{ 'Continue to PayPal' if paypal_retry else 'Continue to checkout' }}</span>{{ icons.svg('arrow', 18, 1.8) }}</button>
         <details class="credits-fees">
           <summary>{{ icons.svg('info', 16) }}<span>Fees</span></summary>
           <p>Card and PayPal checkouts list the credit and the processing fee as separate line items before you pay, with a {{ stripe_paypal_minimum_fee_display }} minimum fee. Bank account (ACH) and USDC have lower fees; the ACH fee is capped at {{ stripe_ach_maximum_fee_display }}. ACH can take up to four business days, and bank-funded credit appears only after settlement.</p>

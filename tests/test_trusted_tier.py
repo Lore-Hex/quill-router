@@ -89,7 +89,7 @@ def test_specific_model_can_require_trusted(pinned_model) -> None:
     assert {e.provider for _, e in candidates} == {"tinfoil", "privatemode"}
 
 
-@pytest.mark.parametrize("alias", ["verified", "confidential", "e2e", "e2ee"])
+@pytest.mark.parametrize("alias", ["verified", "confidential", "e2e", "e2ee", "trusted"])
 def test_confidential_with_maple_only_selects_only_the_reviewed_workload(alias) -> None:
     candidates = chat_route_endpoint_candidates({
         "model": MAPLE_UNCENSORED_1214_MODEL_ID,
@@ -113,7 +113,7 @@ def test_unverified_endpoint_never_satisfies_alias(alias, pinned_model, monkeypa
 @pytest.mark.parametrize("provider", [
     {"only": ["openai"]}, {"only": ["phala"]},
     {"order": ["openai"], "allow_fallbacks": False},
-    {"only": ["maple"]}, {"ignore": ["tinfoil", "privatemode"]},
+    {"only": ["confidential-ai"]}, {"ignore": sorted(TRUSTED_PROVIDER_SLUGS)},
 ])
 def test_conflicting_provider_filter_fails_closed(provider) -> None:
     with pytest.raises(HTTPException):
@@ -136,6 +136,33 @@ def test_trusted_operator_still_requires_every_confidential_property(
     assert (provider_privacy_tier(PROVIDERS[slug]) == PRIVACY_TIER_TRUSTED) is expected
 
 
+@pytest.mark.parametrize("model", [
+    "deepseek/deepseek-v4.1-flash-1214", MAPLE_UNCENSORED_1214_MODEL_ID,
+    "benthecarman/inkling-2-small-uncensored",
+])
+def test_maple_trusted_requires_exact_credits_route_and_all_three_privacy_facts(monkeypatch, model) -> None:
+    from trusted_router.gateway_confidential_routes import gateway_supports_floor
+
+    ep = MODEL_ENDPOINTS[f"{model}@maple/prepaid"]
+    assert gateway_supports_floor(ep, {PRIVACY_TIER_TRUSTED})
+    assert endpoint_privacy_tier(ep) == PRIVACY_TIER_TRUSTED
+    for changed in (
+        replace(ep, id="different"), replace(ep, usage_type="BYOK"),
+        replace(ep, upstream_id=None), replace(ep, upstream_id="other"),
+        replace(ep, input_modalities=("text", "image")),
+    ):
+        assert not gateway_supports_floor(changed, {PRIVACY_TIER_TRUSTED})
+        assert not endpoint_meets_privacy_requirement(changed, PRIVACY_TIER_TRUSTED)
+    provider = PROVIDERS["maple"]
+    for changed_provider in (
+        replace(provider, provider_e2ee=False), replace(provider, provider_confidential_compute=None),
+        replace(provider, prepaid_zero_data_retention=False),
+    ):
+        monkeypatch.setitem(PROVIDERS, "maple", changed_provider)
+        assert not endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_TRUSTED)
+        assert not endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_CONFIDENTIAL)
+
+
 def test_empty_trusted_pool_never_falls_back_to_other_confidential_providers(monkeypatch) -> None:
     for slug in TRUSTED_PROVIDER_SLUGS:
         monkeypatch.setitem(PROVIDERS, slug, replace(
@@ -154,7 +181,7 @@ def test_catalog_and_snapshot_publish_the_same_trusted_contract() -> None:
     tr = payload["trustedrouter"]
     assert "nyte/trusted" in tr["aliases"]
     assert tr["route_kind"] == "trusted_pool"
-    assert tr["required_provider_slugs"] == ["tinfoil", "privatemode"]
+    assert tr["required_provider_slugs"] == ["tinfoil", "privatemode", "maple"]
     assert tr["required_privacy_tier"] == PRIVACY_TIER_TRUSTED
     snapshot_model = next(m for m in live_requested_models(Settings()) if m.id == TRUSTED_MODEL_ID)
     assert snapshot_model.overrides.privacy_requirements == (PRIVACY_TIER_TRUSTED,)
@@ -214,7 +241,10 @@ def test_public_labels_and_docs(client: TestClient) -> None:
         card["data-provider-id"] for card in soup.select("[data-provider-row]")
         if card.select('[data-privacy="trusted"]')
     }
-    assert trusted == {"tinfoil", "privatemode"}
+    assert trusted == {"tinfoil", "privatemode", "maple"}
+    maple = soup.select_one('[data-provider-id="maple"] [data-privacy="trusted"]')
+    assert "select routes" in maple.get_text()
+    assert "Inkling 2 Small Uncensored routes qualify" in client.get("/providers/maple").text
     assert soup.select_one('select[data-provider-privacy] option[value="trusted"]')
     assert {card["data-provider-id"] for card in soup.select('[data-trusted="true"]')} == trusted
     filtered = BeautifulSoup(client.get("/models?filter=trusted").text, "html.parser")

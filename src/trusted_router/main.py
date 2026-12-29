@@ -301,9 +301,15 @@ def _first_touch_log_value(field: str, value: object, *, referrer: object = None
 
 
 class _ApplicationConsoleFormatter(logging.Formatter):
-    """Emit acquisition metadata as Cloud Logging JSON, and other logs as text."""
+    """Emit allowlisted analytics as Cloud Logging JSON, and other logs as text."""
 
     def format(self, record: logging.LogRecord) -> str:
+        if record.name == "trusted_router.services.paypal_funnel":
+            from trusted_router.services.paypal_funnel import FunnelEvent
+
+            funnel = getattr(record, "paypal_funnel", None)
+            if isinstance(funnel, FunnelEvent):
+                return json.dumps(funnel.payload(), separators=(",", ":"))
         event = getattr(record, "event", "")
         if (
             record.name == "trusted_router.acquisition"

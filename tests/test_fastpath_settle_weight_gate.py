@@ -37,7 +37,7 @@ HOUR2_END_MS = gate.parse_utc_ms(HOUR2_END_ISO)
 MINUTE = 60_000
 HOUR = 60 * MINUTE
 # The pair the runbook's commands name when NODES is not set.
-NODES = ("tr-fastpath-21", "tr-fastpath-22")
+NODES = ("tr-fastpath-23", "tr-fastpath-24")
 SETTLE_URL = "https://trustedrouter.com/internal/gateway/settle"
 EXPECTED_GATES = frozenset({"hard", "comparison", "added", "count"})
 DEFAULT_NOW_NS = gate.parse_utc_ns("2099-01-01T00:00:00Z")
@@ -17041,9 +17041,9 @@ def test_every_read_of_a_routes_steps_takes_its_own_regions_nodes_alone(tmp_path
         journals = asked.read_text(encoding="utf-8").split("\0")[:-1]
         assert len(journals) == 5
         for read in journals:
-            said = [_journal_filter_takes(read, zone) for zone in (f"{region}-a", f"{region}-b", f"{region}-f")]
-            assert said[0] and said[0] == said[1] == said[2], read
-            for zone in ("us-east4-a", "europe-west4-b", "southamerica-east1-c"):
+            said = [_journal_filter_takes(read, f"{region}-{zone}") for zone in "abcf"]
+            assert said[0] and all(one == said[0] for one in said), read
+            for zone in ("us-east4-a", "us-east4-b", "us-east4-c", "europe-west4-b", "southamerica-east1-c"):
                 assert not _journal_filter_takes(read, zone), read
 
 

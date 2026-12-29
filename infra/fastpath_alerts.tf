@@ -207,7 +207,7 @@ resource "google_monitoring_alert_policy" "fastpath_record_lag_one_hour" {
   # staged full record; of a settle that has no mark the router writes both
   # itself (typed_finalize_leased_result). stager stages full records for unretired
   # leases so pending packs with settle or reap winners can write the
-  # tr_lease_record generation and activity stand-ins (outcome messages and
+  # tr_lease_record generation rows (outcome messages and
   # retired leases need no staging, and refunds and releases need no staged
   # body), while records-archive copies every topic message to Cloud Storage.
   # On a stalled
@@ -316,7 +316,7 @@ resource "google_monitoring_alert_policy" "fastpath_record_lag_seven_days" {
   # winners need no staged body (fastpath/internal/auditor/pending.go), so
   # dropping a message from stager sticks a pack only when it is a full record
   # matching an active settle or reap winner (blocking its tr_lease_record
-  # generation and activity stand-in writes in fastpath/internal/store/records.go,
+  # generation row in fastpath/internal/store/records.go,
   # outcome publishes and lease retirement, and, of a marked settle, its
   # production generation record and key usage); dropping a message from
   # records-archive alone loses only its archived Avro copy without sticking

@@ -225,6 +225,7 @@ def test_deepseek_1214_replaces_1017_without_losing_comparison_hosts_to_catalog_
 
 def test_text_inventory_excludes_image_outputs_and_task_requests() -> None:
     from trusted_router.catalog import MODELS, offers_chat
+    from trusted_router.provider_contracts import OPENAI_ULTRAFAST_BASE_MODELS
 
     pool = rotation_candidates(
         include_task_input=False, extra_featherless_models=frozenset(THROUGHPUT_COMPARISON_MODELS),
@@ -237,7 +238,7 @@ def test_text_inventory_excludes_image_outputs_and_task_requests() -> None:
     assert set(inventory) == {
         (provider, model) for provider, models in pool.items() for model in models
         if offers_chat(MODELS[model]) and not MODELS[model].hidden_public_metadata
-        and MODELS[model].output_modalities == ("text",)
+        and MODELS[model].output_modalities == ("text",) and model not in OPENAI_ULTRAFAST_BASE_MODELS
     }
     assert len(inventory) == len(set(inventory))
     assert throughput_candidates() == inventory[:THROUGHPUT_SWEEP_LIMIT]

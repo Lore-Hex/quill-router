@@ -1210,6 +1210,17 @@ class AdverseTrustEvent:
     occurred_at: dt.datetime
     provider_ordering_watermark: str
     payload: str
+    # Stripe Refund.reason ("fraudulent", "duplicate", "requested_by_customer",
+    # "expired_uncaptured_charge"); empty when the refund gave none, for a
+    # dispute, and for providers whose refunds carry no reason. It decides
+    # only whether the refund latches (trust_tiers.adverse_event_latches) and
+    # is not stored on tr_trust_event.
+    refund_reason: str = ""
+    # Another observation of the same refund or dispute was evidence of fraud,
+    # but only this one is written: the row that waits for its payment keeps the
+    # first observation, and a horizon retirement replaces the last. It latches
+    # and does nothing else; what happens to the money is this observation's.
+    fraud_evidence: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1395,6 +1406,10 @@ class GatewayAuthorization:
     selected_endpoint_id: str | None = None
     delivered_usage: str | None = None
     pricing_snapshot: str | None = None
+    # Of a request that froze no prices: a short fingerprint of each candidate
+    # endpoint's, in their order (stage_d.tariffs). It prices nothing. It shows
+    # whether a route's tariff is still the one that the request was sold.
+    candidate_tariffs: str | None = None
     # Immutable authorization-time binding for Stage D heartbeats. The live
     # accepted-image policy is never consulted again for this authorization.
     stage_d_boot_kid: str | None = None

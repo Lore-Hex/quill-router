@@ -21,6 +21,17 @@ infrastructure apply again (workflow dispatch) and check the backend's
 health reports it; until then the balancer sends the enclave's calls to
 the other node only.
 
+While the new node and the old ones serve together, the hourly gates of a route
+weight, the settles' and the heartbeats', are given all of them, in `NODES`, their
+names with a comma between. The hour in which the new node starts cannot be
+read, with it or without it, nor can a pool that has that hour in it. So the new node's start is a prescribed restart, and
+both reads begin afresh at the first hour boundary at least five minutes after its
+systemd start line: the pool with `--start` at that hour, the first hourly read
+too without `--previous-end`, and both with the `--restart-journal` that has that
+line ("Raising the settle route weight", `comparison`). The passes counted before
+are lost, so make the node when a weight has all of its own, before the next. What
+that section says of a node that is removed holds later, when an old one goes.
+
 1. Start the new node, at an address of its own, and check that the fleet
    can use it:
 
@@ -1212,7 +1223,7 @@ the pair that serves now:
     --start "$hour" --end "$hour_end" \
     --previous-end "$prev_end" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope hour --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --scope hour --nodes "${NODES:-tr-fastpath-23,tr-fastpath-24}" \
     --edge-lb "${hour}=$HOME/.tr-settle-weight/edge_lb_${tag}.json" \
     --other-lb "${hour}=$HOME/.tr-settle-weight/other_lb_${tag}.json" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" \
@@ -1268,7 +1279,7 @@ on exit `0`):
     --handoff "$handoff" \
     --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --scope pool --nodes "${NODES:-tr-fastpath-23,tr-fastpath-24}" \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" > "$work/report.json" || rc=$?
@@ -1350,7 +1361,7 @@ commit that pinned the release the roll took) in place of `--applied`):
     --handoff "$handoff" \
     --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
     --way-back "$HOME/.tr-settle-weight/way_back.txt" \
-    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --scope pool --nodes "${NODES:-tr-fastpath-23,tr-fastpath-24}" \
     --edge-lb "${edge_args[@]}" \
     --other-lb "${other_args[@]}" \
     --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" || exit $?
@@ -2454,6 +2465,24 @@ For each node, one at a time, the other serving:
    before the balancer sees the edge serving, and leaving the other node
    then would leave the balancer no edge to send to.
 
+**A node of `us-east4` while its cell is on trial** is behind no balancer, which
+says nothing of it. Leave out the waits for `UNHEALTHY`, for `HEALTHY` and of 24 s,
+do all else as above, and read a new passing line of its minute check instead ("The
+second region's check") before going on. It is marked and stopped like the others:
+its own check gives it leases.
+
+**While `us-east4` has a node, the pinned release takes the command of that check**:
+its `fastpath/testdata/cell_check_command_v1.json` is the unit's
+(`tests/test_fastpath_cell_check.py` holds it). To go back to a release without that
+file, give up that cell first, in the order of section 7 of
+`docs/design/fast-admission-regions.md`: its nodes are gone before the pin changes.
+Gone is deleted, not only switched off: a change takes them out of
+`google_compute_instance.fastpath_node` (`infra/fastpath.tf`), and is applied by hand,
+since the workflow refuses a plan that deletes (`infra/README.md`, "Every apply
+re-asserts the whole root"). The same change takes them out of the tests that name the
+fleet, `tests/test_fastpath_edge_decide_cache_wait.py` and
+`tests/test_fastpath_marked_settles_fleet.py`.
+
 ## A flag the unit passes
 
 The unit starts the pinned release's command with the flags in
@@ -2595,7 +2624,7 @@ which no rule here is about, so that a job whose network is not up yet does not
 look like a closed port:
 
 ```bash
-NODE="$(gcloud compute instances describe tr-fastpath-21 --project=quill-cloud-proxy --zone=us-central1-a --format='value(networkInterfaces[0].networkIP)')"
+NODE="$(gcloud compute instances describe tr-fastpath-23 --project=quill-cloud-proxy --zone=us-central1-c --format='value(networkInterfaces[0].networkIP)')"
 IMAGE="$(gcloud run services describe trusted-router --region=us-central1 --project=quill-cloud-proxy --format='value(spec.template.spec.containers[0].image)')"
 PROBE='import time, urllib.error, urllib.request
 def ask(url, tries):
@@ -2637,8 +2666,9 @@ is what does. In order:
 
 1. Apply the pin with `local.fastpath_record_compare = true`. The policy is on
    from here and sees nothing yet.
-2. Restart every node onto the release ("Taking a pinned release"), and read from
-   each one's process that `-compare-records=false` is not in its arguments.
+2. Restart every us-central1 node onto the release ("Taking a pinned release"), and
+   read from each one's process that `-compare-records=false` is not in its arguments
+   (a node of another region has it on purpose).
 3. **Gate: a line from the owner, counted after the policy was changed.** A node
    that takes the key begins to read the hour before within a minute or two, and
    writes a window's line once it has read it, at most 200 packs and settles a
@@ -2998,8 +3028,8 @@ with S the start and E the end:
    It exits 0 and prints T (`at`) and the sample: the first after E that is
    less than the time since E, to the fraction of a second. It fails while
    there is none, and refuses an answer that is not whole or is of another
-   project or subscription. This is us-central1's settle log, the only one that
-   nodes write today. Each region with nodes has its own: another's is read in
+   project or subscription. This is us-central1's settle log. Each region with
+   nodes has its own, also one whose nodes serve no customer: another's is read in
    the same way, with `auditor-REGION` in the query and `--region REGION`, and
    each has to pass. No `gap` page is
    open, and none of `a record the auditor
@@ -3591,7 +3621,7 @@ The fleet audit (`docs/design/fast-admission-widening.md` §7,
 `fastpath-alerts.md`, "The fleet audit") runs on a node started with
 `-fleet-audit`, which the startup script passes when the instance attribute
 `fastpath-fleet-audit` is `true`. One literal, `local.fastpath_fleet_audit`
-in `infra/fastpath.tf`, sets the attribute on every node and enables the
+in `infra/fastpath.tf`, sets the attribute on every us-central1 node and enables the
 policy on the audit's lines' absence, so the two move together.
 
 Who owns the ring key `fleet-audit` ignores the flag: the ring picks the
@@ -3605,7 +3635,7 @@ by itself; the gate below is what does. In order:
 1. Pin a release whose command takes `-fleet-audit` ("A flag the unit
    passes"; `tests/test_fastpath_fleet_audit.py` refuses the literal `true`
    under a pin that does not).
-2. Bring the startup script that reads the attribute to every node, through
+2. Bring the startup script that reads the attribute to each of them, through
    nodes added under new names, as for the decide attribute: a node keeps
    the script it was created with.
 3. Set the literal `true` and apply. A node takes the flag only when its
@@ -3616,7 +3646,7 @@ by itself; the gate below is what does. In order:
    running command line from the process (`-fleet-audit` in it). A reset is
    not enough.
 4. **Gate: every node rewritten, then a line from the owner.** The step is
-   not done until every node's running command line carries `-fleet-audit`
+   not done until each of these nodes' running command line carries `-fleet-audit`
    and a line of the audit has been seen from the node that owns the key,
    within a minute or two of the last rewrite (a new owner begins within a
    minute; its first line is written as its pass begins):
@@ -3819,6 +3849,22 @@ the first node of `us-east4` is made** (a release that omits `loadgen` logs a
 warning and writes no timer; a release whose `loadgen` does not know `-check`
 fails every run).
 
+**The check's workspace has to be on.** It is `fastpath-synthetic`, our own, without an
+API key, and a watch that trips in a load run turns it off and holds it: then every
+check ends as `authorize_failed` with `authorized="off"`. Before the region's first
+node, and whenever that is what a check says, read its state and its hold, and why it
+was stopped. If that is over, audit it, and only if the audit exits 0 turn it on, from
+a serving node (`FUNDED` is all that it was ever granted, in microdollars, as in
+`fastpath-p1.md`):
+
+```bash
+/opt/fastpath/fastpathctl -database $DB -funded $FUNDED audit 8b682b96-d8ef-4631-b0ee-bbf41816f1f8 &&
+  /opt/fastpath/fastpathctl -database $DB enable 8b682b96-d8ef-4631-b0ee-bbf41816f1f8
+```
+
+The first check after it can still say `off` or `busy`, until the nodes have read the
+switch and the workspace has its first lease.
+
 After the first `us-east4` node starts, read its first passing lines:
 
 ```bash
@@ -3852,13 +3898,26 @@ and closes while it runs. On each node of `us-east4`:
 sudo systemctl disable --now fastpath-check.timer
 ```
 
-A check that is under way ends by itself within 45 seconds: wait a minute, and read
+After a start of the machine, wait first until `systemctl show google-startup-scripts
+-p ActiveState --value` prints `inactive`: its script sets the timer up. A check that is
+under way ends by itself within 45 seconds: wait a minute, and read
 no newer line of either kind. The nodes themselves go on, since their auditors and
 stager still book and close what the cell has: none is stopped or taken out before
 its leases are closed and its records staged, in the design's order. Start or
 restart none of them meanwhile. A start sets the timer up again; if one happens,
 stop its timer again. The silence policy pages a quarter of an hour later. Snooze
 it first.
+
+**The last node of the region** may leave messages that nothing reads then, though
+every lease is closed and every record staged. One is the last message of a lease in
+`auditor-us-east4`, which is acknowledged only after the lease's close has committed.
+Another is in `stager-us-east4`: for as long as it runs, the node also finishes work of
+the other region's leases, and publishes each outcome to its own region's record topic.
+No charge is lost by either, but each subscription's lag pages. So five minutes after
+the last node has stopped, read in Monitoring the `oldest_unacked_message_age` of both,
+in points from after the stop. If one is not 0, start the node again and give the cell
+up once more, in the same order: its start sets the timer up, and a check may have
+asked for a lease before the timer is stopped. Then stop the node, and read both again.
 
 The check does not wait until its leases are booked and closed. That is watched
 by the policies that are there already (`infra/fastpath_alerts.tf`): the ones on
