@@ -183,15 +183,31 @@ from trusted_router.trust_reconciliation import (
 )
 from trusted_router.trust_tiers import (
     adverse_event_from_payload,
+    adverse_event_latches,
     adverse_event_payload,
     adverse_restamp_wins,
     adverse_transition_outcome,
     compute_trust_tier,
+    mark_waiting_payload,
     payment_or_grant_event,
     payment_recovery_target,
     validate_adverse_event,
 )
 from trusted_router.types import IdentityVerificationStatus, UsageType
+
+
+def _new_trust_shard() -> dict[str, Any]:
+    """The trust columns of one credit row, as a new row has them."""
+
+    return {
+        "trust_tier": 0,
+        "trust_computed_at": None,
+        "trust_latched_at": None,
+        "trust_override_tier": None,
+        "billing_pause_causes": [],
+        "pause_epoch": 0,
+        "trust_reconciled_through": None,
+    }
 
 
 class InMemoryStore:
@@ -883,15 +899,7 @@ class InMemoryStore:
             owner = self.users.get(owner_user_id)
             if owner is not None:
                 owner.owner_workspace_count = len(owned) + 1
-            self.credit_trust_shards[(workspace.id, 0)] = {
-                "trust_tier": 0,
-                "trust_computed_at": None,
-                "trust_latched_at": None,
-                "trust_override_tier": None,
-                "billing_pause_causes": [],
-                "pause_epoch": 0,
-                "trust_reconciled_through": None,
-            }
+            self.credit_trust_shards[(workspace.id, 0)] = _new_trust_shard()
             if initial_total > 0:
                 recorded_at = dt.datetime.now(dt.UTC)
                 event_id = f"provisioning:{workspace.id}"
@@ -1697,6 +1705,10 @@ class InMemoryStore:
             # a balance a completed credit transfer already funded.
             self.credits.setdefault(workspace.id, CreditAccount(workspace_id=workspace.id))
             self.credit_money.setdefault(workspace.id, CreditMoney())
+            # The database stores keep money and trust columns in one row, so a
+            # shadow that can be paid can also be latched; here they are apart.
+            for shard in range(self.credits[workspace.id].shard_count):
+                self.credit_trust_shards.setdefault((workspace.id, shard), _new_trust_shard())
             # BOTH the entity and its lookup index. Writing only `keys` made
             # the first federated request work (the resolve returns the record
             # directly) and every one after it miss — the same defect the
@@ -2466,6 +2478,13 @@ class InMemoryStore:
             return AdverseTrustResult(
                 "illegal", workspace_id=payment.workspace_id, provider=event.provider
             )
+        now = dt.datetime.now(dt.UTC)
+        if adverse_event_latches(event):
+            # The same write-once latch the Spanner and Postgres writers set,
+            # at the same point: a stale or repeated observation is evidence too.
+            for shard in range(self.credits[payment.workspace_id].shard_count):
+                row = self.credit_trust_shards[(payment.workspace_id, shard)]
+                row["trust_latched_at"] = row["trust_latched_at"] or now
         transition = adverse_transition_outcome(
             kind=event.kind,
             old_status=existing.lifecycle_status if existing else None,
@@ -2491,7 +2510,6 @@ class InMemoryStore:
                 int(payment.unrecovered_micro or 0),
                 event.provider,
             )
-        now = dt.datetime.now(dt.UTC)
         if existing is None:
             existing = TrustEvent(
                 payment.workspace_id,
@@ -2594,7 +2612,7 @@ class InMemoryStore:
                 from trusted_router.services.provider_trust import provider_inbox_key
 
                 inbox_key = provider_inbox_key(resolved_event)
-                self.trust_inbox.setdefault(
+                waiting = self.trust_inbox.setdefault(
                     (resolved_event.provider, inbox_key),
                     TrustInboxRow(
                         resolved_event.provider,
@@ -2603,6 +2621,11 @@ class InMemoryStore:
                         dt.datetime.now(dt.UTC),
                     ),
                 )
+                marked = mark_waiting_payload(waiting.payload, resolved_event)
+                if marked is not None:
+                    self.trust_inbox[(resolved_event.provider, inbox_key)] = dataclasses.replace(
+                        waiting, payload=marked
+                    )
                 resolved = AdverseTrustResult("inbox", provider=resolved_event.provider)
         if resolved.unrecovered_micro > 0 and resolved.workspace_id is not None:
             from trusted_router.services.trust_recovery import (

@@ -73,6 +73,7 @@ NOT_A_SUBPROCESSOR = {
     "routable_webhook_secret": OFF,
     "stage_d_probe_api_key": OURS,
     "synthetic_monitor_api_key": OURS,
+    "twenty_api_key": "Off in production; list Twenty before enabling it (see OFF_UNTIL_LISTED)",
 }
 
 # Vendor hosts written into the service layer, by published entry or reason.
@@ -87,6 +88,7 @@ HOSTS = {
     "github.com": "GitHub",
 }
 HOSTS_NOT_A_SUBPROCESSOR = {
+    "api.twenty.com": "Off in production; list Twenty before enabling it (see OFF_UNTIL_LISTED)",
     "trustedrouter.com": OURS,
     "nytokenexchange.com": OURS,
     # Broadcast: a workspace's own destination, with its own keys; disclosed as
@@ -100,6 +102,7 @@ HOSTS_NOT_A_SUBPROCESSOR = {
 # that switches one on must come with its published entry.
 OFF_UNTIL_LISTED = {
     "TR_ROUTABLE_ENABLED": "Routable",
+    "TR_TWENTY_ENTERPRISE_ENABLED": "Twenty",
     "TR_GOOGLE_DATA_MANAGER_ENABLED": "Google Ads Data Manager",
 }
 
@@ -126,7 +129,7 @@ def test_no_deploy_switches_on_an_unlisted_vendor() -> None:
     scripts = "\n".join(path.read_text() for path in (ROOT / "scripts/deploy").glob("*.sh"))
     for flag, vendor in OFF_UNTIL_LISTED.items():
         assert flag in scripts, flag
-        switched_on = re.search(rf"{flag}=[\"']?(?:true|1)\b", scripts, re.IGNORECASE)
+        switched_on = re.search(rf"{flag}=[\"']?(?:true|1|yes|y|on|t)\b", scripts, re.IGNORECASE)
         assert not switched_on or vendor in PUBLISHED, flag
         setting = flag.removeprefix("TR_").lower()
         assert Settings.model_fields[setting].default is False, setting

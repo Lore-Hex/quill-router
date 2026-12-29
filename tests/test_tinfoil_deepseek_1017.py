@@ -113,6 +113,12 @@ def test_missing_or_changed_revision_immediately_holds_existing_dated_route(
     assert not catalog_ingest._filter_unserved_provider_endpoints(
         {stale.id: stale, byok.id: byok},
     )
+    # Old authorizations need the exact dated identity, not the still-live
+    # alias sharing its upstream id. Only the frozen settlement path may use it.
+    held, delisted = {}, {}
+    catalog_ingest._supplemental_provider_models_and_endpoints(held=held, delisted=delisted)
+    assert not delisted and set(held) == {stale.id}
+    assert held[stale.id][1].model_id == DATED
 
 
 @pytest.mark.parametrize("change", [
