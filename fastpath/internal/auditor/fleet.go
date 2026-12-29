@@ -41,8 +41,9 @@ const (
 )
 
 // The checks, as a fault names them: fastpathctl audit's, but for its
-// -funded, which no row says. The counter reconciler's combined identity
-// covers the credit rows across the fleet.
+// -funded, which no row says, and for CheckHolds, which is for a hand's look
+// at one workspace. The counter reconciler's combined identity covers the
+// credit rows across the fleet.
 const (
 	CheckIdentity    = "identity"     // store.CheckIdentity, the synchronous holds beside the leases'
 	CheckWinners     = "winners"      // store.CheckWinners: one winner per authorization, the charges summed
@@ -128,8 +129,8 @@ type FleetConfig struct {
 // Fleet is the fleet audit (docs/design/fast-admission-widening.md §7): on
 // the node that owns FleetKey, a pass every Every over every workspace the
 // switch names enabled or changed within Within, read from the switch's
-// table and never from the leases, each workspace's rows held to
-// fastpathctl audit's checks, each check read-only transactions by the
+// table and never from the leases, each workspace's rows held to the checks
+// named above, each check read-only transactions by the
 // workspace's keys at low priority. Workspaces with a lease open or draining
 // go first, then those whose switch changed, then the rest, each group the
 // least recently tried first, so a pass that cannot reach them all

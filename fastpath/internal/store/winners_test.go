@@ -7,11 +7,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/spanner"
 	"cloud.google.com/go/spanner/apiv1/spannerpb"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -377,12 +380,24 @@ func TestAFailedListOfTheLeasesIsNoList(t *testing.T) {
 func TestTheAuditsReadsEndWithTheirCaller(t *testing.T) {
 	bound, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
-	fake, client := storetest.StartFakeSpanner(t)
+	// The database is told the time that is left, which is less with every
+	// moment on the way: the deadline is held as the client sends the query.
+	end, _ := bound.Deadline()
+	var sent atomic.Int64
+	fake, client := storetest.StartFakeSpanner(t, option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(
+		storetest.FaultStreamInterceptor(func(ctx context.Context, _ string, msg any) error {
+			if _, ok := msg.(*spannerpb.ExecuteSqlRequest); ok {
+				sent.Add(1)
+				if until, _ := ctx.Deadline(); !until.Equal(end) {
+					return status.Errorf(codes.PermissionDenied, "a query until %v, want the caller's %v", until, end)
+				}
+			}
+			return nil
+		}))))
 	s, err := New(client, testConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-	end, _ := bound.Deadline()
 	for _, tc := range []struct {
 		name string
 		// at is which of its queries the caller gives up at.
@@ -405,34 +420,36 @@ func TestTheAuditsReadsEndWithTheirCaller(t *testing.T) {
 		ctx, giveUp := context.WithCancel(bound)
 		fake.Reset()
 		// The queries of one read come one after another.
-		ended := make(chan error, 1)
+		ended := make(chan struct{}, 1)
 		fake.SetHandlers(storetest.FakeHandlers{
 			ExecuteStreamingSql: func(req *spannerpb.ExecuteSqlRequest, stream spannerpb.Spanner_ExecuteStreamingSqlServer) error {
 				if len(fake.StreamingSQLs()) < tc.at {
 					return storetest.SendRows(stream, fake.BeginMetadata(req.GetTransaction(), nil), nil, nil)
 				}
-				// A deadline arrives as the time that was left.
-				if got, ok := stream.Context().Deadline(); !ok || got.After(end.Add(time.Second)) {
-					ended <- fmt.Errorf("the deadline %v (%v), want %v", got, ok, end)
-					return status.Error(codes.PermissionDenied, "no deadline")
-				}
 				giveUp()
-				<-stream.Context().Done()
-				ended <- nil
+				select {
+				case <-stream.Context().Done():
+				case <-bound.Done():
+					return status.Error(codes.PermissionDenied, "the query went on")
+				}
+				ended <- struct{}{}
 				return stream.Context().Err()
 			},
 		})
-		if err := tc.read(ctx); spanner.ErrCode(err) != codes.Canceled {
+		before := sent.Load()
+		err := tc.read(ctx)
+		giveUp()
+		if spanner.ErrCode(err) != codes.Canceled {
 			t.Errorf("%s: %v, want the caller's end", tc.name, err)
+			continue
 		}
 		select {
-		case err := <-ended:
-			if err != nil {
-				t.Errorf("%s: %v", tc.name, err)
-			}
+		case <-ended:
 		case <-bound.Done():
 			t.Fatalf("%s: its query did not end", tc.name)
 		}
-		giveUp()
+		if n := sent.Load() - before; n != int64(tc.at) {
+			t.Errorf("%s: %d queries, want %d", tc.name, n, tc.at)
+		}
 	}
 }
