@@ -272,6 +272,10 @@ _RESERVATION_INDEXES = {
         "ON tr_reservation (settled, terminal_at) "
         "STORING (hold_usage_type, actual_micro, credit_reserved_micro)"
     ),
+    "tr_reservation_open_by_expiry": (
+        "CREATE NULL_FILTERED INDEX tr_reservation_open_by_expiry "
+        "ON tr_reservation (open_shard, open_expires_at)"
+    ),
 }
 _TYPED_COUNTERS_GCLOUD_STUB_TEMPLATE = r"""#!/usr/bin/env bash
 record=gcloud

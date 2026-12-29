@@ -1770,8 +1770,9 @@ var settleStable = map[string]bool{
 	"ws_shard":   true, "credit_shard": true, "key_shard": true, "hold_usage_type": true, "idempotency_scope": true,
 }
 
-// reservationDifferences: every column of tr_reservation; for a second-marked
-// row (exactExpiry), expires_at must match Go's exactly because both sides
+// reservationDifferences: every stored column of tr_reservation (Spanner computes
+// open_shard and open_expires_at from settled, reservation_id and expires_at); for a
+// second-marked row (exactExpiry), expires_at must match Go's exactly because both sides
 // derive it from the same end_of_life timestamp; for other rows, Python's is
 // at least Go's (Python reads its clock again for it, §5) and at most the
 // request's latency and rowSkew later. created_at is the commit's timestamp on
