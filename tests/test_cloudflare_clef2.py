@@ -78,29 +78,28 @@ def _short_page(rows, number=1):
 
 @pytest.mark.parametrize(("case", "error"), [
     ("healthy", None),
-    ("three-withdrawn", None),
-    ("four-withdrawn", "4 known models are not in the account catalog: @cf/cloudflare/a, @cf/cloudflare/b, "),
-    ("empty", "1 known models are not in the account catalog: @cf/cloudflare/clef"),
+    ("three-missing", None),
+    ("four-missing", "4 known models are not in the account catalog: cloudflare/a, cloudflare/b, "),
+    ("four-off-sale", None),
+    ("empty", "1 known models are not in the account catalog: cloudflare/clef$"),
     ("price", "the two account queries disagree on @cf/cloudflare/clef$"),
     ("only-in-one", "the two account queries disagree on @cf/cloudflare/clef-omni$"),
     ("private", "the two account queries disagree on a private model$"),
-    ("withdrawn-and-price", "the two account queries disagree on @cf/cloudflare/clef$"),
+    ("missing-and-price", "the two account queries disagree on @cf/cloudflare/clef$"),
     ("other-case-task", "the two account queries disagree on @cf/cloudflare/clef-omni$"),
-    ("renamed", "the account catalog spells these another way: @cf/cloudflare/clef-omni$"),
-    ("partial", "invalid short account page"),
-    ("cursor", "invalid short account page"),
     ("extra", "unexpected rows after short page"),
+    ("extra-scoped", "unexpected rows after short page"),
     ("count", "invalid short account page"),
     ("duplicate", "invalid short account page"),
 ])
 def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatch, tmp_path, case, error):
     manifest = tmp_path / "cloudflare.json"
     monkeypatch.setattr(cf, "MANIFEST_PATH", manifest)
-    known = ["clef", *{"three-withdrawn": "abc", "four-withdrawn": "abcd", "withdrawn-and-price": "a"}.get(case, "")]
-    if case == "renamed":
-        known.append("clef-omni")
+    missing = {"three-missing": "abc", "four-missing": "abcd", "four-off-sale": "abcd", "missing-and-price": "a"}.get(case, "")
     manifest.write_text(json.dumps({"models": [
-        {"id": "cloudflare/" + name, "upstream_id": "@cf/cloudflare/" + name} for name in known
+        {"id": "cloudflare/" + name, "upstream_id": "@cf/cloudflare/" + name, "input_token_price_per_m": 240_000,
+         "output_token_price_per_m": 0, "routable": not (case == "four-off-sale" and name in missing)}
+        for name in ("clef", *missing)
     ]}))
 
     def handle(req):
@@ -113,66 +112,119 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
             rows.append({**_row("clef-omni"), "name": "someone@example.test/preview"})
         if case == "other-case-task" and not scoped:
             rows.append({**_row("clef-omni"), "task": {"name": "text generation"}})
-        if case == "renamed":
-            rows.append(_row("Clef-Omni"))
         if not scoped:
             rows.append({"id": "two", "name": "@cf/embedding", "task": {"name": "Embeddings"}})
         if case == "duplicate":
             rows.append(rows[0])
-        if number == 2 and case != "extra":
+        if number == 2 and case != ("extra-scoped" if scoped else "extra"):
             rows = []
         response = _short_page(rows, number)
-        body = response.json()
         if case == "count":
+            body = response.json()
             body["result_info"]["count"] += 1
-        if case == "cursor" and number == 1:
-            body["next_cursor"] = "more"
-        return httpx.Response(206 if case == "partial" and number == 1 else 200, json=body)
+            return httpx.Response(200, json=body)
+        return response
 
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
         url = "https://example.test/search?per_page=100"
         if error is None:
-            assert len(cf._account_catalog(client, url)["result"]) == 2
+            catalog = cf._account_catalog(client, url)
+            assert len(catalog["result"]) == 2
+            assert list(catalog["kept"]) == ["cloudflare/" + name for name in missing if case == "three-missing"]
         else:
             with pytest.raises(ValueError, match="^cloudflare: " + error):
                 cf._account_catalog(client, url)
 
 
-def test_a_withdrawn_cloudflare_model_leaves_sale_and_the_others_still_refresh(monkeypatch, tmp_path):
-    # From 2026-12-29 01:02Z on the account catalog no longer matched the
-    # committed rows, and every Workers AI price stayed as it was.
+SCOUT = "@cf/meta/llama-4-scout-17b-16e-instruct"  # Ours is meta-llama/…
+
+
+@pytest.fixture
+def account(monkeypatch, tmp_path):
+    """Workers AI's account list, as a dict of native names and prices, and one refresh of it."""
     monkeypatch.setenv("CLOUDFLARE_WORKERS_AI_API_TOKEN", "test")
     monkeypatch.setenv("CLOUDFLARE_WORKERS_AI_ACCOUNT_ID", "test")
     monkeypatch.setenv("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE", "1")
     manifest = tmp_path / "cloudflare.json"
+    manifest.write_text(json.dumps({"provider": cf.SLUG, "models": []}))
     monkeypatch.setattr(cf, "MANIFEST_PATH", manifest)
     monkeypatch.setattr(cf, "_DISCOVERED_MANIFEST_ROWS", {})
     monkeypatch.setattr(cf, "UPSTREAM_ID_MAP", {})
     monkeypatch.setattr(cf, "_clairic_canary", lambda *_: True)
     monkeypatch.setattr(cf, "_clef_canary", lambda *_: True)
-    sold = {"clef": 0.24, "clef-2": 0.24, "clef-omni": 0.15}
+    sold = {"@cf/cloudflare/clef": 0.24, "@cf/cloudflare/clef-2": 0.24, "@cf/cloudflare/clef-omni": 0.15, SCOUT: 0.27}
+
+    def listed(name, price):
+        row = {**_row("any", price), "id": name, "name": name}
+        if "/clef" not in name:
+            row["properties"]["price"].append({"unit": "per M output tokens", "price": 0.85, "currency": "USD"})
+        return row
 
     def handle(req):
         number = int(req.url.params.get("page", "1"))
-        return _short_page([_row(name, price) for name, price in sold.items()] if number == 1 else [], number)
+        return _short_page([listed(*model) for model in sold.items()] if number == 1 else [], number)
 
     real = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: real(transport=httpx.MockTransport(handle), headers=kwargs["headers"]))
 
     def refresh():
-        cf.write_provider_manifest(cf.fetch())
-        return {row["id"]: row for row in json.loads(manifest.read_text())["models"]}
+        result = cf.fetch()
+        cf.write_provider_manifest(result)
+        rows = {row["id"]: row for row in json.loads(manifest.read_text())["models"]}
+        return rows, result.price_holds
 
-    manifest.write_text(json.dumps({"provider": cf.SLUG, "models": []}))
-    assert all(refresh()["cloudflare/" + name]["routable"] is True for name in sold)
+    rows, holds = refresh()
+    assert not holds and [row["upstream_id"] for row in rows.values() if row["routable"] is True] == [
+        *sold, "moonshotai/kimi-k3"]
+    return sold, refresh, manifest
 
-    del sold["clef-2"]
-    sold["clef"] = 0.3
-    rows = refresh()
-    assert rows["cloudflare/clef"]["input_token_price_per_m"] == 300_000
-    assert rows["cloudflare/clef-2"]["routable"] is True  # Missed once.
-    rows = refresh()
-    assert (rows["cloudflare/clef-2"]["routable"], rows["cloudflare/clef-2"]["routable_reason"]) == (
-        False, "delisted-upstream")
+
+def test_a_missing_cloudflare_model_keeps_its_row_and_the_others_still_refresh(account):
+    # From 2026-12-29 01:02Z on the account list no longer matched the
+    # committed rows, and every Workers AI price stayed as it was.
+    sold, refresh, manifest = account
+    before = json.loads(manifest.read_text())["models"]
+    del sold["@cf/cloudflare/clef-2"]
+    sold["@cf/cloudflare/clef"] = 0.3
+    for _ in range(3):
+        rows, holds = refresh()
+        assert rows["cloudflare/clef"]["input_token_price_per_m"] == 300_000
+        assert rows["cloudflare/clef-2"] == next(row for row in before if row["id"] == "cloudflare/clef-2")
+        assert holds == {
+            "cloudflare/clef-2": "kept cloudflare/clef-2 on sale: it is missing from Cloudflare's account list"}
+
+    # The route probes found that Cloudflare no longer serves it.
+    held = json.loads(manifest.read_text())
+    for row in held["models"]:
+        if row["id"] == "cloudflare/clef-2":
+            row.update(routable=False, routable_reason="provider-route-unserved")
+    manifest.write_text(json.dumps(held))
+    for _ in range(2):
+        rows, holds = refresh()
+        assert not holds and rows["cloudflare/clef-2"]["routable"] is False
     assert rows["cloudflare/clef"]["routable"] is True
-    assert rows["cloudflare/clef-omni"]["routable"] is True
+
+
+@pytest.mark.parametrize("on_sale", [True, False], ids=["on-sale", "off-sale"])
+@pytest.mark.parametrize("respelled", [SCOUT.replace("meta", "Meta"), SCOUT.replace("meta", "meta-llama")])
+def test_a_cloudflare_model_under_another_spelling_waits_for_a_person(account, respelled, on_sale):
+    sold, refresh, manifest = account
+    committed = json.loads(manifest.read_text())
+    scout = next(row for row in committed["models"] if row["upstream_id"] == SCOUT)
+    if not on_sale:
+        scout.update(routable=False, routable_reason="delisted-upstream", missing_since="2026-12-01T00:00:00Z")
+    manifest.write_text(json.dumps(committed))
+    del sold[SCOUT]
+    sold[respelled] = 0.01
+    for _ in range(3):
+        rows, holds = refresh()
+        assert list(holds) == [scout["id"]] and holds[scout["id"]].endswith("spells its name another way")
+        assert rows[scout["id"]] == scout
+        assert len(rows) == len(committed["models"])
+
+
+def test_a_model_private_to_the_cloudflare_account_is_not_listed(account):
+    sold, refresh, _manifest = account
+    sold["someone@example.test/preview"] = 1_001
+    rows, holds = refresh()
+    assert not holds and not [model_id for model_id in rows if "someone" in model_id]

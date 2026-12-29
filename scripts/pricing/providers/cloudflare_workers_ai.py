@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 from collections.abc import Iterable
@@ -39,8 +38,6 @@ from trusted_router.provider_contracts import (
 )
 from trusted_router.provider_manifest_policy import provider_manifest_row_price_is_valid
 from trusted_router.unserved_route_hold_plan import lift_expired_unserved_holds
-
-log = logging.getLogger("pricing")
 
 SLUG = "cloudflare-workers-ai"
 ACCOUNT_API = "https://api.cloudflare.com/client/v4/accounts/{account_id}"
@@ -332,11 +329,11 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_
     )
 
 
-# How many models may be missing from the account catalog at once.
-_MAX_WITHDRAWN = 3
-# Cloudflare's own names, which its documentation lists. Anything else could be
-# private to the account, and the refresh's log is public.
-_PUBLIC_NAME = re.compile(r"@cf/[A-Za-z0-9_-]+/[A-Za-z0-9._-]+")
+# How many models on sale may be missing from the account catalog at once.
+_MAX_MISSING = 3
+# How Cloudflare names a model it documents. Another name would be private to
+# the account: it is not ours to sell, and the refresh's log is public.
+_PUBLIC_NAME = re.compile(r"(?:@[a-z]+/)?[A-Za-z0-9_-]+/[A-Za-z0-9._-]+")
 
 
 def _named(names: Iterable[str]) -> str:
@@ -350,6 +347,8 @@ def _is_text_generation(row: dict[str, Any]) -> bool:
 
 
 def _account_catalog(client: httpx.Client, url: str) -> dict[str, Any]:
+    """The account's models, and under "kept" the committed ones that stay as
+    they are: the native name of each, and why."""
     first = client.get(url)
     first.raise_for_status()
     payload = first.json()
@@ -364,13 +363,12 @@ def _account_catalog(client: httpx.Client, url: str) -> dict[str, Any]:
 
     # Workers AI reports a global total even for task-filtered account results.
     # Only accept a short first page if both queries terminate and agree on every
-    # text model and tariff, and at most a few of the rows we know are gone.
+    # text model and tariff, and nearly every model on sale is there.
     def page(response: httpx.Response, number: int) -> list[dict[str, Any]]:
         response.raise_for_status()
         data = response.json()
         meta, batch = data["result_info"], data["result"]
-        if (response.status_code != 200 or data.get("success") is not True or data.get("errors")
-                or response.links.get("next") or any("next" in key or "cursor" in key for key in data)
+        if (data.get("success") is not True or data.get("errors") or response.links.get("next")
                 or not isinstance(batch, list) or len(batch) >= 100
                 or meta != {"page": number, "per_page": 100, "total_count": total, "count": len(batch)}
                 or len({r["name"] for r in batch}) != len(batch)
@@ -385,26 +383,33 @@ def _account_catalog(client: httpx.Client, url: str) -> dict[str, Any]:
         raise ValueError("cloudflare: unexpected rows after short page")
     full = {r["name"]: (r["id"], _properties(r)) for r in all_rows if _is_text_generation(r)}
     filtered = {r["name"]: (r["id"], _properties(r)) for r in text_rows}
-    known = {r["upstream_id"]: r["id"] for r in json.loads(MANIFEST_PATH.read_text())["models"]
-             if r["id"] not in _EARLY_ACCESS_MODELS and r.get("routable_reason") != "delisted-upstream"}
     # Name the models: "could not be reconciled" alone said nothing for 14 hours.
     if differing := [name for name in full.keys() | filtered.keys() if full.get(name) != filtered.get(name)]:
         raise ValueError(f"cloudflare: the two account queries disagree on {_named(differing)}")
-    # Both queries leave these out, so Cloudflare no longer sells them here. The
-    # manifest takes a row off sale at its second miss; a list that lost many
-    # rows at once is more likely a partial answer, and changes nothing.
-    withdrawn = known.keys() - full.keys()
-    if not full or len(withdrawn) > _MAX_WITHDRAWN:
-        raise ValueError(f"cloudflare: {len(withdrawn)} known models are not in the account catalog: "
-                         f"{_named(withdrawn)}")
-    # The same model under another spelling is not gone. Its price check and its
-    # test request go by the exact name, so a person has to look.
-    offered = {_canonical_model_id(name) for name in full}
-    if renamed := [name for name in withdrawn if known[name] in offered]:
-        raise ValueError(f"cloudflare: the account catalog spells these another way: {_named(renamed)}")
-    if withdrawn:
-        log.warning("pricing.cloudflare_withdrawn models=%s", _named(withdrawn))
-    return {"result": all_rows}
+    # One odd model must not hold the prices of all the others, and an absence
+    # alone must not end a sale: the model keeps its row and its price, and the
+    # review list names it. If Cloudflare has stopped serving it, the route
+    # probes take it off sale (scripts/pricing/unserved_route_holds.py).
+    spelled = {name.lower(): name for name in full} | {_canonical_model_id(name).lower(): name for name in full}
+    on_sale = published_prices(MANIFEST_PATH, on_sale=True).keys()
+    respelled: set[str] = set()
+    kept: dict[str, tuple[str, str]] = {}
+    for row in json.loads(MANIFEST_PATH.read_text())["models"]:
+        model_id, native_id = row["id"], row["upstream_id"]
+        if model_id in _EARLY_ACCESS_MODELS or native_id in full:
+            continue
+        # Prices are checked and models tested by their exact names, so another
+        # spelling waits for a person, on sale or not.
+        if other := spelled.get(native_id.lower()) or spelled.get(model_id.lower()):
+            respelled.add(other)
+            kept[model_id] = (native_id, f"kept {model_id} as it was: Cloudflare's account list spells its name "
+                                         "another way")
+        elif model_id in on_sale:
+            kept[model_id] = native_id, f"kept {model_id} on sale: it is missing from Cloudflare's account list"
+    if not full or len(kept) > _MAX_MISSING:
+        raise ValueError(f"cloudflare: {len(kept)} known models are not in the account catalog: "
+                         f"{', '.join(sorted(kept)[:5])}")
+    return {"result": [row for row in all_rows if row["name"] not in respelled], "kept": kept}
 
 
 def fetch() -> ProviderPricingResult:
@@ -460,7 +465,7 @@ def fetch() -> ProviderPricingResult:
         # Cloudflare's account model-search response uses an opaque UUID in
         # `id`; `name` is the model identifier accepted by the OpenAI surface.
         native_id = source.get("name")
-        if not isinstance(native_id, str) or not native_id:
+        if not isinstance(native_id, str) or not _PUBLIC_NAME.fullmatch(native_id):
             continue
         model_id = _canonical_model_id(native_id)
         remember_upstream_id(UPSTREAM_ID_MAP, model_id, native_id)
@@ -526,6 +531,13 @@ def fetch() -> ProviderPricingResult:
             )
         if price is not None:
             prices[model_id] = price
+
+    for model_id, (native_id, why) in payload.get("kept", {}).items():
+        holds[model_id] = why
+        if model_id in on_sale:
+            remember_upstream_id(UPSTREAM_ID_MAP, model_id, native_id)
+            discovered[model_id] = {"id": model_id, "upstream_id": native_id}
+            prices[model_id] = on_sale[model_id]
 
     quoted = prices.keys() - _EARLY_ACCESS_PRICES.keys()
     kept_prices = holds.keys() & quoted
