@@ -22,7 +22,7 @@ from scripts.pricing.base import (
     fetch_html,
     validate,
 )
-from scripts.pricing.catalog_pages import collect_catalog
+from scripts.pricing.catalog_pages import collect_catalog, http_next
 from scripts.pricing.manifest import (
     apply_canary_results,
     published_prices,
@@ -355,7 +355,7 @@ def _account_catalog(client: httpx.Client, url: str) -> tuple[dict[str, Any], di
         response.raise_for_status()
         data = response.json()
         meta, batch = data["result_info"], data["result"]
-        if (data.get("success") is not True or data.get("errors") or response.links.get("next")
+        if (data.get("success") is not True or data.get("errors") or http_next(response) is not None
                 or not isinstance(batch, list) or len(batch) >= 100
                 or meta != {"page": number, "per_page": 100, "total_count": total, "count": len(batch)}
                 or not all(isinstance(r["name"], str) for r in batch)
@@ -544,7 +544,7 @@ def fetch() -> ProviderPricingResult:
         if account_enabled and model_id not in native_health:
             native_health[model_id] = _answers(base_url, token, native_id)
 
-    quoted = prices.keys() - _EARLY_ACCESS_PRICES.keys()
+    quoted = prices.keys() - _EARLY_ACCESS_PRICES.keys() - absent.keys()
     kept_prices = holds.keys() & quoted
     if kept_prices and len(kept_prices) * 2 >= len(quoted):
         # Not one odd quote: the account API is not what this reader knows.

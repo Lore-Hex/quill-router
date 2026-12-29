@@ -105,6 +105,8 @@ OTHER = "the account list has another name or kind for a model: @cf/cloudflare/a
     ("count", "invalid short account page"),
     ("duplicate", "invalid short account page"),
     ("no-name", "invalid short account page"),
+    ("next", "invalid short account page"),
+    ("next-scoped", "invalid short account page"),
 ])
 def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatch, tmp_path, case, error):
     manifest = tmp_path / "cloudflare.json"
@@ -157,6 +159,8 @@ def test_cloudflare_short_account_pages_require_independent_agreement(monkeypatc
         if number == 2 and case != ("extra-scoped" if scoped else "extra"):
             rows = []
         response = _short_page(rows, number)
+        if number == 2 and case == ("next-scoped" if scoped else "next"):
+            response.headers["Link"] = '<https://example.test/search?page=3>; rel="Next last"'
         if case == "count":
             body = response.json()
             body["result_info"]["count"] += 1
@@ -180,7 +184,11 @@ SCOUT = "@cf/meta/llama-4-scout-17b-16e-instruct"  # Ours is meta-llama/…
 GRANITE = "@cf/ibm-granite/granite-4.0-h-micro"  # Its price comes from the public table.
 
 
-@pytest.mark.parametrize("gone", ["@cf/cloudflare/clef-2", "@cf/cloudflare/clairic-flash", SCOUT, GRANITE])
+@pytest.mark.parametrize("gone", [
+    ("@cf/cloudflare/clef-2",), ("@cf/cloudflare/clairic-flash",), (SCOUT,), (GRANITE,),
+    # Half of the listed models: that is not the API quoting odd prices.
+    ("@cf/cloudflare/clef-2", SCOUT, GRANITE),
+])
 def test_a_missing_cloudflare_model_leaves_sale_only_when_it_stops_answering(monkeypatch, tmp_path, gone):
     # From 2026-12-29 01:02Z on the account list no longer matched the
     # committed rows, and every Workers AI price stayed as it was.
@@ -235,25 +243,31 @@ def test_a_missing_cloudflare_model_leaves_sale_only_when_it_stops_answering(mon
     manifest.write_text(json.dumps({"provider": cf.SLUG, "models": []}))
     rows, holds = refresh()
     assert not holds and all(rows[name]["routable"] is True for name in listed)
-    committed = rows[gone]
+    committed = {name: rows[name] for name in gone}
 
-    del listed[gone]
+    for name in gone:
+        del listed[name]
     listed["@cf/cloudflare/clef"] = 0.3
     for _ in range(3):
         rows, holds = refresh()
         assert rows["@cf/cloudflare/clef"]["input_token_price_per_m"] == 300_000
-        assert rows[gone] == committed and tested.count(gone) == 1
-        assert holds == [
-            f"kept the price of {committed['id']}: Cloudflare's account list no longer has this model"]
-        assert cf.UPSTREAM_ID_MAP[committed["id"]] == gone
+        assert sorted(holds) == sorted(
+            f"kept the price of {row['id']}: Cloudflare's account list no longer has this model"
+            for row in committed.values())
+        for name, row in committed.items():
+            assert rows[name] == row and tested.count(name) == 1
+            assert cf.UPSTREAM_ID_MAP[row["id"]] == name
 
-    refusing.add(gone)
+    def states():
+        return {(rows[name]["routable"], rows[name].get("routable_reason"), rows[name].get("canary_failures")) for name in gone}
+
+    refusing.update(gone)
     for failures in (1, 2):
         rows, _ = refresh()
-        assert (rows[gone]["routable"], rows[gone]["canary_failures"]) == (True, failures)
+        assert states() == {(True, None, failures)}
     rows, _ = refresh()
-    assert (rows[gone]["routable"], rows[gone]["routable_reason"]) == (False, "provider-canary-failed")
+    assert {state[:2] for state in states()} == {(False, "provider-canary-failed")}
     for _ in range(2):
         rows, holds = refresh()
-    assert not holds and (rows[gone]["routable"], rows[gone]["routable_reason"]) == (False, "delisted-upstream")
+    assert not holds and {state[:2] for state in states()} == {(False, "delisted-upstream")}
     assert all(rows[name]["routable"] is True for name in listed)
