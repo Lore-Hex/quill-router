@@ -277,7 +277,11 @@ from trusted_router.storage_errors import (
     transient_store_error_types,
 )
 from trusted_router.storage_gcp_authorize import ReapPassResult
-from trusted_router.storage_gcp_io import spanner_rpc_budget, spanner_rpc_until
+from trusted_router.storage_gcp_io import (
+    shared_rpc_budget_remaining,
+    spanner_rpc_budget,
+    spanner_rpc_until,
+)
 from trusted_router.storage_gcp_request_records import AuthorizationDataError
 from trusted_router.storage_gcp_settle_outbox import (
     ENQ_EXISTS_TERMINAL,
@@ -6597,6 +6601,12 @@ def _fastpath_admission(
     if client is None:
         return None
     assert boot_kid is not None
+    left = shared_rpc_budget_remaining()
+    if left is not None and left < settings.fastpath_front_door_timeout_seconds:
+        # The caller may be gone before the answer comes, and the owner has made
+        # its hold by then: with the answer dropped, nobody could give it back.
+        logger.info("fastpath pilot passed over reason=time_left workspace_id=%s", workspace_id)
+        return None
     started = perf_counter()
     only_when_set: dict[str, Any] = {
         **({"ceiling": int(ceiling)} if ceiling else {}), **({"admission": admission} if admission else {})}

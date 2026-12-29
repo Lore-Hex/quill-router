@@ -441,10 +441,14 @@ belonged to no request: two hours later it paged as "TR Holds: released at
 expiry". A gateway says how long it still waits in `X-TR-Time-Left-Ms`, and
 the reserve's Spanner budget ends half a second before that, counted from the
 request's arrival at the process. The client's own second attempt of a call has
-what is left of that budget, a transaction with none left is rolled back
-instead of committed, and a front door is waited for no longer. A gateway that
-does not say so gets the whole budget, as before. What Cloud Run lets a request
-wait before the process has it is not counted.
+what is left of that budget. A commit whose time is over is not sent: its
+transaction is rolled back at once, whoever's budget it was, and a lease's hold
+is given back. With less time left than a front door may take
+(`TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS`) none is asked, since its owner holds
+before it answers and nobody could give a late answer's hold back; the reserve
+then makes its own. A gateway that does not say so gets the whole budget, as
+before. What Cloud Run lets a request wait before the process has it is not
+counted.
 
 **November 27: backpressure on new authorizations.** In the 17:14-17:15 UTC
 minute, 12 GCP instances served authorization traffic. 2,411 calls got a 429;

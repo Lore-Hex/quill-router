@@ -490,9 +490,10 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
                 )
         return response
 
-    # Registered last but one, therefore outermost in Starlette but for the
-    # authorize refusal log, which only watches. It never rejects or
-    # admits a request itself: the source limiter still counts framing errors.
+    # Outermost in Starlette but for the two registered after it, which only
+    # watch an authorize: when it arrived, and why it was refused. It never
+    # rejects or admits a request itself: the source limiter still counts
+    # framing errors.
     # It only prevents early auth/rate/read-only/404 responses from leaving an
     # unread request body on a reusable HTTP/1 backend connection, or from being
     # lost to the reset that closing over one sends.

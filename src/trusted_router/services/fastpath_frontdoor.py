@@ -37,8 +37,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
-from trusted_router.storage_gcp_io import shared_rpc_budget_remaining
-
 if TYPE_CHECKING:
     from trusted_router.storage_models import ApiKey
     from trusted_router.types import SettleOrigin
@@ -480,12 +478,7 @@ class FrontDoorClient:
             **({"Ceiling": int(ceiling)} if ceiling else {}),
             **({"Admission": admission} if admission else {}),
         }
-        # Not longer than the request's own time: an admission that comes after
-        # it could only be given back.
-        left = shared_rpc_budget_remaining()
-        answer = self._call(
-            "/v1/authorize", body, deadline=None if left is None else self._clock() + min(self._budget, left),
-        )
+        answer = self._call("/v1/authorize", body)
         if answer is None:
             return None
         status = answer.get("Status")
@@ -774,8 +767,6 @@ class FrontDoorClient:
         field that it does not know."""
         if self._clock() >= deadline:
             return None
-        # Its own time, whatever the caller has left: the list is every caller's,
-        # and one that failed is kept as it is until the next is due.
         serving = tuple(self._front_doors(self._budget))
         # Each cell's front doors, asked in turn from a start that moves on with
         # every call that has one to ask.

@@ -5351,7 +5351,7 @@
     "storage_gcp:SpannerStore.reserve_earnings_cashout.txn": "c9bb2c5a837c6a90cae7533db1eca0eb04a70fba0690783a89f27bdc7ae22ebc",
     "storage_gcp:SpannerStore.release_earnings_cashout.txn": "798b73004b1b89b98ca585a256b7f283e975ab9f526a2d110de5fdd891b47614",
     "storage_gcp:SpannerStore.ensure_earnings_account.txn": "3b8b24a33d9fd21c48fd2874d95cdb2180d64242ecb2319c151d41603bf75a20",
-    "storage_gcp:SpannerStore._authorize_gateway_leased.txn": "c0a34c1f51c7d3944cb515a18707baf190f513a2b3d995885d2d5b9e7bfc3a03",
+    "storage_gcp:SpannerStore._authorize_gateway_leased.txn": "bd025f8b6bf52d65517bdb436acad9e323460fca2608b18c4c8de68930810303",
     "storage_gcp:SpannerStore.typed_finalize_leased_result.txn": "3b6d9f316719ef9cf348c8facd8d2572e3661e992d7fa827744f4d37b2c1f89f",
     "storage_gcp:SpannerStore.typed_record_zero_reap_settle.txn": "329a0e541a6191f14bb09485dc2996f1c52c8d30a0869dfa8cdaf7e586e94f33",
     "storage_gcp:SpannerStore.list_trust_tier_workspace_ids": "23274f4aadb7fb256a7d77dceeb8cc3eea2a821cfc5b57bc85ef38e3c20c7d49",

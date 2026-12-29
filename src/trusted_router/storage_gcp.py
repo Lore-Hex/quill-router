@@ -198,10 +198,9 @@ from trusted_router.storage_gcp_email_blocks import SpannerEmailBlocks
 from trusted_router.storage_gcp_generations import SpannerGenerations
 from trusted_router.storage_gcp_group_buy import SpannerBedrockGroupBuy
 from trusted_router.storage_gcp_io import (
-    TXN_BUDGET_SECONDS,
     SpannerIO,
+    commit_never_sent,
     configure_spanner_rpc_deadlines,
-    remaining_rpc_budget,
     run_in_transaction_with_retry,
     spanner_rpc_budget,
 )
@@ -6176,20 +6175,21 @@ class SpannerStore(OperationalAnalyticsReads):
         # nothing of ours can have applied and a failure is the request's
         # alone. Once one has, a commit may have applied whatever the error
         # (a lost answer, a resent commit refused, a code that leaves the
-        # outcome open), and a later run's error proves nothing about it. The
-        # mark is conservative: a run can finish its statements and still
-        # send no commit (the call's RPC budget spent first, refused by the
-        # client locally); that failure reads back too, and its 503 keeps a
-        # hold nothing used. The lease guard reads first in each run, so the
-        # same mark decides its refusals and its failed reads: before any run
-        # finished its statements they are the request's alone, and the
-        # caller gives the hold back; after one has, an earlier run's commit
-        # may have applied before a census raised admit_floor or the lease
-        # retired, so our row is read back before deciding.
-        commit_could_be_sent = False
+        # outcome open), and a later run's error proves nothing about it. One
+        # failure does: a run can finish its statements and still send no
+        # commit (the call's RPC budget spent first), and says so
+        # (commit_never_sent): then only the runs before it count. The lease
+        # guard reads first in each run, so the same mark decides its
+        # refusals and its failed reads: before any run finished its
+        # statements they are the request's alone, and the caller gives the
+        # hold back; after one has, an earlier run's commit may have applied
+        # before a census raised admit_floor or the lease retired, so our row
+        # is read back before deciding.
+        commit_could_be_sent = earlier_commit_could_be_sent = False
 
         def txn(transaction: Any) -> None:
-            nonlocal commit_could_be_sent
+            nonlocal commit_could_be_sent, earlier_commit_could_be_sent
+            earlier_commit_could_be_sent = commit_could_be_sent
             if fastpath_lease_id is not None:
                 refusal = check_lease_admit_tx(
                     transaction,
@@ -6222,9 +6222,6 @@ class SpannerStore(OperationalAnalyticsReads):
                 ),
             ]
             execute_batch_dml(transaction, statements, [(1,)] * len(statements))
-            # With no time left the client sends no commit: this fails here,
-            # before the mark, and the caller gives the hold back.
-            remaining_rpc_budget(TXN_BUDGET_SECONDS)
             commit_could_be_sent = True
 
         def own_row() -> GatewayAuthorization | None:
@@ -6284,7 +6281,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 raise
             return replayed
         except Exception as exc:
-            if not commit_could_be_sent:
+            if not commit_could_be_sent or commit_never_sent(exc) and not earlier_commit_could_be_sent:
                 # No commit was sent, so nothing of ours applied: the caller
                 # gives the hold back (a transient error answers 503). This
                 # covers a failed lease guard read too.
