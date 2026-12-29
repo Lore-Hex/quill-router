@@ -3853,9 +3853,26 @@ fails every run).
 API key, and a watch that trips in a load run turns it off and holds it: then every
 check ends as `authorize_failed` with `authorized="off"`. Before the region's first
 node, and whenever that is what a check says, read its state and its hold, and why it
-was stopped. If that is over, audit it, and only if the audit exits 0 turn it on, from
-a serving node (`FUNDED` is all that it was ever granted, in microdollars, as in
-`fastpath-p1.md`):
+was stopped:
+
+```bash
+gcloud spanner databases execute-sql trusted-router \
+  --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low \
+  --sql="SELECT s.enabled, s.changed_at, h.reason, h.detail, h.held_at,
+                (SELECT f.held_at FROM tr_fastpath_workspace_hold f
+                 WHERE f.workspace_id = '*') AS all_stopped_at,
+                EXISTS (SELECT 1 FROM tr_fastpath_kill k
+                        WHERE k.kill_at = s.changed_at) AS off_by_disable_all
+         FROM tr_fastpath_workspace s
+         LEFT JOIN tr_fastpath_workspace_hold h ON h.workspace_id = s.workspace_id
+         WHERE s.workspace_id = '8b682b96-d8ef-4631-b0ee-bbf41816f1f8'"
+```
+
+With `all_stopped_at` set, `disable-all` has stopped every workspace; with
+`off_by_disable_all` true, this one was on until then. In either case leave it off, and
+go on in `fastpath-turn-off.md`. Without a `reason` it has no hold of its own. If what
+stopped it is over, audit it, and only if the audit exits 0 turn it on, from a serving
+node (`FUNDED` is all that it was ever granted, in microdollars, as in `fastpath-p1.md`):
 
 ```bash
 /opt/fastpath/fastpathctl -database $DB -funded $FUNDED audit 8b682b96-d8ef-4631-b0ee-bbf41816f1f8 &&
@@ -3863,9 +3880,13 @@ a serving node (`FUNDED` is all that it was ever granted, in microdollars, as in
 ```
 
 The first check after it can still say `off` or `busy`, until the nodes have read the
-switch and the workspace has its first lease.
+switch and the workspace has its first lease. Later, too, one `busy` is no
+fault. The workspace's lease ends every hour, and a check that comes in the second
+before the next one is granted says `busy`. So can a node's check as another joins
+the region or leaves it, while the owner of the workspace changes.
 
-After the first `us-east4` node starts, read its first passing lines:
+After each new `us-east4` node starts, read its first passing lines. Look for the new
+node's own name: the lines of another node, and the policy below, say nothing of it:
 
 ```bash
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-east4-" AND labels.unit="fastpath-check.service" AND jsonPayload.MESSAGE=~"^fastpath cell check: ok=true "' \
@@ -3892,15 +3913,20 @@ curl -sG -H "Authorization: Bearer $(gcloud auth print-access-token)" \
 
 **To stop the check**, as when the cell is given up (`docs/design/fast-admission-regions.md`
 section 7): its requests ask for a lease every minute, so no owner's lease goes idle
-and closes while it runs. On each node of `us-east4`:
+and closes while it runs. On each node of `us-east4`, first wait until this prints
+`inactive`, since the script that runs at a start of the machine sets the timer up:
+
+```bash
+systemctl show google-startup-scripts -p ActiveState --value
+```
+
+Then stop the timer:
 
 ```bash
 sudo systemctl disable --now fastpath-check.timer
 ```
 
-After a start of the machine, wait first until `systemctl show google-startup-scripts
--p ActiveState --value` prints `inactive`: its script sets the timer up. A check that is
-under way ends by itself within 45 seconds: wait a minute, and read
+A check that is under way ends by itself within 45 seconds: wait a minute, and read
 no newer line of either kind. The nodes themselves go on, since their auditors and
 stager still book and close what the cell has: none is stopped or taken out before
 its leases are closed and its records staged, in the design's order. Start or
