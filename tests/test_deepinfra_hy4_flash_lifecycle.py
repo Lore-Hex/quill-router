@@ -100,3 +100,16 @@ def test_the_subject_says_what_happens(
         Settings(), recipient="a@example.com", workspace_id="w", notices=[notice],
     )
     assert message.subject == subject
+
+
+def test_the_subject_counts_only_the_models_that_stop() -> None:
+    loses = retirement_notices.RouteImpact(("novita (Credits)",), ('no-store (provider.min_privacy="no_store")',), ())
+    stops = retirement_notices.RouteImpact((), (), ())
+    message = retirement_notices.build_retirement_notice_email(
+        Settings(), recipient="a@example.com", workspace_id="w", notices=[
+            retirement_notices.RouteNotice("r1", "deepinfra", _MODEL, _CUTOFF, loses),
+            retirement_notices.RouteNotice("r2", "deepinfra", "fixture/other", _CUTOFF, stops),
+        ],
+    )
+    assert message.subject == "Action needed: 1 model you use will stop working"
+    assert _MODEL in message.text_body and "last no-store route" in message.text_body
