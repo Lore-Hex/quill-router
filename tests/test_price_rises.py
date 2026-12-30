@@ -263,6 +263,9 @@ def test_a_kept_a_missing_and_a_tiered_price_were_not_just_read(tmp_path: Path) 
     flat = ModelPrice(77_000, 1)
     assert _waits_for_a_person(tmp_path, _read(flat, price_holds={MODEL: "kept"}), _spike())
     assert not _waits_for_a_person(tmp_path, _read(flat, price_holds={"z-ai/glm-5.2": "kept"}), _spike())
+    # Read from a page this time, by a reader that reads the other models from the API.
+    assert _waits_for_a_person(tmp_path, _read(flat, page_priced=frozenset({MODEL})), _spike())
+    assert not _waits_for_a_person(tmp_path, _read(flat, page_priced=frozenset({"z-ai/glm-5.2"})), _spike())
     assert _waits_for_a_person(tmp_path, _read(flat), _spike(Decimal("7.7E-8"), route=CACHED))
     tiers = ModelPrice(tiers=[PriceTier(200_000, 77_000, 1), PriceTier(None, 154_000, 2)])
     assert _waits_for_a_person(tmp_path, _read(tiers), _spike())
@@ -281,7 +284,7 @@ def test_every_rise_of_a_route_has_to_be_confirmed_and_other_failures_never_are(
     assert rises.waits("together", read, unknown) is unknown
 
 
-def test_every_price_feed_is_a_reader_that_reads_no_page() -> None:
+def test_every_price_feed_is_a_reader_that_reads_no_page_or_names_what_it_read_there() -> None:
     providers = Path(refresh.__file__).parent / "providers"
     assert PRICE_FEEDS <= set(refresh.PROVIDER_SLUGS)
     for slug in PRICE_FEEDS:
@@ -290,6 +293,8 @@ def test_every_price_feed_is_a_reader_that_reads_no_page() -> None:
         modules = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
         assert not names & {"fetch_html", "BeautifulSoup", "fetch_with_self_heal"}, slug
         assert not any((module or "").startswith("scripts.pricing.parsers") for module in modules), slug
+        named = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)}
+        assert "fetch_provider" not in names or "page_priced" in named, slug
 
 
 # --- The gate ------------------------------------------------------------------
