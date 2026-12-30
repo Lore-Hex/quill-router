@@ -4500,15 +4500,20 @@ def _of_step(step: int, compared: int, hours: int = 12, **more: int) -> list[str
 
 
 @pytest.mark.parametrize("step", [15, 17])
-@pytest.mark.parametrize(("hours", "compared", "held", "quiet"), [
-    (12, 0, 0, True), (12, 24, 0, True), (12, 25, 0, False), (24, 49, 0, True), (24, 50, 0, False), (48, 99, 0, True),
+@pytest.mark.parametrize(("hours", "compared", "held", "below", "quiet"), [
+    (12, 0, 0, 25, True), (12, 24, 0, 25, True), (12, 25, 0, 25, False), (13, 27, 0, 28, True), (13, 28, 0, 28, False),
+    (24, 49, 0, 50, True), (24, 50, 0, 50, False),
+    # A tenth's hundred is one, however long it took.
+    (60, 99, 0, 100, True), (60, 100, 0, 100, False),
     # One of the hundredth is in the line twice, and is one all the same.
-    (12, 24, 5, True),
+    (12, 24, 5, 25, True),
 ])
-def test_a_tenth_got_next_to_none_below_fifty_a_day(step: int, hours: int, compared: int, held: int, quiet: bool) -> None:
+def test_a_tenth_got_next_to_none_below_fifty_a_day(
+    step: int, hours: int, compared: int, held: int, below: int, quiet: bool,
+) -> None:
     found = _read_quiet(step, _of_step(step, compared, hours, held=held), hours)
     assert found["whole"] and not found["wrong"] and found["counts"] is quiet, found
-    assert (found["step_ends"], found["step_ends_below"], found["not_compared"]) == (compared, 50 * hours // 24, [])
+    assert (found["step_ends"], found["step_ends_below"], found["not_quiet"]) == (compared, below, [])
     assert found["quiet_tenth"] is True and found["served_least"] == found["held_back_least"] == 0
 
 
@@ -4522,16 +4527,17 @@ def test_a_tenth_whose_edge_never_had_one_of_the_step_is_quiet(step: int) -> Non
 
 
 @pytest.mark.parametrize("step", [15, 17])
-@pytest.mark.parametrize(("word", "known"), [("no_verdict", True), ("passed.not_marked", True), ("no_verdict", False), ("gap.not_taken", False)])
-def test_one_that_came_and_was_not_compared_is_no_quiet_tenth(step: int, word: str, known: bool) -> None:
+@pytest.mark.parametrize(("word", "known"), [
+    ("no_verdict", True), ("passed.settled", True), ("no_verdict", False), ("gap.not_taken", False), ("passed.price", False)])
+def test_one_that_ended_otherwise_is_no_quiet_tenth(step: int, word: str, known: bool) -> None:
     """Whether the edge had read whose it is, or ended before that. Nothing else tells it
     from a tenth that got none: the window is whole, and nothing in it is wrong."""
     lines = _of_step(step, 0, **{word: 1})
     lines = lines if known else _left_to_the_streams(lines, word)
-    said = [_apart(1, word, "gwa-1", of="settle")] if word != "passed.not_marked" else []
+    said = [_apart(1, word, "gwa-1", of="settle")] if word in comparison_day.SETTLE_APART_WORDS else []
     found = _read_quiet(step, [*lines, *said])
     assert found["whole"] and not found["wrong"] and found["step_ends"] == known, found
-    assert found["not_compared"] == [word] and not found["counts"]
+    assert found["not_quiet"] == [word] and not found["counts"]
 
 
 def _left_to_the_streams(lines: list[str], word: str) -> list[str]:
@@ -4542,11 +4548,23 @@ def _left_to_the_streams(lines: list[str], word: str) -> list[str]:
 
 
 @pytest.mark.parametrize("step", [15, 17])
+@pytest.mark.parametrize("word", ["passed.not_marked", "asked.failed"])
+def test_the_usual_ends_of_other_settles_leave_a_tenth_quiet(step: int, word: str) -> None:
+    lines = _left_to_the_streams(_of_step(step, 0, **{word: 1}), word)
+    found = _read_quiet(step, lines)
+    assert found["counts"] and found["ends"][word] == 1 and found["not_quiet"] == [], found
+
+
+@pytest.mark.parametrize("step", [15, 17])
 def test_what_stops_a_size_stops_a_quiet_tenth(step: int) -> None:
     """A stream's wrong end too; and a process that was ended by force, however well that is explained."""
     found = _read_quiet(step, _left_to_the_streams(_of_step(step, 0, **{"passed.no_rules": 1}), "passed.no_rules"))
     assert found["whole"] and found["wrong"] == {"passed.no_rules": 1} and not found["counts"], found
-    assert (found["step_ends"], found["not_compared"], found["ended_by_force"]) == (0, [], {})
+    assert (found["step_ends"], found["ended_by_force"]) == (0, {})
+    # One of the step's own that the edge answered: few, and an end that others have every day.
+    too_soon = _read_quiet(step, (_step_15 if step == 15 else _step_17)(1, 0, end=START + 12 * HOUR))
+    assert (too_soon["step_ends"], too_soon["not_quiet"], too_soon["counts"]) == (1, [], False), too_soon
+    assert too_soon["wrong"] == {f"{'messages' if step == 15 else 'not_streaming'}.answered": 1}
     stopped = [_line(START + at * MINUTE, "b2", of="settle", held_back={}, answered=5) for at in (-1, 1, 5)]
     assert _read_quiet(step, _of_step(step, 0))["counts"]
     ended = _read_quiet(step, [*_of_step(step, 0), *stopped], explained=("b2",))

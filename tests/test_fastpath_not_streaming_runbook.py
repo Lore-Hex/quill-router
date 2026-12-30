@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -397,48 +398,63 @@ def _routers_said(folder: Path, first: int, until: int) -> None:
         for at in range(first, until, 5 * MINUTE)), encoding="utf-8")
 
 
-def _changed_for_a_quiet_tenth() -> list[tuple[str, str, str]]:
-    """Of each item: the number of the close-off's command, and the flag that it takes, with its value."""
-    return [re.findall(r"^The command of (\d) takes `(--[a-z-]+)(?: (\d+))?`", item)[0] for item in _items(QUIET)]
+def _windows_of_a_quarter() -> list[list[str]]:
+    """The rows of the table: a window, its S and E, its items of the close-off, and what the commands of 2 and 4 also take."""
+    part = SECTION.split(QUIET, 1)[1].split("\n**", 1)[0]
+    rows = [[" ".join(cell.split()) for cell in line.strip().strip("|").split("|")] for line in part.splitlines() if line.startswith("|")]
+    assert rows[0] == ["Window", "S", "E", "Items", "2's command also takes", "4's command also takes"]
+    return rows[2:]
 
 
 @pytest.mark.parametrize("step", [15, 17])
-def test_a_quiet_tenth_is_closed_off_by_the_commands_with_what_is_written(tmp_path: Path, step: int) -> None:
-    """The two items name what the two commands of a size take in place of its numbers. With
-    it they pass a tenth that got none, and without it neither does; for step 15 with the
-    flag that its own section puts in the place of this one's."""
+def test_the_windows_of_a_quarter_are_read_by_the_commands_with_what_is_written(tmp_path: Path, step: int) -> None:
+    """The tenth got none of the step's: with what its row adds the two commands pass it,
+    and without it neither does. The quarter's adds nothing, so neither passes one that
+    got a tenth's hundred. Step 15's own section says which flag it puts in place of this one's."""
     messages = " ".join(RUNBOOK.split("\n## Claude-style requests (/v1/messages)\n", 1)[1].split("\n## ", 1)[0].split())
-    [(theirs, ours)] = re.findall(r"Pass `(--[a-z-]+)` in place of `(--[a-z-]+)`", messages)
-    [(second, *settles), (fourth, *held)] = _changed_for_a_quiet_tenth()
+    [(theirs, ours)] = re.findall(r"`(--[a-z-]+)` in place of `(--[a-z-]+)`", messages)
     close = _items("**A size is closed off**")
-    assert "comparison_day.py" in close[int(second) - 1] and "close_off.py held-back" in close[int(fourth) - 1]
+    assert "comparison_day.py" in close[2 - 1] and "close_off.py held-back" in close[4 - 1]
     read, hundredth = ([theirs if step == 15 and word == ours else word for word in _read_of(*names)]
                        for names in ((ours, "compared"), ("held-back", ours)))
-    assert _value(hundredth, "--short") == "0"
     start, _ = _window_of(read)
-    until = start + comparison_day.QUIET_TENTH_MS
+    until = start + comparison_day.DAY_MS
     read, hundredth = _with(read, end=_iso(until)), _with(hundredth, to=_iso(until))
+    tenth, _, quarter = _windows_of_a_quarter()
+
+    def codes(row: list[str]) -> tuple[int, int]:
+        added = [_apart(shlex.split(cell.strip("`"))) for cell in row[4:]]
+        size, held = _run_in(tmp_path, [*read, *added[0]]), _run_in(tmp_path, [*hundredth, *added[1]])
+        assert json.loads(size.stdout)["messages" if step == 15 else "not_streaming"] == "compared"
+        assert json.loads(held.stdout)["of"] == f"step={step}"
+        return size.returncode, held.returncode
+
     _a_window(tmp_path, read, each={"same": 0}, streams={"answered": 9000, "same": 300}, held=0)
     _routers_said(tmp_path, start + 5 * MINUTE, until)
-    for words, (name, value) in ((read, settles), (hundredth, held)):
-        plain = _run_in(tmp_path, words)
-        taken = _run_in(tmp_path, _with(words, **{name.removeprefix("--"): value or None}))
-        assert (plain.returncode, taken.returncode) == (1, 0), (plain, taken)
-    # A router that says nothing for long still fails it.
+    assert codes(tenth) == (0, 0) and codes(quarter) == (1, 1)
+    # A hundred, which a tenth with too few is closed off with after a day: too many for the one, too few for the other.
+    _a_window(tmp_path, read, each={"same": 50}, streams={"answered": 9000, "same": 300}, held=0)
+    lines = (tmp_path / "settles.log").read_text(encoding="utf-8")
+    (tmp_path / "settles.log").write_text(lines.replace("not_streaming=", f"{'messages' if step == 15 else 'not_streaming'}="), encoding="utf-8")
+    assert _run_in(tmp_path, [*read, "--tenth"]).returncode == 0
+    assert codes(tenth)[0] == codes(quarter)[0] == 1
+    # A router that says nothing for long still fails the tenth's.
     _routers_said(tmp_path, start + 60 * MINUTE, until)
-    assert _run_in(tmp_path, _with(hundredth, **{held[0].removeprefix("--"): held[1]})).returncode == 1
+    assert codes(tenth)[1] == 1
 
 
 def test_a_quarter_takes_a_quiet_tenths_place_and_leaves_no_record_out(monkeypatch: pytest.MonkeyPatch) -> None:
     part = SECTION.split(QUIET, 1)[1].split("\n**", 1)[0]
     first, following = re.findall(r"\(`(\d+)`\)", part)
-    assert (first, following) == ("25", "100") and re.findall(r"(\w+) `--tenth`", part) == ["without"]
+    assert (first, following) == ("25", "100")
     assert _published(_start_settings(monkeypatch, **{PERCENT: first})) == {**STREAMS, "fastpath_not_streaming_percent": 25}
-    # Each window begins where the one before it ends, and the item that closes records off is one of each's.
-    rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in part.splitlines() if line.startswith("| the ")]
-    windows = [(begins.split(",")[0], ends.split(",")[0], items.split(",")[0]) for begins, ends, items in rows]
-    assert windows == [("the tenth's S", "the tenth's E", "1 to 5"), ("the tenth's E", "the quarter's S", "3"),
-                       ("the quarter's S", "the quarter's E", "1 to 5")]
+    # Each window begins where the one before it ends, and 3, which closes the records off, is one of each's items.
+    rows = _windows_of_a_quarter()
+    assert [row[0] for row in rows] == ["tenth", "between", "quarter"]
+    assert [row[1] for row in rows[1:]] == [row[2] for row in rows[:-1]]
+    assert (rows[0][1], rows[-1][2]) == ("the tenth's S", "the quarter's E")
+    every = [str(n) for n in range(1, len(_items("**A size is closed off**")) + 1)]
+    assert [row[3].split(", ") for row in rows] == [every, ["3"], every]
     assert "records are closed off" in _items("**A size is closed off**")[3 - 1]
 
 

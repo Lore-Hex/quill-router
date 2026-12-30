@@ -142,12 +142,12 @@ What is checked:
   whether the first size of that step got next to none of its settles, so that a
   quarter may take its place (design section 8.1). It is no size that counts for the
   next one. The window is twelve hours or more, and in it the step's own ends, of
-  every kind together ("step_ends"), came to fewer than fifty a day
-  ("step_ends_below"), and nothing came that was not compared ("not_compared"): no end
-  of the step's own but "same", and of all settles no end with a line of its own, since
-  the edge may have it before it read whose it is. No process was ended by force,
-  explained or not, since what it had of the step's is not known. No least number is
-  asked, and all else is as of any size.
+  every kind together ("step_ends"), came to fewer than fifty a day and than a
+  tenth's hundred ("step_ends_below"). Of all settles there is no
+  end but QUIET_TENTH_ENDS, since the edge has many an end before it read whose the
+  settle is, and so in no step's count; any other is in "not_quiet". No process was
+  ended by force, explained or not, since what it had of the step's is not known. No
+  least number is asked, and all else is as of any size.
 - With --not-streaming WHAT, for --of settle --size alone, it is a size of step 17
   (docs/design/fast-admission-not-streaming.md), and its numbers are of the settles
   of requests that do not stream, which the edge's line has apart in
@@ -222,6 +222,9 @@ TENTH_SERVED_LEAST = 100
 # days for a tenth's hundred, and it takes half a day to say so of it.
 QUIET_TENTH_A_DAY = 50
 QUIET_TENTH_MS = 12 * 60 * 60 * 1000
+# What a settle that is none of the step's ends as when nothing is wrong with it: the edge
+# answered it, asked for its answer, compared it as the same, or read that it has no mark.
+QUIET_TENTH_ENDS = frozenset({"answered", "asked", "same", "passed.not_marked"})
 QUIET_TENTH_FOR = "--quiet-tenth is for a size with --not-streaming compared or --messages compared, and not with --tenth"
 EARLIER_MAX = 7
 FORCED = 5
@@ -1551,10 +1554,10 @@ def day(
         if quiet_tenth:
             # Of the step's own ends those of its hundredth are there twice.
             own = {word: n for word, n in (not_streaming_ends or messages_ends).items() if not word.startswith("held_back.")}
-            below = -(-QUIET_TENTH_A_DAY * (end - start) // DAY_MS)
-            not_compared = sorted((set(own) - {"same"}) | {word for word in ends if word.split(".")[0] in APART[of]})
-            quiet = sum(own.values()) < below and not not_compared and not forced
-            result.update({"quiet_tenth": True, "step_ends": sum(own.values()), "step_ends_below": below, "not_compared": not_compared})
+            below = min(-(-QUIET_TENTH_A_DAY * (end - start) // DAY_MS), TENTH_SERVED_LEAST)
+            not_quiet = sorted(word for word in ends if not {word, word.split(".")[0]} & QUIET_TENTH_ENDS)
+            quiet = sum(own.values()) < below and not not_quiet and not forced
+            result.update({"quiet_tenth": True, "step_ends": sum(own.values()), "step_ends_below": below, "not_quiet": not_quiet})
         result.update({
             "counts": (
                 whole

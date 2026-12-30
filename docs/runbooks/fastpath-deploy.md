@@ -5231,28 +5231,27 @@ settles compared (`served`) and asks nothing of the hundredth, and the next size
 then a half (`50`) rather than all (`100`), read without `--tenth`.
 
 **A tenth that gets next to none** of the step's requests may give its place to a
-quarter (`25`), when the owner says so (section 8.1 too). The quarter is no lower bar:
-it is read as any size, without `--tenth`, and all (`100`) comes next. Three windows are
-closed off then, by these of the numbered items of "A size is closed off", below:
+quarter (`25`), when the owner says so (section 8.1 too). The quarter is no lower bar: it
+is read as any size, and all (`100`) comes next. Three windows are closed off then, each
+by these of the numbered items of "A size is closed off", below:
 
-| From | To | Items |
-|---|---|---|
-| the tenth's S | the tenth's E, twelve hours or more later and before the change merges | 1 to 5, with the two changes below |
-| the tenth's E | the quarter's S, after its deploy | 3 |
-| the quarter's S | the quarter's E | 1 to 5 |
+| Window | S | E | Items | 2's command also takes | 4's command also takes |
+|---|---|---|---|---|---|
+| tenth | the tenth's S | the tenth's E | 1, 2, 3, 4, 5 | `--quiet-tenth` | `--need 0 --short 0` |
+| between | the tenth's E | the quarter's S | 3 | | |
+| quarter | the quarter's S | the quarter's E | 1, 2, 3, 4, 5 | | |
 
-For the tenth's window alone, in place of the numbers that 2 and 4 ask for:
+The tenth's E is twelve hours or more after its S, and before the change merges. With what
+the table adds, the tenth is asked for no numbers, and both commands still have to exit 0:
+nothing that stops a size is in its window, the step's own settles came to fewer than fifty
+a day, no settle ended in any way but the usual few (`not_quiet` names one that did), no
+process was ended by force, and a router reported all the time. A tenth that has more goes
+on to its hundred. If no record was timed between the two, that window is closed off
+from the tenth's S on instead.
 
-1. The command of 2 takes `--quiet-tenth`, and has to exit 0. Then nothing that stops a
-   size is in the window, the step's own settles came to fewer than fifty a day, nothing
-   came that was not compared (`not_compared`), and no process was ended by force. A
-   tenth that has more of them goes on to its hundred.
-2. The command of 4 takes `--need 0`, with its `--short` left at `0`, and has to exit 0.
-   It asks nothing of the hundredth then, but still that a router reported all the time.
-
-A request that was not marked, or got no ticket, is in none of these numbers. Python
-settles it as before the step, and a quarter that has too many of them can not fill its
-thousand.
+The edge counts a settle as the step's only when it is marked and has a ticket, so none of
+this says whether every request that should be is. That is as with any first size, and one
+that does not get its thousand is not closed off.
 
 **A size is closed off** a quarter of an hour or more after E:
 
