@@ -27,8 +27,9 @@ track_main=true. The rule, in order:
 1. The delivered release is the commit of the newest deploy.yml run on main
    that delivered a rollout, among its 20 newest successful runs. A
    successful run whose rollout was skipped as superseded delivered nothing.
-   Runs are read from the workflow's newest 100, whatever their branch or
-   state, and picked here (deploy_runs).
+   This rule and rules 5 to 7 read one listing of the workflow's newest runs
+   (deploy_runs), taken after main's head, so they cannot contradict each
+   other.
 2. Main's head is the delivered release: nothing is undelivered, so wait.
 3. The waiting snapshots are the commits main has beyond the delivered
    release whose subject starts with SNAPSHOT_SUBJECT_PREFIX. With none,
@@ -99,8 +100,9 @@ Otherwise it waits, naming which of them held it.
 
 Every answer the rule needs and cannot get is "unknown": a gh call that
 fails, or a listing of deploy runs that comes back empty, on every attempt
-(GH_RETRY_SECONDS), a commit id that is not 40 hex digits, a
-main that is not ahead of the delivered release, a commit list the API
+(GH_RETRY_SECONDS), a listed run without its id, state, branch or commit, no
+delivery among the DEPLOY_RUN_LIMIT newest runs, a commit id that is not 40
+hex digits, a main that is not ahead of the delivered release, a commit list the API
 truncated, a snapshot without a readable committer date, a run list of an
 unexpected shape. Then the reason goes to stderr, nothing goes to stdout and
 the exit code is 1. The workflow step fails where a person sees it, and the
@@ -149,8 +151,10 @@ CI_WORKFLOW = "ci.yml"
 # The check runs every hour, and one API blip must not turn the refresh run
 # red: a gh call without an answer is asked again after each of these waits.
 GH_RETRY_SECONDS: tuple[float, ...] = (5, 15, 40)
-# One page of the run listing, a few days of deploys.
-DEPLOY_RUN_LIMIT = 100
+# How many of the workflow's newest runs are listed: more than a week of
+# deploys. Failed runs and other branches count too, so this is far more than
+# the successful runs that are opened.
+DEPLOY_RUN_LIMIT = 300
 # How many successful runs are opened in search of one that delivered.
 DELIVERED_SEARCH_LIMIT = 20
 # The retry's pause and the clock (patched in tests).
@@ -328,8 +332,13 @@ def deploy_runs(repo: str) -> list[dict]:
                 "--json", "databaseId,status,conclusion,headSha,headBranch"], never_empty=True)
     if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
         raise Unknown("the deploy runs are not a list of runs")
-    if not all(isinstance(run.get("status"), str) and run["status"] for run in runs):
-        raise Unknown("a deploy run has no status")
+    # The rows are picked by these fields, so a row without one would drop out
+    # unseen: a delivery, a rollout in flight or main's own run.
+    for run in runs:
+        needed = ["databaseId", "status", "headBranch"] + ["conclusion"] * (run.get("status") == "completed")
+        if missing := [field for field in needed if not run.get(field)]:
+            raise Unknown(f"deploy run {run.get('databaseId')} has no {missing[0]}")
+        commit_sha(run.get("headSha"), f"the commit of deploy run {run['databaseId']}")
     return runs
 
 
@@ -338,11 +347,10 @@ def active_main_heads(runs: list[dict]) -> list[str]:
 
     heads: list[str] = []
     for run in runs:
-        if run["status"] == "completed" or run.get("headBranch") != MAIN_BRANCH:
+        if run["status"] == "completed" or run["headBranch"] != MAIN_BRANCH:
             continue
-        head = commit_sha(run.get("headSha"), f"the commit of active deploy run {run.get('databaseId')}")
-        if head not in heads:
-            heads.append(head)
+        if run["headSha"] not in heads:
+            heads.append(run["headSha"])
     return heads
 
 
@@ -357,31 +365,31 @@ def carries(lineage: object) -> bool:
     raise Unknown(f"the compare of the snapshot with an active run's commit has status {status}")
 
 
-def delivered_release(repo: str) -> str:
+def delivered_release(repo: str, runs: list[dict]) -> str:
     """The commit of the newest deploy run on main that delivered a rollout, among its newest successful runs."""
 
-    successful = [run for run in deploy_runs(repo) if run.get("headBranch") == MAIN_BRANCH
-                  and run["status"] == "completed" and run.get("conclusion") == "success"][:DELIVERED_SEARCH_LIMIT]
+    successful = [run for run in runs if run["headBranch"] == MAIN_BRANCH
+                  and run["status"] == "completed" and run["conclusion"] == "success"][:DELIVERED_SEARCH_LIMIT]
     for run in successful:  # newest first
-        if not run.get("databaseId"):
-            raise Unknown("a successful deploy run has no id")
         details = _gh(["run", "view", str(run["databaseId"]), "--repo", repo, "--json", "jobs"])
         if not isinstance(details, dict) or not isinstance(details.get("jobs"), list):
             raise Unknown(f"the jobs of deploy run {run['databaseId']} are not a list")
         if delivered(details["jobs"]):
-            return commit_sha(run.get("headSha"), f"the commit of delivered deploy run {run['databaseId']}")
+            return run["headSha"]
     raise Unknown(f"none of the {len(successful)} newest successful deploy runs on main delivered a rollout")
 
 
 def runs_of_head(runs: list[dict], main_sha: str) -> tuple[list[dict], str]:
     """The deploy runs of main's head and a summary of their states."""
 
-    of_head = [run for run in runs if run.get("headSha") == main_sha]
-    states = ", ".join(f"{run.get('databaseId')} {run['status']} {run.get('conclusion') or '-'}" for run in of_head)
+    of_head = [run for run in runs if run["headSha"] == main_sha]
+    states = ", ".join(f"{run['databaseId']} {run['status']} {run.get('conclusion') or '-'}" for run in of_head)
     return of_head, states
 
 
-def fast_path(repo: str, main_sha: str, waited: str, changes: list[str] | None, note: str) -> tuple[str, str]:
+def fast_path(
+    repo: str, runs: list[dict], main_sha: str, waited: str, changes: list[str] | None, note: str,
+) -> tuple[str, str]:
     """A snapshot younger than the limit: DISPATCH only for a protective change and when (a)-(c) allow it."""
 
     if changes is None:
@@ -390,7 +398,6 @@ def fast_path(repo: str, main_sha: str, waited: str, changes: list[str] | None, 
         return WAIT, f"{waited}; not protective ({note}), so a rollout may still carry it"
     shown = ", ".join(changes[:5]) + (f" and {len(changes) - 5} more" if len(changes) > 5 else "")
     protective = f"{waited}; protective ({shown})"
-    runs = deploy_runs(repo)  # read after main's head, so a run of that head is in it
     of_head, states = runs_of_head(runs, main_sha)
     if any(run["status"] != "completed" for run in of_head):
         return WAIT, f"{protective}, and a deploy run of main's head {main_sha[:9]} is in flight ({states}): it carries it"
@@ -415,9 +422,12 @@ def decide(repo: str, now: float) -> tuple[str, str]:
     and main's head already had its one deploy.
     """
 
-    shipped = delivered_release(repo)
     head = _gh(["api", f"repos/{repo}/commits/{MAIN_BRANCH}"])
     main_sha = commit_sha(head.get("sha") if isinstance(head, dict) else None, "main's head")
+    # After main's head: a delivery takes far longer than these two reads, so
+    # what the listing shows as delivered is on that main.
+    runs = deploy_runs(repo)
+    shipped = delivered_release(repo, runs)
     compare = _gh(["api", f"repos/{repo}/compare/{shipped}...{main_sha}"])
     commits = undelivered_commits(compare)
     if not commits:
@@ -431,8 +441,7 @@ def decide(repo: str, now: float) -> tuple[str, str]:
     if not waited_too_long(committed, now):
         if not isinstance(compare, dict):  # undelivered_commits already refused anything else
             raise Unknown("the compare of the delivered release with main is not an object")
-        return fast_path(repo, main_sha, waited, *protective_changes(compare, now))
-    runs = deploy_runs(repo)  # read after main's head, so a run of that head is in it
+        return fast_path(repo, runs, main_sha, waited, *protective_changes(compare, now))
     of_head, states = runs_of_head(runs, main_sha)
     if any(run["status"] != "completed" for run in of_head):
         return WAIT, (f"{waited}, and a deploy run of main's head {main_sha[:9]} is in flight ({states}): "

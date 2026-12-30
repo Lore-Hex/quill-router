@@ -42,7 +42,7 @@ SKIPPED_ROLLOUT = {"jobs": [{"name": "gate-on-ci", "conclusion": "success"},
 # The gh calls, written out: the tests pin what is asked, not only how often.
 # No --branch, --status or --commit: GitHub's filtered listings can be out of date.
 RUNS = ["run", "list", "--repo", REPO, "--workflow", "deploy.yml",
-        "--limit", "100", "--json", "databaseId,status,conclusion,headSha,headBranch"]
+        "--limit", "300", "--json", "databaseId,status,conclusion,headSha,headBranch"]
 HEAD = ["api", f"repos/{REPO}/commits/main"]
 
 
@@ -97,8 +97,9 @@ def world(
     return answers
 
 
-def active_run(head: str = RUN_HEAD, run_id: int = 77, status: str = "in_progress", branch: str = "main") -> dict:
-    return {"databaseId": run_id, "status": status, "headSha": head, "headBranch": branch}
+def active_run(head: str = RUN_HEAD, run_id: int = 77, status: str = "in_progress", branch: str = "main",
+               conclusion: str = "") -> dict:
+    return {"databaseId": run_id, "status": status, "conclusion": conclusion, "headSha": head, "headBranch": branch}
 
 
 @dataclass
@@ -138,9 +139,14 @@ def decide(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     return run
 
 
-TO_COMPARE = [RUNS, view(31), HEAD, compare(DELIVERED, MAIN)]
-# Read again after main's head: its own runs and every run in flight, from one listing.
-TO_ACTIVE = [*TO_COMPARE, RUNS]
+def reads(*opened: int) -> list[list[str]]:
+    """The calls up to the compare; OPENED are successful runs that turned out to deliver nothing."""
+
+    return [HEAD, RUNS, *[view(run_id) for run_id in opened], view(31), compare(DELIVERED, MAIN)]
+
+
+# One listing answers every question about runs, so no rule after the compare lists them again.
+TO_COMPARE = reads()
 
 
 def assert_waits(outcome: Outcome, calls: list[list[str]]) -> None:
@@ -188,7 +194,7 @@ def test_waits_when_main_is_the_delivered_release(decide) -> None:
         key(HEAD): {"sha": DELIVERED},
         key(compare(DELIVERED, DELIVERED)): {"status": "identical", "total_commits": 0, "commits": []},
     }
-    assert_waits(decide(answers), [RUNS, view(31), HEAD, compare(DELIVERED, DELIVERED)])
+    assert_waits(decide(answers), [HEAD, RUNS, view(31), compare(DELIVERED, DELIVERED)])
 
 
 def test_waits_when_no_undelivered_commit_is_a_snapshot(decide) -> None:
@@ -210,13 +216,13 @@ def test_waits_for_a_young_snapshot(decide) -> None:
 
 
 def test_the_limit_itself_dispatches_and_one_second_less_waits(decide) -> None:
-    assert_dispatches(decide(world([CODE, snapshot(LIMIT)])), TO_ACTIVE)
+    assert_dispatches(decide(world([CODE, snapshot(LIMIT)])), TO_COMPARE)
     assert_waits(decide(world([CODE, snapshot(LIMIT - 1)])), TO_COMPARE)
 
 
 def test_dispatches_for_an_old_snapshot_no_run_carries(decide) -> None:
     outcome = decide(world())
-    assert_dispatches(outcome, TO_ACTIVE)
+    assert_dispatches(outcome, TO_COMPARE)
     assert f"snapshot {SNAPSHOT[:9]} has waited 5.0 h" in outcome.stderr
 
 
@@ -227,23 +233,23 @@ def head_run(status: str, conclusion: str | None = None, run_id: int = 88) -> di
 @pytest.mark.parametrize("status", ["queued", "in_progress", "waiting", "requested", "pending"])
 def test_waits_while_a_deploy_run_of_main_s_head_is_in_flight(decide, status: str) -> None:
     outcome = decide(world(head_runs=[head_run(status)]))
-    assert_waits(outcome, TO_ACTIVE)
+    assert_waits(outcome, TO_COMPARE)
     assert f"a deploy run of main's head {MAIN[:9]} is in flight (88 {status} -)" in outcome.stderr
 
 
-@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "success", "skipped", "timed_out", None])
-def test_is_stuck_when_every_deploy_run_of_main_s_head_completed(decide, conclusion: str | None) -> None:
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "success", "skipped", "timed_out"])
+def test_is_stuck_when_every_deploy_run_of_main_s_head_completed(decide, conclusion: str) -> None:
     # A deploy of this head was tried and delivered nothing. No second
     # dispatch (one per main head), and no quiet wait either: the step fails.
     answers = world(head_runs=[head_run("completed", conclusion)])
-    calls = TO_ACTIVE
+    calls = TO_COMPARE
     if conclusion == "success":  # opened in search of the delivered release: its rollout was skipped
         answers[key(view(88))] = SKIPPED_ROLLOUT
-        calls = [RUNS, view(88), *TO_ACTIVE[1:]]
+        calls = reads(88)
     outcome = decide(answers)
     assert_stuck(outcome, calls)
     assert f"snapshot {SNAPSHOT[:9]} has waited 5.0 h (limit 4 h), no active deploy run carries it" in outcome.stderr
-    assert (f"every deploy run of main's head {MAIN[:9]} completed (88 completed {conclusion or '-'}) "
+    assert (f"every deploy run of main's head {MAIN[:9]} completed (88 completed {conclusion}) "
             "without becoming the delivered release") in outcome.stderr
 
 
@@ -254,19 +260,19 @@ def test_an_older_run_that_carries_the_snapshot_comes_before_stuck(decide, concl
     done = [head_run("completed", conclusion)]
     for status in ("ahead", "identical"):
         outcome = decide(world(head_runs=done, active=[active_run()], lineage={RUN_HEAD: status}))
-        assert_waits(outcome, [*TO_ACTIVE, compare(SNAPSHOT, RUN_HEAD)])
+        assert_waits(outcome, [*TO_COMPARE, compare(SNAPSHOT, RUN_HEAD)])
         assert f"an active deploy run of {RUN_HEAD[:9]} carries it" in outcome.stderr
     for status in ("behind", "diverged"):
         outcome = decide(world(head_runs=done, active=[active_run()], lineage={RUN_HEAD: status}))
-        assert_stuck(outcome, [*TO_ACTIVE, compare(SNAPSHOT, RUN_HEAD)])
+        assert_stuck(outcome, [*TO_COMPARE, compare(SNAPSHOT, RUN_HEAD)])
 
 
 def test_one_run_in_flight_among_completed_ones_is_the_carrier(decide) -> None:
     for runs in ([head_run("completed", "failure", 87), head_run("queued")],
                  [head_run("in_progress"), head_run("completed", "cancelled", 87)]):
-        assert_waits(decide(world(head_runs=runs)), TO_ACTIVE)
+        assert_waits(decide(world(head_runs=runs)), TO_COMPARE)
     outcome = decide(world(head_runs=[head_run("completed", "failure", 87), head_run("completed", "cancelled")]))
-    assert_stuck(outcome, TO_ACTIVE)
+    assert_stuck(outcome, TO_COMPARE)
     assert "(87 completed failure, 88 completed cancelled)" in outcome.stderr
 
 
@@ -278,29 +284,29 @@ def test_a_young_snapshot_waits_whatever_became_of_main_s_head(decide) -> None:
 @pytest.mark.parametrize("status", ["ahead", "identical"])
 def test_waits_when_an_active_run_carries_the_snapshot(decide, status: str) -> None:
     outcome = decide(world(active=[active_run()], lineage={RUN_HEAD: status}))
-    assert_waits(outcome, [*TO_ACTIVE, compare(SNAPSHOT, RUN_HEAD)])
+    assert_waits(outcome, [*TO_COMPARE, compare(SNAPSHOT, RUN_HEAD)])
     assert f"an active deploy run of {RUN_HEAD[:9]} carries it" in outcome.stderr
 
 
 @pytest.mark.parametrize("status", ["behind", "diverged"])
 def test_dispatches_when_the_active_run_is_of_a_commit_without_the_snapshot(decide, status: str) -> None:
     outcome = decide(world(active=[active_run()], lineage={RUN_HEAD: status}))
-    assert_dispatches(outcome, [*TO_ACTIVE, compare(SNAPSHOT, RUN_HEAD)])
+    assert_dispatches(outcome, [*TO_COMPARE, compare(SNAPSHOT, RUN_HEAD)])
 
 
 def test_only_runs_on_main_that_have_not_completed_are_carriers_and_each_commit_is_asked_once(decide) -> None:
     other = "9" * 40
     active = [
-        active_run("1" * 40, 70, status="completed"),  # done: carries nothing any more
+        active_run("1" * 40, 70, status="completed", conclusion="failure"),  # done: carries nothing any more
         active_run("2" * 40, 71, branch="hotfix"),  # not a rollout of main
         active_run(RUN_HEAD, 72, status="queued"),
         active_run(RUN_HEAD, 73, status="in_progress"),  # the same commit again
         active_run(other, 74, status="waiting"),
     ]
     outcome = decide(world(active=active, lineage={RUN_HEAD: "behind", other: "ahead"}))
-    assert_waits(outcome, [*TO_ACTIVE, compare(SNAPSHOT, RUN_HEAD), compare(SNAPSHOT, other)])
+    assert_waits(outcome, [*TO_COMPARE, compare(SNAPSHOT, RUN_HEAD), compare(SNAPSHOT, other)])
     outcome = decide(world(active=active, lineage={RUN_HEAD: "behind", other: "diverged"}))
-    assert_dispatches(outcome, [*TO_ACTIVE, compare(SNAPSHOT, RUN_HEAD), compare(SNAPSHOT, other)])
+    assert_dispatches(outcome, [*TO_COMPARE, compare(SNAPSHOT, RUN_HEAD), compare(SNAPSHOT, other)])
 
 
 def test_the_older_of_two_waiting_snapshots_decides(decide) -> None:
@@ -310,7 +316,7 @@ def test_the_older_of_two_waiting_snapshots_decides(decide) -> None:
     answers = world(commits, active=[active_run()])
     answers[key(compare(older, RUN_HEAD))] = {"status": "behind"}
     outcome = decide(answers)
-    assert_dispatches(outcome, [*TO_ACTIVE, compare(older, RUN_HEAD)])
+    assert_dispatches(outcome, [*TO_COMPARE, compare(older, RUN_HEAD)])
     assert f"snapshot {older[:9]} has waited 5.0 h" in outcome.stderr
     # Both young: the older one is still inside the limit.
     assert_waits(decide(world([snapshot(3600), snapshot(LIMIT - 1, older), CODE])), TO_COMPARE)
@@ -323,7 +329,7 @@ def test_a_successful_run_whose_rollout_was_skipped_is_not_the_delivered_release
     answers[key(view(41))] = SKIPPED_ROLLOUT
     outcome = decide(answers)
     # The compare starts at run 31's commit, and run 21 is never read.
-    assert_dispatches(outcome, [RUNS, view(41), view(31), HEAD, compare(DELIVERED, MAIN), RUNS])
+    assert_dispatches(outcome, reads(41))
 
 
 def test_only_a_successful_run_on_main_can_be_the_delivered_release(decide) -> None:
@@ -332,7 +338,7 @@ def test_only_a_successful_run_on_main_can_be_the_delivered_release(decide) -> N
     answers[key(RUNS)] = [successful(61, status="completed", conclusion="failure"),
                           successful(62, conclusion="cancelled"),
                           successful(63, headBranch="hotfix"), successful()]
-    assert_dispatches(decide(answers), TO_ACTIVE)
+    assert_dispatches(decide(answers), TO_COMPARE)
 
 
 def test_the_search_for_a_delivered_release_opens_at_most_twenty_successful_runs(decide) -> None:
@@ -342,16 +348,16 @@ def test_the_search_for_a_delivered_release_opens_at_most_twenty_successful_runs
     views = [view(run["databaseId"]) for run in newer]
     failed = [successful(200 + n, "7" * 40, conclusion="failure") for n in range(30)]
     answers[key(RUNS)] = [*failed, *newer, successful()]  # the 20th successful run delivered
-    assert_dispatches(decide(answers), [RUNS, *views, *TO_ACTIVE[1:]])
+    assert_dispatches(decide(answers), reads(*[run["databaseId"] for run in newer]))
     answers |= {key(RUNS): [successful(120, "7" * 40), *newer, successful()], key(view(120)): SKIPPED_ROLLOUT}
     outcome = decide(answers)
     assert_unknown(outcome)
-    assert outcome.calls == [RUNS, view(120), *views]
+    assert outcome.calls == [HEAD, RUNS, view(120), *views]
     assert "none of the 20 newest successful deploy runs on main delivered a rollout" in outcome.stderr
 
 
-ALL_CALLS = [*TO_ACTIVE, compare(SNAPSHOT, RUN_HEAD)]
-CALL_IDS = ["runs", "run-view", "main-head", "compare", "runs-again", "lineage"]
+ALL_CALLS = [*TO_COMPARE, compare(SNAPSHOT, RUN_HEAD)]
+CALL_IDS = ["main-head", "runs", "run-view", "compare", "lineage"]
 WAITS = [5, 15, 40]
 
 
@@ -359,18 +365,10 @@ def reaches_every_call() -> dict[str, object]:
     return world(active=[active_run()], lineage={RUN_HEAD: "behind"})
 
 
-def faulty(call: int, fault: object, times: int) -> dict[str, list[object]]:
-    """ALL_CALLS[call] answers FAULT that many times first; the same call made earlier in the rule is answered."""
-
-    asked = ALL_CALLS[call]
-    earlier = ALL_CALLS[:call].count(asked)
-    return {key(asked): [reaches_every_call()[key(asked)]] * earlier + [fault] * times}
-
-
 @pytest.mark.parametrize("failing", range(len(ALL_CALLS)), ids=CALL_IDS)
 def test_each_gh_call_that_never_answers_is_unknown(decide, failing: int) -> None:
     assert_dispatches(decide(reaches_every_call()), ALL_CALLS)
-    outcome = decide(reaches_every_call(), first=faulty(failing, None, 4))
+    outcome = decide(reaches_every_call(), first={key(ALL_CALLS[failing]): [None] * 4})
     assert_unknown(outcome)
     # Asked four times over a minute, and nothing after it.
     assert outcome.calls == [*ALL_CALLS[:failing], *[ALL_CALLS[failing]] * 4]
@@ -380,35 +378,27 @@ def test_each_gh_call_that_never_answers_is_unknown(decide, failing: int) -> Non
 
 @pytest.mark.parametrize("failing", range(len(ALL_CALLS)), ids=CALL_IDS)
 def test_a_gh_call_that_answers_on_its_fourth_attempt_is_used(decide, failing: int) -> None:
-    outcome = decide(reaches_every_call(), first=faulty(failing, None, 3))
+    outcome = decide(reaches_every_call(), first={key(ALL_CALLS[failing]): [None] * 3})
     assert_dispatches(outcome, [*ALL_CALLS[:failing], *[ALL_CALLS[failing]] * 4, *ALL_CALLS[failing + 1:]])
     assert outcome.sleeps == WAITS
 
 
-LISTINGS = [n for n, call in enumerate(ALL_CALLS) if call == RUNS]
+LISTING = ALL_CALLS.index(RUNS)
 
 
-@pytest.mark.parametrize("listing", LISTINGS)
-def test_an_empty_listing_of_deploy_runs_is_asked_again(decide, listing: int) -> None:
+@pytest.mark.parametrize("faults", [[[]], [[], None, []]], ids=["empty", "empty-and-failed"])
+def test_an_empty_listing_of_deploy_runs_is_asked_again(decide, faults: list) -> None:
     # Refresh run 52783013540 (2026-12-30): GitHub listed none of 2,468
     # successful deploys, and the one empty answer failed the whole refresh.
-    # The same emptiness in the second read would say that nothing is in flight.
-    assert len(LISTINGS) == 2
-    outcome = decide(reaches_every_call(), first=faulty(listing, [], 1))
-    assert_dispatches(outcome, [*ALL_CALLS[:listing], RUNS, *ALL_CALLS[listing:]])
-    assert outcome.sleeps == WAITS[:1]
-    # A failed call and an empty answer share the same attempts.
-    mixed = faulty(listing, [], 1)
-    mixed[key(RUNS)] += [None, []]
-    assert_dispatches(decide(reaches_every_call(), first=mixed),
-                      [*ALL_CALLS[:listing], *[RUNS] * 3, *ALL_CALLS[listing:]])
+    outcome = decide(reaches_every_call(), first={key(RUNS): faults})
+    assert_dispatches(outcome, [*ALL_CALLS[:LISTING], *[RUNS] * len(faults), *ALL_CALLS[LISTING:]])
+    assert outcome.sleeps == WAITS[:len(faults)]
 
 
-@pytest.mark.parametrize("listing", LISTINGS)
-def test_a_listing_of_deploy_runs_that_stays_empty_is_unknown(decide, listing: int) -> None:
-    outcome = decide(reaches_every_call(), first=faulty(listing, [], 4))
+def test_a_listing_of_deploy_runs_that_stays_empty_is_unknown(decide) -> None:
+    outcome = decide(reaches_every_call(), first={key(RUNS): [[]] * 4})
     assert_unknown(outcome)
-    assert outcome.calls == [*ALL_CALLS[:listing], *[RUNS] * 4]
+    assert outcome.calls == [HEAD, *[RUNS] * 4]
     assert outcome.sleeps == WAITS
     assert "gh run list listed nothing in 4 attempts" in outcome.stderr
 
@@ -442,9 +432,11 @@ def snapshot_with(**commit_fields: object) -> dict:
 UNKNOWNS: dict[str, dict[str, object]] = {
     "the deploy runs are not a list": changed(RUNS, {"message": "Not Found"}),
     "a deploy run is not an object": changed(RUNS, [successful(), 77]),
-    "a deploy run has no status": changed(RUNS, [{"databaseId": 88, "headSha": MAIN, "conclusion": None}, successful()]),
-    "a deploy run has an empty status": changed(RUNS, [successful(), successful(88, MAIN, status="")]),
-    "a deploy run has a null status": changed(RUNS, [successful(), successful(88, MAIN, status=None)]),
+    # A row the rule cannot place is never skipped, wherever it is listed.
+    **{f"a deploy run's {name} is {value!r}": changed(RUNS, [successful(88, MAIN, **{name: value}), successful()])
+       for name in ("databaseId", "status", "conclusion", "headBranch", "headSha") for value in (None, "")},
+    "an old deploy run has no commit": changed(RUNS, [successful(), successful(21, headSha=None)]),
+    "a run in flight has no branch": changed(RUNS, [active_run(branch=""), successful()]),
     "no successful run": changed(RUNS, [successful(conclusion="failure")]),
     "no successful run delivered": changed(view(31), SKIPPED_ROLLOUT),
     "a successful run without an id": changed(RUNS, [successful(databaseId=None)]),
@@ -674,7 +666,7 @@ def test_the_step_end_to_end_dispatches_for_a_snapshot_that_waited_too_long(tmp_
     now = time.time()
     run = _step_with_the_real_check(tmp_path, world([CODE, snapshot(LIMIT + 600, now=now)]))
     assert run.code == 0, run.output
-    assert run.gh == [*TO_ACTIVE, DISPATCH_ARGV]
+    assert run.gh == [*TO_COMPARE, DISPATCH_ARGV]
     assert "price_snapshot_deploy: dispatch: " in run.output
 
 
@@ -691,7 +683,7 @@ def test_the_step_end_to_end_fails_without_a_dispatch_on_an_unknown(tmp_path: Pa
     answers[key(HEAD)] = {"sha": "main"}
     run = _step_with_the_real_check(tmp_path, answers)
     assert run.code != 0, run.output
-    assert run.gh == [RUNS, view(31), HEAD]
+    assert run.gh == [HEAD]
     assert "price_snapshot_deploy: unknown: main's head is not a 40-hex commit id" in run.output
 
 
@@ -709,7 +701,7 @@ def ci_runs(sha: str = MAIN) -> list[str]:
 
 
 GREEN = [{"databaseId": 501, "status": "completed", "conclusion": "success", "event": "workflow_dispatch"}]
-FAST = [*TO_ACTIVE, ci_runs()]
+FAST = [*TO_COMPARE, ci_runs()]
 
 
 def event(kind: str, model: str = "google/gemma-3-27b-it", *, endpoint: str | None = "google/gemma-3-27b-it@nextbit-eu/prepaid",
@@ -768,7 +760,7 @@ def test_a_price_only_snapshot_waits_for_the_limit(decide) -> None:
         assert_waits(outcome, TO_COMPARE)
         assert "not protective" in outcome.stderr
     # At the limit the old rule dispatches it, without the fast path's CI read.
-    assert_dispatches(decide(fast_world([PRICES_FILE], age=LIMIT)), TO_ACTIVE)
+    assert_dispatches(decide(fast_world([PRICES_FILE], age=LIMIT)), TO_COMPARE)
 
 
 def test_a_mixed_snapshot_dispatches_at_once(decide) -> None:
@@ -843,16 +835,16 @@ def test_no_fast_dispatch_while_any_deploy_run_on_main_is_in_flight(decide) -> N
     # Rate limit: hourly protective snapshots coalesce behind the rollout in flight, whatever its commit.
     for run in (active_run(), active_run("1" * 40, 70, status="queued"), active_run(DELIVERED, 71, status="waiting")):
         outcome = decide(fast_world([history_file(HOLD)], active=[run]))
-        assert_waits(outcome, TO_ACTIVE)
+        assert_waits(outcome, TO_COMPARE)
         assert "coalesces into the next rollout" in outcome.stderr
     # A completed run, or a run of another branch, holds nothing back.
-    done = [active_run(status="completed"), active_run("2" * 40, 72, branch="hotfix")]
+    done = [active_run(status="completed", conclusion="failure"), active_run("2" * 40, 72, branch="hotfix")]
     assert_dispatches(decide(fast_world([history_file(HOLD)], active=done)), FAST)
 
 
 def test_no_fast_dispatch_while_a_deploy_run_of_main_s_head_is_in_flight(decide) -> None:
     outcome = decide(fast_world([history_file(HOLD)], head_runs=[head_run("in_progress")]))
-    assert_waits(outcome, TO_ACTIVE)
+    assert_waits(outcome, TO_COMPARE)
     assert "is in flight (88 in_progress -): it carries it" in outcome.stderr
 
 
@@ -863,7 +855,7 @@ def test_the_fast_path_keeps_one_dispatch_per_head(decide, conclusion: str) -> N
         table = fast_world([history_file(HOLD)], age=age, head_runs=[head_run("completed", conclusion)])
         return table | {key(view(88)): SKIPPED_ROLLOUT}
 
-    calls = [RUNS, view(88), *TO_ACTIVE[1:]] if conclusion == "success" else TO_ACTIVE
+    calls = reads(88) if conclusion == "success" else TO_COMPARE
     outcome = decide(answers(YOUNG))
     assert_waits(outcome, calls)
     assert "already had its one automatic deploy" in outcome.stderr
@@ -905,7 +897,7 @@ def test_unreadable_ci_runs_are_unknown(decide, runs: object) -> None:
 def test_a_ci_read_that_never_answers_is_unknown(decide) -> None:
     outcome = decide(fast_world([history_file(HOLD)]), first={key(ci_runs()): [None] * 4})
     assert_unknown(outcome)
-    assert outcome.calls == [*TO_ACTIVE, *[ci_runs()] * 4]
+    assert outcome.calls == [*TO_COMPARE, *[ci_runs()] * 4]
 
 
 def test_the_step_end_to_end_dispatches_a_young_protective_snapshot(tmp_path: Path) -> None:

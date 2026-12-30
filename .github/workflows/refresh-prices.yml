@@ -401,20 +401,23 @@ jobs:
           # Not `--branch main`: GitHub answers a filtered listing from a
           # search whose index can lag (2026-12-30: for half an hour, missing
           # the newest runs or all of them). This run is itself one of them,
-          # so a listing without it is out of date and is asked again.
-          for attempt in 1 2 3 4; do
-            trusted=$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow refresh-prices.yml \
-              --limit 100 --json databaseId,event,headBranch \
-              --jq '[.[] | select(.headBranch == "main" and (.event == "schedule" or .event == "workflow_dispatch")) | .databaseId]')
-            if [[ "${trusted}" =~ [^0-9]"${GITHUB_RUN_ID}"[^0-9] ]]; then
+          # so a listing without it is out of date and is asked again. An
+          # older saved state is never used: it could revive a quarantine, or
+          # confirm a price rise that a later refresh saw end.
+          trusted=""
+          for pause in 10 20 30 0; do
+            listing=$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow refresh-prices.yml \
+              --limit 100 --json databaseId,event,headBranch) || listing="[]"
+            if jq -e --argjson run "${GITHUB_RUN_ID}" 'any(.[]; .databaseId == $run)' <<<"${listing}" >/dev/null; then
+              trusted=$(jq -c '[.[] | select(.headBranch == "main" and (.event == "schedule" or .event == "workflow_dispatch")) | .databaseId]' <<<"${listing}")
               break
             fi
-            if [ "${attempt}" = 4 ]; then
-              echo "::warning title=Run listing out of date::GitHub's listing of refresh runs lacks this run; the saved quarantine may be an older one"
-              break
-            fi
-            sleep $((attempt * 10))
+            sleep "${pause}"
           done
+          if [ -z "${trusted}" ]; then
+            echo "::warning title=Quarantine state unreadable::GitHub's listing of refresh runs failed or lacks this run; this run quarantines nothing"
+            exit 1
+          fi
           run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=price-quarantine&per_page=50" \
             --jq "${trusted} as \$trusted | [.artifacts[] | select((.expired | not)
                     and .workflow_run.id != ${GITHUB_RUN_ID}

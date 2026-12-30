@@ -2710,16 +2710,17 @@ def test_the_waiting_price_rises_travel_with_the_quarantine_to_the_next_run(
     (bin_dir / "uv").write_text("#!/bin/sh\n")
     # The artifact holds the saved files, whichever there are, without their directory.
     (bin_dir / "gh").write_text(
-        '#!/bin/sh\ncase "$*" in *"run download"*) cp -R "$SAVED" "$PREVIOUS" ;; *artifacts*) echo 7 ;; *) echo "[8,7]" ;; esac\n')
+        '#!/bin/sh\ncase "$*" in *"run download"*) cp -R "$SAVED" "$PREVIOUS" ;; *artifacts*) echo 7 ;; *) cat "$RUNS" ;; esac\n')
     (bin_dir / "timeout").write_text('#!/bin/sh\nshift; exec "$@"\n')
     (bin_dir / "date").write_text("#!/bin/sh\necho 2026-12-29T12:40:00Z\n")
     for name in ("uv", "gh", "timeout", "date"):
         (bin_dir / name).chmod(0o700)
+    (tmp_path / "runs").write_text(json.dumps(listed(8, 7)))
 
     def bash(script: str, root: Path, **env: str) -> None:
         subprocess.run([BASHES[0], "-c", script.replace("/tmp/", f"{root}/")], check=True, timeout=240,  # noqa: S603, S108
                        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "GITHUB_ENV": str(root / "env"), "GITHUB_RUN_ID": "8",
-                            "GITHUB_REPOSITORY": "o/r", "GITHUB_STEP_SUMMARY": str(root / "summary"), "PUBLISHED": "",
+                            "GITHUB_REPOSITORY": "o/r", "GITHUB_STEP_SUMMARY": str(root / "summary"), "RUNS": str(tmp_path / "runs"), "PUBLISHED": "",
                             "ACCEPTED_SHA": "", "ACCEPTED_CI": "", **env})
 
     first, second = tmp_path / "first", tmp_path / "second"
@@ -2743,36 +2744,46 @@ def listed(*run_ids: int) -> list[dict[str, object]]:
     return [{"databaseId": run_id, "event": "schedule", "headBranch": "main"} for run_id in run_ids]
 
 
-@pytest.mark.parametrize(("listings", "asked", "sleeps", "trusted"), [
-    ([listed(8, 7)], 1, [], "[8,7]"),
-    # Nothing at all, then without the newest runs, then up to date.
-    ([[], listed(5), listed(8, 7, 5)], 3, ["10", "20"], "[8,7,5]"),
+SIDE = [{"databaseId": 91, "event": "schedule", "headBranch": "side"}]
+
+
+@pytest.mark.parametrize(("listings", "sleeps", "trusted"), [
+    ([listed(8, 7)], [], "[8,7]"),
+    # Nothing at all, then a failed call, then without the newest runs, then up to date.
+    ([[], None, listed(5), listed(8, 7, 5)], ["10", "20", "30"], "[8,7,5]"),
     # Another run's id that contains this one's is not this run.
-    ([listed(80, 18, 7), listed(8, 7)], 2, ["10"], "[8,7]"),
-    # Never up to date (or this is a late rerun of an old run): the last answer stands, with a warning.
-    ([listed(5)], 4, ["10", "20", "30"], "[5]"),
-], ids=["current", "stale", "other-ids", "never"])
+    ([listed(80, 18, 7), listed(8, 7)], ["10"], "[8,7]"),
+    # Dispatched from another branch: listed, so up to date, but not trusted.
+    ([[{"databaseId": 8, "event": "workflow_dispatch", "headBranch": "side"}, *listed(7)]], [], "[7]"),
+    # Never up to date: an older state is not used, although one is there.
+    ([listed(5)], ["10", "20", "30", "0"], None),
+    ([None], ["10", "20", "30", "0"], None),
+], ids=["current", "stale", "other-ids", "side-branch", "always-stale", "always-failed"])
 def test_a_run_listing_without_this_very_run_is_asked_again(
-    tmp_path: Path, listings: list[list[dict[str, object]]], asked: int, sleeps: list[str], trusted: str,
+    tmp_path: Path, listings: list[list[dict[str, object]] | None], sleeps: list[str], trusted: str | None,
 ) -> None:
     """GitHub's run listing was out of date for half an hour on 2026-12-30."""
-    foreign = [{"databaseId": 91, "event": "schedule", "headBranch": "side"},
-               {"databaseId": 92, "event": "push", "headBranch": "main"}]
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for number in range(1, 5):
         rows = listings[min(number, len(listings)) - 1]
-        (tmp_path / f"rows-{number}").write_text(json.dumps([*foreign, *rows]))
-    # The step's own jq filters run on GitHub's rows; no saved state is found, so nothing is downloaded.
+        if rows is not None:  # None: the call fails
+            pushed = {"databaseId": 92, "event": "push", "headBranch": "main"}
+            (tmp_path / f"rows-{number}").write_text(json.dumps([*SIDE, pushed, *rows]))
     scripts = {
         "uv": "",
         "date": "echo 2026-12-29T12:40:00Z",
         "sleep": f'echo "$1" >> "{tmp_path}/sleeps"',
+        # Like gh, it prints only the fields that --json names. No saved
+        # state is found, so nothing is downloaded.
         "gh": f"""
-for filter; do :; done
 case "$*" in
-  "run list "*) echo "$*" >> "{tmp_path}/lists"; exec jq -c "$filter" "{tmp_path}/rows-$(wc -l < "{tmp_path}/lists" | tr -d ' ')" ;;
-  *artifacts*) echo "$filter" > "{tmp_path}/artifact-filter" ;;
+  "run list "*)
+    echo "$*" >> "{tmp_path}/lists"
+    fields=$(echo "$*" | sed 's/.*--json //; s/ .*//')
+    exec jq -c --arg fields "$fields" 'map(with_entries(select(.key as $key | $fields | split(",") | index($key))))' \
+      "{tmp_path}/rows-$(wc -l < "{tmp_path}/lists" | tr -d ' ')" ;;
+  *artifacts*) for filter; do :; done; echo "$filter" > "{tmp_path}/artifact-filter" ;;
   *) exit 1 ;;
 esac""",
     }
@@ -2781,16 +2792,25 @@ esac""",
         (bin_dir / name).chmod(0o700)
     result = subprocess.run(  # noqa: S603
         [BASHES[0], "-c", step(workflow_steps(), "Load provider quarantine")["run"].replace("/tmp/", f"{tmp_path}/")],  # noqa: S108
-        check=True, timeout=240, capture_output=True, text=True,
+        check=False, timeout=240, capture_output=True, text=True,
         env={"PATH": f"{bin_dir}:/usr/bin:/bin", "GITHUB_ENV": str(tmp_path / "env"), "GITHUB_RUN_ID": "8",
              "GITHUB_REPOSITORY": "o/r", "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "GITHUB_RUN_ATTEMPT": "1"})
-    lists = (tmp_path / "lists").read_text().splitlines()
-    assert len(lists) == asked
     # GitHub filters nothing: its filtered listings are the ones that lag.
-    assert not any(flag in lists[0] for flag in ("--branch", "--status", "--commit", "--event"))
-    assert (tmp_path / "sleeps").read_text().split() == sleeps if sleeps else not (tmp_path / "sleeps").exists()
-    assert (tmp_path / "artifact-filter").read_text().startswith(f"{trusted} as $trusted | ")
-    assert ("::warning title=Run listing out of date::" in result.stdout) is (asked == 4)
+    asked = (tmp_path / "lists").read_text().splitlines()
+    assert not any(flag in asked[0] for flag in ("--branch", "--status", "--commit", "--event"))
+    slept = tmp_path / "sleeps"
+    assert (slept.read_text().split() if slept.exists() else []) == sleeps
+    artifacts = tmp_path / "artifact-filter"
+    if trusted is None:
+        assert result.returncode != 0 and len(asked) == 4 and not artifacts.exists()
+        assert "::warning title=Quarantine state unreadable::" in result.stdout
+        # The step may fail (continue-on-error): the refresh then reads this empty state.
+        assert json.loads((tmp_path / "price-quarantine.json").read_text()) == {"quarantined": []}
+        assert not (tmp_path / "price-rises").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert artifacts.read_text().startswith(f"{trusted} as $trusted | ")
+        assert "::warning" not in result.stdout
 
 
 def test_the_price_gate_reads_the_rises_the_refresh_confirmed() -> None:
