@@ -450,6 +450,7 @@ SUBQ_MODELS = {
     "subq-savant-1.5": "subquadratic/subq-savant-1.5",
     SUBQ_SNAP_NATIVE: SUBQ_SNAP_1_3,
 }
+# Original editions have additional regression checks. They are not a serving allowlist.
 OPEN_CHAT_EDITIONS = {
     "heabsy": "qwen38-unc",
     "lebrel": "lebrel/deepseek-v4.1-flash-uncensored",
@@ -458,9 +459,25 @@ OPEN_CHAT_EDITIONS = {
 }
 
 
-def open_edition_model(slug: str) -> str:
-    native = OPEN_CHAT_EDITIONS[slug]
-    return f"{slug}/{native.removeprefix(slug + '/')}"
+OPEN_CHAT_RELAYS = ("heabsy", "lyber", "venice", "abliteration-ai", "refuseless")
+
+
+def open_edition_model(slug: str, native: str | None = None, *, relay: str = "") -> str:
+    """Mirror the gateway's unambiguous public ID for a managed text route."""
+    if slug not in OPEN_CHAT_EDITIONS:
+        return ""
+    native = OPEN_CHAT_EDITIONS[slug] if native is None else native
+    parts = native.split("/")
+    if len(parts) != (2 if slug == "lebrel" else 1) or any(
+        not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,126}", part)
+        or "--" in part or ".." in part or part.endswith("-") for part in parts
+    ):
+        return ""
+    if relay:
+        if slug != "openuncensored" or relay not in OPEN_CHAT_RELAYS:
+            return ""
+        return f"{slug}/{relay}--{native}"
+    return f"{slug}/" + native.removeprefix(slug + "/").replace("/", "--")
 
 
 RIVER_MODELS = {
@@ -767,7 +784,11 @@ def provider_model_operator_held(
     if provider_slug == "general-reasoning":
         return model_id != RELIC_MODEL or native_id != RELIC_NATIVE
     if provider_slug in OPEN_CHAT_EDITIONS:
-        return model_id != open_edition_model(provider_slug) or native_id != OPEN_CHAT_EDITIONS[provider_slug]
+        relay = ""
+        if provider_slug == "openuncensored" and "--" in model_id:
+            relay = model_id.removeprefix("openuncensored/").split("--", 1)[0]
+        expected = open_edition_model(provider_slug, native_id, relay=relay)
+        return not expected or model_id != expected
     if provider_slug == "river":
         return RIVER_MODELS.get(native_id) != model_id
     if provider_slug == "subquadratic":

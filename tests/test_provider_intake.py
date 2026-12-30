@@ -128,9 +128,17 @@ def test_open_edition_is_exact_managed_gcp_text_only(slug):
     native = OPEN_CHAT_EDITIONS[slug]
     model = open_edition_model(slug)
     endpoint_id = f"{model}@{slug}/prepaid"
-    assert {k for k, ep in MODEL_ENDPOINTS.items() if ep.provider == slug} == {endpoint_id}
-    ep = MODEL_ENDPOINTS[endpoint_id]
+    assert endpoint_id in MODEL_ENDPOINTS
+    assert MODEL_ENDPOINTS[endpoint_id].upstream_id == native
     assert provider.supports_prepaid and not provider.supports_byok
+    for ep in MODEL_ENDPOINTS.values():
+        if ep.provider == slug:
+            _check_open_edition(slug, ep.model_id, ep.upstream_id)
+
+
+def _check_open_edition(slug, model, native):
+    endpoint_id = f"{model}@{slug}/prepaid"
+    ep = MODEL_ENDPOINTS[endpoint_id]
     assert ep.upstream_id == native and ep.usage_type == "Credits"
     assert ep.input_modalities == MODELS[model].output_modalities == ("text",)
     assert endpoint_privacy_tier(ep) == PRIVACY_TIER_STANDARD
@@ -171,7 +179,7 @@ def test_lebrel_incremental_usage_still_requires_exact_final_counts():
 
 
 @pytest.mark.parametrize("canary_passes", [True, False])
-def test_refresh_holds_even_priced_siblings_and_requires_a_live_check(monkeypatch, tmp_path, canary_passes):
+def test_refresh_adds_priced_siblings_only_after_live_checks(monkeypatch, tmp_path, canary_passes):
     from scripts.pricing.providers import _direct_openai, _open_edition
 
     slug = "refuseless"
@@ -192,13 +200,94 @@ def test_refresh_holds_even_priced_siblings_and_requires_a_live_check(monkeypatc
     monkeypatch.setattr(_open_edition, "_stream", meter)
     adapter = _open_edition.OpenEditionCatalog(slug, "GLM", 1048576, 131072, tmp_path / "fixture.json")
     result = adapter.fetch()
-    assert checked == [native]
-    assert set(result.prices) == {model}
+    assert sorted(checked) == sorted([native, "new-chat"])
+    assert set(result.prices) == {model, "refuseless/new-chat"}
     assert result.prices[model] == base.ModelPrice(120_000, 500_000, prompt_cached_micro_per_m=25_000)
     assert adapter.discovered_rows[model]["routable"] is canary_passes
     sibling = adapter.discovered_rows["refuseless/new-chat"]
-    assert not sibling["routable"] and sibling["routable_reason"] == "awaiting-gateway-support"
+    assert sibling["routable"] is canary_passes
     tariff["currency"] = "EUR"
     with pytest.raises(ValueError, match="rate unavailable"):
         adapter.fetch()
-    assert checked == [native]
+    assert sorted(checked) == sorted([native, "new-chat"])
+
+
+def test_lebrel_new_route_requires_matching_flat_tariff_and_live_primary(monkeypatch):
+    native = "qwen/new-chat"
+    host = {"name": "alibaba/model-studio", "model": "new-chat"}
+    card_rates = dict(currencyUnit="microusd", tokenDenominator=1_000_000, version="router-v3")
+    api = dict(version="router-v3", reservation_bps=0, fee_bps=0, effective_at=1)
+    for field, token, amount in [("input", "input", 120_000), ("cachedInput", "cached_input", 30_000),
+                                 ("output", "output", 400_000)]:
+        card_rates[field + "MicrousdPerMillionTokens"] = amount
+        card_rates["long" + field[0].upper() + field[1:] + "MicrousdPerMillionTokens"] = amount
+        api[token + "_microusd_per_million_tokens"] = amount
+    card = dict(modelId=native, displayName="Example", selectable=True, availability="online",
+                pricing=card_rates, upstream=host, context=dict(servedMaxTokens=65536, servedOutputTokens=8192))
+    item = dict(id=native, owned_by="lebrel-router", lebrel=dict(pricing=api, upstreams=[host.copy()]))
+
+    def page(_):
+        data = {"trafficOpen": True, "routes": [card], "editions": []}
+        tree = [None] * 3 + [{"children": [None] * 3 + [{"initialCatalog": data}]}]
+        return "<script>self.rsc.push(" + json.dumps("1:" + json.dumps(tree)) + ")</script>"
+
+    monkeypatch.setattr(intake, "fetch_html", page)
+    candidate = next(intake._lebrel([item]))
+    assert (candidate.context, candidate.output, candidate.rates) == (65536, 8192, intake.Rates(120000, 30000, 400000))
+    card_rates["peakSchedule"] = {}
+    assert next(intake._lebrel([item])).rates is None
+    del card_rates["peakSchedule"]
+    api["input_microusd_per_million_tokens"] += 1
+    assert next(intake._lebrel([item])).rates is None
+    api["input_microusd_per_million_tokens"] -= 1
+    host["model"] += "-other"
+    assert next(intake._lebrel([item])).rates is None
+
+
+@pytest.mark.parametrize("slug,native,host,wire", [
+    ("openuncensored", "example", "venice", "example"),
+    ("lebrel", "deepseek/deepseek-v4.1-flash", "alibaba/model-studio", "deepseek-v4.1-flash-1214"),
+])
+def test_new_relay_checks_wire_id_and_host_before_serving(slug, native, host, wire, tmp_path, monkeypatch):
+    from scripts.pricing.providers._open_edition import OpenEditionCatalog
+
+    adapter = OpenEditionCatalog(slug, "Sample", 4096, 2048, tmp_path / "fixture.json")
+    if slug == "openuncensored":
+        adapter.hosts[native] = host
+    mid = adapter.model_id(native)
+    assert "--" in mid and not provider_model_operator_held(slug, mid, native)
+    options = adapter._canary_options(native)
+    assert options["expected_model"] == wire
+    ou = slug == "openuncensored"
+    assert options["extra_body"] == ({"routing": {"only": [host], "allow_fallbacks": False}} if ou else {})
+    field = "x-ou-provider" if ou else "x-lebrel-upstream"
+    headers = {field: host, "x-ou-model": native, "x-ou-attempts": "1"}
+    payload = {"choices": [{"finish_reason": "stop"}]}
+    check = options["receipt_check"]
+    assert check(httpx.Response(200, headers=headers), payload)
+    assert not check(httpx.Response(200, headers=headers), dict(payload, ou={"usage_estimated": True}))
+    usage = dict(prompt_tokens=6, completion_tokens=2, total_tokens=8)
+    row = dict(model=wire, choices=[dict(delta={"content": "PONG"}, finish_reason="stop")], usage=usage)
+
+    def post(url, **kw):
+        assert kw["json"]["model"] == native
+        return httpx.Response(200, headers=headers, text="data: " + json.dumps(row) + "\n\ndata: [DONE]\n\n")
+
+    monkeypatch.setattr(httpx, "post", post)
+    assert adapter._stream_check(adapter.spec.base_url, "fixture", native, 32)
+    row["model"] = "other"
+    assert not adapter._stream_check(adapter.spec.base_url, "fixture", native, 32)
+    row["model"] = wire
+    headers[field] = "other"
+    assert not check(httpx.Response(200, headers=headers), payload)
+    assert not adapter._stream_check(adapter.spec.base_url, "fixture", native, 32)
+
+
+def test_promotion_uses_active_price_and_new_heabsy_partner_uses_exact_table_row(monkeypatch):
+    pricing = dict(input_per_m=0.3, cached_input_per_m=0.1, output_per_m=1.2)
+    row = dict(id="new", owned_by="refuseless",
+               pricing=dict(pricing, currency="USD", discounted=True, regular=dict(pricing, input_per_m=2)))
+    assert next(intake._refuseless([row])).rates == intake.Rates(300000, 100000, 1200000)
+    monkeypatch.setattr(intake, "fetch_html", lambda _: HEABSY.replace("Heabsy · EEA", "Partner"))
+    assert next(intake._heabsy([{"id": "new-id"}])).rates == intake.Rates(370000, 25000, 1500000)
+    assert next(intake._heabsy([{"id": "new-id-thinking"}])).rates is None

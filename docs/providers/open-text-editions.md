@@ -5,6 +5,10 @@ These internally sourced API routes use Credits on the GCP gateways
 paid tools, image input, priority tier, data-collection denial or privacy
 guarantee beyond Open. A stronger request floor must not select them.
 
+The four launch examples below are regression checks, not a list of allowed models.
+For the current list see [Heabsy](/providers/heabsy), [Lebrel](/providers/lebrel),
+[OpenUncensored](/providers/openuncensored) and [Refuseless](/providers/refuseless).
+
 | Model | Native model | Upstream rate source |
 | --- | --- | --- |
 | `heabsy/qwen38-unc` | `qwen38-unc` | [Heabsy](https://heabsy.com/models), own EEA row, exact ID |
@@ -14,16 +18,24 @@ guarantee beyond Open. A stronger request floor must not select them.
 
 Lebrel is the ordinary Open endpoint. Its hostname does not establish
 attestation, ZDR or end-to-end encryption. [Refuseless](https://refuseless.com/trust)
-can use partner capacity. For OpenUncensored the gateway also requests a
-single own-host route with no fallback and checks the serving headers before
-returning the stream.
+can use partner capacity. Heabsy lists both its own and third-party models.
+OpenUncensored routes pin one host, disable fallback and require the model,
+host and single-attempt response headers. The bare edition ID always refers
+to its own host. A priced partner edition has a separate `host--model` ID.
+Lebrel's relayed models use `lab--model` IDs. The public pricing card and API
+must agree on the primary host and exact wire model, including revisions.
+The gateway checks that host and stream identity, not just the model suffix.
 
 ## Refresh and verification
 
-Hourly discovery reads all pages. Unreviewed siblings stay out of serving
-even if priced. Each selected model needs an exact input, cached input and
-output rate. New or unhealthy routes must pass both the JSON and streaming
-checks. Lebrel can send incremental meters from zero; the final meter must
+Hourly discovery reads all pages. Each new text model needs an unambiguous
+native ID, context limits and an exact input, cached input and output rate.
+Do not infer alias rates, substitute another host's rates or flatten a peak
+schedule. Refuseless promotions use the active tariff, not the regular one.
+New, returning or unhealthy routes rotate through up to six checks per
+provider per hour. A rate limit stops that provider's batch. Routes stay
+held until they pass both JSON and streaming checks with actual usage.
+Lebrel can send incremental meters from zero; the final meter must
 be positive and consistent with the preceding updates.
 
 After gateway and router release, check each qualified GCP region on
