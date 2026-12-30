@@ -11,8 +11,8 @@ import pytest
 
 from scripts.check_price_spike import _load_provider_manifests
 from scripts.pricing.base import PriceTier
-from scripts.pricing.openai_catalog import discover_openai_chat_catalog
 from scripts.pricing.manifest import keep_routes_until_repeated_failure
+from scripts.pricing.openai_catalog import discover_openai_chat_catalog
 from scripts.pricing.providers import atlas_cloud
 from trusted_router import refreshed_data
 
