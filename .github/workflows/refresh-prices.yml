@@ -1022,8 +1022,12 @@ jobs:
 
           # Retrying the dependent check alone immediately reads the same
           # red parent. Repair only the first failed *push* attempt on the
-          # exact main parent, once. Never retry PRs, dispatches or cancelled
-          # runs. The snapshot's own base-ci still has to observe success.
+          # exact main parent, once. Never retry PRs or dispatches.
+          # GitHub also calls a run cancelled when one job hits its time limit:
+          # run 52671973596 (2026-12-30) lost one test shard's runner, and its
+          # checked snapshot was withheld. A run that a newer push superseded
+          # never gets here, because main has moved then.
+          # The snapshot's own base-ci still has to observe success.
           recover_base_ci() {
             local base_run run_id retry
             base_run=$(timeout -k 5 25 gh run list --repo "${GITHUB_REPOSITORY}" \
@@ -1036,8 +1040,8 @@ jobs:
                      <<<"${base_run}" >/dev/null; then
               return 0
             fi
-            run_id=$(jq -er 'select(.event == "push" and .status == "completed" and
-              .conclusion == "failure" and .attempt == 1) | .databaseId | numbers' <<<"${base_run}") || return 1
+            run_id=$(jq -er 'select(.event == "push" and .status == "completed" and .attempt == 1 and
+              (.conclusion | IN("failure", "cancelled", "timed_out"))) | .databaseId | numbers' <<<"${base_run}") || return 1
             rerun_time_left || return 1
             echo "::warning title=Base CI retry::Retrying failed jobs of main CI ${run_id} for ${PUBLISH_BASE}"
             timeout -k 10 120 gh run rerun "${run_id}" --failed --repo "${GITHUB_REPOSITORY}" || \

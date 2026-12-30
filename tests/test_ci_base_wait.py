@@ -25,8 +25,10 @@ def base_ci_script() -> str:
     return step["run"]
 
 
-def run_wait(tmp_path: Path, answers: list[list[dict[str, object]]]) -> tuple[subprocess.CompletedProcess[str], int]:
-    """Run the step; each gh call answers with the next listing (the last repeats)."""
+def run_wait(
+    tmp_path: Path, answers: list[list[dict[str, object]] | None],
+) -> tuple[subprocess.CompletedProcess[str], int]:
+    """Run the step; each gh call answers with the next listing (the last repeats), or fails for None."""
     bash, jq = shutil.which("bash"), shutil.which("jq")
     if not bash or not jq:
         pytest.skip("base-ci needs bash and jq")
@@ -44,6 +46,9 @@ set -euo pipefail
 filter=$4
 n=0; [ -f "{tmp_path}/calls" ] && read -r n < "{tmp_path}/calls"
 echo $((n + 1)) > "{tmp_path}/calls"
+if jq -e --argjson i "$n" '.[([$i, length - 1] | min)] == null' "{tmp_path}/answers.json" >/dev/null; then
+  echo "gh: HTTP 502" >&2; exit 1
+fi
 jq -c --argjson i "$n" '.[([$i, length - 1] | min)] | {{workflow_runs: .}}' "{tmp_path}/answers.json" | jq -c "$filter"
 """)
     (bin_dir / "sleep").write_text(f"#!{bash}\nexit 0\n")
@@ -74,6 +79,17 @@ def test_fails_when_the_base_run_concludes_without_success(tmp_path: Path, concl
     result, _ = run_wait(tmp_path, [[run("in_progress")], [run("completed", conclusion)]])
     assert result.returncode == 1
     assert "no ci.yml run of base" in result.stdout
+
+
+def test_a_failed_read_is_asked_again_and_never_counts_as_success(tmp_path: Path) -> None:
+    result, calls = run_wait(tmp_path, [None, [run("in_progress")], None, [run("completed", "success")]])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls == 4
+    never = tmp_path / "never-read"
+    never.mkdir()
+    result, calls = run_wait(never, [None])
+    assert result.returncode == 1
+    assert calls == 300
 
 
 def test_a_dispatch_success_counts_and_pull_request_runs_do_not(tmp_path: Path) -> None:

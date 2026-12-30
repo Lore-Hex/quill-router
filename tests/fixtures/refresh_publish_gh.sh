@@ -307,7 +307,7 @@ elif [ "${command}" = run ] && [ "${subcommand}" = rerun ]; then
   if [ "${third}" = 9876 ] && [ -n "${failed_arg}" ]; then
     origin_main
     jq -e --arg sha "${main_sha}" '.main_ci[0] | .databaseId == 9876 and .headSha == $sha
-      and .event == "push" and .attempt == 1 and .conclusion == "failure"' "${scenario}" >/dev/null
+      and .event == "push" and .attempt == 1 and (.conclusion | IN("failure", "cancelled", "timed_out"))' "${scenario}" >/dev/null
     [ ! -f "${TMPDIR}/base-retry" ] || exit 1
     : > "${TMPDIR}/base-retry"
     exit 0

@@ -1022,10 +1022,13 @@ def failed_parent(repo: PublicationRepo) -> dict[str, object]:
                 conclusion="failure", attempt=1)
 
 
-def test_base_ci_retries_parent_before_snapshot(publication_repo: PublicationRepo) -> None:
+# "cancelled" is also what GitHub calls a run whose one stuck job hit its time
+# limit (main's run 52671973596, 2026-12-30).
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+def test_base_ci_retries_parent_before_snapshot(publication_repo: PublicationRepo, conclusion: str) -> None:
     states = flaky_then_green()
     result = publication_repo.run(run_states=states, failed_jobs=["base-ci", "CI"],
-                                  main_ci=[failed_parent(publication_repo)])
+                                  main_ci=[failed_parent(publication_repo) | {"conclusion": conclusion}])
     assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
     assert_ci_completed_before_publication(publication_repo, states)
     assert reruns(publication_repo) == [
@@ -1036,7 +1039,8 @@ def test_base_ci_retries_parent_before_snapshot(publication_repo: PublicationRep
 
 @pytest.mark.parametrize("change", [
     {"attempt": 2}, {"event": "workflow_dispatch"}, {"event": "pull_request"},
-    {"headSha": "f"*40}, {"conclusion": "cancelled"},
+    {"headSha": "f"*40}, {"conclusion": "action_required"},
+    {"conclusion": "cancelled", "attempt": 2}, {"conclusion": "cancelled", "event": "workflow_dispatch"},
 ])
 def test_base_ci_never_reruns_an_ineligible_parent(
     publication_repo: PublicationRepo, change: dict[str, object],

@@ -355,9 +355,14 @@ jobs:
         run: |
           set -euo pipefail
           for _ in $(seq 1 300); do
-            runs=$(gh api \
+            # One failed read (GitHub answers 502 now and then) is asked again.
+            if ! runs=$(gh api \
               "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${BASE}&per_page=100" \
-              --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | {status, conclusion}]')
+              --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | {status, conclusion}]'); then
+              echo "::warning title=Base CI::could not read the runs of base ${BASE}; asking again"
+              sleep 15
+              continue
+            fi
             if jq -e 'any(.[]; .status == "completed" and .conclusion == "success")' <<<"${runs}" >/dev/null; then
               echo "base ${BASE} has a successful ci.yml run"
               exit 0
