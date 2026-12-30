@@ -27,9 +27,9 @@ track_main=true. The rule, in order:
 1. The delivered release is the commit of the newest deploy.yml run on main
    that delivered a rollout, among its 20 newest successful runs. A
    successful run whose rollout was skipped as superseded delivered nothing.
-   This rule and rules 5 to 7 read one listing of the workflow's newest runs
-   (deploy_runs), taken after main's head, so they cannot contradict each
-   other.
+   It is searched in a listing of the workflow's newest runs (deploy_runs).
+   Rules 5 to 7 use that listing and a second one taken just before them
+   (both_listings), so a run that either one shows counts.
 2. Main's head is the delivered release: nothing is undelivered, so wait.
 3. The waiting snapshots are the commits main has beyond the delivered
    release whose subject starts with SNAPSHOT_SUBJECT_PREFIX. With none,
@@ -335,11 +335,25 @@ def deploy_runs(repo: str) -> list[dict]:
     # The rows are picked by these fields, so a row without one would drop out
     # unseen: a delivery, a rollout in flight or main's own run.
     for run in runs:
-        needed = ["databaseId", "status", "headBranch"] + ["conclusion"] * (run.get("status") == "completed")
-        if missing := [field for field in needed if not run.get(field)]:
-            raise Unknown(f"deploy run {run.get('databaseId')} has no {missing[0]}")
+        needed = {"databaseId": int, "status": str, "headBranch": str}
+        if run.get("status") == "completed":
+            needed["conclusion"] = str
+        for name, kind in needed.items():
+            if type(run.get(name)) is not kind or not run[name]:
+                raise Unknown(f"deploy run {run.get('databaseId')} has no {name}")
         commit_sha(run.get("headSha"), f"the commit of deploy run {run['databaseId']}")
     return runs
+
+
+def both_listings(first: list[dict], again: list[dict]) -> list[dict]:
+    """The runs that either listing shows, in the state AGAIN gives, newest first.
+
+    AGAIN alone could be the out-of-date one: a rollout that only FIRST shows
+    must still hold a dispatch back.
+    """
+
+    runs = {run["databaseId"]: run for run in (*first, *again)}
+    return sorted(runs.values(), key=lambda run: run["databaseId"], reverse=True)
 
 
 def active_main_heads(runs: list[dict]) -> list[str]:
@@ -398,6 +412,7 @@ def fast_path(
         return WAIT, f"{waited}; not protective ({note}), so a rollout may still carry it"
     shown = ", ".join(changes[:5]) + (f" and {len(changes) - 5} more" if len(changes) > 5 else "")
     protective = f"{waited}; protective ({shown})"
+    runs = both_listings(runs, deploy_runs(repo))
     of_head, states = runs_of_head(runs, main_sha)
     if any(run["status"] != "completed" for run in of_head):
         return WAIT, f"{protective}, and a deploy run of main's head {main_sha[:9]} is in flight ({states}): it carries it"
@@ -442,6 +457,7 @@ def decide(repo: str, now: float) -> tuple[str, str]:
         if not isinstance(compare, dict):  # undelivered_commits already refused anything else
             raise Unknown("the compare of the delivered release with main is not an object")
         return fast_path(repo, runs, main_sha, waited, *protective_changes(compare, now))
+    runs = both_listings(runs, deploy_runs(repo))
     of_head, states = runs_of_head(runs, main_sha)
     if any(run["status"] != "completed" for run in of_head):
         return WAIT, (f"{waited}, and a deploy run of main's head {main_sha[:9]} is in flight ({states}): "

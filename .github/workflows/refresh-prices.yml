@@ -401,14 +401,16 @@ jobs:
           # Not `--branch main`: GitHub answers a filtered listing from a
           # search whose index can lag (2026-12-30: for half an hour, missing
           # the newest runs or all of them). This run is itself one of them,
-          # so a listing without it is out of date and is asked again. An
+          # so a listing without this very attempt is out of date and is
+          # asked again (a rerun keeps the id of its first attempt). An
           # older saved state is never used: it could revive a quarantine, or
           # confirm a price rise that a later refresh saw end.
           trusted=""
           for pause in 10 20 30 0; do
             listing=$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow refresh-prices.yml \
-              --limit 100 --json databaseId,event,headBranch) || listing="[]"
-            if jq -e --argjson run "${GITHUB_RUN_ID}" 'any(.[]; .databaseId == $run)' <<<"${listing}" >/dev/null; then
+              --limit 100 --json databaseId,attempt,event,headBranch) || listing="[]"
+            if jq -e --argjson run "${GITHUB_RUN_ID}" --argjson attempt "${GITHUB_RUN_ATTEMPT}" \
+                'any(.[]; .databaseId == $run and .attempt == $attempt)' <<<"${listing}" >/dev/null; then
               trusted=$(jq -c '[.[] | select(.headBranch == "main" and (.event == "schedule" or .event == "workflow_dispatch")) | .databaseId]' <<<"${listing}")
               break
             fi
