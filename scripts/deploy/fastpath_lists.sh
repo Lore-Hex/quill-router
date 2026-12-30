@@ -82,13 +82,13 @@ TR_FASTPATH_HEARTBEAT_MARK_PERCENT="100"
 # their candidates' prices on the authorization row and take lease_mark="settle"
 # (step 17 of docs/design/fast-admission-not-streaming.md;
 # services/fastpath_marks.py). Requires TR_FASTPATH_SETTLE_MARK_PERCENT="100".
-# Rendered by rollout.sh and copied by the settle-drain worker. A tenth, the
-# first size: the edge leaves their settles to Python and compares the marked
-# ones' that have a ticket.
+# Rendered by rollout.sh and copied by the settle-drain worker. A half, the size
+# after a tenth that saw too few in four hours: the edge leaves their settles to
+# Python and compares the marked ones' that have a ticket.
 # docs/runbooks/fastpath-deploy.md, "Requests that do not stream", has the steps
 # and the floors below which no release goes back from here on. 0 here stops new
 # freezing and marks, and existing marked rows keep theirs until settled.
-TR_FASTPATH_NOT_STREAMING_PERCENT="10"
+TR_FASTPATH_NOT_STREAMING_PERCENT="50"
 
 # TR_FASTPATH_MESSAGES_PERCENT: share of workspaces, by a hash of the id at
 # step 15, whose leased /v1/messages requests (streaming and non-streaming)
@@ -96,9 +96,9 @@ TR_FASTPATH_NOT_STREAMING_PERCENT="10"
 # asked, and take lease_mark="settle" (step 15 of
 # docs/design/fast-admission-messages.md; services/fastpath_marks.py).
 # Requires TR_FASTPATH_SETTLE_MARK_PERCENT="100". Rendered by rollout.sh and
-# copied by the settle-drain worker. A tenth, the first size, as step 17's above
-# and in the same release: a row says which of the two it is of.
+# copied by the settle-drain worker. A half, as step 17's above and in the same
+# release: a row says which of the two it is of.
 # docs/runbooks/fastpath-deploy.md, "Claude-style requests (/v1/messages)", has
 # the steps and the floors below which no release goes back from here on. 0 here
 # stops new freezing and marks, and existing marked rows keep theirs until settled.
-TR_FASTPATH_MESSAGES_PERCENT="10"
+TR_FASTPATH_MESSAGES_PERCENT="50"
