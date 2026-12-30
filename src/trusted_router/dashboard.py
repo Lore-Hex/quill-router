@@ -1007,20 +1007,20 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "uncensored-ai-models": PublicPage(
         template="public/seo_uncensored_ai_models.html",
         title="Uncensored & Abliterated AI Models: APIs, Prices & Privacy",
-        description="Every uncensored and abliterated AI model on one API, including DeepSeek and Abliteration. See model IDs, live prices, context length and provider privacy.",
+        description="Compare uncensored DeepSeek, Qwen and abliterated GLM models on one API. Find exact model IDs, live token prices, context limits and provider privacy tiers.",
         faq_items=(
             ("What is an uncensored AI model?", "An uncensored AI model is released with fewer content restrictions, so it answers requests that stock models decline. TrustedRouter lists each one by its exact model ID, with live prices and provider privacy."),
             ("Are uncensored and abliterated models the same?", "Uncensored is the broad name. Abliterated names one method: the weights are edited to change refusal behavior. dealignai publishes its DeepSeek release under both names."),
             ("Which uncensored model is best?", "It depends on the task. DeepSeek V4.1 Flash Uncensored is a good starting point for coding and security analysis, and Abliteration's Large models are a separate family worth comparing. One API key runs the same prompts on each."),
-            ("Does uncensored mean private or encrypted?", "Privacy is a separate choice that you control. Each model shows its privacy tier, and you can require Verified routing on any request."),
+            ("Does uncensored mean private or encrypted?", "No. Uncensored describes model behavior. Open routes do not guarantee zero data retention or confidential compute. Set a minimum privacy tier to exclude routes that do not qualify."),
         ),
     ),
     "abliterated-deepseek": PublicPage(
         template="public/seo_abliterated_deepseek.html",
         title="DeepSeek Abliterated: V4.1 Flash API, Versions & Prices",
         description=(
-            "Compare uncensored DeepSeek V4.1 Flash 1214, 1017 and undated model IDs. "
-            "Check live token prices and copy a Python or JavaScript request for Maple."
+            "Compare Open and Confidential routes for uncensored DeepSeek V4.1 Flash. "
+            "Check 1214, 1017 and undated IDs, live prices and pinned Maple API examples."
         ),
         faq_items=(
             ("Are abliterated DeepSeek and uncensored DeepSeek the same model?",
@@ -7621,7 +7621,7 @@ def llms_txt(settings: Settings) -> str:
         f"- [Machine-readable URL list](https://{domain}/sitemap.xml)",
         "",
         "## Model API Guides",
-        f"- [Uncensored AI models](https://{domain}/uncensored-ai-models): compare checkpoints, API capabilities and provider privacy.",
+        f"- [Uncensored AI models](https://{domain}/uncensored-ai-models): compare DeepSeek, Qwen and GLM editions, API IDs, prices and provider privacy.",
         f"- [Abliterated / uncensored DeepSeek for cyberdefense](https://{domain}/abliterated-deepseek): dealignai's modified checkpoint, Maple API instructions, SOC triage and incident-response examples.",
         f"- [DeepSeek API privacy](https://{domain}/deepseek-api-privacy): provider policy and routing controls.",
         f"- [GPT-OSS 120B API](https://{domain}/gpt-oss-120b-api): current routes, pricing and integration guide.",
@@ -10419,6 +10419,7 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
             {
                 "id": model.id,
                 "name": model_display_name(model),
+                "uncensored": bool(model_search_aliases(model.id, model.name)),
                 "media": media,
                 "sponsored": (provider_slug, model.id) in SPONSORED_PROVIDER_MODELS and all(
                     endpoint.prompt_price_microdollars_per_million_tokens == 0
