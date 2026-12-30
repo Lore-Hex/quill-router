@@ -10,6 +10,10 @@ import pytest
 from scripts.pricing.providers import boundless, zro
 from tests.provider_holds import row_taken_down_by_refresh
 from trusted_router import refreshed_data
+from trusted_router.provider_manifest_policy import (
+    ZRO_ABYSS_1_PRICE_ENDS_AT,
+    provider_manifest_row_pricing_deadlines,
+)
 
 
 def boundless_product(native="mimo-v2.6-pro"):
@@ -240,11 +244,41 @@ def test_zro_abyss_1_costs_us_the_top_up_price_from_january(monkeypatch, listed,
         (tier,) = next(iter(prices.values())).tiers
         return tier.prompt_micro_per_m, tier.completion_micro_per_m, tier.prompt_cached_micro_per_m
 
-    monkeypatch.setattr(zro, "_now", lambda: zro.ABYSS_1_TOP_UP_FROM - timedelta(seconds=1))
+    monkeypatch.setattr(zro, "_now", lambda: ZRO_ABYSS_1_PRICE_ENDS_AT - timedelta(seconds=1))
     assert rates() == tuple(zro._usd(value) for value in listed)
-    monkeypatch.setattr(zro, "_now", lambda: zro.ABYSS_1_TOP_UP_FROM)
+    monkeypatch.setattr(zro, "_now", lambda: ZRO_ABYSS_1_PRICE_ENDS_AT)
     assert rates() == rates("zro/abyss1") == expected
     assert rates("glm-5.3-flash", zro_html()) == (150_000, 500_000, 30_000)
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_zro_abyss_1_never_sells_at_the_old_price_after_it_ends(monkeypatch, tmp_path, listed):
+    """Also when the January refresh does not find the model, which keeps its old row."""
+    def table(native):
+        return zro_html(native).split("<tbody>")[1].split("</tbody>")[0]
+
+    html = zro_html("abyss1").replace("</tbody>", table("glm-5.3") + "</tbody>")
+    catalog = [zro_catalog("abyss1", "glm-5.3")]
+    monkeypatch.setattr(zro, "MANIFEST_PATH", tmp_path / "zro.json")
+    monkeypatch.setattr(zro, "_DISCOVERED_ROWS", {})
+    monkeypatch.setattr(zro, "UPSTREAM_ID_MAP", {})
+    monkeypatch.setenv("ZRO_API_KEY", "fake-key")
+    monkeypatch.setattr(zro, "fetch_json", lambda *_a, **_kw: catalog[0])
+    monkeypatch.setattr(zro, "fetch_html", lambda *_a, **_kw: html)
+    monkeypatch.setattr(zro, "probe_openai_chat", lambda **_kw: True)
+
+    def refresh(now):
+        monkeypatch.setattr(zro, "_now", lambda: now)
+        zro.write_provider_manifest(zro.fetch())
+        raw = json.loads(zro.MANIFEST_PATH.read_text())
+        (row,) = [row for row in raw["models"] if row["id"] == "zro/abyss1"]
+        return row["input_token_price_per_m"], provider_manifest_row_pricing_deadlines("zro", raw)
+
+    end = {"zro/abyss1": ZRO_ABYSS_1_PRICE_ENDS_AT}
+    assert refresh(ZRO_ABYSS_1_PRICE_ENDS_AT - timedelta(hours=1)) == (150_000, end)
+    if not listed:
+        catalog[0] = zro_catalog("glm-5.3")
+    assert refresh(ZRO_ABYSS_1_PRICE_ENDS_AT) == ((900_000, {}) if listed else (150_000, end))
 
 
 @pytest.mark.parametrize("old,new", [("$0.15", "$-1"), ("$0.15", "$NaN"), ("$0.03", "$1"),

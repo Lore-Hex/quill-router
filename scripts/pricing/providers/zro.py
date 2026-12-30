@@ -20,6 +20,7 @@ from scripts.pricing.manifest import (
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.openai_catalog import probe_openai_chat
 from trusted_router import refreshed_data
+from trusted_router.provider_manifest_policy import ZRO_ABYSS_1_PRICE_ENDS_AT
 
 SLUG = "zro"
 BASE_URL = "https://zro.moonmath.ai/v1"
@@ -27,10 +28,8 @@ URL = f"{BASE_URL}/models"
 PRICING_URL = "https://zro.moonmath.ai/docs/models"
 MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "zro.json"
 MANIFEST_STALE_FALLBACK = True
-# Zro's notice of 2026-12-30: from this time Abyss 1 costs more on an account that
-# pays by top-up and has no subscription, as ours does. The public table may go on
+# What Abyss 1 costs us from ZRO_ABYSS_1_PRICE_ENDS_AT. The public table may go on
 # showing the subscribers' lower price, so it can raise ours but not lower it.
-ABYSS_1_TOP_UP_FROM = datetime(2027, 1, 1, tzinfo=UTC)
 ABYSS_1_TOP_UP_PRICE = ModelPrice(900_000, 3_300_000, prompt_cached_micro_per_m=30_000)
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}
@@ -42,7 +41,7 @@ def _now() -> datetime:
 
 def _account_price(native_id: str, listed: ModelPrice) -> ModelPrice:
     """What our account pays for a model that the public table lists at this price."""
-    if native_id != "abyss1" or _now() < ABYSS_1_TOP_UP_FROM:
+    if native_id != "abyss1" or _now() < ZRO_ABYSS_1_PRICE_ENDS_AT:
         return listed
     (ours,), (public,) = ABYSS_1_TOP_UP_PRICE.tiers, listed.tiers
     return ModelPrice(
@@ -130,6 +129,11 @@ def discover(payload: object, html: str) -> tuple[dict[str, ModelPrice], dict[st
             prices[model_id] = _account_price(bare, price)
             row.update(display_name=title, context_length=context, input_modalities=["text"], output_modalities=["text"],
                        supported_features=["chat", "completion", "streaming", "tools", "reasoning", "prompt_caching"])
+            if bare == "abyss1":
+                # Ends the old price on time even if a later refresh cannot read a new one.
+                row["pricing_valid_until"] = (
+                    ZRO_ABYSS_1_PRICE_ENDS_AT.isoformat() if _now() < ZRO_ABYSS_1_PRICE_ENDS_AT else None
+                )
         else:
             # The API still advertises 0731 but the public docs retire it.
             reason = "provider-retired" if bare == "deepseek-v4-flash-0731" else "awaiting-price"
