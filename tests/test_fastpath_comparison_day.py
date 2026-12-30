@@ -4518,6 +4518,13 @@ def test_a_tenth_got_next_to_none_below_fifty_a_day(
 
 
 @pytest.mark.parametrize("step", [15, 17])
+def test_every_end_counts_against_a_quiet_tenth_also_of_one_that_arrived_before_it(step: int) -> None:
+    """A size leaves out what was under way as it began. That would make this one of 25 into one of 24."""
+    found = _read_quiet(step, _of_step(step, 25, first_open=1))
+    assert (found["served"], found["step_ends"], found["step_ends_below"], found["counts"]) == (24, 25, 25, False), found
+
+
+@pytest.mark.parametrize("step", [15, 17])
 def test_a_tenth_whose_edge_never_had_one_of_the_step_is_quiet(step: int) -> None:
     """The edge's line has the step's member only once it has had one."""
     lines = _settle_size(answered=9000, held=60, end=START + 12 * HOUR)

@@ -2215,7 +2215,7 @@ its own:
 A release that changes nothing on the path compared, or a node replaced, starts
 nothing again. What a window gives up is the hours of the day that are not in
 it: a fault that only those show is not seen before the step.
-`scripts/fastpath/comparison_day.py` reads a gate, and a size of step 11, 12, 14 or 17, over
+`scripts/fastpath/comparison_day.py` reads a gate, and a size of step 11, 12, 14, 15 or 17, over
 four hours or more, and refuses a shorter one. A size of step 12 is a day at
 most, since a process says its hundredth for the last 28 hours of admission
 alone.

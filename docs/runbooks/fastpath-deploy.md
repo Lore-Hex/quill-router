@@ -5239,16 +5239,19 @@ by these of the numbered items of "A size is closed off", below:
 |---|---|---|---|---|---|---|
 | tenth | the tenth's S | the tenth's E | 1, 2, 3, 4, 5 | `--quiet-tenth` | `--need 0` | `0` |
 | between | the tenth's E | the quarter's S | 3 | | | |
+| between, refused | the tenth's S | the quarter's S | 3 | | | |
 | quarter | the quarter's S | the quarter's E | 1, 2, 3, 4, 5 | | | `python_short` |
 
 The tenth's E is twelve hours or more after its S, and before the change merges. With what
 the table adds, the tenth is asked for no numbers, and both commands still have to exit 0:
 nothing that stops a size is in its window, the step's own settles came to fewer than fifty
 a day and than a hundred in all, no settle ended in any way but the usual few (`not_quiet`
-names one that did), no process was ended by force, and a router reported all the time. Its
-`--short` stays 0 whatever 3 printed, since none of the hundredth is asked for. A tenth that
-has more goes on to its hundred. If 3 refuses the time between the two with `nothing to take
-a hundredth of`, that window is closed off from the tenth's S on instead.
+names one that did), no process was ended by force, and no time is without a report in
+`held.txt`. Its `--short` stays 0 whatever 3 printed, since none of the hundredth is asked
+for. A tenth that has more goes on to its hundred. The row `between, refused` is only for a
+time between in which nothing was timed: when `nothing to take a hundredth of` is the one
+fault of the row above it, 3 is done with this S instead, and everything else that it asks
+still has to hold.
 
 The edge counts a settle as the step's only when it is marked and has a ticket, so none of
 this says whether every request that should be is. That is as with any first size, and one
@@ -5281,7 +5284,7 @@ that does not get its thousand is not closed off.
 3. The window's records are closed off by steps 1, 2, 3, 4 of "Closing off a day, or a
    size", with this S and E and, in the third, `--size-end` with E in place
    of `--day-end`, as "Answering settles" has it. No count of the marked rows is
-   taken: 2 has shown the required number of marked settles that do not stream (a
+   taken: where a number is asked, 2 has shown it, of marked settles that do not stream (a
    thousand, or a hundred after a day with `--tenth`).
 4. The hundredth had ten, compared. It is step 17's own, so it is read as the fourth
    number of "A size has its numbers" is, in "Marking settles", from `held.txt`
