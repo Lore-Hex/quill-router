@@ -1055,17 +1055,19 @@ ENV_VARS=(
   # to weight 0 first (docs/runbooks/fastpath-deploy.md, "Answering settles", "To
   # stop").
   "TR_FASTPATH_EDGE_SETTLE_PERCENT=100"
-  # Step 17 (docs/design/fast-admission-not-streaming.md): when true, the edge
-  # answers marked non-streaming settles where step 11 answers streams (requires
-  # TR_FASTPATH_EDGE_SETTLES=true and TR_FASTPATH_EDGE_SETTLE_PERCENT=100). Off
-  # while false, so the edge passes them to Python and compares.
-  "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=false"
-  # Step 15 (docs/design/fast-admission-messages.md): when true, the edge
-  # answers marked /v1/messages settles (streaming and non-streaming) where
-  # step 11 answers streams (requires TR_FASTPATH_EDGE_SETTLES=true and
-  # TR_FASTPATH_EDGE_SETTLE_PERCENT=100). Off while false, so the edge passes
-  # them to Python and compares.
-  "TR_FASTPATH_EDGE_SETTLE_MESSAGES=false"
+  # Step 17 (docs/design/fast-admission-not-streaming.md): the edge answers the
+  # marked settles of requests that do not stream where step 11 answers streams
+  # (requires TR_FASTPATH_EDGE_SETTLES=true and TR_FASTPATH_EDGE_SETTLE_PERCENT=100),
+  # and leaves a hundredth of them to Python and compares it. Changed here and in
+  # tests/test_fastpath_lists.py together. The way back is "false", deployed to
+  # every region; should the edge's own 5xx roll that deploy back, the settle route
+  # goes to weight 0 first (docs/runbooks/fastpath-deploy.md, "Requests that do not
+  # stream", "To stop").
+  "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=true"
+  # Step 15 (docs/design/fast-admission-messages.md): the same for the marked
+  # settles of /v1/messages, whether the request streams or not, with a hundredth
+  # of its own. The way back is as step 17's above.
+  "TR_FASTPATH_EDGE_SETTLE_MESSAGES=true"
   # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
   # the signed edge policy, so the edge checks and prices a second-marked
   # heartbeat beside Python and compares the two. It is sent none until the
