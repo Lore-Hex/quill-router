@@ -36,7 +36,6 @@ from trusted_router.provider_contracts import (
     MINIMAX_SPEECH_28,
     MISTRAL_TYPED_MODELS,
     OPENAI_IMAGE_26,
-    OPENAI_ULTRAFAST_BASE_MODELS,
     PHALA_QWEN_EMBED,
     QCP_1044_GCP_ROUTES,
     QCP_1066_ASR_ROUTES,
@@ -232,8 +231,7 @@ def apply_gateway_admission_holds(
              or endpoint.model_id in GOOGLE_SQUARE_IMAGES
              or endpoint.model_id in ATLAS_IMAGES
              or endpoint.model_id in GCP_NATIVE_SPEECH
-             or endpoint.model_id in MINIMAX_SPEECH_28 or endpoint.model_id in OPENAI_IMAGE_26
-             or endpoint.model_id in OPENAI_ULTRAFAST_BASE_MODELS)
+             or endpoint.model_id in MINIMAX_SPEECH_28 or endpoint.model_id in OPENAI_IMAGE_26)
             and not _runtime_catalog_available(endpoint, region)
         )
         mantle_unavailable = endpoint.provider == "amazon-bedrock" and not bedrock_runtime and legacy_bedrock_unavailable
