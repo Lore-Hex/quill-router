@@ -83,8 +83,9 @@ TR_FASTPATH_HEARTBEAT_MARK_PERCENT="100"
 # (step 17 of docs/design/fast-admission-not-streaming.md;
 # services/fastpath_marks.py). Requires TR_FASTPATH_SETTLE_MARK_PERCENT="100".
 # Rendered by rollout.sh and copied by the settle-drain worker. Every workspace,
-# the last size of the marks: the edge still leaves their settles to Python and
-# compares the marked ones' that have a ticket.
+# the last size of the marks: of its requests that would be marked otherwise, one
+# in a hundred has its prices frozen and no mark. The edge still leaves these
+# settles to Python and compares each marked one's that comes as async-v1.
 # docs/runbooks/fastpath-deploy.md, "Requests that do not stream", has the steps
 # and the floors below which no release goes back from here on. 0 here stops new
 # freezing and marks, and existing marked rows keep theirs until settled.
@@ -97,7 +98,10 @@ TR_FASTPATH_NOT_STREAMING_PERCENT="100"
 # docs/design/fast-admission-messages.md; services/fastpath_marks.py).
 # Requires TR_FASTPATH_SETTLE_MARK_PERCENT="100". Rendered by rollout.sh and
 # copied by the settle-drain worker. Every workspace, as step 17's above and in
-# the same release: a row says which of the two it is of.
+# the same release, with a hundredth of its own: a row says which of the two it is
+# of. A request that Python leases itself is frozen and marked as the others are,
+# and gets a ticket only for a workspace on
+# TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES.
 # docs/runbooks/fastpath-deploy.md, "Claude-style requests (/v1/messages)", has
 # the steps and the floors below which no release goes back from here on. 0 here
 # stops new freezing and marks, and existing marked rows keep theirs until settled.
