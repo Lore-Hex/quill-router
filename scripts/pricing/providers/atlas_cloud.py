@@ -23,7 +23,6 @@ from scripts.pricing.manifest import (
     apply_canary_results,
     guard_fixed_output_prices,
     models_requiring_canary,
-    routable_models_to_recheck,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.openai_catalog import (
@@ -69,10 +68,10 @@ UPSTREAM_ID_MAP = {
     model_id: native_id for native_id, model_id in _NATIVE_TO_MODEL_ID.items()
 }
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
-# In December 2026 Atlas began to refuse these two with "invalid request params"
-# when max_tokens is small (2048 is refused, 8192 is not). Every refresh sends each
-# a small request: three refusals in a row end its sale, one answer resumes it.
-SMALL_LIMIT_MODELS = frozenset({"qwen/qwen3.5-27b", "qwen/qwen3.5-122b-a10b"})
+# Since December 29, 2026 Atlas refuses this model with "invalid request params"
+# when max_tokens is small (2048 is refused, 8192 is not). Every refresh sends it a
+# small request: three refusals in a row end its sale, one answer resumes it.
+QWEN_35_27B = "qwen/qwen3.5-27b"
 
 
 # Atlas's /v1/models rows carry long-context rates as
@@ -366,14 +365,14 @@ def fetch() -> ProviderPricingResult:
         max_tokens=128, require_model_match=True, require_usage=True, require_visible_content=True,
     )}
     apply_canary_results(discovered, checked_model_ids=checked, healthy_model_ids=healthy)
-    limited = (SMALL_LIMIT_MODELS & prices.keys()) - new
-    limited = models_requiring_canary(MANIFEST_PATH, limited) | routable_models_to_recheck(
-        MANIFEST_PATH, limited, limit=len(limited),
-    )
-    answered = {mid for mid in limited if probe_openai_chat(
-        base_url=URL.removesuffix("/models"), api_key=api_key, model=discovered[mid]["upstream_id"], max_tokens=128,
-    )}
-    apply_canary_results(discovered, checked_model_ids=limited, healthy_model_ids=answered)
+    if QWEN_35_27B in prices:
+        answered = probe_openai_chat(
+            base_url=URL.removesuffix("/models"), api_key=api_key, model=discovered[QWEN_35_27B]["upstream_id"],
+            max_tokens=128, require_message=True, require_model_match=True, require_usage=True,
+        )
+        apply_canary_results(
+            discovered, checked_model_ids={QWEN_35_27B}, healthy_model_ids={QWEN_35_27B} if answered else (),
+        )
     _DISCOVERED_MANIFEST_ROWS = {**discovered, **images}
     errors = validate(prices, EXPECTED_MODELS)
     if errors:
