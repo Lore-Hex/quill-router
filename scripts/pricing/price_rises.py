@@ -71,12 +71,14 @@ MICRODOLLARS_PER_M = Decimal(10**12)
 
 # The readers (scripts/pricing/providers) that take every token price as a
 # number from the provider's own API. A reader of a web page, or one that fills
-# in a price from a page or from its own source code, does not belong here.
+# in a price from its own source code, does not belong here. One that fills some
+# in from a page has to name those models in ProviderPricingResult.page_priced.
 PRICE_FEEDS = frozenset({
     "abliteration", "aion_labs", "akashml", "baseten", "cerebras", "chutes", "coralbricks", "crusoe", "deepinfra",
     "doubleword", "engy", "friendli", "gmi", "greenference", "hetzner", "inceptron", "io_net", "jina", "lyber",
-    "makora", "morph", "muna", "nebius", "neurometric", "nextbit", "nextbit_eu", "onton", "particle", "pearl",
-    "primalabs", "river", "sail_research", "sambanova", "telnyx", "tinfoil", "together", "venice", "wafer", "zero_g",
+    "makora", "morph", "muna", "nebius", "neurometric", "nextbit", "nextbit_eu", "novita", "onton", "particle",
+    "pearl", "primalabs", "river", "sail_research", "sambanova", "telnyx", "tinfoil", "together", "venice", "wafer",
+    "zero_g",
 })
 
 # A route's price and the published one that it rose from.
@@ -158,7 +160,8 @@ class PriceRises:
 def _just_read(result: ProviderPricingResult, model_id: str) -> dict[str, Decimal]:
     """The rates per token that the provider's API just stated for a model."""
     price = result.prices.get(model_id)
-    if result.source != "api" or model_id in result.price_holds or price is None or len(price.tiers) != 1:
+    if (result.source != "api" or model_id in result.price_holds or model_id in result.page_priced
+            or price is None or len(price.tiers) != 1):
         return {}
     tier = price.tiers[0]
     rates = {"prompt": tier.prompt_micro_per_m, "completion": tier.completion_micro_per_m,

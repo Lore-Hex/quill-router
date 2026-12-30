@@ -270,6 +270,7 @@ def test_novita_fetch_uses_authenticated_api_price_when_html_lags(
     assert price.completion_micro_per_m == 15_000_000
     assert price.tiers[0].prompt_cached_micro_per_m == 300_000
     assert any("authenticated API pricing" in note for note in result.notes)
+    assert result.page_priced == frozenset()
 
     novita.write_provider_manifest(result)
     row = json.loads(manifest_path.read_text(encoding="utf-8"))["models"][0]
@@ -331,6 +332,8 @@ def test_novita_fetch_keeps_account_price_and_does_not_promote_old_dark_rows(
     assert discovered[kimi]["pricing_source"] == novita.MODELS_URL
     assert result.prices[missing] == ModelPrice(500_000, 1_000_000)
     assert discovered[missing]["pricing_source"] == novita.URL
+    # Only a price from the account's API may confirm its own rise (price_rises.py).
+    assert result.page_priced == {missing}
     assert old_dark not in result.prices
 
 
