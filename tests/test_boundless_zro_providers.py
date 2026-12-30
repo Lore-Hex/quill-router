@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,11 @@ import pytest
 from scripts.pricing.providers import boundless, zro
 from tests.provider_holds import row_taken_down_by_refresh
 from trusted_router import refreshed_data
+from trusted_router.pricing_approvals import approved_dated_price_transition
+from trusted_router.provider_manifest_policy import (
+    ZRO_ABYSS_1_PRICE_ENDS_AT,
+    provider_manifest_row_pricing_deadlines,
+)
 
 
 def boundless_product(native="mimo-v2.6-pro"):
@@ -223,6 +229,92 @@ def test_zro_context_is_the_paid_size_not_the_free_allowance():
     html = zro_html().replace("<td>1M</td>", "<td><span>1M</span> <span>(256K on Free)</span></td>")
     assert "256K on Free" in html
     assert zro.discover(zro_catalog(), html) == zro.discover(zro_catalog(), zro_html())
+
+
+@pytest.mark.parametrize("listed,expected", [
+    (("$0.30", "$1.10", "$0.01"), (900_000, 3_300_000, 30_000)),  # The subscribers' price.
+    (("$1.00", "$4.00", "$0.05"), (1_000_000, 4_000_000, 50_000)),  # A later rise.
+])
+def test_zro_abyss_1_costs_us_the_top_up_price_from_january(monkeypatch, listed, expected):
+    html = zro_html("abyss1")
+    for old, new in zip(("$0.15", "$0.50", "$0.03"), listed, strict=True):
+        html = html.replace(f"<td>{old}</td>", f"<td>{new}</td>")
+
+    def rates(native="abyss1", page=html):
+        prices, _rows = zro.discover(zro_catalog(native), page)
+        (tier,) = next(iter(prices.values())).tiers
+        return tier.prompt_micro_per_m, tier.completion_micro_per_m, tier.prompt_cached_micro_per_m
+
+    monkeypatch.setattr(zro, "_now", lambda: ZRO_ABYSS_1_PRICE_ENDS_AT - timedelta(seconds=1))
+    assert rates() == tuple(zro._usd(value) for value in listed)
+    monkeypatch.setattr(zro, "_now", lambda: ZRO_ABYSS_1_PRICE_ENDS_AT)
+    assert rates() == rates("zro/abyss1") == expected
+    assert rates("glm-5.3-flash", zro_html()) == (150_000, 500_000, 30_000)
+
+
+def test_zro_abyss_1_decides_price_and_end_from_one_reading_of_the_clock(monkeypatch):
+    times = iter([ZRO_ABYSS_1_PRICE_ENDS_AT - timedelta(seconds=1), ZRO_ABYSS_1_PRICE_ENDS_AT])
+    monkeypatch.setattr(zro, "_now", lambda: next(times))
+    prices, rows = zro.discover(zro_catalog("abyss1"), zro_html("abyss1"))
+    assert prices["zro/abyss1"].prompt_micro_per_m == 150_000
+    assert rows["zro/abyss1"]["pricing_valid_until"] == ZRO_ABYSS_1_PRICE_ENDS_AT.isoformat()
+
+
+def test_zro_abyss_1_published_below_the_top_up_price_has_an_end():
+    # The published file, not the fixture catalog that tests read by default.
+    published = Path(__file__).parents[1] / "src/trusted_router/data/provider_models/zro.json"
+    raw = json.loads(published.read_text())
+    for row in raw["models"]:  # Zro may drop the model one day.
+        price = row.get("input_token_price_per_m")
+        if row["id"] == "zro/abyss1" and price and price < zro.ABYSS_1_TOP_UP_PRICE.prompt_micro_per_m:
+            assert provider_manifest_row_pricing_deadlines("zro", raw) == {"zro/abyss1": ZRO_ABYSS_1_PRICE_ENDS_AT}
+
+
+def test_zro_abyss_1_rise_is_approved_whole_and_only_from_january():
+    route, day = "zro/abyss1 [zro:zro:abyss1]", ZRO_ABYSS_1_PRICE_ENDS_AT.date()
+    (ours,) = zro.ABYSS_1_TOP_UP_PRICE.tiers
+    before, after = (300_000, 1_100_000), (ours.prompt_micro_per_m, ours.completion_micro_per_m)
+    cached = ((10_000, 0), (ours.prompt_cached_micro_per_m, 0))
+
+    def approved(old, new, today: date = day, name=route):
+        return approved_dated_price_transition(name, old, new, today=today)
+
+    assert approved(before, after) and approved(*cached, name=route + " cached-input")
+    assert not approved(before, after, day - timedelta(days=1))
+    assert not approved(*cached, day - timedelta(days=1), route + " cached-input")
+    for partial in ((after[0], before[1]), (before[0], after[1]), (after[0], after[1] * 2)):
+        assert not approved(before, partial)
+    assert not approved(before, after, name=route.replace("abyss1", "ergo"))
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_zro_abyss_1_never_sells_at_the_old_price_after_it_ends(monkeypatch, tmp_path, listed):
+    """Also when the January refresh does not find the model, which keeps its old row."""
+    def table(native):
+        return zro_html(native).split("<tbody>")[1].split("</tbody>")[0]
+
+    html = zro_html("abyss1").replace("</tbody>", table("glm-5.3") + "</tbody>")
+    catalog = [zro_catalog("abyss1", "glm-5.3")]
+    monkeypatch.setattr(zro, "MANIFEST_PATH", tmp_path / "zro.json")
+    monkeypatch.setattr(zro, "_DISCOVERED_ROWS", {})
+    monkeypatch.setattr(zro, "UPSTREAM_ID_MAP", {})
+    monkeypatch.setenv("ZRO_API_KEY", "fake-key")
+    monkeypatch.setattr(zro, "fetch_json", lambda *_a, **_kw: catalog[0])
+    monkeypatch.setattr(zro, "fetch_html", lambda *_a, **_kw: html)
+    monkeypatch.setattr(zro, "probe_openai_chat", lambda **_kw: True)
+
+    def refresh(now):
+        monkeypatch.setattr(zro, "_now", lambda: now)
+        zro.write_provider_manifest(zro.fetch())
+        raw = json.loads(zro.MANIFEST_PATH.read_text())
+        (row,) = [row for row in raw["models"] if row["id"] == "zro/abyss1"]
+        return row["input_token_price_per_m"], provider_manifest_row_pricing_deadlines("zro", raw)
+
+    end = {"zro/abyss1": ZRO_ABYSS_1_PRICE_ENDS_AT}
+    assert refresh(ZRO_ABYSS_1_PRICE_ENDS_AT - timedelta(hours=1)) == (150_000, end)
+    if not listed:
+        catalog[0] = zro_catalog("glm-5.3")
+    assert refresh(ZRO_ABYSS_1_PRICE_ENDS_AT) == ((900_000, {}) if listed else (150_000, end))
 
 
 @pytest.mark.parametrize("old,new", [("$0.15", "$-1"), ("$0.15", "$NaN"), ("$0.03", "$1"),
