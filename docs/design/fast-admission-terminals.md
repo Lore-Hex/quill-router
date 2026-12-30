@@ -1714,7 +1714,8 @@ and each one's code is written, reviewed and merged ahead of its turn, off
 behind its switch, while the step before it is held. Steps 8, 11, 12, 14
 and 17 each have two sizes, a tenth and then all, with a half between them when the
 tenth has too few requests (§8.1), and with a hundredth of their
-authorizations left on the path before them as the reference (§8.1). None has
+authorizations left on the path before them as the reference (§8.1). Step 17's tenth,
+and step 15's, may give its place to a quarter when it gets next to none (§8.1). None has
 a size of one workspace, whose id would stand in a public file: step 8 by the
 owner's choice of 2026-12-22, and the others after it. Step 8's two took a day
 each. Each of the others' has a window of the standing comparison (§8.1). The
@@ -2198,11 +2199,14 @@ its own:
   same once it has had a whole day, with a hundred served by the new path, and by
   the rest of the rules. The size after it is then a half and not all, and the
   half needs the numbers of a size.
-- **A tenth may get next to none.** One that nothing was served in, or too few for
-  the hundred to be near, shows nothing however long it runs. The owner may then put
-  a quarter in its place, for a step whose settles the edge only compares. The tenth's
-  window ends and is closed off without its numbers, and the quarter is the first size:
-  it needs the numbers of a size, not a tenth's, and all comes after it.
+- **A tenth may get next to none.** One whose step's own settles come to fewer than
+  fifty a day, over twelve hours or more, is far from its hundred and shows nothing
+  meanwhile. One that has more goes on to its hundred. The owner may then put a quarter
+  in its place, for a step whose settles the edge only compares. A comparison that is
+  broken is as quiet, so it is shown first that every one that came was compared and
+  that few were sent. The tenth's window is closed off without its numbers, and the
+  quarter is the first size: it needs the numbers of a size, not a tenth's, and all
+  comes after it.
 - **It counts** by the rest of the rules of a day below: every process's totals,
   an end for each request that arrived, no difference, nothing paged. A
   difference written within the ten minutes after its end is one of its own.

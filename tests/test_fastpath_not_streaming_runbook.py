@@ -387,27 +387,51 @@ def test_the_tenth_command_accepts_a_hundred_after_a_day(tmp_path: Path) -> None
     assert _run_in(tmp_path, short).returncode == 2
 
 
-@pytest.mark.parametrize(("streams", "each", "wrong"), [
-    ({"answered": 9000, "same": 300}, {"same": 0}, []),
-    ({"answered": 9000, "same": 300}, {"same": 49}, []),
-    ({"answered": 9000, "same": 300}, {"same": 0, "answered": 1}, ["not_streaming.answered"]),
-    ({"answered": 9000, "same": 300, "passed.no_rules": 1}, {"same": 0}, ["passed.no_rules"]),
-])
-def test_a_tenth_that_got_next_to_none_gives_its_place_to_a_quarter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streams: dict[str, int], each: dict[str, int], wrong: list[str],
-) -> None:
-    """The command says what the text has the tenth's window read by: that nothing is
-    wrong with it but its count. What stops a size shows in it as in any other."""
-    text = _part("**Then the sizes**").split("**A tenth that gets next to none**", 1)[1]
-    [size] = re.findall(r"\(`(\d+)`\)", text)
-    assert _published(_start_settings(monkeypatch, **{PERCENT: size})) == {**STREAMS, "fastpath_not_streaming_percent": 25}
-    assert "exits 1 with `whole` true and `wrong` empty" in text and "`served` below `served_least`" in text
-    words = _read_of("--not-streaming", "compared")
-    _a_window(tmp_path, words, each=each, streams=streams, held=0)
-    done = _run_in(tmp_path, words)
-    found: dict[str, Any] = json.loads(done.stdout)
-    assert (done.returncode, found["whole"], sorted(found["wrong"]), found["counts"]) == (1, True, wrong, False), found
-    assert found["served"] == 2 * each["same"] < found["served_least"] == 1000
+QUIET = "**A tenth that gets next to none**"
+
+
+def _routers_said(folder: Path, first: int, until: int) -> None:
+    """A router's lines of a hundredth that had none, every five minutes."""
+    (folder / "held.txt").write_text("".join(
+        f"INFO trusted_router.services.shape_counts metric=settle_held_back process={'ab' * 8} last=0 at_ms={at} totals={{}}\n"
+        for at in range(first, until, 5 * MINUTE)), encoding="utf-8")
+
+
+@pytest.mark.parametrize("flag", ["--not-streaming", "--messages"])
+def test_a_quiet_tenth_is_closed_off_by_the_commands_with_what_is_written(tmp_path: Path, flag: str) -> None:
+    """Items 1 and 3 name what the two commands of a size take in place of its numbers. With
+    it they pass a tenth that got none, and without it neither does; for step 15 with the
+    flag that its section gives in place of this one's."""
+    asked = _items(QUIET)
+    settles, held = (re.findall(r"`(--[a-z-]+)(?: (\d+))?`", item)[0] for item in (asked[0], asked[2]))
+    read, hundredth = ([flag if word == "--not-streaming" else word for word in _read_of(*names)]
+                       for names in (("--not-streaming", "compared"), ("held-back",)))
+    start, _ = _window_of(read)
+    until = start + comparison_day.QUIET_TENTH_MS
+    read, hundredth = _with(read, end=_iso(until)), _with(hundredth, to=_iso(until))
+    _a_window(tmp_path, read, each={"same": 0}, streams={"answered": 9000, "same": 300}, held=0)
+    _routers_said(tmp_path, start + 5 * MINUTE, until)
+    for words, (name, value) in ((read, settles), (hundredth, held)):
+        plain = _run_in(tmp_path, words)
+        taken = _run_in(tmp_path, _with(words, **{name.removeprefix("--"): value or None}))
+        assert (plain.returncode, taken.returncode) == (1, 0), (plain, taken)
+    # A router that says nothing for long still fails it.
+    _routers_said(tmp_path, start + 60 * MINUTE, until)
+    assert _run_in(tmp_path, _with(hundredth, **{held[0].removeprefix("--"): held[1]})).returncode == 1
+
+
+def test_a_quarter_takes_a_quiet_tenths_place_and_leaves_no_record_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    part = SECTION.split(QUIET, 1)[1].split("\n**", 1)[0]
+    first, following = re.findall(r"\(`(\d+)`\)", part)
+    assert (first, following) == ("25", "100")
+    assert _published(_start_settings(monkeypatch, **{PERCENT: first})) == {**STREAMS, "fastpath_not_streaming_percent": 25}
+    # Each item changes a number of the close-off, by where that number stands in it.
+    asked, close = _items(QUIET), _items("**A size is closed off**")
+    assert re.findall(r"The command of (\d)", " ".join(asked)) == ["2", "4"]
+    assert "comparison_day.py" in close[1] and "held-back" in close[3] and "`ClickHouse`" not in close[2]
+    # What closes the records off is 3, from the tenth's end on.
+    [records] = re.findall(r"records \((\d) below\) are closed off with the tenth's E in place of that S", " ".join(part.split()))
+    assert "records are closed off" in close[int(records) - 1]
 
 
 def test_the_hundredth_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:

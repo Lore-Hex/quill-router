@@ -138,6 +138,15 @@ What is checked:
   the window is a day or more, the new path served at least 100 within it, and
   nothing is asked of the hundredth. All else is as of any size, and the size
   after it is a half and not all (design section 8.1).
+- With --size --quiet-tenth, beside --not-streaming compared or --messages compared:
+  whether the first size of that step got next to none of its settles, so that a
+  quarter may take its place (design section 8.1). It is no size that counts for the
+  next one. The window is twelve hours or more, and in it the step's own ends, of
+  every kind together ("step_ends"), came to fewer than fifty a day
+  ("step_ends_below"), and each is "same": one of any other kind
+  ("step_ends_other") came and was not compared, which is no lack of settles. No
+  process was ended by force, explained or not, since what it had of the step's is
+  not known. No least number is asked, and all else is as of any size.
 - With --not-streaming WHAT, for --of settle --size alone, it is a size of step 17
   (docs/design/fast-admission-not-streaming.md), and its numbers are of the settles
   of requests that do not stream, which the edge's line has apart in
@@ -208,6 +217,11 @@ WINDOW_MS = 4 * 3_600_000
 SIZE_SERVED_LEAST = 1000
 SIZE_HELD_BACK_LEAST = 10
 TENTH_SERVED_LEAST = 100
+# A first size with fewer ends of its step than this in a day would need more than two
+# days for a tenth's hundred, and it takes half a day to say so of it.
+QUIET_TENTH_A_DAY = 50
+QUIET_TENTH_MS = 12 * 60 * 60 * 1000
+QUIET_TENTH_FOR = "--quiet-tenth is for a size with --not-streaming compared or --messages compared, and not with --tenth"
 EARLIER_MAX = 7
 FORCED = 5
 DAY_MS = 24 * 3_600_000
@@ -1151,7 +1165,7 @@ def faults_of(
     return found
 
 
-def size_fault(of: str, start: int, end: int, *, tenth: bool = False) -> str | None:
+def size_fault(of: str, start: int, end: int, *, tenth: bool = False, quiet_tenth: bool = False) -> str | None:
     """Why [start, end) is no window of a size, or none."""
     if end <= start:
         return "a size's end must be after its start"
@@ -1161,6 +1175,8 @@ def size_fault(of: str, start: int, end: int, *, tenth: bool = False) -> str | N
         return "a size of heartbeats is a day at most"
     if tenth and end - start < DAY_MS:
         return "a tenth with too few has run a day or more"
+    if quiet_tenth and end - start < QUIET_TENTH_MS:
+        return "a tenth that got next to none has run twelve hours or more"
     return None
 
 
@@ -1175,6 +1191,7 @@ def day(
     *,
     size: bool = False,
     tenth: bool = False,
+    quiet_tenth: bool = False,
     not_streaming: str | None = None,
     messages: str | None = None,
     no_least: bool = False,
@@ -1183,6 +1200,7 @@ def day(
     """What the day (or size, when `size=True`) from `start` to `end`, in
     milliseconds, came to, and the authorizations of the requests counted
     apart. `tenth` is a first size that has too few for the numbers of a size;
+    `quiet_tenth` asks of a first size whether it got next to none of its step's;
     `not_streaming` is what the edge does with the settles of a size of step 17;
     `messages` is what the edge does with the settles of a size of step 15.
     `no_least` drops the served and held-back minimums for `--of heartbeat --size`
@@ -1199,12 +1217,14 @@ def day(
         raise ValueError(MESSAGES_FOR)
     if tenth and messages == "answered":
         raise ValueError(MESSAGES_TENTH)
+    if quiet_tenth and (tenth or "compared" not in (not_streaming, messages)):
+        raise ValueError(QUIET_TENTH_FOR)
     if no_least and (not size or of != "heartbeat"):
         raise ValueError("--no-least is for --of heartbeat --size")
     if no_least and tenth:
         raise ValueError("--no-least cannot be used with --tenth")
     if size:
-        fault = size_fault(of, start, end, tenth=tenth)
+        fault = size_fault(of, start, end, tenth=tenth, quiet_tenth=quiet_tenth)
         if fault:
             raise ValueError(fault)
         if earlier:
@@ -1506,7 +1526,7 @@ def day(
         "whole": whole,
     }
     if size:
-        served_least = 0 if no_least else (TENTH_SERVED_LEAST if tenth else SIZE_SERVED_LEAST)
+        served_least = 0 if no_least or quiet_tenth else (TENTH_SERVED_LEAST if tenth else SIZE_SERVED_LEAST)
         # While the edge compares each of step 17's or step 15's, its hundredth is for close_off.py.
         held_back_least = (
             0 if no_least or tenth or not_streaming == "compared" or messages == "compared"
@@ -1525,9 +1545,20 @@ def day(
                if not_streaming else {}),
             **({"messages": messages, "messages_ends": dict(sorted(messages_ends.items()))}
                if messages else {}),
+        })
+        quiet = True
+        if quiet_tenth:
+            # Of the step's own ends those of its hundredth are there twice.
+            own = {word: n for word, n in (not_streaming_ends or messages_ends).items() if not word.startswith("held_back.")}
+            below = -(-QUIET_TENTH_A_DAY * (end - start) // DAY_MS)
+            other = sorted(set(own) - {"same"})
+            quiet = sum(own.values()) < below and not other and not forced
+            result.update({"quiet_tenth": True, "step_ends": sum(own.values()), "step_ends_below": below, "step_ends_other": other})
+        result.update({
             "counts": (
                 whole
                 and not wrong
+                and quiet
                 and size_served >= served_least
                 and size_held_back_compared >= held_back_least
             ),
@@ -1545,6 +1576,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--end", type=boundary_milliseconds)
     parser.add_argument("--size", action="store_true")
     parser.add_argument("--tenth", action="store_true")
+    parser.add_argument("--quiet-tenth", action="store_true")
     parser.add_argument("--not-streaming", choices=sorted(NOT_STREAMING))
     parser.add_argument("--messages", choices=sorted(NOT_STREAMING))
     parser.add_argument("--no-least", action="store_true")
@@ -1562,7 +1594,7 @@ def main(argv: list[str] | None = None) -> int:
     if len(args.earlier) > EARLIER_MAX:
         parser.error(f"--earlier takes at most {EARLIER_MAX} days")
     end = args.end if args.end is not None else args.start + DAY_MS
-    fault = size_fault(args.of, args.start, end, tenth=args.tenth) if args.size else None
+    fault = size_fault(args.of, args.start, end, tenth=args.tenth, quiet_tenth=args.quiet_tenth) if args.size else None
     if fault:
         parser.error(fault)
     if args.tenth and not args.size:
@@ -1577,6 +1609,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(MESSAGES_FOR)
     if args.tenth and args.messages == "answered":
         parser.error(MESSAGES_TENTH)
+    if args.quiet_tenth and (args.tenth or "compared" not in (args.not_streaming, args.messages)):
+        parser.error(QUIET_TENTH_FOR)
     if args.no_least and (not args.size or args.of != "heartbeat"):
         parser.error("--no-least is for --of heartbeat --size")
     if args.no_least and args.tenth:
@@ -1606,6 +1640,7 @@ def main(argv: list[str] | None = None) -> int:
             args.earlier,
             size=args.size,
             tenth=args.tenth,
+            quiet_tenth=args.quiet_tenth,
             not_streaming=args.not_streaming,
             messages=args.messages,
             no_least=args.no_least,

@@ -4484,6 +4484,86 @@ def test_step_15_tenth_and_refusal_of_both_flags(tmp_path: Path, capsys: pytest.
     assert comparison_day.main([*argv, "--messages", "answered", str(log)]) == 1
 
 
+def _read_quiet(step: int, lines: list[str], hours: int = 12, explained: tuple[str, ...] = ()) -> dict[str, Any]:
+    """A window of a step's first size, asked whether it got next to none of the step's own."""
+    end = START + hours * HOUR
+    found, _ = _judge(
+        lines, "settle", START, end, _served_for(lines, "settle", end), explained, size=True, quiet_tenth=True,
+        passes=_passes_for(lines, "settle"), **{"messages" if step == 15 else "not_streaming": "compared"})
+    return dict(found)
+
+
+def _of_step(step: int, compared: int, hours: int = 12, **more: int) -> list[str]:
+    """The step's own, `compared` of them, beside streams and, for step 15, 200 that do not stream."""
+    made = _step_15 if step == 15 else _step_17
+    return made(0, compared, end=START + hours * HOUR, **more)
+
+
+@pytest.mark.parametrize("step", [15, 17])
+@pytest.mark.parametrize(("hours", "compared", "held", "quiet"), [
+    (12, 0, 0, True), (12, 24, 0, True), (12, 25, 0, False), (24, 49, 0, True), (24, 50, 0, False), (48, 99, 0, True),
+    # One of the hundredth is in the line twice, and is one all the same.
+    (12, 24, 5, True),
+])
+def test_a_tenth_got_next_to_none_below_fifty_a_day(step: int, hours: int, compared: int, held: int, quiet: bool) -> None:
+    found = _read_quiet(step, _of_step(step, compared, hours, held=held), hours)
+    assert found["whole"] and not found["wrong"] and found["counts"] is quiet, found
+    assert (found["step_ends"], found["step_ends_below"], found["step_ends_other"]) == (compared, 50 * hours // 24, [])
+    assert found["quiet_tenth"] is True and found["served_least"] == found["held_back_least"] == 0
+
+
+@pytest.mark.parametrize("step", [15, 17])
+def test_a_tenth_whose_edge_never_had_one_of_the_step_is_quiet(step: int) -> None:
+    """The edge's line has the step's member only once it has had one."""
+    lines = _settle_size(answered=9000, held=60, end=START + 12 * HOUR)
+    assert not any("not_streaming=" in line or "messages=" in line for line in lines)
+    found = _read_quiet(step, lines)
+    assert found["counts"] and found["step_ends"] == 0, found
+
+
+@pytest.mark.parametrize("step", [15, 17])
+@pytest.mark.parametrize("word", ["no_verdict", "expired"])
+def test_one_that_came_and_was_not_compared_is_no_quiet_tenth(step: int, word: str) -> None:
+    """Nothing else tells it from a tenth that got none: it is whole, and nothing in it is wrong."""
+    lines = [*_of_step(step, 0, **{word: 1}), _apart(1, word, "gwa-1", of="settle")]
+    found = _read_quiet(step, lines)
+    assert found["whole"] and not found["wrong"] and found["step_ends"] == 1, found
+    assert found["step_ends_other"] == [word] and not found["counts"]
+
+
+@pytest.mark.parametrize("step", [15, 17])
+def test_what_stops_a_size_stops_a_quiet_tenth(step: int) -> None:
+    """Of the streams too; and a process that was ended by force, however well that is explained."""
+    lines = [*_of_step(step, 0, **{"failed.busy": 1}), _apart(1, "failed.busy", "-", of="settle")]
+    found = _read_quiet(step, [line.replace('"failed.busy":1}\n', "}\n") for line in lines])
+    assert found["wrong"] == {"failed.busy": 1} and not found["counts"], found
+    stopped = [_line(START + at * MINUTE, "b2", of="settle", held_back={}, answered=5) for at in (-1, 1, 5)]
+    assert _read_quiet(step, _of_step(step, 0))["counts"]
+    ended = _read_quiet(step, [*_of_step(step, 0), *stopped], explained=("b2",))
+    assert ended["whole"] and ended["ended_by_force"] == {"b2": START + 5 * MINUTE} and not ended["counts"], ended
+
+
+@pytest.mark.parametrize(("words", "why"), [
+    ({}, "is for a size with"), ({"not_streaming": "answered"}, "is for a size with"),
+    ({"messages": "answered"}, "is for a size with"), ({"not_streaming": "compared", "tenth": None, "end": START + DAY}, "is for a size with"),
+    ({"messages": "compared", "end": START + 12 * HOUR - 1}, "has run twelve hours or more"),
+    ({"messages": "compared"}, None), ({"not_streaming": "compared"}, None),
+])
+def test_what_may_be_asked_whether_it_is_quiet(words: dict[str, Any], why: str | None) -> None:
+    """The function and the command refuse the same."""
+    asked: dict[str, Any] = {"end": START + 12 * HOUR, **words}
+    end = asked.pop("end")
+    flags = [f"--{name.replace('_', '-')}" + (f"={value}" if value else "") for name, value in asked.items()]
+    told = _window("settle", end - START, "--quiet-tenth", *flags)
+    if why is None:
+        assert told is None
+        return
+    assert told is not None and why in told
+    with pytest.raises(ValueError, match=re.escape(told)):
+        comparison_day.day([], "settle", START, end, {}, size=True, quiet_tenth=True,
+                           **{name: value or True for name, value in asked.items()})
+
+
 def test_a_wrong_end_fails_a_tenth() -> None:
     end = START + DAY
     lines = [*_settle_size(answered=100, held=0, end=end, **{"failed.busy": 1}), _apart(1, "failed.busy", "-", of="settle")]
