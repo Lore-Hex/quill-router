@@ -32,6 +32,7 @@ var confidentialRoutes = map[[3]string]bool{
 	{"chutes", "thinkingmachines/inkling-2-mini", "thinkingmachines/Inkling-2-Mini-TEE"}:                             true,
 	{"chutes", "z-ai/glm-5.1", "zai-org/GLM-5.1-TEE"}:                                                                true,
 	{"chutes", "z-ai/glm-5.2", "zai-org/GLM-5.2-TEE"}:                                                                true,
+	{"chutes", "z-ai/glm-5.4", "zai-org/GLM-5.4-TEE"}:                                                                true,
 	{"maple", "amazon/ergo", "ergo"}:                                                                                 false, // Dedicated worker and front reviewed in #970; managed credentials only.
 	{"maple", "benthecarman/deepseek-v4.1-flash-1214-uncensored", "deepseek-v4-1-flash-1214-uncensored"}:             false,
 	{"maple", "benthecarman/inkling-2-small-uncensored", "inkling-2-small-uncensored"}:                               false,
