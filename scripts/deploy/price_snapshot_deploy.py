@@ -29,7 +29,7 @@ track_main=true. The rule, in order:
    successful run whose rollout was skipped as superseded delivered nothing.
    It is searched in a listing of the workflow's newest runs (deploy_runs).
    Rules 5 to 7 use that listing and a second one taken just before them
-   (both_listings), so a run that either one shows counts.
+   (both_listings), and a run that either one shows in flight is in flight.
 2. Main's head is the delivered release: nothing is undelivered, so wait.
 3. The waiting snapshots are the commits main has beyond the delivered
    release whose subject starts with SNAPSHOT_SUBJECT_PREFIX. With none,
@@ -346,13 +346,15 @@ def deploy_runs(repo: str) -> list[dict]:
 
 
 def both_listings(first: list[dict], again: list[dict]) -> list[dict]:
-    """The runs that either listing shows, in the state AGAIN gives, newest first.
+    """The runs that either listing shows, newest first; one that either shows in flight is in flight.
 
-    AGAIN alone could be the out-of-date one: a rollout that only FIRST shows
-    must still hold a dispatch back.
+    AGAIN alone could be the out-of-date one, and a rollout that ended between
+    the two may have delivered the snapshot, which FIRST's delivered release
+    does not say. Waiting for the next hourly check is right in both cases.
     """
 
-    runs = {run["databaseId"]: run for run in (*first, *again)}
+    in_flight = [run for run in first if run["status"] != "completed"]
+    runs = {run["databaseId"]: run for run in (*first, *again, *in_flight)}
     return sorted(runs.values(), key=lambda run: run["databaseId"], reverse=True)
 
 

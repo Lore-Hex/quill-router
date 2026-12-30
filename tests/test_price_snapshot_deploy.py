@@ -433,11 +433,27 @@ def test_a_rollout_that_only_one_of_the_two_listings_shows_holds_the_dispatch_ba
     assert_dispatches(decide(without), FAST if fast else TO_ACTIVE)
 
 
-def test_the_second_listing_gives_a_run_its_state(decide) -> None:
-    # In flight at first, over (and failed) by the time the rule asks: it carries nothing any more.
-    done = world(active=[active_run(status="completed", conclusion="failure")])
-    outcome = decide(done, first={key(RUNS): [world(active=[active_run()])[key(RUNS)]]})
-    assert_dispatches(outcome, TO_ACTIVE)
+@pytest.mark.parametrize("conclusion", ["success", "failure"])
+@pytest.mark.parametrize("of_main_s_head", [False, True])
+def test_a_rollout_that_ends_while_the_check_runs_waits_for_the_next_check(
+    decide, conclusion: str, of_main_s_head: bool,
+) -> None:
+    # It may have delivered the snapshot after the delivered release was read.
+    # (Or the second listing is out of date and shows a rerun's first attempt.)
+    head = MAIN if of_main_s_head else RUN_HEAD
+    lineage = {} if of_main_s_head else {RUN_HEAD: "ahead"}
+    before = world(active=[active_run(head)], lineage=lineage)
+    after = world(active=[active_run(head, status="completed", conclusion=conclusion)], lineage=lineage)
+    outcome = decide(after, first={key(RUNS): [before[key(RUNS)]]})
+    assert_waits(outcome, TO_ACTIVE if of_main_s_head else [*TO_ACTIVE, compare(SNAPSHOT, RUN_HEAD)])
+
+
+def test_a_run_that_starts_between_the_listings_takes_its_new_state(decide) -> None:
+    # A failed run that is rerun: completed in the first listing, in flight in the second.
+    before = world(active=[active_run(status="completed", conclusion="failure")])
+    after = world(active=[active_run()], lineage={RUN_HEAD: "ahead"})
+    outcome = decide(after, first={key(RUNS): [before[key(RUNS)]]})
+    assert_waits(outcome, [*TO_ACTIVE, compare(SNAPSHOT, RUN_HEAD)])
 
 
 def test_a_gh_call_that_answers_at_once_never_pauses(decide) -> None:
