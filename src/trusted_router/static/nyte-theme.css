@@ -2529,6 +2529,12 @@
   white-space: nowrap;
 }
 
+:root main .seo-evidence-stacked .seo-chip-trusted {
+  border-color: var(--nyte-ink);
+  background: var(--nyte-ink);
+  color: var(--nyte-cream);
+}
+
 :root main .seo-evidence-stacked .seo-chip-confidential {
   border-color: var(--tr-color-privacy-verified-border);
   background: var(--tr-color-privacy-verified-bg);

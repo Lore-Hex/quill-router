@@ -25,6 +25,8 @@ def test_live_editions_link_both_ways(client: TestClient) -> None:
         page = BeautifulSoup(client.get(guide).text, 'html.parser')
         features = page.select_one('#open-editions')
         assert features and 'Open' in features.get_text() and 'Credits' in features.get_text()
+        maple = page.select_one('tr.seo-row:has(a[href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored"])')
+        assert maple and maple.select_one('.seo-row-meta .seo-chip-trusted')
         for provider, edition in EDITIONS.items():
             included = guide == PATH or 'deepseek' in edition
             for path in (f'/models/{provider}/{edition}', f'/providers/{provider}'):
@@ -33,6 +35,9 @@ def test_live_editions_link_both_ways(client: TestClient) -> None:
                 if not included:
                     continue
                 assert page.select_one(f'.seo-evidence-table a[href="{path}"]')
+                if path.startswith('/models/'):
+                    row = page.select_one(f'tr.seo-row:has(a[href="{path}"])')
+                    assert row and row.select_one('.seo-row-meta .seo-open') and not row.select('.seo-chip')
                 response = client.get(path, follow_redirects=False)
                 assert response.status_code == 200
                 detail = BeautifulSoup(response.text, 'html.parser')

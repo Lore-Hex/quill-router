@@ -18,6 +18,7 @@ from trusted_router.catalog import (
     MODELS,
     PRIVACY_TIER_CONFIDENTIAL,
     PRIVACY_TIER_STANDARD,
+    PRIVACY_TIER_TRUSTED,
     PROVIDERS,
     Model,
     ModelEndpoint,
@@ -27,6 +28,7 @@ from trusted_router.catalog import (
     endpoint_zero_data_retention,
     endpoints_for_model,
     is_publicly_listed,
+    model_max_privacy_tier,
     provider_confidential_inference,
 )
 from trusted_router.catalog_aliases import (
@@ -126,6 +128,9 @@ def seo_catalog_evidence(page_key: str, *, test_mode: bool = False) -> dict[str,
         _model_row(model, measured_rows=measured_by_model.get(model.id, ()))
         for model in selected_models
     ]
+    if page_key in _UNCENSORED_GUIDES:
+        for model, row in zip(selected_models, model_rows, strict=True):
+            row["has_trusted"] = model_max_privacy_tier(model) == PRIVACY_TIER_TRUSTED
     provider_rows = _provider_rows(
         selected_models,
         public_models=public_models,
