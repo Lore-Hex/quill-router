@@ -155,18 +155,33 @@ def require_wallet_account_creation(settings: Settings) -> None:
         )
 
 
+# GMX is one mail provider with a domain per country. gmx.com was excluded after
+# scripted GitHub sign-ups on 2026-12-20; the rest are the same mailboxes.
+GMX_DOMAINS = frozenset({"gmx.com", "gmx.net", "gmx.de", "gmx.at", "gmx.ch"})
+
+# Addresses with these endings have had starter credit since before the
+# per-domain limit below covered GitHub and email sign-ups.
+ORIGINAL_STARTER_CREDIT_ENDINGS = (".com", ".ai")
+
+
+def _domain(email: str) -> str:
+    return email.rsplit("@", 1)[-1].strip().lower().rstrip(".")
+
+
 def starter_credit_for_email(email: str, starter_credit_microdollars: int) -> int:
     """Starter credit a new account with this address receives.
 
-    Only addresses on ``.com`` or ``.ai`` domains qualify. Hotmail and Outlook
-    remain excluded after the 2026-10-14 starter-credit farming waves, and gmx.com
-    after scripted GitHub sign-ups on 2026-12-20. These addresses can still
-    create accounts and pay.
+    Any domain ending qualifies: a company on ``.io``, ``.dev`` or ``.co.uk``
+    gets the same test credit as one on ``.com``. Hotmail and Outlook remain
+    excluded after the 2026-10-14 starter-credit farming waves, and GMX after
+    scripted GitHub sign-ups on 2026-12-20. These addresses can still create
+    accounts and pay. How many accounts on one domain are funded is limited
+    separately, by the ``*_starter_credit_domain_limit`` functions below.
     """
-    domain = email.rsplit("@", 1)[-1].strip().lower().rstrip(".")
-    if not domain.endswith((".com", ".ai")):
+    domain = _domain(email)
+    if "@" not in email or "." not in domain:
         return 0
-    if domain == "gmx.com" or domain.startswith(("hotmail.", "outlook.")):
+    if domain in GMX_DOMAINS or domain.startswith(("hotmail.", "outlook.")):
         return 0
     return starter_credit_microdollars
 
@@ -185,6 +200,18 @@ def google_starter_credit_domain_limit(email: str) -> int | None:
     """Per-domain starter-credit limit for a Google sign-up, None for uncapped."""
     domain = email.rsplit("@", 1)[-1].strip().lower()
     if domain in GOOGLE_UNCAPPED_STARTER_CREDIT_DOMAINS:
+        return None
+    return STARTER_CREDIT_ACCOUNTS_PER_DOMAIN
+
+
+def starter_credit_domain_limit(email: str) -> int | None:
+    """Per-domain starter-credit limit for a GitHub or email sign-up.
+
+    Throwaway mail services sit on cheap domains outside ``.com``, so every
+    other ending has the limit Google sign-ups have. ``.com`` and ``.ai``
+    addresses keep the uncapped credit they already had on these paths.
+    """
+    if _domain(email).endswith(ORIGINAL_STARTER_CREDIT_ENDINGS):
         return None
     return STARTER_CREDIT_ACCOUNTS_PER_DOMAIN
 

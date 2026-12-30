@@ -6,7 +6,9 @@ import pytest
 
 from trusted_router.signup_gate import (
     GITHUB_STARTER_CREDIT_MIN_ACCOUNT_AGE,
+    STARTER_CREDIT_ACCOUNTS_PER_DOMAIN,
     github_account_old_enough,
+    starter_credit_domain_limit,
     starter_credit_for_email,
 )
 
@@ -58,17 +60,41 @@ def test_github_account_of_unknown_or_impossible_age_is_not_old_enough(created_a
     ("real@example.ai", 300_000),
     ("real@sub.Example.AI.", 300_000),
     ("farm@outlook.ai", 0),
-    ("real@example.ai.org", 0),
+    # Every other ending qualifies too.
+    ("real@example.ai.org", 300_000),
+    ("real@proton.me", 300_000),
+    ("real@example.co.uk", 300_000),
+    ("real@example.org", 300_000),
+    ("real@Example.IO.", 300_000),
+    ("real@example.dev", 300_000),
+    ("real@example.edu", 300_000),
+    ("real@example.com.br", 300_000),
+    # The mail providers that were farmed stay out on their other endings.
+    ("farm@hotmail.de", 0),
+    ("farm@GMX.de", 0),
+    ("farm@gmx.net", 0),
+    ("real@notgmx.net", 300_000),
+    # Not an address on a domain.
     ("real@exampleai", 0),
-    ("real@proton.me", 0),
-    ("real@uqu.me", 0),
-    ("real@example.co.uk", 0),
-    ("real@example.org", 0),
-    ("real@example.io", 0),
-    ("real@example.edu", 0),
-    ("real@example.com.br", 0),
     ("real@examplecom", 0),
+    ("real@", 0),
     ("not-an-email", 0),
+    ("example.io", 0),
 ])
 def test_starter_credit_for_email(email: str, credit: int) -> None:
     assert starter_credit_for_email(email, 300_000) == credit
+
+
+@pytest.mark.parametrize(("email", "limit"), [
+    # No one who had uncapped credit on these paths loses it.
+    ("a@acme.com", None),
+    ("a@Acme.AI.", None),
+    ("a@gmail.com", None),
+    # The endings that did not qualify before are limited per domain.
+    ("a@acme.io", STARTER_CREDIT_ACCOUNTS_PER_DOMAIN),
+    ("a@acme.co.uk", STARTER_CREDIT_ACCOUNTS_PER_DOMAIN),
+    ("a@acme.com.br", STARTER_CREDIT_ACCOUNTS_PER_DOMAIN),
+    ("a@proton.me", STARTER_CREDIT_ACCOUNTS_PER_DOMAIN),
+])
+def test_github_and_email_domain_limit(email: str, limit: int | None) -> None:
+    assert starter_credit_domain_limit(email) == limit
