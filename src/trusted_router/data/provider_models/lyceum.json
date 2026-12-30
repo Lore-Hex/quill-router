@@ -1027,7 +1027,7 @@
   ],
   "source": "https://api.lyceum.technology/openai/v1/models",
   "pricing_source": "https://api.lyceum.technology/openai/v1/models",
-  "generated_at": "2026-12-30T16:46:17Z",
+  "generated_at": "2026-12-30T17:46:34Z",
   "price_scale": "microdollars_per_million",
   "model_count": 42
 }

@@ -128,11 +128,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 1584000,
       "output_token_price_per_m": 3168000,
       "cached_input_token_price_per_m": 14400,
-      "missing_since": "2026-12-30"
+      "missing_since": "2026-12-30",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "primalabs-ai/DeepSeek-V4.1-Flash-1214",
@@ -268,7 +269,7 @@
     }
   ],
   "source": "https://api.primalabs.ai/v1/models",
-  "generated_at": "2026-12-30T16:46:17Z",
+  "generated_at": "2026-12-30T17:46:34Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }
