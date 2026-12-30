@@ -3,7 +3,7 @@
   "source": "https://api.novita.ai/openai/v1/models",
   "price_source": "https://novita.ai/pricing",
   "price_scale_to_microdollars_per_million_tokens": 100,
-  "generated_at": "2026-12-30T16:06:20Z",
+  "generated_at": "2026-12-30T18:47:17Z",
   "model_count": 195,
   "models": [
     {
@@ -5509,9 +5509,9 @@
       "created": 1793757877,
       "context_length": 1000000,
       "max_output_tokens": 64000,
-      "input_token_price_per_m": 4170,
-      "output_token_price_per_m": 12505,
-      "cached_input_token_price_per_m": 210,
+      "input_token_price_per_m": 8340,
+      "output_token_price_per_m": 25010,
+      "cached_input_token_price_per_m": 420,
       "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
