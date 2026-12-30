@@ -12,6 +12,7 @@ import pytest
 from scripts.check_price_spike import _load_provider_manifests
 from scripts.pricing.base import PriceTier
 from scripts.pricing.openai_catalog import discover_openai_chat_catalog
+from scripts.pricing.manifest import keep_routes_until_repeated_failure
 from scripts.pricing.providers import atlas_cloud
 from trusted_router import refreshed_data
 
@@ -310,6 +311,43 @@ def test_priced_1214_must_be_ready_and_pass_canary_before_launch(monkeypatch, tm
         assert model.get("routable", True) == (reason is None)
         assert model["cached_input_token_price_per_m"] == 6000
     assert checked == [row["id"], row["id"]]
+
+
+def test_a_model_that_refuses_small_limits_leaves_sale_after_three_refusals(monkeypatch, tmp_path, public_tariff):
+    limited, other = "qwen/qwen3.5-27b", "deepseek/deepseek-v4-flash"
+    base = next(row for row in _rows() if row["id"] == "deepseek-ai/deepseek-v4-flash")
+    manifest = tmp_path / "atlas-cloud.json"
+    manifest.write_text(json.dumps({"provider": "atlas-cloud", "models": [
+        {"id": mid, "upstream_id": native, "model_type": "chat", "endpoints": ["chat/completions"], "status": 1}
+        for mid, native in ((limited, limited), (other, base["id"]))
+    ]}))
+    monkeypatch.setenv("ATLAS_CLOUD_API_KEY", "test-key")
+    monkeypatch.setattr(atlas_cloud.httpx, "Client", _Client)
+    monkeypatch.setattr(_Response, "json", lambda self: {"data": [*_rows(), {**base, "id": limited}]})
+    monkeypatch.setattr(atlas_cloud, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(atlas_cloud, "_DISCOVERED_MANIFEST_ROWS", {})
+    asked = []
+
+    def refresh(answers):
+        def probe(**kwargs):
+            asked.append((kwargs["model"], kwargs["max_tokens"]))
+            return answers
+
+        monkeypatch.setattr(atlas_cloud, "probe_openai_chat", probe)
+        before = json.loads(manifest.read_text())["models"]
+        atlas_cloud.write_provider_manifest(atlas_cloud.fetch())
+        after = json.loads(manifest.read_text())
+        keep_routes_until_repeated_failure(before, after["models"])  # As the hourly refresh does.
+        manifest.write_text(json.dumps(after))
+        rows = {row["id"]: row for row in after["models"]}
+        assert rows[other].get("routable", True)
+        return rows[limited].get("routable", True), rows[limited].get("routable_reason")
+
+    held = (False, "provider-canary-failed")
+    assert [refresh(ok) for ok in (False, False, True, False, False, False, False, True)] == [
+        (True, None), (True, None), (True, None), (True, None), (True, None), held, held, (True, None),
+    ]
+    assert asked == [(limited, 128)] * 8
 
 
 def test_fetch_writes_price_tiers_and_keeps_the_headline(monkeypatch, tmp_path, public_tariff):
