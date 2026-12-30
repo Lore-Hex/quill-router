@@ -251,6 +251,7 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/open-multi-agent", "open_multi_agent_docs"),
                           ("/docs/capy", "capy_docs"),
                           ("/docs/paperclip", "paperclip_docs"),
+                          ("/docs/herdr", "herdr_docs"),
                           ("/docs/cline", "cline_docs"),
                           ("/docs/strix", "strix_docs"),
                           ("/docs/coder", "coder_docs"),

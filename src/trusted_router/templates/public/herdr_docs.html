@@ -1,0 +1,61 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+{% macro cell(label, key=false) %}<td{% if key %} class="reference-key"{% endif %}><span class="reference-cell-label" aria-hidden="true">{{ label }}</span>{{ caller() }}</td>{% endmacro %}
+<div class="content-document" data-content-toc>
+<p><a href="https://herdr.dev">Herdr</a> runs many coding agents side by side. Our open source add-on, <a href="https://github.com/Lore-Hex/trustedrouter-herdr">TrustedRouter for Herdr</a>, starts Claude Code, OpenCode or Codex on TrustedRouter in a new tab, and shows what your key has left to spend. It works in the Herdr desktop app and in the terminal version.</p>
+<p>We tested it on Linux on <time datetime="2026-12-29">December 29, 2026</time>, with Herdr desktop 0.1.21 and terminal 0.9.5. It is written for macOS too, but we have not tested it on a Mac yet.</p>
+<section class="content-section" id="why"><h2>Why run Herdr's agents on TrustedRouter</h2>
+<p>Several agents working at once can spend quickly. One TrustedRouter key covers all three, with <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a> and {{ public_catalog_claim() }}. You also choose <a href="/who-can-see-your-data">which providers may see a prompt</a>. OpenCode and Codex start on zero data retention providers unless you pick something else.</p>
+<p>The add-on does not edit your Claude Code, OpenCode or Codex settings. Agents you start any other way work as before.</p>
+</section>
+<section class="content-section" id="before"><h2>Before you start</h2>
+<ul>
+<li>Install at least one of Claude Code, OpenCode or Codex.</li>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>, and set a spend limit on it.</li>
+</ul>
+</section>
+<section class="content-section" id="desktop"><h2>Set up the desktop app</h2>
+<ol>
+<li>Copy the add-on into Herdr's mods folder:
+<pre><code>git clone https://github.com/Lore-Hex/trustedrouter-herdr
+mkdir -p ~/.config/herdr-app/mods
+cp -R trustedrouter-herdr/mods/trustedrouter ~/.config/herdr-app/mods/</code></pre></li>
+<li>In Herdr, open the command palette and choose <strong>TrustedRouter: start an agent</strong>.</li>
+<li>Select <strong>Add key</strong> and paste your TrustedRouter key.</li>
+<li>Press 1, 2 or 3 to start an agent in a new tab.</li>
+</ol>
+</section>
+<section class="content-section" id="terminal"><h2>Set up the terminal version</h2>
+<p>You need Herdr 0.9 or later. Run these inside Herdr. The second command asks for your key, and the third starts OpenCode in a new tab.</p>
+<pre><code>herdr plugin install Lore-Hex/trustedrouter-herdr
+herdr plugin action invoke trustedrouter.herdr.key
+herdr plugin action invoke trustedrouter.herdr.opencode</code></pre>
+<p>Use <span class="mono">trustedrouter.herdr.claude</span> or <span class="mono">trustedrouter.herdr.codex</span> for the other agents, and <span class="mono">trustedrouter.herdr.spend</span> to see what the key has left. The <a href="https://github.com/Lore-Hex/trustedrouter-herdr#herdr-in-the-terminal-09-and-later">README</a> shows how to put one on a keyboard shortcut.</p>
+</section>
+<section class="content-section" id="models"><h2>Choose a model</h2>
+<p>Claude Code starts on Claude models, and you pick one with <span class="mono">/model</span> as usual. OpenCode and Codex start on the first route below, and the desktop panel lets you choose another.</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr>{% call cell("Model ID", true) %}<code>trustedrouter/zdr</code>{% endcall %}{% call cell("What it does") %}<strong>Zero retention</strong> in the panel. Routes only to providers with zero data retention.{% endcall %}</tr>
+<tr>{% call cell("Model ID", true) %}<code>trustedrouter/e2e</code>{% endcall %}{% call cell("What it does") %}<strong>Verified</strong> in the panel. Routes only to end-to-end encrypted providers.{% endcall %}</tr>
+<tr>{% call cell("Model ID", true) %}<code>trustedrouter/cheap</code>{% endcall %}{% call cell("What it does") %}<strong>Low cost</strong> in the panel. Routes to low-cost models. It does not require zero data retention.{% endcall %}</tr>
+</tbody></table></div>
+<p>To run Codex or Claude Code on one model you name, use the desktop add-on's launcher in any Herdr terminal, with an ID from the <a href="/models">catalog</a> that supports tools:</p>
+<pre><code>sh ~/.config/herdr-app/mods/trustedrouter/launch.sh claude --model deepseek/deepseek-v4.1-flash</code></pre>
+<p>We ran both agents on DeepSeek V4.1 Flash this way. Claude Code warns that it doesn't recognize the model and guesses its context window.</p>
+<p>For more models in OpenCode, see the <a href="/docs/opencode">OpenCode guide</a>.</p>
+</section>
+<section class="content-section" id="key"><h2>Where your key goes</h2>
+<p>The key is saved in <span class="mono">~/.config/trustedrouter/api-key</span>, which only your user account can read. If <span class="mono">TRUSTEDROUTER_API_KEY</span> is set, that key is used instead. Codex and OpenCode send requests to <span class="mono">{{ api_base_url }}</span>, and Claude Code to <span class="mono">https://api.trustedrouter.com</span>.</p>
+<p>If your own Claude Code settings name another gateway, the add-on overrides them for the agent it starts. It can't override settings your company manages. If those set <span class="mono">ANTHROPIC_BASE_URL</span>, don't start Claude Code from the add-on. The <a href="https://github.com/Lore-Hex/trustedrouter-herdr#what-it-does-with-your-key">README</a> covers one more case, for hooks and MCP servers that start Claude Code themselves.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>"API key daily spend limit exceeded" with money left:</strong> a request is refused when its highest possible cost is more than what is left. Raise the limit, or choose <strong>Low cost</strong> in the panel.</li>
+<li><strong>"sets disableAllHooks" when starting Claude Code:</strong> the add-on needs one hook to keep your Claude login from being sent to TrustedRouter. Remove <span class="mono">disableAllHooks</span> from the settings file it names.</li>
+<li><strong>Codex can't search the web:</strong> the add-on turns web search off, because the zero data retention and end-to-end encrypted routes don't allow it.</li>
+<li><strong>The panel says an agent is not installed:</strong> check that it starts in a normal terminal, then restart Herdr.</li>
+</ul>
+</section>
+</div>
+{% endblock %}
