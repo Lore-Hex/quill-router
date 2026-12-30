@@ -87,3 +87,12 @@ test("signed-in visitors see one console button on the guides until the closing 
   await page.waitForTimeout(200);
   await expect(page.locator("[data-md-bar]")).toBeHidden();
 });
+
+test("signed-in visitors see one console button at the top of a model page", async ({ page, context, baseURL }) => {
+  await page.goto(PAGE);
+  await expect(page.locator(".md-hero").getByRole("button", { name: "Start building" })).toBeVisible();
+  await context.addCookies([{ name: "tr_signed_in", value: "1", url: baseURL }]);
+  await page.reload();
+  await expect(page.locator(".trnav .signin")).toHaveText("Console");
+  await expect(page.locator(".md-hero .md-actions")).toBeHidden();
+});
