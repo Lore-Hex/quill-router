@@ -9,6 +9,11 @@ from fastapi.responses import HTMLResponse, Response
 
 from trusted_router.acquisition import onboarding_exposure
 from trusted_router.auth import SettingsDep
+from trusted_router.first_call_model import (
+    DEFAULT_FIRST_CALL_MODEL,
+    first_call_model,
+    live_check_model,
+)
 from trusted_router.money import format_money_display
 from trusted_router.routes.console._shared import ConsoleDep, render
 from trusted_router.routes.oauth import PENDING_REVEAL_COOKIE
@@ -24,6 +29,7 @@ def register(app: FastAPI) -> None:
         ctx: ConsoleDep,
         settings: SettingsDep,
         first: int | None = None,
+        model: str | None = None,
     ) -> Response:
         # Keep the one-time key available even when the optional balance read fails.
         # Share this snapshot with the header rather than making a second read.
@@ -50,6 +56,9 @@ def register(app: FastAPI) -> None:
             if cookie_value:
                 revealed_key = cookie_value
                 clear_pending_reveal = True
+        # `model` names the model page the sign-up began on (routes/oauth.py).
+        # Only a catalog id that new credit can call gets past this.
+        chosen_model = first_call_model(model)
         cell = ''
         if revealed_key and balance_known and available > 0:
             cell = onboarding_exposure(request, user_id=ctx.user.id, workspace_id=ctx.workspace.id, record=False)
@@ -70,6 +79,9 @@ def register(app: FastAPI) -> None:
             credits_empty=available <= 0,
             can_run_first_call=balance_known and available > 0,
             onboarding_cell=cell,
+            chosen_model=chosen_model,
+            sample_model=chosen_model or DEFAULT_FIRST_CALL_MODEL,
+            live_check_model=live_check_model(chosen_model, available),
             # Only owners and admins can create keys (the create panel is not
             # rendered for members), so members are not sent to it.
             can_manage=ctx.can_manage,

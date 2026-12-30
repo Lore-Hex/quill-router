@@ -90,7 +90,9 @@ function completionText(payload) {
   return "";
 }
 
-function completionMetadata(payload, response) {
+const DEFAULT_FIRST_CALL_MODEL = "trustedrouter/cheap";
+
+function completionMetadata(payload, response, requestedModel) {
   const usage = payload?.usage && typeof payload.usage === "object" ? payload.usage : {};
   const providerUsage = usage.provider_usage && typeof usage.provider_usage === "object"
     ? usage.provider_usage
@@ -106,7 +108,7 @@ function completionMetadata(payload, response) {
       || routing.selected_model
       || providerUsage.selected_model
       || payload?.model
-      || "trustedrouter/cheap",
+      || requestedModel,
     provider: response.headers.get("x-trustedrouter-provider")
       || routing.selected_provider
       || providerUsage.selected_provider
@@ -164,8 +166,23 @@ function activationErrorCopy(status, canCreateKeys = true) {
   };
 }
 
-function showActivationError(flow, status) {
-  const copy = activationErrorCopy(status, flow.dataset.canCreateKeys !== "false");
+// The model page someone signed up from can name a model that is down or slow.
+// One failure there must not end the first call, so the next try uses the
+// default route. A rejected key fails on every model, so it changes nothing.
+function useDefaultModelNext(flow, model, status) {
+  if (model === DEFAULT_FIRST_CALL_MODEL || status === 401)
+    return false;
+  flow.dataset.model = DEFAULT_FIRST_CALL_MODEL;
+  return true;
+}
+
+function showActivationError(flow, status, model, switched) {
+  const copy = switched
+    ? {
+      title: `${model} did not complete the request`,
+      message: `Your key is safe. The next try uses ${DEFAULT_FIRST_CALL_MODEL}, which picks a low-cost model that is up.`,
+    }
+    : activationErrorCopy(status, flow.dataset.canCreateKeys !== "false");
   const container = flow.querySelector("[data-call-error]");
   const result = flow.querySelector("[data-call-result]");
   if (result)
@@ -201,6 +218,7 @@ async function runFirstActivationCall(button) {
     return;
   const keySource = document.getElementById(flow.dataset.keySource || "");
   const apiKey = keySource ? copyTargetText(keySource) : "";
+  const model = flow.dataset.model || DEFAULT_FIRST_CALL_MODEL;
   const requestId = crypto.randomUUID();
   const started = performance.now();
   const elapsedMs = () => Math.min(120000, Math.max(0, Math.round(performance.now() - started)));
@@ -241,9 +259,10 @@ async function runFirstActivationCall(button) {
         "X-Request-ID": requestId,
       },
       body: JSON.stringify({
-        model: "trustedrouter/cheap",
+        model,
         messages: [{ role: "user", content: "Reply with exactly PONG." }],
-        temperature: 0,
+        // Some models refuse a set temperature.
+        ...(model === DEFAULT_FIRST_CALL_MODEL ? { temperature: 0 } : {}),
         // Reasoning tokens share this budget on some cheap routes.
         max_tokens: 512,
         stream: false,
@@ -263,7 +282,7 @@ async function runFirstActivationCall(button) {
     if (!output)
       throw new Error("empty_response");
     failureReason = "client_error";
-    const metadata = completionMetadata(payload, response);
+    const metadata = completionMetadata(payload, response, model);
     const elapsed = Math.max(1, Math.round(performance.now() - started));
     const result = flow.querySelector("[data-call-result]");
     result.querySelector("[data-result-output]").textContent = output;
@@ -286,7 +305,7 @@ async function runFirstActivationCall(button) {
       ...details, http_status: status, elapsed_ms: elapsedMs(), finish_reason: finishReason,
       failure_reason: controller.signal.aborted ? "timeout" : failureReason,
     });
-    showActivationError(flow, status);
+    showActivationError(flow, status, model, useDefaultModelNext(flow, model, status));
     button.disabled = false;
     if (label)
       label.textContent = "Try the live request again";
