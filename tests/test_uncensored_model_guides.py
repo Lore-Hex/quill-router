@@ -3,12 +3,70 @@ from __future__ import annotations
 import ast
 import json
 
+import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
-from trusted_router.catalog import MODELS
+from trusted_router.catalog import MODELS, Model
+from trusted_router.seo_catalog import _select_models
 
 PATH = '/uncensored-ai-models'
+DEEPSEEK = '/abliterated-deepseek'
+EDITIONS = {
+    'heabsy': 'qwen38-unc',
+    'lebrel': 'deepseek-v4.1-flash-uncensored',
+    'openuncensored': 'deepseek-v4.1-flash-1214-uncensored',
+    'refuseless': 'glm-5.3-flash-abliterated',
+}
+
+
+def test_live_editions_link_both_ways(client: TestClient) -> None:
+    for guide in (PATH, DEEPSEEK):
+        page = BeautifulSoup(client.get(guide).text, 'html.parser')
+        features = page.select_one('#open-editions')
+        assert features and 'Open' in features.get_text() and 'Credits' in features.get_text()
+        maple = page.select_one('tr.seo-row:has(a[href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored"])')
+        assert maple and maple.select_one('.seo-row-meta .seo-chip-trusted')
+        for provider, edition in EDITIONS.items():
+            included = guide == PATH or 'deepseek' in edition
+            for path in (f'/models/{provider}/{edition}', f'/providers/{provider}'):
+                links = features.select(f'a[href="{path}"]')
+                assert bool(links) == included, (guide, path)
+                if not included:
+                    continue
+                assert page.select_one(f'.seo-evidence-table a[href="{path}"]')
+                if path.startswith('/models/'):
+                    row = page.select_one(f'tr.seo-row:has(a[href="{path}"])')
+                    assert row and row.select_one('.seo-row-meta .seo-open') and not row.select('.seo-chip')
+                response = client.get(path, follow_redirects=False)
+                assert response.status_code == 200
+                detail = BeautifulSoup(response.text, 'html.parser')
+                assert detail.select_one(f'main a[href="{guide}"]'), (path, guide)
+
+
+def test_guides_keep_all_routable_variants_not_provider_substrings(monkeypatch: pytest.MonkeyPatch) -> None:
+    def model(slug: str) -> Model:
+        return Model(id=f'openuncensored/{slug}', name=slug, provider='openuncensored', context_length=8192)
+
+    live = [model(f'deepseek-{i}-uncensored') for i in range(32)]
+    models = [*live, model('deepseek-regular'), model('deepseek-retired-abliterated')]
+    monkeypatch.setattr('trusted_router.seo_catalog.endpoints_for_model',
+                        lambda mid: [] if 'retired' in mid else [object()])
+    for guide in (PATH, DEEPSEEK):
+        rows = _select_models(guide[1:], models, measured_by_model={})
+        assert sorted(m.id for m in rows) == sorted(m.id for m in live)
+
+
+def test_disabled_edition_is_not_advertised(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router import seo_catalog
+
+    endpoints = seo_catalog.endpoints_for_model
+    mid = 'lebrel/' + EDITIONS['lebrel']
+    monkeypatch.setattr(seo_catalog, 'endpoints_for_model', lambda m: [] if m == mid else endpoints(m))
+    for guide in (PATH, DEEPSEEK):
+        page = BeautifulSoup(client.get(guide).text, 'html.parser')
+        assert not page.select(f'main a[href="/models/{mid}"]')
+        assert not page.select('main a[href="/providers/lebrel"]')
 
 
 def test_uncensored_guide_is_discoverable_and_indexable(client: TestClient) -> None:

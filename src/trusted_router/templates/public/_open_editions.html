@@ -1,0 +1,17 @@
+{% from "public/_provider_identity.html" import provider_identity %}
+{% if catalog_evidence.open_editions %}
+<div class="panel" id="open-editions">
+  <div class="panel-head"><h2>Open routes for text chat</h2></div>
+  <div class="panel-body">
+    <ul class="link-list">
+      {% for edition in catalog_evidence.open_editions %}
+      <li>
+        {{ provider_identity(edition.slug, edition.provider, edition.provider_href) }}
+        <span><a href="{{ edition.href }}">{{ edition.name }}</a></span>
+      </li>
+      {% endfor %}
+    </ul>
+    <p>Use TrustedRouter Credits for text chat and streaming. These Open routes don't guarantee zero data retention or confidential compute.</p>
+  </div>
+</div>
+{% endif %}

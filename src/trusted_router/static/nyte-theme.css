@@ -2326,6 +2326,25 @@
   padding-bottom: 0;
 }
 
+:root main.guide-page #open-editions .provider-identity {
+  display: inline-flex;
+  vertical-align: middle;
+}
+
+:root main.guide-page #open-editions .provider-identity-copy {
+  margin: 0;
+  font-size: 15px;
+  color: inherit;
+}
+
+:root main.guide-page #open-editions .provider-logo {
+  background: #fff;
+}
+
+:root main.guide-page #open-editions .link-list + p {
+  margin-top: 20px;
+}
+
 /* Plain bullet lists in panels sit on the copy's left edge. */
 :root main.guide-page > .panel .panel-body > ul:not(.link-list) {
   margin: 16px 0;
@@ -2508,6 +2527,12 @@
   line-height: 1.2;
   text-transform: uppercase;
   white-space: nowrap;
+}
+
+:root main .seo-evidence-stacked .seo-chip-trusted {
+  border-color: var(--nyte-ink);
+  background: var(--nyte-ink);
+  color: var(--nyte-cream);
 }
 
 :root main .seo-evidence-stacked .seo-chip-confidential {

@@ -6,7 +6,7 @@
    and opens on tap. #}
 {% set stacked_rows = guide_page|default(false) or compact_catalog_evidence|default(false) %}
 {% macro privacy_chip(model) -%}
-{% if model.has_confidential %}<span class="seo-chip seo-chip-confidential">Confidential</span>{% elif model.has_zdr %}<span class="seo-chip seo-chip-zdr">ZDR</span>{% elif model.has_e2e %}<span class="seo-chip">Provider E2EE</span>{% else %}<span class="seo-open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
+{% if model.has_trusted|default(false) %}<span class="seo-chip seo-chip-trusted">Trusted</span>{% elif model.has_confidential %}<span class="seo-chip seo-chip-confidential">Confidential</span>{% elif model.has_zdr %}<span class="seo-chip seo-chip-zdr">ZDR</span>{% elif model.has_e2e %}<span class="seo-chip">Provider E2EE</span>{% else %}<span class="seo-open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
 {%- endmacro %}
 {# Related providers: the same chip as the table rows. "Verified" is privacy
    level 2, shown as Confidential; "Policy varies" stays plain text. #}

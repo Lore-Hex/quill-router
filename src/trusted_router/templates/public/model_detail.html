@@ -49,7 +49,7 @@
   <p class="md-note"><strong>Can I switch between Muse Spark and closed models?</strong> Yes, in your TrustedRouter client. Send one request with <code>{{ model.id }}</code> and a second with the other <a href="/models">model ID</a>. Check <a href="/providers/fireworks">Fireworks AI availability</a> for each. A Fireworks-only rule will stop a request if that model has no eligible Fireworks route. <a href="/docs/simple-start">See the single-model example</a>.</p>
   {% endif %}
   {% if model_search_aliases and model.id != 'dealignai/deepseek-v4.1-flash-1017-uncensored' %}
-  <p class="md-note">Looking for an uncensored model? Compare {{ name }} with other <a href="/uncensored-ai-models">uncensored and abliterated models</a> by provider, context window and token price.</p>
+  <p class="md-note">Compare {{ name }} with other <a href="/uncensored-ai-models">uncensored and abliterated models</a> by provider, context window and token price.{% if 'deepseek' in model.id|lower %} See <a href="/abliterated-deepseek">DeepSeek editions and privacy tiers</a> before switching providers.{% endif %}</p>
   {% endif %}
   {% if model.id == 'abliteration/abliterated-model-large-flash' %}
   <p class="md-note"><strong>What is Abliterated Large Flash?</strong> Abliteration's chat model is available through the OpenAI-compatible API with the exact ID <code>abliteration/abliterated-model-large-flash</code>. Evaluate it for document analysis, drafting and analyst-assisted security reviews using your own representative tasks; the model name alone does not establish accuracy or a DeepSeek base model.</p>
