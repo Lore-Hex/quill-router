@@ -667,10 +667,10 @@
   },
   "nebius": {
     "card_version": 2,
-    "model_count": 18,
+    "model_count": 19,
     "name": "Nebius Token Factory",
     "privacy": "Zero retention",
-    "route_count": 34,
+    "route_count": 36,
     "route_mode": "Prepaid + BYOK",
     "slug": "nebius"
   },
