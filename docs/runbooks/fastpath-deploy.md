@@ -5249,9 +5249,9 @@ a day and than a hundred in all, no settle ended in any way but the usual few (`
 names one that did), no process was ended by force, and no time is without a report in
 `held.txt`. Its `--short` stays 0 whatever 3 printed, since none of the hundredth is asked
 for. A tenth that has more goes on to its hundred. The row `between, refused` is only for a
-time between in which nothing was timed: when `nothing to take a hundredth of` is the one
-fault of the row above it, 3 is done with this S instead, and everything else that it asks
-still has to hold.
+time between in which no full record was timed (short ones may have been): when `nothing to
+take a hundredth of` is the one fault of the row above it, 3 is done with this S instead,
+and everything else that it asks still has to hold.
 
 The edge counts a settle as the step's only when it is marked and has a ticket, so none of
 this says whether every request that should be is. That is as with any first size, and one

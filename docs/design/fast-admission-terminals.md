@@ -2088,7 +2088,8 @@ busy hour to show it.
   it can happen.
 - **Too slow:** a backlog at the auditor or the stager, a database near its
   CPU alarm. That is capacity, not a difference between two sides, and the
-  sizes are for it: a tenth, a half where the tenth has too few, and all, each under §4.6's pages
+  sizes are for it: a tenth (or a quarter where it gets next to none), a half where the
+  tenth has too few, and all, each under §4.6's pages
   and the 5xx gate, each with its way back. The generator that exists
   (`fastpath/cmd/loadgen`) still loads the front doors, the owner and the
   auditor under the watch (`docs/runbooks/fastpath-watch.md`). It brings
@@ -2202,12 +2203,12 @@ its own:
   half needs the numbers of a size.
 - **A tenth may get next to none.** One whose step's own settles come to fewer than
   fifty a day over twelve hours or more, and to fewer than a hundred in all, is far from
-  its hundred and shows nothing meanwhile. One that has more goes on to its hundred. The owner may then put a quarter
-  in its place, for a step whose settles the edge only compares. The tenth's window is
-  closed off without its numbers, and only if no settle in it ended in any way but the
-  usual few. The quarter is then the first size, and begins as any first size does, with
-  nothing shown of the step yet: it needs the numbers of a size, not a tenth's, and all
-  comes after it.
+  its hundred and shows nothing meanwhile. The owner may then put a quarter in its place,
+  for a step whose settles the edge only compares; a tenth that has more keeps its place
+  and goes on to its hundred. The quiet tenth's window is closed off without its numbers,
+  and only if no settle in it ended in any way but the usual few. The quarter is then the
+  first size, and begins as any first size does, with nothing shown of the step yet: it
+  needs the numbers of a size, not a tenth's, and all comes after it.
 - **It counts** by the rest of the rules of a day below: every process's totals,
   an end for each request that arrived, no difference, nothing paged. A
   difference written within the ten minutes after its end is one of its own.

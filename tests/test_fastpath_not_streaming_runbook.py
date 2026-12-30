@@ -474,8 +474,8 @@ def test_a_quarter_takes_a_quiet_tenths_place_and_leaves_no_record_out(monkeypat
     assert (tenth["S"], quarter["E"]) == ("the tenth's S", "the quarter's E")
     assert (tenth["E"], between["E"]) == (between["S"], quarter["S"]) == ("the tenth's E", "the quarter's S")
     close = _items("**A size is closed off**")
-    every = ", ".join(str(n) for n in range(1, len(close) + 1))
-    assert [row["Items"] for row in rows.values()] == [every, "3", "3", every]
+    every = [str(n) for n in range(1, len(close) + 1)]
+    assert [re.findall(r"\d+", row["Items"]) for row in rows.values()] == [every, ["3"], ["3"], every]
     heading = "Closing off a day, or a size"
     steps = re.findall(r"^(\d+)\. ", RUNBOOK.split(f"\n### {heading}\n", 1)[1].split("\n### ", 1)[0], flags=re.M)
     [named] = re.findall(r"\bsteps ((?:\d+(?:,? and |, )?)+)", close[3 - 1])
@@ -483,17 +483,20 @@ def test_a_quarter_takes_a_quiet_tenths_place_and_leaves_no_record_out(monkeypat
 
 
 @pytest.mark.parametrize(("between", "first", "again"), [
-    # Something was timed between the two: the row's own window is the one that counts.
-    ({"settles": 20}, [], None),
-    # Nothing was. With the tenth's S there is what to take a hundredth of, and no fault is lost by it.
-    ({"settles": 0}, [REFUSED], []),
-    ({"settles": 1, "record_missing": 1, "untimed": 1}, ["record_missing=1", "untimed=1", "explain has", REFUSED], ["record_missing=1", "untimed=1", "explain has"]),
-    ({"settles": 0, "complete": False}, ["windows have no complete line", REFUSED], ["windows have no complete line"]),
+    # A full record was timed between the two: the row's own window is the one that counts.
+    ({"settles": 20}, set(), None),
+    # None was, or the load generator's short ones alone. With the tenth's S there is what to
+    # take a hundredth of, and no fault is lost by it.
+    ({"settles": 0}, {REFUSED}, set()),
+    ({"settles": 120, "short": 120, "short_load": 120, "short_timed": 120}, {REFUSED}, set()),
+    ({"settles": 1, "record_missing": 1, "untimed": 1}, {"record_missing=1", "untimed=1", "explain has 1", REFUSED},
+     {"record_missing=1", "untimed=1", "explain has 1"}),
+    ({"settles": 0, "complete": False}, {"1 windows have no complete line", REFUSED}, {"1 windows have no complete line"}),
 ])
 def test_the_time_between_two_sizes_is_closed_off_by_its_rows(
-    tmp_path: Path, between: dict[str, Any], first: list[str], again: list[str] | None,
+    tmp_path: Path, between: dict[str, Any], first: set[str], again: set[str] | None,
 ) -> None:
-    """By the command of "Closing off a day, or a size", with what 3 has in place of its `--day-end`."""
+    """By the command of "Closing off a day, or a size", with the flag that 3 has in place of its `--day-end`."""
     assert f"`{REFUSED}`" in " ".join(SECTION.split(QUIET, 1)[1].split("\n**", 1)[0].split())
     closing = RUNBOOK.split("\n### Closing off a day, or a size\n", 1)[1].split("\n### ", 1)[0]
     # The reader is the last command of its block, which tests/test_fastpath_close_off.py holds as the shell reads it.
@@ -506,19 +509,20 @@ def test_the_time_between_two_sizes_is_closed_off_by_its_rows(
         *(_window(minutes, settles=0) for minutes in range(730, 780, 10)), *(_window(minutes) for minutes in range(780, 820, 10)),
     ]) + "\n", encoding="utf-8")
 
-    def faults(window: str) -> list[str]:
+    # The two of the reader's flags that 3 names; its third is of the reader of 2.
+    [instead] = set(re.findall(r"`(--[a-z-]+)`", _items("**A size is closed off**")[3 - 1])) - {"--day-end", "--tenth"}
+
+    def faults(window: str) -> set[str]:
         row = _table(QUIET)[window]
         start, end = (_z(_at(at[row[name]])) for name in ("S", "E"))
-        words = ["--size-end" if word == "--day-end" else word for word in _apart(command)]
-        done = _run_in(tmp_path, _with(words, **{"from": start, "through": _z(_at(815)), "size-end": end}))
+        words = [instead if word == "--day-end" else word for word in _apart(command)]
+        done = _run_in(tmp_path, _with(words, **{"from": start, "through": _z(_at(815)), instead.removeprefix("--"): end}))
         found: dict[str, Any] = json.loads(done.stdout)
         assert (found["size_from"], found["size_end"], done.returncode) == (start, end, bool(found["faults"])), done
-        return list(found["faults"])
+        return {fault.split(":", 1)[0] for fault in found["faults"]}
 
-    for window, said in (("between", first), ("between, refused", again)):
-        if said is not None:
-            had = faults(window)
-            assert len(had) == len(said) and all(one in fault for one, fault in zip(said, had, strict=True)), had
+    assert faults("between") == first
+    assert again is None or faults("between, refused") == again
 
 
 def test_the_hundredth_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:
