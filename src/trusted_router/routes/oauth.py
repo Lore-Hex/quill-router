@@ -412,6 +412,7 @@ async def _handle_callback(
     pending_reveal_raw_key = login.pending_reveal_raw_key
     raw_token = login.raw_token
     next_target = login.next_target
+    signup_path = _from_target(request)
     if login.attribution is not None:
         # Attribution is analytics, not part of signing the user in. Record it
         # after the redirect has been sent so its commit is off the critical
@@ -426,11 +427,11 @@ async def _handle_callback(
             starter_credit_microdollars=starter_credit,
             user_id=login.user_id,
             verified_email=info.email,
-            signup_path=_from_target(request),
+            signup_path=signup_path,
         )
 
     target = next_target or (
-        _welcome_target(_from_target(request)) if first_time else "/console/api-keys"
+        _welcome_target(signup_path) if first_time else "/console/api-keys"
     )
     response = RedirectResponse(url=target, status_code=302)
     set_session_cookie(response, raw_token, settings)

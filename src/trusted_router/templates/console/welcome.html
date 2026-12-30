@@ -8,7 +8,7 @@
   data-first-call-flow
   data-endpoint="{{ api_base_url.rstrip('/') }}/chat/completions"
   data-key-source="welcome-api-key"
-  data-model="{{ live_check_model|default('trustedrouter/cheap') }}"
+  data-model="{{ live_check_model|default('trustedrouter/cheap', true) }}"
   data-can-create-keys="{{ 'true' if can_manage else 'false' }}"
 >
   <ol class="activation-progress" aria-label="Account setup progress">
@@ -81,7 +81,7 @@
           <code data-result-output>PONG</code>
         </div>
         <dl class="activation-result-grid">
-          <div><dt>Model</dt><dd data-result-model>{{ live_check_model|default('trustedrouter/cheap') }}</dd></div>
+          <div><dt>Model</dt><dd data-result-model>{{ live_check_model|default('trustedrouter/cheap', true) }}</dd></div>
           <div><dt>Provider</dt><dd data-result-provider>Selected automatically</dd></div>
           <div><dt>Latency</dt><dd data-result-latency>--</dd></div>
           <div><dt>Exact cost</dt><dd data-result-cost>$0.000000</dd></div>
@@ -124,7 +124,7 @@ client = OpenAI(
 )
 
 response = client.chat.completions.create(
-    model="{{ sample_model|default('trustedrouter/cheap') }}",
+    model="{{ sample_model|default('trustedrouter/cheap', true) }}",
     messages=[{"role": "user", "content": "Reply with exactly PONG."}],
 )
 print(response.choices[0].message.content)</pre>
@@ -141,7 +141,7 @@ const client = new OpenAI({
 });
 
 const response = await client.chat.completions.create({
-  model: "{{ sample_model|default('trustedrouter/cheap') }}",
+  model: "{{ sample_model|default('trustedrouter/cheap', true) }}",
   messages: [{ role: "user", content: "Reply with exactly PONG." }],
 });
 console.log(response.choices[0].message.content);</pre>
@@ -153,7 +153,7 @@ console.log(response.choices[0].message.content);</pre>
         <pre id="welcome-curl-code">curl {{ api_base_url }}/chat/completions \
   -H "Authorization: Bearer YOUR_TRUSTEDROUTER_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"{{ sample_model|default('trustedrouter/cheap') }}","messages":[{"role":"user","content":"Reply with exactly PONG."}]}'</pre>
+  -d '{"model":"{{ sample_model|default('trustedrouter/cheap', true) }}","messages":[{"role":"user","content":"Reply with exactly PONG."}]}'</pre>
         <p class="copy-status" id="welcome-curl-copy-status" role="status" aria-live="polite"></p>
       </div>
 

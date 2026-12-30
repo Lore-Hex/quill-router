@@ -100,6 +100,18 @@ test('a rejected key keeps the chosen model and the key error', async ({page}) =
   expect(inference.map(request => request.postDataJSON().model)).toEqual([chosen, chosen]);
 });
 
+test('no credits on the chosen model still offers the way to add them', async ({page}) => {
+  const {inference} = await load(page, {status: 402, json: {error: {message: 'private provider detail'}}}, true, 'example/chosen-model');
+  const run = page.locator('[data-action="run-first-call"]');
+  await run.click();
+  await expect(page.locator('[data-call-error]')).toContainText('Credits are required');
+  await expect(page.locator('[data-call-error-action]')).toHaveAttribute('href', '/console/credits');
+  await expect(run).toBeEnabled();
+  await run.click();
+  await expect.poll(() => inference.length).toBe(2);
+  expect(inference.map(request => request.postDataJSON().model)).toEqual(['example/chosen-model', 'trustedrouter/cheap']);
+});
+
 test('mobile header contains large balances and keeps Menu usable', async ({page}) => {
   await page.setViewportSize({width: 320, height: 900});
   await load(page);

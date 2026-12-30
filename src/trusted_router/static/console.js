@@ -169,11 +169,12 @@ function activationErrorCopy(status, canCreateKeys = true) {
 // The model page someone signed up from can name a model that is down or slow.
 // One failure there must not end the first call, so the next try uses the
 // default route. A rejected key fails on every model, so it changes nothing.
+// Returns whether to say so: a refused balance keeps its "Add credits" step.
 function useDefaultModelNext(flow, model, status) {
   if (model === DEFAULT_FIRST_CALL_MODEL || status === 401)
     return false;
   flow.dataset.model = DEFAULT_FIRST_CALL_MODEL;
-  return true;
+  return status !== 402;
 }
 
 function showActivationError(flow, status, model, switched) {
