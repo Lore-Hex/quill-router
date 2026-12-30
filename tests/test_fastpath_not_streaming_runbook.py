@@ -387,6 +387,29 @@ def test_the_tenth_command_accepts_a_hundred_after_a_day(tmp_path: Path) -> None
     assert _run_in(tmp_path, short).returncode == 2
 
 
+@pytest.mark.parametrize(("streams", "each", "wrong"), [
+    ({"answered": 9000, "same": 300}, {"same": 0}, []),
+    ({"answered": 9000, "same": 300}, {"same": 49}, []),
+    ({"answered": 9000, "same": 300}, {"same": 0, "answered": 1}, ["not_streaming.answered"]),
+    ({"answered": 9000, "same": 300, "passed.no_rules": 1}, {"same": 0}, ["passed.no_rules"]),
+])
+def test_a_tenth_that_got_next_to_none_gives_its_place_to_a_quarter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streams: dict[str, int], each: dict[str, int], wrong: list[str],
+) -> None:
+    """The command says what the text has the tenth's window read by: that nothing is
+    wrong with it but its count. What stops a size shows in it as in any other."""
+    text = _part("**Then the sizes**").split("**A tenth that gets next to none**", 1)[1]
+    [size] = re.findall(r"\(`(\d+)`\)", text)
+    assert _published(_start_settings(monkeypatch, **{PERCENT: size})) == {**STREAMS, "fastpath_not_streaming_percent": 25}
+    assert "exits 1 with `whole` true and `wrong` empty" in text and "`served` below `served_least`" in text
+    words = _read_of("--not-streaming", "compared")
+    _a_window(tmp_path, words, each=each, streams=streams, held=0)
+    done = _run_in(tmp_path, words)
+    found: dict[str, Any] = json.loads(done.stdout)
+    assert (done.returncode, found["whole"], sorted(found["wrong"]), found["counts"]) == (1, True, wrong, False), found
+    assert found["served"] == 2 * each["same"] < found["served_least"] == 1000
+
+
 def test_the_hundredth_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:
     words = _read_of("held-back")
     start, end = _window_of(words, "--from", "--to")

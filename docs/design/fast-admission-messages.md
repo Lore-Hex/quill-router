@@ -97,7 +97,8 @@ not stream is leased with the percent at 0 too, as today.
    it writes such a row before.
 2. The gateway asks for tickets. On its own this changes one member of an answer:
    `async_eligible` is `false` where it was absent. It may go out before 1.
-3. The percent: a tenth, then all. The edge compares every settle that has a ticket.
+3. The percent: a tenth, then all, with step 17's sizes between them or in the tenth's
+   place when it has too few. The edge compares every settle that has a ticket.
 4. The edge answers.
 
 It is counted apart from step 17, so neither waits for the other. A difference names

@@ -2198,6 +2198,11 @@ its own:
   same once it has had a whole day, with a hundred served by the new path, and by
   the rest of the rules. The size after it is then a half and not all, and the
   half needs the numbers of a size.
+- **A tenth may get next to none.** One that nothing was served in, or too few for
+  the hundred to be near, shows nothing however long it runs. The owner may then put
+  a quarter in its place, for a step whose settles the edge only compares. The tenth's
+  window ends and is closed off without its numbers, and the quarter is the first size:
+  it needs the numbers of a size, not a tenth's, and all comes after it.
 - **It counts** by the rest of the rules of a day below: every process's totals,
   an end for each request that arrived, no difference, nothing paged. A
   difference written within the ten minutes after its end is one of its own.

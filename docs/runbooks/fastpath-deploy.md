@@ -5230,6 +5230,15 @@ whole day (24 hours or more), `--tenth` accepts a hundred or more non-streaming
 settles compared (`served`) and asks nothing of the hundredth, and the next size is
 then a half (`50`) rather than all (`100`), read without `--tenth`.
 
+**A tenth that gets next to none** may give its place to a quarter (`25`), when the
+owner says so (section 8.1 too). Nothing is lowered for it: the quarter is read
+without `--tenth`, needs the thousand and the ten of any size, and all comes next.
+The tenth's window ends before the change merges, at an E of its own four hours or
+more after S, and is closed off by 1 to 3 and 5 below as any other but for its
+count: the command of 2, without `--tenth`, exits 1 with `whole` true and `wrong`
+empty, so that `counts` is false for nothing but a `served` below `served_least`. A
+difference, a word in `wrong` or a page stops the change as it stops a size.
+
 **A size is closed off** a quarter of an hour or more after E:
 
 1. Take `settles.log`, `passes.log`, `nodes.txt` and `served.txt` by the reads of
