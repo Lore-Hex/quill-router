@@ -57,7 +57,7 @@ def test_messages_note_covers_other_models(client: TestClient) -> None:
     assert note is not None
     text = note.get_text(" ", strip=True)
     assert "is not limited to Claude" in text
-    assert "Image input and Anthropic's web search work there only with Claude models" in text
+    assert "Image input and Anthropic's web search tool work there only with Claude models" in text
     for code in note.select(".mono"):
         assert code.get_text() in MODELS
     assert note.find_parent(class_="panel").find("h2").get_text() == "Model aliases"

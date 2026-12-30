@@ -33,7 +33,7 @@ export ANTHROPIC_AUTH_TOKEN="$TRUSTEDROUTER_API_KEY"</code></pre>
 </section>
 <section class="content-section" id="other-models">
 <h2>Use DeepSeek, GLM or Kimi in Claude Code</h2>
-<p>TrustedRouter also accepts other <a href="/models">catalog</a> models from Claude Code. Choose one that supports tools, keep the base URL and token from <a href="#setup">Set it up</a>, and set every model variable to its ID. If you leave an alias variable out, choosing that alias in Claude Code still runs a Claude model.</p>
+<p>TrustedRouter also accepts other <a href="/models">catalog</a> models from Claude Code. Choose one that supports tools, keep the base URL and token from <a href="#setup">Set it up</a>, and set every model variable to its ID. If you leave an alias variable out, Claude Code can still run a Claude model for that alias.</p>
 <pre data-example="other-models"><code>export ANTHROPIC_MODEL="deepseek/deepseek-v4.1-flash"
 export ANTHROPIC_DEFAULT_OPUS_MODEL="$ANTHROPIC_MODEL"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="$ANTHROPIC_MODEL"
@@ -46,7 +46,7 @@ export ANTHROPIC_DEFAULT_FABLE_MODEL="$ANTHROPIC_MODEL"</code></pre>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Feature</span>Web search</td><td><span class="reference-cell-label" aria-hidden="true">With other models</span>Claude Code's web search returns an error. It needs a Claude model.</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Feature</span>Cost display</td><td><span class="reference-cell-label" aria-hidden="true">With other models</span>The cost Claude Code shows is wrong, because it does not know these models' prices. In our tests it was many times too high. Check <a href="/console/activity">Observability</a> for the real charge.</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Feature</span>Context window</td><td><span class="reference-cell-label" aria-hidden="true">With other models</span>Claude Code assumes 1M tokens for a model it does not know. If the model has less, set <code>CLAUDE_CODE_MAX_CONTEXT_TOKENS</code> to the size on its catalog page.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Feature</span>Small spend limits</td><td><span class="reference-cell-label" aria-hidden="true">With other models</span>Claude Code allows up to 32,000 output tokens per request, and a key limit counts that maximum before the request runs. A key with a $1 daily limit was refused in our tests with most of it unspent. Setting <code>CLAUDE_CODE_MAX_OUTPUT_TOKENS=8000</code> got past that.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Feature</span>Small spend limits</td><td><span class="reference-cell-label" aria-hidden="true">With other models</span>Claude Code allows up to 32,000 output tokens per request, and a key limit counts that maximum before the request runs. This applies to Claude models too. A key with a $1 daily limit was refused in our tests with most of it unspent. Setting <code>CLAUDE_CODE_MAX_OUTPUT_TOKENS=8000</code> got past that.</td></tr>
 </tbody></table></div>
 <p>If you do not need Claude Code itself, <a href="/docs/opencode">OpenCode</a> has TrustedRouter built in and is made to work with many models.</p>
 </section>
@@ -63,7 +63,7 @@ export ANTHROPIC_DEFAULT_FABLE_MODEL="$ANTHROPIC_MODEL"</code></pre>
 </section>
 <section class="content-section" id="limits">
 <h2>Limits</h2>
-<p>These limits apply to Claude models. Other models have <a href="#other-models">more</a>.</p>
+<p>These limits apply to Claude models. <a href="#other-models">Other models have more limits</a>.</p>
 <p>Claude Code's own tools, such as reading and editing files and running commands, work as usual. Claude's own <a href="/docs/web-search#claude">web search</a> works too, with models that Anthropic or Azure serves, and costs $0.01055 per successful search, plus model usage. Other tools that run on the provider's side, such as web fetch and code execution, are not passed through on this path yet. The setup above is served on the default API host, <code>api.trustedrouter.com</code>.</p>
 <p id="anthropic-beta">TrustedRouter does not forward the <code>anthropic-beta</code> header. Claude Code's ordinary calls work without it, but features that depend on a beta may not. This is the same for every provider that serves the model, with prepaid credits or your own provider key. When you call <code>/v1/messages</code> yourself, leave beta-only fields out of the request body. For example, when Anthropic serves the request, <code>thinking.block_binding</code> arrives without the beta that allows it, and Anthropic returns <code>400</code> with <code>Extra inputs are not permitted</code>. Other beta-only fields may be ignored without an error.</p>
 <p><a href="/docs/spend-controls">Cap what an agent can spend</a> with a dedicated key and daily, weekly or monthly USD limits. Set <code>budget_strict: true</code> and <code>budget_alert_only: false</code> when creating the key to include outstanding estimates in enforcement; actual charges can exceed estimates.</p>
