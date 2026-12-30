@@ -48,3 +48,42 @@ test("signed-in visitors never see the signup bar", async ({ page, context, base
   await page.waitForTimeout(200);
   await expect(page.locator("[data-md-bar]")).toBeHidden();
 });
+
+for (const path of ["/uncensored-ai-models", "/abliterated-deepseek"]) {
+  for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
+    test(`${path} shows the bar only between its opening section and closing band at ${viewport.width}px`, async ({ page }) => {
+      await page.setViewportSize(viewport);
+      await page.goto(path);
+      const bar = page.locator("[data-md-bar]");
+      const scrollTo = (selector, block) => page.locator(selector).first().evaluate(
+        (element, position) => element.scrollIntoView({ block: position, behavior: "instant" }), block,
+      );
+      await expect(page.locator(".page-header .btn")).toHaveCount(0);
+      await expect(bar).toBeHidden();
+      await scrollTo(".marketing-split", "end");
+      await page.waitForTimeout(200);
+      await expect(bar).toBeHidden();
+      await scrollTo(".seo-evidence-table tbody tr:nth-of-type(3)", "center");
+      await expect(bar).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+      await scrollTo(".compare-band .btn", "center");
+      await expect(bar).toBeHidden();
+      await scrollTo(".site-footer", "end");
+      await page.waitForTimeout(200);
+      await expect(bar).toBeHidden();
+      await scrollTo(".seo-evidence-table tbody tr:nth-of-type(3)", "center");
+      await bar.getByRole("button", { name: "Start building" }).click();
+      await expect(page.locator("dialog[open]")).toBeVisible();
+    });
+  }
+}
+
+test("signed-in visitors see one console button on the guides until the closing band", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "tr_signed_in", value: "1", url: baseURL }]);
+  await page.goto("/uncensored-ai-models");
+  await expect(page.locator(".trnav .signin")).toHaveText("Console");
+  await expect(page.locator(".page-header .btn")).toHaveCount(0);
+  await page.locator(".seo-evidence-table tbody tr").nth(2).evaluate((element) => element.scrollIntoView({ block: "center", behavior: "instant" }));
+  await page.waitForTimeout(200);
+  await expect(page.locator("[data-md-bar]")).toBeHidden();
+});

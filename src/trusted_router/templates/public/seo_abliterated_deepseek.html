@@ -1,8 +1,7 @@
 {% extends "public/_base.html" %}
-{% block head_extra %}<link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
+{% block head_extra %}<link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}"><link rel="stylesheet" href="/static/signup-bar.css?v={{ static_version|default('local') }}">{% endblock %}
 {% set show_provider_names = true %}
 {% block catalog_evidence_slot %}{% endblock %}
-{% block hero_signup %}{% include "public/_hero_signup.html" %}{% endblock %}
 {% block body %}
 <section class="marketing-split" aria-label="Abliterated DeepSeek API">
   <div class="marketing-copy">
@@ -142,4 +141,8 @@ console.log(result.choices[0].message.content);</code></pre></div>
   <div class="marketing-card"><span class="card-label">Explore</span><h3>More than one flavor of open AI</h3><p>Browse <a href="/providers/abliteration">Abliteration's separate model family</a>, <a href="/providers/abliterate">Abliterate's routes</a>, or <a href="/us-ai-models">open weights from US labs</a>. Similar names do not mean the same publisher, base model or privacy policy.</p></div>
 </section>
 {% endblock %}
-{% block body_scripts %}<script defer src="/static/quickstart.js?v={{ static_version|default('local') }}"></script>{% endblock %}
+{% block signup_bar %}
+{% from "public/_signup_bar.html" import signup_bar %}
+{% call signup_bar("Abliterated DeepSeek", ".marketing-split", ".compare-band, .site-footer") %}<span>V4.1 Flash versions<span class="md-bar-wide"> with one API key</span></span>{% endcall %}
+{% endblock %}
+{% block body_scripts %}<script defer src="/static/quickstart.js?v={{ static_version|default('local') }}"></script><script defer src="/static/signup-bar.js?v={{ static_version|default('local') }}"></script>{% endblock %}
