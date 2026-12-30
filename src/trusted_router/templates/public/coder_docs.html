@@ -1,0 +1,43 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://coder.com/docs/ai-coder/agents">Coder Agents</a> runs coding agents on infrastructure you host. It reaches TrustedRouter through its OpenAI Compatible provider type. Labels follow Coder's <a href="https://coder.com/docs/ai-coder/agents/models">model documentation</a> as of <time datetime="2026-12-29">December 29, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why use TrustedRouter with Coder</h2>
+<p>Coder keeps the agents and workspaces on your own servers, but prompts still leave when you use a hosted model. TrustedRouter runs <a href="/who-can-see-your-data">open source gateway code that you can verify</a>, and shows which providers can see your prompts. One key covers {{ public_catalog_claim() }}, with <a href="/docs/spend-controls">spend limits</a> on it.</p>
+<p>If your policy is that no prompt leaves your network, use a model you host instead.</p>
+</section>
+<section class="content-section" id="config"><h2>Add the provider</h2>
+<p>You need to be a Coder deployment admin.</p>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>In Coder, open <strong>Admin settings → AI → Providers</strong> and choose <strong>Add provider</strong>.</li>
+<li>Choose <strong>OpenAI Compatible</strong> and name it <code>trustedrouter</code>.</li>
+<li>Set the base URL to <code>{{ api_base_url }}</code>, paste the key and choose <strong>Save</strong>.</li>
+</ol>
+</section>
+<section class="content-section" id="models"><h2>Add models</h2>
+<ol>
+<li>Open <strong>Admin settings → AI → Models</strong> and choose the organization that will own the model.</li>
+<li>Choose <strong>Add model</strong>, then the <code>trustedrouter</code> provider.</li>
+<li>Enter the <strong>Model Identifier</strong> from the table, a display name and the <strong>Context Limit</strong> from the model's page in the <a href="/models">catalog</a>.</li>
+</ol>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>z-ai/glm-5.3</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>An open-weight coding model.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-sonnet-5.6</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>A strong general coding model for long tasks.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to providers with zero data retention (ZDR). It picks the model as well as the provider.</td></tr>
+</tbody></table></div>
+<p>The first model you add becomes the organization's default.</p>
+</section>
+<section class="content-section" id="check"><h2>Check that Coder uses TrustedRouter</h2>
+<p>Start an agent with the new model and send a short prompt. The request shows on the TrustedRouter <a href="/console/activity">Observability</a> page.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401 or "Invalid API key":</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>. A developer's personal key, if your admin allows them, is used before the shared one.</li>
+<li><strong>404:</strong> the base URL must end in <code>/v1</code>, because Coder adds the rest of the path.</li>
+<li><strong>A developer can't see the model:</strong> check that they have read access to it in its organization.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

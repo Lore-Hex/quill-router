@@ -313,7 +313,7 @@ def test_zero_hold_s1_fast_four_real_route_paths(monkeypatch, path):
     from trusted_router import provider_lifecycle
     from trusted_router.storage import InMemoryStore, configure_store
 
-    base_endpoint = next(e for e in MODEL_ENDPOINTS.values() if e.id == 'decisionmodelsio/s1-fast@decisionmodelsio/prepaid')
+    base_endpoint = MODEL_ENDPOINTS['decisionmodelsio-eu/s1-fast@decisionmodelsio-eu/prepaid']
     pinned = replace(
         base_endpoint,
         prompt_price_microdollars_per_million_tokens=20_045,

@@ -161,6 +161,9 @@ _NATIVE_HOSTED_MODEL_EXCEPTIONS = frozenset({
 # key passed streamed chat on every model it lists. W&B, now CoreWeave Forge
 # (held December 19), was cleared on December 21 with a CoreWeave key.
 PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
+    # Global access ends 2027-01-16 23:00 UTC. Preserve the old settlement
+    # tariffs during cutover, but never admit Global, even on a stale feed.
+    "decisionmodelsio": "migrated-to-decisionmodelsio-eu",
     # November 6: direct API HTTP 429 / code 1102, "Account balance not
     # enough". Joseph requested the managed route stay unavailable. Clear
     # only after funding and a successful paid-path recovery canary.
@@ -184,6 +187,11 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # confirm the account's limits with Muna, pass a paid-path recovery
     # canary, and delete this line.
     "muna": "provider-access-unavailable",
+    # December 29, 2026: Inception shut down the Mercury API after December 28
+    # (https://docs.inceptionlabs.ai/support/wind-down.md), and every chat
+    # request answers 401. The hold stops new requests while earlier ones can
+    # still settle or refund. The retirement of its routes comes next.
+    "inception": "provider-access-unavailable",
 }
 # Lightning revoked platform access during its October 16 security incident.
 # This applies to both managed and customer keys. Require reviewed recovery,

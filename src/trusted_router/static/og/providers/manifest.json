@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 22,
+    "model_count": 23,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 44,
+    "route_count": 46,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -223,15 +223,6 @@
     "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "decart"
-  },
-  "decisionmodelsio": {
-    "card_version": 2,
-    "model_count": 4,
-    "name": "Decision Models (Global)",
-    "privacy": "Policy documented",
-    "route_count": 4,
-    "route_mode": "Prepaid",
-    "slug": "decisionmodelsio"
   },
   "decisionmodelsio-eu": {
     "card_version": 2,
@@ -451,11 +442,11 @@
   },
   "inception": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 0,
     "name": "Inception Labs",
     "privacy": "Policy documented",
-    "route_count": 1,
-    "route_mode": "Prepaid",
+    "route_count": 0,
+    "route_mode": "Catalog profile",
     "slug": "inception"
   },
   "inceptron": {
@@ -1099,10 +1090,10 @@
   },
   "wafer": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 15,
     "name": "Wafer",
     "privacy": "Policy documented",
-    "route_count": 26,
+    "route_count": 30,
     "route_mode": "Prepaid + BYOK",
     "slug": "wafer"
   },

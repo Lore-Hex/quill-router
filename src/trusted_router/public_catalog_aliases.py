@@ -61,6 +61,8 @@ LEGACY_PROVIDER_PAGE_ALIASES = {
 
 def provider_page_slug(slug: str) -> str:
     """Public URL only. Provider filters, receipts and billing still use wandb."""
+    if slug == "decisionmodelsio":
+        return "decisionmodelsio-eu"
     return "coreweave" if slug == "wandb" else slug
 
 

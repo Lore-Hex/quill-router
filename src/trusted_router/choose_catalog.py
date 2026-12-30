@@ -344,20 +344,16 @@ _DECISION_TASKS = {
     "cloudflare/clef-2": (795, 160, 0),
     "cloudflare/clef-omni": (741, 157, 0),
     "cloudflare/clef-flash": (554, 66, 0),
-    "decisionmodelsio/s1-fast-2": (547, 120, 0),
-    "decisionmodelsio/s1-pro": (850, 113, 0),
     "decisionmodelsio-eu/s1-pro-5": (657, 112, 0),
 }
 
 # Selected Full scores and published ranks from multimodalart/decision-index-leaderboard
 # f17a220f5c0831cea273417c3ddd5bde39e102b6 (CC BY 4.0). One marker per checkpoint.
-# Decision Models' global Pro is d3, not the EU rolling profile with a fallback.
+# Do not transfer Global timings or the d3 score to the EU rolling profile.
 _DECISION_INDEX = {
     "decisionmodelsio-eu/s1-pro-5": ("S1 Pro 5", "Mammoth-1", 68.44, 34, "decisionmodelsio-eu"),
-    "decisionmodelsio/s1-pro": ("S1 Pro", "vLLM-SR d3", 67.15, 52, "decisionmodelsio"),
     "cloudflare/clef-2": ("Clef 2", "Clef 2", 61.73, 85, "cloudflare-workers-ai"),
     "typesafe-ai/jev": ("Jev", "Jev 1.14", 60.24, 96, "typesafe"),
-    "decisionmodelsio/s1-fast-2": ("S1 Fast 2", "Blink v0.3 NVFP4", 55.92, 136, "decisionmodelsio"),
     "cloudflare/clef-omni": ("Clef Omni", "Clef Omni", 45.04, 209, "cloudflare-workers-ai"),
     "cloudflare/clef-flash": ("Clef Flash", "Clef Flash", 44.43, 212, "regolo"),
 }

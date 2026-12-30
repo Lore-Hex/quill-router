@@ -30,6 +30,7 @@ from trusted_router.gift_catalog import VALUE_STRINGS as GIFT_VALUES
 from trusted_router.money import format_money_display
 from trusted_router.request_limits import enforce_authenticated_rate_limit
 from trusted_router.services.checkout_returns import PAYPAL_CAPTURE_PATH
+from trusted_router.services.paused_topup import paused_notice
 from trusted_router.storage import (
     STORE,
     AuthSession,
@@ -182,6 +183,7 @@ def render(
         current_workspace=ctx.workspace,
         current_workspace_id=ctx.workspace.id,
         console_next_path=_console_path_for_active(active),
+        paused_notice=paused_notice(ctx.workspace, ctx.user),
         **context,
     )
 
