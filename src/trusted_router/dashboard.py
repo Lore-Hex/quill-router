@@ -1736,13 +1736,13 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("How do I point Claude Code at a gateway, proxy or router?",
              "Set ANTHROPIC_BASE_URL to https://api.trustedrouter.com and "
              "ANTHROPIC_AUTH_TOKEN to your TrustedRouter API key. Claude Code's default model IDs are accepted "
-             "for listed models that Anthropic serves directly. For any other model, set the alias variables "
+             "for listed models that Anthropic serves directly. For any other Claude model, set the alias variables "
              "(ANTHROPIC_DEFAULT_OPUS_MODEL, ANTHROPIC_DEFAULT_SONNET_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL and "
              "ANTHROPIC_DEFAULT_FABLE_MODEL) or ANTHROPIC_MODEL to listed IDs, which carry the "
              "anthropic/ prefix."),
             ("What ANTHROPIC_BASE_URL should Claude Code use?",
              "Use ANTHROPIC_BASE_URL=https://api.trustedrouter.com without /v1; the client appends /v1/messages. "
-             "Set ANTHROPIC_AUTH_TOKEN to your TrustedRouter key. To pick a model, ANTHROPIC_MODEL takes a "
+             "Set ANTHROPIC_AUTH_TOKEN to your TrustedRouter key. To pick a Claude model, ANTHROPIC_MODEL takes a "
              "listed ID with the anthropic/ prefix, or Anthropic's own ID for a listed model that Anthropic "
              "serves directly."),
             ("Can I set a Claude Code spend limit per key?",
@@ -1754,8 +1754,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "listed Claude model and the newest Opus; listed prices already include the 5.5% fee. "
              "Usage is metered against the key set in ANTHROPIC_AUTH_TOKEN."),
             ("Can Claude Code use DeepSeek, GLM or Kimi through TrustedRouter?",
-             "Claude Code runs Claude models: set ANTHROPIC_MODEL to a listed Claude ID. For DeepSeek, GLM "
-             "or Kimi in a coding agent, connect OpenCode with the same TrustedRouter key."),
+             "Yes. Set ANTHROPIC_MODEL and the alias variables to a catalog ID such as deepseek/deepseek-v4.1-flash. "
+             "Reading and editing files and running commands work. Image input and Claude Code's web search "
+             "do not, and Anthropic does not support running Claude Code on other models. OpenCode takes the same key."),
         ),
     ),
     "docs/opencode": PublicPage(
@@ -1990,8 +1991,8 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "Set the gateway base URL to https://api.trustedrouter.com without /v1, paste a TrustedRouter key, "
              "use the bearer auth scheme with a static API key, then choose Apply Changes and Save & Restart."),
             ("Which models work in Claude Desktop through TrustedRouter?",
-             "Claude models only, such as anthropic/claude-sonnet-5.5. Claude Desktop's gateway mode speaks the "
-             "Anthropic Messages API, and its model picker lists only Claude model IDs."),
+             "Use Claude models, such as anthropic/claude-sonnet-5.5. TrustedRouter's Messages API accepts other "
+             "models, but Claude Desktop's model picker shows only IDs it recognizes as Claude."),
             ("Is this the same as the Claude Code setup?",
              "No. Claude Code in a terminal reads ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN. Claude Desktop "
              "takes the same base URL and key in its third-party inference settings."),
@@ -7808,7 +7809,7 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
     return [
         "## Agent setup and gateway costs",
         f"- [Use Claude Code through TrustedRouter](https://{domain}/docs/claude-code): "
-        "ANTHROPIC_BASE_URL, Claude model prices, session costs and per-key spend limits.",
+        "ANTHROPIC_BASE_URL, Claude model prices, session costs, DeepSeek, GLM or Kimi in Claude Code, and per-key spend limits.",
         f"- [Use OpenCode with TrustedRouter](https://{domain}/docs/opencode): "
         "API key setup, model selectors, DeepSeek configuration, and OpenRouter setup comparison.",
         f"- [LLM gateway pricing](https://{domain}/llm-gateway-pricing): "

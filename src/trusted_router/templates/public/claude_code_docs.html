@@ -5,7 +5,7 @@
 {% block body %}
 {% set g = claude_guide %}
 <div class="content-document" data-content-toc>
-<p>This path serves Claude models only. For other models in a coding agent, use <a href="/docs/opencode">OpenCode</a>.</p>
+<p>Claude Code runs on the Claude models listed below. It can also run on <a href="#other-models">DeepSeek, GLM, Kimi and other models</a>, with some features missing.</p>
 <section class="content-section" id="setup">
 <h2>Set it up</h2>
 <pre data-example="exports"><code>export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"
@@ -31,6 +31,25 @@ export ANTHROPIC_AUTH_TOKEN="$TRUSTEDROUTER_API_KEY"</code></pre>
 <p>USD per million tokens, including the {{ g.fee_percent }}% fee. Each row uses the provider with the lowest cost for the example below, at {{ "{:,}".format(g.input_tokens) }} input tokens per request; provider choice and longer prompts can change the rate.</p>
 {% else %}<p>Current Claude prices are unavailable. Browse the <a href="/models">model catalog</a> for availability.</p>{% endif %}
 </section>
+<section class="content-section" id="other-models">
+<h2>Use DeepSeek, GLM or Kimi in Claude Code</h2>
+<p>TrustedRouter also accepts other <a href="/models">catalog</a> models from Claude Code. Choose one that supports tools, keep the base URL and token from <a href="#setup">Set it up</a>, and set every model variable to its ID. If you leave an alias variable out, choosing that alias in Claude Code still runs a Claude model.</p>
+<pre data-example="other-models"><code>export ANTHROPIC_MODEL="deepseek/deepseek-v4.1-flash"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="$ANTHROPIC_MODEL"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="$ANTHROPIC_MODEL"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="$ANTHROPIC_MODEL"
+export ANTHROPIC_DEFAULT_FABLE_MODEL="$ANTHROPIC_MODEL"</code></pre>
+<p>We tested <code>deepseek/deepseek-v4.1-flash</code>, <code>z-ai/glm-5.3-flash</code> and <code>moonshotai/kimi-k3.1-pro</code> in Claude Code 2.1.358 on <time datetime="2026-12-29">December 29, 2026</time>. In a small Python project, each one found and fixed three bugs, then added a new command with tests. On DeepSeek V4.1 Flash we also ran a subagent and compacted the session. Longer sessions and larger projects are not tested.</p>
+<p>Anthropic <a href="https://code.claude.com/docs/en/llm-gateway">does not support</a> running Claude Code on models other than Claude, so a Claude Code update can break this. These parts work differently:</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Feature</th><th scope="col">With other models</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Feature</span>Images</td><td><span class="reference-cell-label" aria-hidden="true">With other models</span>The model does not see them, even if its catalog page lists image input. A pasted image returns <code>400</code>. When Claude Code opens an image file, the image is left out without an error.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Feature</span>Web search</td><td><span class="reference-cell-label" aria-hidden="true">With other models</span>Claude Code's web search returns an error. It needs a Claude model.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Feature</span>Cost display</td><td><span class="reference-cell-label" aria-hidden="true">With other models</span>The cost Claude Code shows is wrong, because it does not know these models' prices. In our tests it was many times too high. Check <a href="/console/activity">Observability</a> for the real charge.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Feature</span>Context window</td><td><span class="reference-cell-label" aria-hidden="true">With other models</span>Claude Code assumes 1M tokens for a model it does not know. If the model has less, set <code>CLAUDE_CODE_MAX_CONTEXT_TOKENS</code> to the size on its catalog page.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Feature</span>Small spend limits</td><td><span class="reference-cell-label" aria-hidden="true">With other models</span>Claude Code allows up to 32,000 output tokens per request, and a key limit counts that maximum before the request runs. A key with a $1 daily limit was refused in our tests with most of it unspent. Setting <code>CLAUDE_CODE_MAX_OUTPUT_TOKENS=8000</code> got past that.</td></tr>
+</tbody></table></div>
+<p>If you do not need Claude Code itself, <a href="/docs/opencode">OpenCode</a> has TrustedRouter built in and is made to work with many models.</p>
+</section>
 <section class="content-section" id="session-cost">
 <h2>What a session costs</h2>
 {% if g.cheapest %}<p><strong>${{ g.cheapest.total }}</strong> for the cheapest listed Claude in this example: <code>{{ g.cheapest.model.id }}</code>{% if g.premium and g.premium.model.id != g.cheapest.model.id %}; <strong>${{ g.premium.total }}</strong> for the newest listed Opus, <code>{{ g.premium.model.id }}</code>{% endif %}.</p>
@@ -44,7 +63,7 @@ export ANTHROPIC_AUTH_TOKEN="$TRUSTEDROUTER_API_KEY"</code></pre>
 </section>
 <section class="content-section" id="limits">
 <h2>Limits</h2>
-<p>Claude models only: <code>POST /v1/messages</code> accepts the listed Messages-compatible Claude models. For other models in a coding agent, use <a href="/docs/opencode">OpenCode</a>.</p>
+<p>These limits apply to Claude models. Other models have <a href="#other-models">more</a>.</p>
 <p>Claude Code's own tools, such as reading and editing files and running commands, work as usual. Claude's own <a href="/docs/web-search#claude">web search</a> works too, with models that Anthropic or Azure serves, and costs $0.01055 per successful search, plus model usage. Other tools that run on the provider's side, such as web fetch and code execution, are not passed through on this path yet. The setup above is served on the default API host, <code>api.trustedrouter.com</code>.</p>
 <p id="anthropic-beta">TrustedRouter does not forward the <code>anthropic-beta</code> header. Claude Code's ordinary calls work without it, but features that depend on a beta may not. This is the same for every provider that serves the model, with prepaid credits or your own provider key. When you call <code>/v1/messages</code> yourself, leave beta-only fields out of the request body. For example, when Anthropic serves the request, <code>thinking.block_binding</code> arrives without the beta that allows it, and Anthropic returns <code>400</code> with <code>Extra inputs are not permitted</code>. Other beta-only fields may be ignored without an error.</p>
 <p><a href="/docs/spend-controls">Cap what an agent can spend</a> with a dedicated key and daily, weekly or monthly USD limits. Set <code>budget_strict: true</code> and <code>budget_alert_only: false</code> when creating the key to include outstanding estimates in enforcement; actual charges can exceed estimates.</p>
@@ -54,9 +73,9 @@ export ANTHROPIC_AUTH_TOKEN="$TRUSTEDROUTER_API_KEY"</code></pre>
 <h2>Troubleshooting</h2>
 <div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Symptom</th><th scope="col">Fix</th></tr></thead><tbody>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Authentication fails</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Put the key in <code>ANTHROPIC_AUTH_TOKEN</code>, which Claude Code sends as a Bearer token. Run <code>/status</code> to check for a conflicting login or <code>ANTHROPIC_API_KEY</code>.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Model not found</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Use a listed ID from <a href="#models">Which Claude models</a>.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Model not found</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Use a listed ID from <a href="#models">Which Claude models</a> or the <a href="/models">catalog</a>.</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Unexpected model or cost</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Check <code>ANTHROPIC_MODEL</code> and the alias variables, then confirm the model with <code>/status</code>.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>You want DeepSeek, GLM or Kimi</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Connect <a href="/docs/opencode">OpenCode</a> with the same TrustedRouter key.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>You want DeepSeek, GLM or Kimi</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Set the <a href="#other-models">model variables</a> to its catalog ID, or connect <a href="/docs/opencode">OpenCode</a> with the same TrustedRouter key.</td></tr>
 </tbody></table></div>
 </section>
 </div>
