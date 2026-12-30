@@ -268,7 +268,7 @@
   margin-top: 8px;
 }
 
-/* Signed in, the hero's button would repeat the header's "Console" on the same
+/* Signed in, the hero's button would open the same place as the header's "Console", on the same
  * screen; the signup bar follows instead. The page shell sets the class before first paint, so nothing moves. */
 html.signed-in .md-hero .md-actions {
   display: none;

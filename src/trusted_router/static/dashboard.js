@@ -156,7 +156,8 @@ function clickSection(element) {
         return "footer";
     if (element.closest(".public-hero, .compare-hero, main > section:first-of-type"))
         return "header";
-    if (element.closest("main"))
+    // The guides' signup bar sits after <main>.
+    if (element.closest("main, [data-md-bar]"))
         return "body";
     return null;
 }

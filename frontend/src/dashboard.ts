@@ -201,7 +201,8 @@ function clickSection(element: Element): ClickSection | null {
   if (element.closest(".trnav")) return "site_menu";
   if (element.closest(".site-footer")) return "footer";
   if (element.closest(".public-hero, .compare-hero, main > section:first-of-type")) return "header";
-  if (element.closest("main")) return "body";
+  // The guides' signup bar sits after <main>.
+  if (element.closest("main, [data-md-bar]")) return "body";
   return null;
 }
 

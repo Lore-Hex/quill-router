@@ -98,8 +98,46 @@ for (const { path, body, last } of [
   }
 }
 
+test("the bar gives way to the code example's button for signed-in visitors too", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "tr_signed_in", value: "1", url: baseURL }]);
+  await page.goto(PAGE);
+  const center = (selector) => page.locator(selector).first().evaluate(
+    (element) => element.scrollIntoView({ block: "center", behavior: "instant" }),
+  );
+  await center(".md-provider:nth-of-type(9)");
+  await expect(page.locator("[data-md-bar]")).toBeVisible();
+  await center(".md-code a.md-cta");
+  await expect(page.locator("[data-md-bar]")).toBeHidden();
+});
+
 test("signed-out visitors keep the button at the top of a model page", async ({ page }) => {
   await page.goto(PAGE);
   await expect(page.locator(".md-hero").getByRole("button", { name: "Start building" })).toBeVisible();
   await expect(page.locator("[data-md-bar]")).toBeHidden();
 });
+
+// Signed out, a bar click carries the name model_bar. Signed in, it is a plain
+// link to the console, so the two never mix in the signup numbers.
+for (const { path, body } of [
+  { path: PAGE, body: ".md-provider:nth-of-type(9)" },
+  { path: "/uncensored-ai-models", body: ".seo-evidence-table tbody tr:nth-of-type(3)" },
+]) {
+  for (const signedIn of [false, true]) {
+    test(`a ${signedIn ? "signed-in" : "signed-out"} bar click on ${path} is recorded`, async ({ page, context, baseURL }) => {
+      if (signedIn) await context.addCookies([{ name: "tr_signed_in", value: "1", url: baseURL }]);
+      const clicks = [];
+      await page.route("**/analytics/events", (route) => {
+        const sent = route.request().postDataJSON();
+        if (sent.event === "page.clicked") clicks.push(sent.click);
+        return route.fulfill({ status: 204 });
+      });
+      await page.route("**/console/api-keys", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "" }));
+      await page.goto(path);
+      await page.locator(body).first().evaluate((element) => element.scrollIntoView({ block: "center", behavior: "instant" }));
+      await page.locator("[data-md-bar]").getByText("Start building").click();
+      await expect.poll(() => clicks).toEqual([signedIn
+        ? { section: "body", kind: "link", destination_path: "/console/api-keys" }
+        : { section: "body", kind: "sign_in", element: "model_bar" }]);
+    });
+  }
+}
