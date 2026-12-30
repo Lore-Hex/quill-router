@@ -113,7 +113,7 @@
   ],
   "source": "https://api.subq.ai/v1/models",
   "pricing_source": "https://docs.subq.ai/markdown/using-the-api/models.md",
-  "generated_at": "2026-12-30T20:46:16Z",
+  "generated_at": "2026-12-30T21:46:24Z",
   "price_scale": "microdollars_per_million",
   "model_count": 3
 }
