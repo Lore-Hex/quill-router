@@ -9,7 +9,7 @@ _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
 PROVIDER_REGIONS = dict.fromkeys(
     ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research",
      "hetzner", "lithosai", "onton", "stealth", "general-reasoning",
-     "river", "subquadratic"), _GCP,
+     "river", "subquadratic", "heabsy", "lebrel", "openuncensored", "refuseless"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
 CREDENTIAL_REGIONS = {

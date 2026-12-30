@@ -134,8 +134,11 @@ def normalize(slug: str, rows: list[Row]) -> list[Row]:
     return result
 
 
-def verified_stream(lines: list[str], model: str) -> bool:
+def verified_stream(
+    lines: list[str], model: str, *, exact_edition: bool = False, incremental: bool = False,
+) -> bool:
     seen = stopped = metered = False
+    previous: tuple[int, int] | None = None
     text = ""
     for line in lines:
         if not line or line.startswith(":"):
@@ -148,6 +151,9 @@ def verified_stream(lines: list[str], model: str) -> bool:
         event = json.loads(data)
         if not isinstance(event, dict) or "error" in event:
             return False
+        if exact_edition and event.get("model") != model:
+            if not (stopped and "model" not in event and not event.get("choices") and event.get("usage")):
+                return False
         if event.get("model"):
             if event["model"] != model:
                 return False
@@ -155,12 +161,24 @@ def verified_stream(lines: list[str], model: str) -> bool:
         if event.get("usage"):
             usage = event["usage"]
             counts = [usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")]
-            if not all(type(n) is int and n > 0 for n in counts) or sum(counts[:2]) != counts[2]:
+            if not all(type(n) is int and n >= 0 for n in counts) or sum(counts[:2]) != counts[2]:
+                return False
+            if not counts[0] or (not counts[1] and not incremental):
                 return False
             cache = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
             if type(cache) is not int or not 0 <= cache <= counts[0]:
                 return False
-            metered = True
+            if incremental:
+                # Lebrel reports cumulative usage starting at zero output.
+                # Require a positive final meter at or after the stop event.
+                if previous and (previous[0] != counts[0] or previous[1] > counts[1]):
+                    return False
+                previous = (counts[0], counts[1])
+                metered = counts[1] > 0 and (stopped or any(
+                    choice.get("finish_reason") == "stop" for choice in event.get("choices", [])
+                ))
+            else:
+                metered = True
         for choice in event.get("choices", []):
             if choice.get("index", 0) != 0 or stopped:
                 return False

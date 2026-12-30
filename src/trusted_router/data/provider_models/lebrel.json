@@ -1,0 +1,176 @@
+{
+  "provider": "lebrel",
+  "models": [
+    {
+      "display_name": "lebrel/deepseek--deepseek-v4-pro",
+      "title": "deepseek/deepseek-v4-pro",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "lebrel/deepseek--deepseek-v4-pro",
+      "upstream_id": "deepseek/deepseek-v4-pro",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-29"
+    },
+    {
+      "display_name": "lebrel/deepseek--deepseek-v4.1-flash",
+      "title": "deepseek/deepseek-v4.1-flash",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "lebrel/deepseek--deepseek-v4.1-flash",
+      "upstream_id": "deepseek/deepseek-v4.1-flash",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-29"
+    },
+    {
+      "display_name": "Lebrel DeepSeek V4.1 Flash Uncensored",
+      "title": "lebrel/deepseek-v4.1-flash-uncensored",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "lebrel/deepseek-v4.1-flash-uncensored",
+      "upstream_id": "lebrel/deepseek-v4.1-flash-uncensored",
+      "context_length": 1048544,
+      "max_output_tokens": 393216,
+      "routable": true,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 10000
+    },
+    {
+      "display_name": "lebrel/moonshotai--kimi-k3",
+      "title": "moonshotai/kimi-k3",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "lebrel/moonshotai--kimi-k3",
+      "upstream_id": "moonshotai/kimi-k3",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-29"
+    },
+    {
+      "display_name": "lebrel/moonshotai--kimi-k3.1-pro",
+      "title": "moonshotai/kimi-k3.1-pro",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "lebrel/moonshotai--kimi-k3.1-pro",
+      "upstream_id": "moonshotai/kimi-k3.1-pro",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-29"
+    },
+    {
+      "display_name": "lebrel/qwen--qwen3.8-flash",
+      "title": "qwen/qwen3.8-flash",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "lebrel/qwen--qwen3.8-flash",
+      "upstream_id": "qwen/qwen3.8-flash",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-29"
+    },
+    {
+      "display_name": "lebrel/qwen--qwen3.8-max",
+      "title": "qwen/qwen3.8-max",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "lebrel/qwen--qwen3.8-max",
+      "upstream_id": "qwen/qwen3.8-max",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-29"
+    },
+    {
+      "display_name": "lebrel/qwen--qwen4-max",
+      "title": "qwen/qwen4-max",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "lebrel/qwen--qwen4-max",
+      "upstream_id": "qwen/qwen4-max",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-29"
+    },
+    {
+      "display_name": "lebrel/z-ai--glm-5.3",
+      "title": "z-ai/glm-5.3",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "lebrel/z-ai--glm-5.3",
+      "upstream_id": "z-ai/glm-5.3",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-29"
+    },
+    {
+      "display_name": "lebrel/z-ai--glm-5.3-flash",
+      "title": "z-ai/glm-5.3-flash",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "lebrel/z-ai--glm-5.3-flash",
+      "upstream_id": "z-ai/glm-5.3-flash",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-29"
+    },
+    {
+      "display_name": "lebrel/z-ai--glm-5.4",
+      "title": "z-ai/glm-5.4",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "lebrel/z-ai--glm-5.4",
+      "upstream_id": "z-ai/glm-5.4",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-29"
+    }
+  ],
+  "source": "https://attested.lebrel.ai/v1/models",
+  "pricing_source": "https://lebrel.ai/pricing",
+  "generated_at": "2026-12-29T20:06:59Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 11
+}

@@ -1,0 +1,192 @@
+{
+  "provider": "refuseless",
+  "models": [
+    {
+      "display_name": "refuseless/deepseek-v4.1-flash-1214",
+      "title": "deepseek-v4.1-flash-1214",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-v4.1-flash-1214",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    },
+    {
+      "display_name": "refuseless/deepseek-v4.1-flash-abliterated",
+      "title": "deepseek-v4.1-flash-abliterated",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/deepseek-v4.1-flash-abliterated",
+      "upstream_id": "deepseek-v4.1-flash-abliterated",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    },
+    {
+      "display_name": "refuseless/deepseek-v4.1-flash-abliterated-fast",
+      "title": "deepseek-v4.1-flash-abliterated-fast",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/deepseek-v4.1-flash-abliterated-fast",
+      "upstream_id": "deepseek-v4.1-flash-abliterated-fast",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    },
+    {
+      "display_name": "refuseless/deepseek-v4.1-flash-fast",
+      "title": "deepseek-v4.1-flash-fast",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/deepseek-v4.1-flash-fast",
+      "upstream_id": "deepseek-v4.1-flash-fast",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    },
+    {
+      "display_name": "refuseless/ergo-1.0",
+      "title": "ergo-1.0",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/ergo-1.0",
+      "upstream_id": "ergo-1.0",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    },
+    {
+      "display_name": "refuseless/glm-5.3-abliterated",
+      "title": "glm-5.3-abliterated",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/glm-5.3-abliterated",
+      "upstream_id": "glm-5.3-abliterated",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    },
+    {
+      "display_name": "GLM 5.3 Flash Abliterated",
+      "title": "glm-5.3-flash-abliterated",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "refuseless/glm-5.3-flash-abliterated",
+      "upstream_id": "glm-5.3-flash-abliterated",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "routable": true,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 25000
+    },
+    {
+      "display_name": "refuseless/glm-5.4-abliterated",
+      "title": "glm-5.4-abliterated",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/glm-5.4-abliterated",
+      "upstream_id": "glm-5.4-abliterated",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    },
+    {
+      "display_name": "refuseless/kimi-3.1-pro-fast",
+      "title": "kimi-3.1-pro-fast",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/kimi-3.1-pro-fast",
+      "upstream_id": "kimi-3.1-pro-fast",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    },
+    {
+      "display_name": "refuseless/kimi-k3.1-pro",
+      "title": "kimi-k3.1-pro",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/kimi-k3.1-pro",
+      "upstream_id": "kimi-k3.1-pro",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    },
+    {
+      "display_name": "refuseless/kimi-k3.1-pro-abliterated",
+      "title": "kimi-k3.1-pro-abliterated",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/kimi-k3.1-pro-abliterated",
+      "upstream_id": "kimi-k3.1-pro-abliterated",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    },
+    {
+      "display_name": "refuseless/minimax-m3.1-flash",
+      "title": "minimax-m3.1-flash",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/minimax-m3.1-flash",
+      "upstream_id": "minimax-m3.1-flash",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    },
+    {
+      "display_name": "refuseless/qwen4-35b-abliterated",
+      "title": "qwen4-35b-abliterated",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "refuseless/qwen4-35b-abliterated",
+      "upstream_id": "qwen4-35b-abliterated",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
+    }
+  ],
+  "source": "https://api.refuseless.com/v1/models",
+  "pricing_source": "https://api.refuseless.com/v1/models",
+  "generated_at": "2026-12-29T20:03:12Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 13
+}
