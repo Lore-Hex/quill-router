@@ -226,22 +226,26 @@ def test_no_ungated_http_download(client: TestClient) -> None:
 EXCHANGE_HEADERS = {"Origin": "https://nytokenexchange.com", "Sec-Fetch-Site": "cross-site"}
 
 
-def test_exchange_sites_may_request_the_brief_from_their_own_domains(client: TestClient, sent_messages: list[EmailMessage]) -> None:
+@pytest.mark.parametrize("origin", ["https://nytokenexchange.com", "https://nytex.com"])
+def test_exchange_sites_may_request_the_brief_from_their_own_domains(
+    client: TestClient, sent_messages: list[EmailMessage], origin: str,
+) -> None:
+    headers = {**EXCHANGE_HEADERS, "Origin": origin}
     preflight = client.options(
         "/token-exchange/brief",
-        headers={**EXCHANGE_HEADERS, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"},
+        headers={**headers, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"},
     )
     assert preflight.status_code == 204
-    assert preflight.headers["Access-Control-Allow-Origin"] == "https://nytokenexchange.com"
+    assert preflight.headers["Access-Control-Allow-Origin"] == origin
     assert preflight.headers["Access-Control-Allow-Methods"] == "POST, OPTIONS"
     assert preflight.headers["Access-Control-Allow-Headers"] == "content-type"
-    response = client.post("/token-exchange/brief", json={"email": "ada@example.com"}, headers=EXCHANGE_HEADERS)
+    response = client.post("/token-exchange/brief", json={"email": "ada@example.com"}, headers=headers)
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/pdf"
-    assert response.headers["Access-Control-Allow-Origin"] == "https://nytokenexchange.com"
+    assert response.headers["Access-Control-Allow-Origin"] == origin
     assert "Origin" in response.headers["vary"]
     assert len(sent_messages) == 1
-    assert "Page: https://nytokenexchange.com/\n" in sent_messages[0].text_body
+    assert f"Page: {origin}/\n" in sent_messages[0].text_body
 
 
 def test_exchange_site_brochure_keeps_its_campaign(
