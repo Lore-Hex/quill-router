@@ -393,8 +393,9 @@
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 2000000,
       "cached_input_token_price_per_m": 20000,
-      "routable": true,
-      "missing_since": "2026-12-30"
+      "routable": false,
+      "missing_since": "2026-12-30",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen: Qwen3.8-Flash-Next",
@@ -703,6 +704,6 @@
       "cached_input_token_price_per_m": 180000
     }
   ],
-  "generated_at": "2026-12-30T06:50:57Z",
+  "generated_at": "2026-12-30T07:46:24Z",
   "model_count": 16
 }

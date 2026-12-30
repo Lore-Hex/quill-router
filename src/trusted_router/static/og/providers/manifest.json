@@ -784,10 +784,10 @@
   },
   "pearl": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 8,
     "name": "Pearl Research Labs",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "pearl"
   },
