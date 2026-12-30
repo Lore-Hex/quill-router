@@ -102,18 +102,23 @@ def test_uncensored_guide_lists_the_whole_family_once_near_the_top(client: TestC
     assert page.select_one('a[href="#seo-evidence-heading"]') is not None
 
 
-def test_only_the_uncensored_guides_have_a_signup_button_in_the_header(client: TestClient) -> None:
-    for path in (PATH, '/abliterated-deepseek'):
-        header = BeautifulSoup(client.get(path).text, 'html.parser').select_one('.page-header')
-        assert header is not None
-        buttons = header.select('button')
-        assert [button.get_text(strip=True) for button in buttons] == ['Start building'], path
-        assert buttons[0]['data-action'] == 'open-signin' and buttons[0]['data-signin-mode'] == 'signup'
-        assert buttons[0]['data-track-element'] == 'hero'
-    response = client.get('/deepseek-api-privacy')
-    assert response.status_code == 200
-    other = BeautifulSoup(response.text, 'html.parser').select_one('.page-header')
-    assert other is not None and not other.select('button')
+def test_guides_sign_up_from_the_bar_not_the_header(client: TestClient) -> None:
+    for path in (PATH, DEEPSEEK):
+        page = BeautifulSoup(client.get(path).text, 'html.parser')
+        header = page.select_one('.page-header')
+        assert header is not None and not header.select('button, .btn'), path
+        bar = page.select_one('[data-md-bar]')
+        assert bar is not None and bar.has_attr('hidden'), path
+        button = bar.select_one('button')
+        assert button is not None and button.get_text(strip=True) == 'Start building'
+        assert button['data-action'] == 'open-signin' and button['data-signin-mode'] == 'signup'
+        assert button['data-track-element'] == 'model_bar'
+        # What the bar waits for and hides beside must exist on the page.
+        for key in ('data-md-bar-after', 'data-md-bar-hide-on'):
+            for selector in str(bar[key]).split(', '):
+                assert page.select_one(selector), (path, selector)
+    other = BeautifulSoup(client.get('/deepseek-api-privacy').text, 'html.parser')
+    assert not other.select('[data-md-bar]')
 
 
 def test_deepseek_guide_carries_the_sdk_examples(client: TestClient) -> None:

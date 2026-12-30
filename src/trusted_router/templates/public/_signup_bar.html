@@ -1,0 +1,17 @@
+{# The signup bar: a title, a short line and one "Start building" button at the
+   bottom of the screen, for signed-out visitors reading down a page.
+   signup-bar.js shows it once the `after` element has scrolled away, and hides
+   it while anything matching `hide_on` is on screen: the page's other "Start
+   building" buttons and the footer. Without script it stays hidden. The page
+   also loads signup-bar.css. The caller fills the short line. #}
+{% macro signup_bar(title, after, hide_on) -%}
+<div class="md-bar" role="region" aria-label="Start building with {{ title }}" data-md-bar data-md-bar-after="{{ after }}" data-md-bar-hide-on="{{ hide_on }}" hidden>
+  <div class="md-bar-inner">
+    <p class="md-bar-text">
+      <strong>{{ title }}</strong>
+      {{ caller() }}
+    </p>
+    <button class="btn primary md-cta md-cta-small" type="button" data-action="open-signin" data-signin-mode="signup" data-track-element="model_bar">Start building</button>
+  </div>
+</div>
+{%- endmacro %}

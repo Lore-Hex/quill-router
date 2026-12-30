@@ -3,9 +3,10 @@
 {% from "public/_provider_identity.html" import publisher_identity %}
 {% from "public/_decide_example.html" import decide_curl %}
 {% from "public/_quickstart_box.html" import quickstart_box, chip_row %}
+{% from "public/_signup_bar.html" import signup_bar %}
 {% set name = page.short_name %}
 {% from "_free_tokens.html" import free_tokens_line %}{% set no_card_line = free_tokens_line() %}
-{% block head_extra %}<link rel="stylesheet" href="/static/model-detail.css?v={{ static_version|default('local') }}"><link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
+{% block head_extra %}<link rel="stylesheet" href="/static/model-detail.css?v={{ static_version|default('local') }}"><link rel="stylesheet" href="/static/signup-bar.css?v={{ static_version|default('local') }}"><link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
 {% block body_attributes %}class="model-detail-page"{% endblock %}
 
 {% macro signup_button(track, extra_class="", catalog_cta=false) -%}
@@ -593,22 +594,14 @@ print(response.choices[0].message.content)
   </div>
 </section>
 
-{# The model, its price and one "Start building" button, for visitors reading
-   below the hero. model-detail.js shows it only while no other "Start
-   building" button is on screen; without script it stays hidden. #}
-<div class="md-bar" role="region" aria-label="Start building with {{ name }}" data-md-bar hidden>
-  <div class="md-bar-inner">
-    <p class="md-bar-text">
-      <strong>{{ name }}</strong>
+{# The model and its price, for visitors reading below the hero. #}
+{% call signup_bar(name, ".md-hero .md-cta", ".md-code .md-cta, .md-closing, .site-footer") %}
       {# One provider's own prices: the hero's lowest input and lowest output can
          come from two providers. #}
       {% set best = page.launch_offer or page.rows|selectattr("cheapest")|first or page.rows|first %}
       {% if best and page.token_priced %}<span><span class="md-bar-wide">From </span>{{ best.input }} in{% if not model.supports_rerank %} · {{ best.output }} out{% endif %}<span class="md-bar-wide"> per 1M tokens</span><span class="md-bar-narrow"> / 1M</span></span>
       {% elif page.price_label %}<span>{{ page.price_label }}</span>{% endif %}
-    </p>
-    {{ signup_button("model_bar", "md-cta-small") }}
-  </div>
-</div>
+{% endcall %}
 {% endblock %}
 
-{% block body_scripts %}<script defer src="/static/quickstart.js?v={{ static_version|default('local') }}"></script><script defer src="/static/model-detail.js?v={{ static_version|default('local') }}"></script>{% endblock %}
+{% block body_scripts %}<script defer src="/static/quickstart.js?v={{ static_version|default('local') }}"></script><script defer src="/static/model-detail.js?v={{ static_version|default('local') }}"></script><script defer src="/static/signup-bar.js?v={{ static_version|default('local') }}"></script>{% endblock %}
