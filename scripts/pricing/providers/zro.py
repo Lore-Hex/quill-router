@@ -39,10 +39,7 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _account_price(native_id: str, listed: ModelPrice) -> ModelPrice:
-    """What our account pays for a model that the public table lists at this price."""
-    if native_id != "abyss1" or _now() < ZRO_ABYSS_1_PRICE_ENDS_AT:
-        return listed
+def _abyss_1_top_up_price(listed: ModelPrice) -> ModelPrice:
     (ours,), (public,) = ABYSS_1_TOP_UP_PRICE.tiers, listed.tiers
     return ModelPrice(
         max(ours.prompt_micro_per_m, public.prompt_micro_per_m),
@@ -126,14 +123,14 @@ def discover(payload: object, html: str) -> tuple[dict[str, ModelPrice], dict[st
         row: dict[str, Any] = {"id": model_id, "upstream_id": native, "endpoints": ["chat/completions"]}
         if bare in price_table:
             price, context, title = price_table[bare]
-            prices[model_id] = _account_price(bare, price)
             row.update(display_name=title, context_length=context, input_modalities=["text"], output_modalities=["text"],
                        supported_features=["chat", "completion", "streaming", "tools", "reasoning", "prompt_caching"])
             if bare == "abyss1":
                 # Ends the old price on time even if a later refresh cannot read a new one.
-                row["pricing_valid_until"] = (
-                    ZRO_ABYSS_1_PRICE_ENDS_AT.isoformat() if _now() < ZRO_ABYSS_1_PRICE_ENDS_AT else None
-                )
+                old_price = _now() < ZRO_ABYSS_1_PRICE_ENDS_AT
+                row["pricing_valid_until"] = ZRO_ABYSS_1_PRICE_ENDS_AT.isoformat() if old_price else None
+                price = price if old_price else _abyss_1_top_up_price(price)
+            prices[model_id] = price
         else:
             # The API still advertises 0731 but the public docs retire it.
             reason = "provider-retired" if bare == "deepseek-v4-flash-0731" else "awaiting-price"

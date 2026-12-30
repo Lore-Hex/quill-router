@@ -251,6 +251,23 @@ def test_zro_abyss_1_costs_us_the_top_up_price_from_january(monkeypatch, listed,
     assert rates("glm-5.3-flash", zro_html()) == (150_000, 500_000, 30_000)
 
 
+def test_zro_abyss_1_decides_price_and_end_from_one_reading_of_the_clock(monkeypatch):
+    times = iter([ZRO_ABYSS_1_PRICE_ENDS_AT - timedelta(seconds=1), ZRO_ABYSS_1_PRICE_ENDS_AT])
+    monkeypatch.setattr(zro, "_now", lambda: next(times))
+    prices, rows = zro.discover(zro_catalog("abyss1"), zro_html("abyss1"))
+    assert prices["zro/abyss1"].prompt_micro_per_m == 150_000
+    assert rows["zro/abyss1"]["pricing_valid_until"] == ZRO_ABYSS_1_PRICE_ENDS_AT.isoformat()
+
+
+def test_zro_abyss_1_published_below_the_top_up_price_has_an_end():
+    # The published file, not the fixture catalog that tests read by default.
+    published = Path(__file__).parents[1] / "src/trusted_router/data/provider_models/zro.json"
+    raw = json.loads(published.read_text())
+    (row,) = [row for row in raw["models"] if row["id"] == "zro/abyss1"]
+    if row["input_token_price_per_m"] < zro.ABYSS_1_TOP_UP_PRICE.prompt_micro_per_m:
+        assert provider_manifest_row_pricing_deadlines("zro", raw) == {"zro/abyss1": ZRO_ABYSS_1_PRICE_ENDS_AT}
+
+
 @pytest.mark.parametrize("listed", [True, False])
 def test_zro_abyss_1_never_sells_at_the_old_price_after_it_ends(monkeypatch, tmp_path, listed):
     """Also when the January refresh does not find the model, which keeps its old row."""

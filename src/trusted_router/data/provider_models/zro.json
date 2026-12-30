@@ -284,7 +284,8 @@
       "routable": true,
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1100000,
-      "cached_input_token_price_per_m": 10000
+      "cached_input_token_price_per_m": 10000,
+      "pricing_valid_until": "2027-01-01T00:00:00+00:00"
     },
     {
       "display_name": "Ergo",
