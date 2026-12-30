@@ -298,19 +298,19 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 233,
+    "model_count": 232,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 233,
+    "route_count": 232,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 58,
+    "model_count": 59,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 113,
+    "route_count": 115,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
