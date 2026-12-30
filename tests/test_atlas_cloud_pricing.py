@@ -314,10 +314,11 @@ def test_priced_1214_must_be_ready_and_pass_canary_before_launch(monkeypatch, tm
     assert checked == [row["id"], row["id"]]
 
 
-def test_qwen_35_27b_leaves_sale_after_three_refused_small_requests(monkeypatch, tmp_path, public_tariff):
+@pytest.mark.parametrize("new_format", [False, True])
+def test_qwen_35_27b_leaves_sale_after_three_refused_small_requests(monkeypatch, tmp_path, public_tariff, new_format):
     limited, other = atlas_cloud.QWEN_35_27B, "deepseek/deepseek-v4-flash"
     base = next(row for row in _rows() if row["id"] == "deepseek-ai/deepseek-v4-flash")
-    listed = {**copy.deepcopy(base), "id": limited}
+    listed = {**(_account_row() if new_format else copy.deepcopy(base)), "id": limited}
     feed = [*_rows(), listed]
     manifest = tmp_path / "atlas-cloud.json"
     manifest.write_text(json.dumps({"provider": "atlas-cloud", "models": [
@@ -355,7 +356,8 @@ def test_qwen_35_27b_leaves_sale_after_three_refused_small_requests(monkeypatch,
         return row["input_token_price_per_m"]
 
     old = price()
-    listed["pricing"]["prompt"] = str(Decimal(listed["pricing"]["prompt"]) * Decimal("1.5"))
+    charge, field = (listed["input_modalities"][0]["pricing"][0], "cost_usd") if new_format else (listed["pricing"], "prompt")
+    charge[field] = str(Decimal(charge[field]) * Decimal("1.5"))
     assert refresh(False) == failed and price() == old * 3 // 2
     assert refresh(True) == "on sale"
     # Back from being delisted, it has to answer first.

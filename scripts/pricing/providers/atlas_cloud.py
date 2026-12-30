@@ -352,7 +352,7 @@ def fetch() -> ProviderPricingResult:
     # Apply the launch gate to new or returning 2.4 rows. A price update
     # alone must not grant a previously unavailable route traffic.
     accounts = {mid: inventory[discovered[mid]["upstream_id"]] for mid in prices}
-    v2 = {mid for mid, row in accounts.items() if row.get("schema_version") == "2.4"}
+    v2 = {mid for mid, row in accounts.items() if row.get("schema_version") == "2.4"} - {QWEN_35_27B}
     for mid, account in accounts.items():
         discovered[mid]["pricing_source"] = TARIFF_URL if account.get("discount_to_user") else URL
     new = models_requiring_canary(MANIFEST_PATH, v2)
@@ -366,6 +366,7 @@ def fetch() -> ProviderPricingResult:
     )}
     apply_canary_results(discovered, checked_model_ids=checked, healthy_model_ids=healthy)
     if QWEN_35_27B in prices:
+        # It reasons first, so 128 tokens may end before any visible text.
         answered = probe_openai_chat(
             base_url=URL.removesuffix("/models"), api_key=api_key, model=discovered[QWEN_35_27B]["upstream_id"],
             max_tokens=128, require_message=True, require_model_match=True, require_usage=True,
