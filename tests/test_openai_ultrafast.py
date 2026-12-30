@@ -291,25 +291,20 @@ def test_no_name_for_it_reaches_openais_batch_api(on_sale: None) -> None:
             ) is eligible
 
 
-def test_a_catalog_without_the_tier_does_not_list_it(on_sale: None) -> None:
+def test_every_gateway_lists_and_serves_the_tier(on_sale: None) -> None:
+    """Google's gateways since 2026-12-29, AWS's and Azure's since their release
+    of that evening (quill-cloud-proxy #1430)."""
     from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
     from trusted_router.catalog_deployment import apply_gateway_admission_holds
 
-    for region, listed in (("us-central1", True), ("aws-eu-west-1", False), ("azure-uaenorth", False)):
+    for region in ("us-central1", "europe-west4", "aws-eu-west-1", "eu-west-3", "azure-uaenorth", "australiaeast"):
         with pytest.MonkeyPatch.context() as patch:
             patch.setenv("TR_SERVING_REGION", region)
             models, endpoints = dict(MODELS), dict(MODEL_ENDPOINTS)
             apply_gateway_admission_holds(models, endpoints)
         for model_id in OPENAI_ULTRAFAST_BASE_MODELS:
-            assert any(e.model_id == model_id for e in endpoints.values()) is listed, (region, model_id)
-
-
-def test_only_gateways_that_know_the_tier_serve_it() -> None:
-    for model_id in OPENAI_ULTRAFAST_BASE_MODELS:
-        assert provider_model_available_from_gateway_region("openai", model_id, "us-central1")
-        for region in ("aws-eu-west-1", "azure-uaenorth"):
-            assert not provider_model_available_from_gateway_region("openai", model_id, region)
-    assert provider_model_available_from_gateway_region("openai", STANDARD, "aws-eu-west-1")
+            assert any(e.model_id == model_id for e in endpoints.values()), (region, model_id)
+            assert provider_model_available_from_gateway_region("openai", model_id, region), (region, model_id)
 
 
 def test_the_long_speed_test_never_picks_a_route_it_cannot_afford(on_sale: None) -> None:

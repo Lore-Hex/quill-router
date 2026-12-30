@@ -125,8 +125,6 @@ _GCP_ROUTES = {
     ("near-ai", "levanto/sage2"),
     ("near-ai", "z-ai/glm-5.3-flash"),
     ("neurometric", "deepseek/deepseek-v4.1-flash-1017"),
-    ("openai", "openai/gpt-6-astra-ultrafast"),
-    ("openai", "openai/gpt-6.2-astra-ultrafast"),
     ("openai", "openai/gpt-image-2.6-flare"),
     ("openai", "openai/gpt-image-2.6-sunburst"),
     ("openai", "openai/gpt-transcribe"),

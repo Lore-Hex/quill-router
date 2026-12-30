@@ -690,10 +690,6 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
        for model in MINIMAX_SPEECH_28},
     **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in OPENAI_IMAGE_26},
-    # QCP #1430 turns these names into OpenAI's Ultrafast tier. An older gateway
-    # sends the name itself, which OpenAI does not know.
-    **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for model in OPENAI_ULTRAFAST_BASE_MODELS},
     ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("tencent", "tencent/hy-image-v3.5"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("tencent", "tencent/seedream-image-v5.0-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
