@@ -61,7 +61,6 @@ def test_github_account_of_unknown_or_impossible_age_is_not_old_enough(created_a
     ("real@sub.Example.AI.", 300_000),
     ("farm@outlook.ai", 0),
     # Every other ending qualifies too.
-    ("real@example.ai.org", 300_000),
     ("real@proton.me", 300_000),
     ("real@example.co.uk", 300_000),
     ("real@example.org", 300_000),
@@ -73,8 +72,17 @@ def test_github_account_of_unknown_or_impossible_age_is_not_old_enough(created_a
     ("farm@hotmail.de", 0),
     ("farm@GMX.de", 0),
     ("farm@gmx.net", 0),
+    ("farm@gmx.co.uk", 0),
     ("real@notgmx.net", 300_000),
+    # A subdomain does not qualify: one registered name has unlimited of them.
+    ("farm@a.example.xyz", 0),
+    ("farm@a.example.co.uk", 0),
+    ("farm@co.example.io", 0),
+    ("farm@example.co.xyz", 0),
+    ("real@example.ai.org", 0),
     # Not an address on a domain.
+    ("real@.io", 0),
+    ("real@example..io", 0),
     ("real@exampleai", 0),
     ("real@examplecom", 0),
     ("real@", 0),

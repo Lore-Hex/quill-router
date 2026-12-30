@@ -184,7 +184,7 @@ def test_github_and_google_signups_share_one_allowance_on_other_endings(backend:
     store = BACKENDS[backend]()
     credits = [
         _credit_for(store, f"u{i}@corp.io", limit=domain_limit(f"u{i}@corp.io"))
-        for i, domain_limit in enumerate([starter_credit_domain_limit, google_starter_credit_domain_limit] * 3)
+        for i, domain_limit in enumerate([starter_credit_domain_limit, google_starter_credit_domain_limit] * STARTER_CREDIT_ACCOUNTS_PER_DOMAIN)
     ]
     assert credits == [CREDIT] * STARTER_CREDIT_ACCOUNTS_PER_DOMAIN + [0] * STARTER_CREDIT_ACCOUNTS_PER_DOMAIN
 

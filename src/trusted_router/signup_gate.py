@@ -157,15 +157,35 @@ def require_wallet_account_creation(settings: Settings) -> None:
 
 # GMX is one mail provider with a domain per country. gmx.com was excluded after
 # scripted GitHub sign-ups on 2026-12-20; the rest are the same mailboxes.
-GMX_DOMAINS = frozenset({"gmx.com", "gmx.net", "gmx.de", "gmx.at", "gmx.ch"})
+GMX_DOMAINS = frozenset({
+    "gmx.com", "gmx.net", "gmx.de", "gmx.at", "gmx.ch", "gmx.li", "gmx.eu", "gmx.fr", "gmx.es",
+    "gmx.it", "gmx.pt", "gmx.co.uk", "gmx.us", "gmx.org", "gmx.info", "gmx.biz",
+})
 
 # Addresses with these endings have had starter credit since before the
 # per-domain limit below covered GitHub and email sign-ups.
 ORIGINAL_STARTER_CREDIT_ENDINGS = (".com", ".ai")
 
+# Second levels that country registries sell names under, as in acme.co.uk.
+COUNTRY_SECOND_LEVELS = frozenset({
+    "ac", "co", "com", "edu", "go", "gob", "gov", "ind", "ltd", "ne", "net", "or", "org", "plc", "sch",
+})
+
 
 def _domain(email: str) -> str:
     return email.rsplit("@", 1)[-1].strip().lower().rstrip(".")
+
+
+def _is_registered_name(domain: str) -> bool:
+    """Whether a domain is a name someone registered (acme.io, acme.co.uk), not
+    a subdomain of one. The per-domain limit counts whole domains, and one
+    registered name has unlimited free subdomains."""
+    labels = domain.split(".")
+    if not all(labels):
+        return False
+    if len(labels) == 3:
+        return len(labels[2]) == 2 and labels[1] in COUNTRY_SECOND_LEVELS
+    return len(labels) == 2
 
 
 def starter_credit_for_email(email: str, starter_credit_microdollars: int) -> int:
@@ -175,11 +195,15 @@ def starter_credit_for_email(email: str, starter_credit_microdollars: int) -> in
     gets the same test credit as one on ``.com``. Hotmail and Outlook remain
     excluded after the 2026-10-14 starter-credit farming waves, and GMX after
     scripted GitHub sign-ups on 2026-12-20. These addresses can still create
-    accounts and pay. How many accounts on one domain are funded is limited
-    separately, by the ``*_starter_credit_domain_limit`` functions below.
+    accounts and pay. So can addresses on a subdomain, which qualify only on
+    ``.com`` and ``.ai``. How many accounts on one domain are funded is limited
+    separately, by ``google_starter_credit_domain_limit`` and
+    ``starter_credit_domain_limit`` below.
     """
     domain = _domain(email)
-    if "@" not in email or "." not in domain:
+    if "@" not in email:
+        return 0
+    if not domain.endswith(ORIGINAL_STARTER_CREDIT_ENDINGS) and not _is_registered_name(domain):
         return 0
     if domain in GMX_DOMAINS or domain.startswith(("hotmail.", "outlook.")):
         return 0
