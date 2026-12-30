@@ -450,6 +450,19 @@ SUBQ_MODELS = {
     "subq-savant-1.5": "subquadratic/subq-savant-1.5",
     SUBQ_SNAP_NATIVE: SUBQ_SNAP_1_3,
 }
+OPEN_CHAT_EDITIONS = {
+    "heabsy": "qwen38-unc",
+    "lebrel": "lebrel/deepseek-v4.1-flash-uncensored",
+    "openuncensored": "deepseek-v4.1-flash-1214-uncensored",
+    "refuseless": "glm-5.3-flash-abliterated",
+}
+
+
+def open_edition_model(slug: str) -> str:
+    native = OPEN_CHAT_EDITIONS[slug]
+    return f"{slug}/{native.removeprefix(slug + '/')}"
+
+
 RIVER_MODELS = {
     "GLM-5.3": "z-ai/glm-5.3",
     "zai-org/GLM-5.3-Flash": "z-ai/glm-5.3-flash",
@@ -612,7 +625,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
     for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research",
                  "hetzner", "lithosai", "onton", "stealth", "general-reasoning",
-                 "river", "subquadratic")
+                 "river", "subquadratic", *OPEN_CHAT_EDITIONS)
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
@@ -677,10 +690,6 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
        for model in MINIMAX_SPEECH_28},
     **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in OPENAI_IMAGE_26},
-    # QCP #1430 turns these names into OpenAI's Ultrafast tier. An older gateway
-    # sends the name itself, which OpenAI does not know.
-    **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for model in OPENAI_ULTRAFAST_BASE_MODELS},
     ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("tencent", "tencent/hy-image-v3.5"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("tencent", "tencent/seedream-image-v5.0-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
@@ -757,6 +766,8 @@ def provider_model_operator_held(
             return True
     if provider_slug == "general-reasoning":
         return model_id != RELIC_MODEL or native_id != RELIC_NATIVE
+    if provider_slug in OPEN_CHAT_EDITIONS:
+        return model_id != open_edition_model(provider_slug) or native_id != OPEN_CHAT_EDITIONS[provider_slug]
     if provider_slug == "river":
         return RIVER_MODELS.get(native_id) != model_id
     if provider_slug == "subquadratic":

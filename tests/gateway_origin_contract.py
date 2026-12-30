@@ -9,7 +9,7 @@ _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
 PROVIDER_REGIONS = dict.fromkeys(
     ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research",
      "hetzner", "lithosai", "onton", "stealth", "general-reasoning",
-     "river", "subquadratic"), _GCP,
+     "river", "subquadratic", "heabsy", "lebrel", "openuncensored", "refuseless"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
 CREDENTIAL_REGIONS = {
@@ -125,8 +125,6 @@ _GCP_ROUTES = {
     ("near-ai", "levanto/sage2"),
     ("near-ai", "z-ai/glm-5.3-flash"),
     ("neurometric", "deepseek/deepseek-v4.1-flash-1017"),
-    ("openai", "openai/gpt-6-astra-ultrafast"),
-    ("openai", "openai/gpt-6.2-astra-ultrafast"),
     ("openai", "openai/gpt-image-2.6-flare"),
     ("openai", "openai/gpt-image-2.6-sunburst"),
     ("openai", "openai/gpt-transcribe"),

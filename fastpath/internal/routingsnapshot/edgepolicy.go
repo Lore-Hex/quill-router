@@ -581,8 +581,8 @@ type AsyncSettle struct {
 	// DecideRoute says Python supports non-streamed decide tickets.
 	DecideRoute *bool `json:"decide_route,omitempty"`
 	// ImageInput is optional, present only when true (absent when off, never
-	// false): settings.async_settle_image_input, with which a chat or responses
-	// request that names nothing but text and images can get a ticket
+	// false): settings.async_settle_image_input, with which a chat, responses or
+	// messages request that names nothing but text and images can get a ticket
 	// (docs/design/fast-admission-not-streaming.md section 2). TakesImages
 	// reads it.
 	ImageInput *bool `json:"image_input,omitempty"`

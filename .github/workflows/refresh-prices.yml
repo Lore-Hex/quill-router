@@ -246,6 +246,10 @@ jobs:
                       DOUBLEWORD_API_KEY:trustedrouter-doubleword-api-key \
                       HETZNER_API_KEY:trustedrouter-hetzner-api-key \
                       LITHOS_API_KEY:trustedrouter-lithosai-api-key \
+                      HEABSY_API_KEY:trustedrouter-heabsy-api-key \
+                      REFUSELESS_API_KEY:trustedrouter-refuseless-api-key \
+                      LEBREL_API_KEY:trustedrouter-lebrel-api-key \
+                      OPENUNCENSORED_API_KEY:trustedrouter-openuncensored-api-key \
                       RIVER_API_KEY:trustedrouter-river-api-key \
                       SUBQ_API_KEY:trustedrouter-subquadratic-api-key \
                       CLOUDFLARE_WORKERS_AI_API_TOKEN:trustedrouter-cloudflare-workers-ai-api-token \

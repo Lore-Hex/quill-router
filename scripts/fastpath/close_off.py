@@ -6,7 +6,7 @@ docs/runbooks/fastpath-deploy.md, "Closing off a day, or a size").
     close_off.py age --end E [--project P] [--region R] FILE
     close_off.py waiting FIRST LAST
     close_off.py windows --from S --through R (--day-end E | --of N | --size-end E) [--too-large N] FILE
-    close_off.py held-back [--not-streaming] --from S --to E [--short N] [--need N] FILE
+    close_off.py held-back [--not-streaming | --messages] --from S --to E [--short N] [--need N] FILE
     close_off.py heartbeat-apart --start S --end E --comparison FILE --apart FILE [--auths FILE ...] [--winners FILE ...]
 
 `age` reads Cloud Monitoring's answer for the `oldest_unacked_message_age` of
@@ -60,7 +60,8 @@ a line can have lost the one that shows a process's total to have fallen,
 which refuses the read: the runbook runs this only after a read that is whole.
 Each name says its step: the hundredth of step 8 is of streams, and with
 `--not-streaming` step 17's is taken, of the requests that do not stream
-(docs/design/fast-admission-not-streaming.md). The two are never summed.
+(docs/design/fast-admission-not-streaming.md), and with `--messages` step 15's, of
+those of /v1/messages (docs/design/fast-admission-messages.md). No two are summed.
 
 An input that is not whole, or says what cannot be, refuses the read (exit 2):
 nothing is summed around it. Exit 1 is a read that was made and does not pass;

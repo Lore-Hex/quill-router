@@ -18,9 +18,11 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from markdown_it import MarkdownIt
 
 from tests.test_edge_policy_new_members import _wrong
 from tests.test_fastpath_answering_settles_runbook import (
+    BASH,
     LOOK,
     MINUTE,
     NODES,
@@ -37,6 +39,7 @@ from tests.test_fastpath_answering_settles_runbook import (
     comparison_day,
 )
 from tests.test_fastpath_lists import env_vars_of
+from tests.test_fastpath_p1 import _source_at
 from tests.test_settle_drain_deploy import router_revision, worker_plan
 from trusted_router.config import Settings
 from trusted_router.services import edge_policy_publisher
@@ -97,9 +100,24 @@ def _block(has: str) -> str:
     return str(found)
 
 
+def _first_floor() -> tuple[str, str]:
+    """The section without the block of the last part's first item, and that block as
+    the page shows it, which is what an operator copies."""
+    lines = SECTION.splitlines(keepends=True)
+    last = SECTION.split(PARTS[-1], 1)[0].count("\n")
+    tokens = [(token, *token.map) for token in MarkdownIt("commonmark").parse(SECTION) if token.map]
+    # The numbered items of the page's own list, and not of one within an item.
+    [(first, end)] = [(start, end) for token, start, end in tokens if start > last
+                      and token.type == "list_item_open" and token.level == 1 and token.info == "1"]
+    [found] = [("".join(lines[:start] + lines[stop:]), token.content) for token, start, stop in tokens
+               if token.type == "fence" and token.info.strip() == "bash" and first <= start < end]
+    return found
+
+
 def _read_of(*names: str) -> list[str]:
-    """The section's one command with these words, as a shell gives them to it."""
-    [found] = _reads_of(SECTION, *names)
+    """The section's one command with these words, as a shell gives them to it. The
+    first floor has a test of its own, which runs it."""
+    [found] = _reads_of(_first_floor()[0], *names)
     return found
 
 
@@ -630,7 +648,7 @@ def test_step_15s_section_has_its_own_floors_and_commands(tmp_path: Path) -> Non
     floors = " ".join(SECTION.split("**The releases do not go back.**", 1)[1].split())
     assert f'"Stopping and release floors" in "{heading}"' in floors
     section = RUNBOOK.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
-    assert "\n- **Stopping and release floors.** " in section
+    assert "**Stopping and release floors.**" in " ".join(section.split())
     commands = [textwrap.dedent(block) for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, flags=re.M | re.S)]
     policy, python, go = ("fastpath/internal/routingsnapshot/edgepolicy.go", "src/trusted_router/stage_d.py",
                           "fastpath/internal/gwauth/stage_d.go")
@@ -679,43 +697,45 @@ def test_the_table_of_the_floors_is_what_each_asks() -> None:
     }
 
 
-def test_a_release_goes_back_only_by_what_its_source_reads(tmp_path: Path) -> None:
+def test_a_release_goes_back_only_to_one_that_reads_the_rows(tmp_path: Path) -> None:
     """The first floor is its command, run here as it is written: a release that
-    reads this step's rows in both languages, and no other. The second is the
-    command of the first size, for whatever a stop leaves the edge told of."""
-    first, second = _items("**The releases do not go back.**")
-    assert first.count("git grep") == 2 and not second.count("git grep")
+    holds the change since which this step's rows are read in both languages, one
+    whose route was held in the meantime among them, and no other. The second is
+    the command of the first size, for whatever a stop leaves the edge told of."""
+    assert len(_items("**The releases do not go back.**")) == 2
     assert _items("**Before the first size**")[2].count("git grep") == 1
-    command = _block("leased_not_streaming")
-    files = ("src/trusted_router/stage_d.py", "fastpath/internal/gwauth/stage_d.go")
-    whole = {name: (ROOT / name).read_text(encoding="utf-8") for name in files}
+    _, block = _first_floor()
+    floor = "c0505f352e8698b284cef81f134d6a1139d0e1bc"
+    assert floor in block
 
-    def reads(folder: Path, commit: str) -> bool:
-        assert command.count(" HEAD ") == 2
-        done = subprocess.run(  # noqa: S603
-            ["bash", "-c", command.replace(" HEAD ", f" {commit} ")], cwd=folder, env=env, capture_output=True, text=True, check=False)  # noqa: S607
-        assert not done.stderr, done
-        return done.returncode == 0
+    # That change (#4050), and an earlier one, which reads all but a held route's.
+    reason = "leased_not_streaming"
+    readers = ("src/trusted_router/stage_d.py", "fastpath/internal/gwauth/stage_d.go")
+    router = "src/trusted_router/routes/internal/gateway.py"
+    held = "recorded is None and authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON and"
+    for commit, reads_held in ((floor, True), ("ac7c7f38a0938cb587ac0e2db56defb4b82ba9ef", False)):
+        assert all(reason in _source_at(commit, name) for name in readers), commit
+        assert (held in " ".join(_source_at(commit, router).split())) is reads_held, commit
 
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
-    assert reads(ROOT, "HEAD")
 
     def git(*argv: str) -> str:
         return subprocess.run(["git", *argv], cwd=tmp_path, env=env, check=True, capture_output=True, text=True).stdout.strip()  # noqa: S603, S607
 
+    def commit_of(words: str) -> str:
+        git("-c", "user.name=one", "-c", "user.email=one@example.com", "commit", "-q", "--allow-empty", "-m", words)
+        return git("rev-parse", "HEAD")
+
     git("init", "-q")
-    commits = {}
-    for older in ((), *((name,) for name in files), files, *(("longer", name) for name in files)):
-        # One of a longer name is another reason.
-        other = "leased_not_streaming_yet" if "longer" in older else "x"
-        for name, text in whole.items():
-            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
-            (tmp_path / name).write_text(text.replace("leased_not_streaming", other) if name in older else text, encoding="utf-8")
-        (tmp_path / "notes.md").write_text(f"leased_not_streaming {older}", encoding="utf-8")
-        git("add", "-A")
-        git("-c", "user.name=one", "-c", "user.email=one@example.com", "commit", "-q", "-m", "one")
-        commits[older] = git("rev-parse", "HEAD")
-    assert {older: reads(tmp_path, commit) for older, commit in commits.items()} == {older: not older for older in commits}
+    releases = {name: commit_of(name) for name in ("before", "floor", "after")}
+    git("checkout", "-q", "--detach", releases["before"])
+    releases["beside"] = commit_of("beside")
+
+    def goes(release: str) -> bool:
+        script = re.sub(r"\bHEAD\b", release, block.replace(floor, releases["floor"]))
+        return subprocess.run([BASH, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, check=False).returncode == 0  # noqa: S603
+
+    assert {name: goes(release) for name, release in releases.items()} == {"before": False, "floor": True, "after": True, "beside": False}
 
 
 def test_a_stop_of_step_11_leaves_the_edge_told_of_this_step(monkeypatch: pytest.MonkeyPatch) -> None:

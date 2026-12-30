@@ -155,6 +155,9 @@ What is checked:
   so no --tenth. What stops a size is read of all settles, streams too. A size of step 11 has none of them in its
   numbers: the edge answers them, and holds any back, only by a setting that
   needs step 11 at every workspace.
+- With --messages WHAT, in place of --not-streaming, it is a size of step 15
+  (docs/design/fast-admission-messages.md) in the same way: of the settles of
+  /v1/messages requests, streams or not, which the line has in messages={...}.
 - With --size --no-least, for --of heartbeat alone (closing off a step 14 size
   where the edge answers most or all heartbeats): asks for no least number of
   served and held-back compared ones and for nothing else less; it still exits

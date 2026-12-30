@@ -1294,12 +1294,14 @@ def test_a_process_keeps_the_hours_that_a_size_reads_and_its_line_stays_small(
         shape_counts.start_held_back(settings)
         assert held.on is marked and held.keep == kept
     assert (close_off.HELD_BACK_KEEP, close_off.HELD_BACK_KEEP_OF_MORE) == (48, 72)
+    # Each step that can have a share has names of its own, the longest among them.
+    steps = (8,) if kept == 48 else (8, 15, 17)
     for hours in range(100):
-        for _ in range(3):
-            held.add(_hour(hours))
+        for step in steps * 3:
+            held.add(_hour(hours, step))
     # One of long ago, written late, is not kept in place of a later one.
     held.add(_hour(-500))
-    assert sorted(held.totals()) == [_hour(hours) for hours in range(100 - kept, 100)]
+    assert held.totals().keys() == {_hour(hours, step) for hours in range(100 - kept // len(steps), 100) for step in steps}
     assert set(held.totals().values()) == {3}
     for name in held.totals():
         held._totals[name] = 999_999_999
