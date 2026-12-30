@@ -360,6 +360,7 @@ jobs:
             read -r up rest < "${UPTIME_FILE:-/proc/uptime}"
             echo "${up%%.*}"
           }
+          # No read starts after 75 minutes; the last may end a little later.
           started=$(uptime_now)
           while [ $(( $(uptime_now) - started )) -lt $(( 75 * 60 )) ]; do
             # One failed read (GitHub answers 502 now and then) is asked again.

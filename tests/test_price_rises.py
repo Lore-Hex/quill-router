@@ -129,18 +129,22 @@ def test_time_confirms_no_price_that_a_page_or_our_own_code_states(tmp_path: Pat
     assert _refreshes(tmp_path, [NEW], hours=[8]) == [False]
 
 
-def _state(lowest: str = str(NEW), highest: str = str(NEW), *, last: str = "2026-12-29T11:40:00+00:00") -> str:
-    return json.dumps([[ROUTE, "prompt", str(OLD), lowest, highest, "2026-12-29T09:00:00+00:00", last]])
+def _state(lowest: str = str(NEW), highest: str = str(NEW), *, since: str = "2026-12-29T09:00:00+00:00",
+           last: str = "2026-12-29T11:40:00+00:00") -> str:
+    return json.dumps([[ROUTE, "prompt", str(OLD), lowest, highest, since, last]])
 
 
-def test_a_state_like_the_unreadable_ones_below_confirms(tmp_path: Path) -> None:
-    (tmp_path / "pending.json").write_text(_state())
+@pytest.mark.parametrize("lowest", [NEW, OLD * 2])
+def test_a_state_like_the_unreadable_ones_below_confirms(tmp_path: Path, lowest: Decimal) -> None:
+    (tmp_path / "pending.json").write_text(_state(str(lowest)))
     assert _refreshes(tmp_path, [NEW]) == [True]
 
 
 @pytest.mark.parametrize("text", [
     "", "{", "[1]", "null", '[["x"]]', _state("NaN"), _state("sNaN", "sNaN"), _state(highest="NaN"), _state("x"),
     _state("0"), _state("-1"), _state(str(NEW * 2)), _state(last="2026-12-30T09:00:00+00:00"), _state(last="x"),
+    # Prices that were no rise of 2x, though near this one, and a start after the end.
+    _state("5E-8", "5E-8"), _state("6.1E-8"), _state(since="2026-12-29T12:00:00+00:00"),
     # Of the first version, which wanted one exact price.
     json.dumps([[ROUTE, "prompt", str(OLD), str(NEW), "2026-12-29T09:00:00+00:00", "2026-12-29T11:40:00+00:00"]]),
 ])

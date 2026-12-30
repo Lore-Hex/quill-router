@@ -10,11 +10,13 @@ stuck that way on that day, one of them for 1.8 days, each over a single model.
 A rise below MAX_CONFIRMED_RATIO is now confirmed when the provider's own price
 API (PRICE_FEEDS) has stated a rise of 2x or more from the published price in
 every refresh for about three hours. A glitch or a price that jumps for one
-hour is gone by then. The latest price is published. The prices read meanwhile
+hour is no rise by then. The latest price is published. The prices read meanwhile
 need not be equal: some providers move theirs every hour or two, and waiting for
 one exact number held Morph's list all night on 2026-12-30. But the highest has
 to be less than 2x the lowest, the change that needs no approval anyway; one
-that is further away starts the three hours again. A lower price of that
+that is further away starts the three hours again. So one wrong reading can
+publish only while a real rise is being confirmed, and only below 2x the lowest
+price read for it. A lower price of that
 provider for the model on OpenRouter stops it, if the refresh got one from there.
 
 Everything else waits for a person as before: a price read from a web page (a
@@ -212,10 +214,11 @@ def _load(path: Path) -> dict[Rise, Readings]:
     readings: dict[Rise, Readings] = {}
     try:
         for route, dim, old, lowest, highest, since, last in json.loads(path.read_text(encoding="utf-8")):
-            rise = str(route), str(dim), Decimal(old)
-            readings[rise] = Decimal(lowest), Decimal(highest), _utc(since), _utc(last)
-            if not 0 < readings[rise][0] <= readings[rise][1]:
+            low, high, start, end = Decimal(lowest), Decimal(highest), _utc(since), _utc(last)
+            # Every price read was a rise that the gate stops.
+            if not AGREE_BELOW * Decimal(old) <= low <= high or start > end:
                 return {}
+            readings[str(route), str(dim), Decimal(old)] = low, high, start, end
     except (OSError, ValueError, TypeError, ArithmeticError):
         return {}
     return readings

@@ -43,6 +43,7 @@ def run_wait(
     (bin_dir / "gh").write_text(f"""#!{bash}
 set -euo pipefail
 [ "$1 $2" = "api repos/fixture/quill-router/actions/workflows/ci.yml/runs?head_sha={BASE}&per_page=100" ] || {{ echo "unexpected: $*" >&2; exit 1; }}
+[ -n "${{BOUNDED:-}}" ] || {{ echo "a read without a time limit: $*" >&2; exit 1; }}
 filter=$4
 read -r up _ < "{clock}"; echo "$(( ${{up%.*}} + {read_seconds} )).50 4000.00" > "{clock}"
 n=0; [ -f "{tmp_path}/calls" ] && read -r n < "{tmp_path}/calls"
@@ -58,7 +59,7 @@ read -r up _ < "{clock}"; echo "$(( ${{up%.*}} + $1 )).50 4000.00" > "{clock}"
     # Every call is bounded.
     (bin_dir / "timeout").write_text(f"""#!{bash}
 [ "$1 $2 $3 $4" = "-k 5 25 gh" ] || {{ echo "unexpected: $*" >&2; exit 1; }}
-shift 3; exec "$@"
+shift 3; BOUNDED=1 exec "$@"
 """)
     for name in ("gh", "sleep", "timeout"):
         (bin_dir / name).chmod(0o700)
@@ -106,7 +107,7 @@ def test_a_dispatch_success_counts_and_pull_request_runs_do_not(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("answer", [[run("in_progress")], None])
-@pytest.mark.parametrize(("read_seconds", "reads"), [(0, 300), (30, 100)])
+@pytest.mark.parametrize(("read_seconds", "reads"), [(0, 300), (19, 133), (30, 100)])
 def test_gives_up_after_75_minutes_however_slow_the_reads_are(
     tmp_path: Path, answer: list[dict[str, object]] | None, read_seconds: int, reads: int,
 ) -> None:

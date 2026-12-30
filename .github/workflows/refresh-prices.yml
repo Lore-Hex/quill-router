@@ -1029,7 +1029,7 @@ jobs:
           # never gets here, because main has moved then.
           # The snapshot's own base-ci still has to observe success.
           recover_base_ci() {
-            local base_run run_id retry
+            local base_run run_id main_now retry
             base_run=$(timeout -k 5 25 gh run list --repo "${GITHUB_REPOSITORY}" \
               --workflow ci.yml --branch main --commit "${PUBLISH_BASE}" \
               --json databaseId,headSha,event,status,conclusion,attempt \
@@ -1042,14 +1042,16 @@ jobs:
             fi
             run_id=$(jq -er 'select(.event == "push" and .status == "completed" and .attempt == 1 and
               (.conclusion | IN("failure", "cancelled", "timed_out"))) | .databaseId | numbers' <<<"${base_run}") || return 1
-            rerun_time_left || return 1
             # Main may have moved while GitHub answered. Its old head's run is
-            # left alone then: the next round checks the new one.
-            fetch_main
-            if [ "$(git rev-parse origin/main)" != "${PUBLISH_BASE}" ]; then
+            # left alone then: the next round checks the new one. (The caller
+            # tests this function, so errexit is off in it.)
+            fetch_main || return 1
+            main_now=$(git rev-parse origin/main) || return 1
+            if [ "${main_now}" != "${PUBLISH_BASE}" ]; then
               ci_superseded=1
               return 0
             fi
+            rerun_time_left || return 1
             echo "::warning title=Base CI retry::Retrying failed jobs of main CI ${run_id} for ${PUBLISH_BASE}"
             timeout -k 10 120 gh run rerun "${run_id}" --failed --repo "${GITHUB_REPOSITORY}" || \
               echo "::warning::Checking whether the base CI retry started despite the request error"

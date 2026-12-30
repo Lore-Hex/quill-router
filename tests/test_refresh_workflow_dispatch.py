@@ -1100,6 +1100,19 @@ def test_a_parent_that_main_leaves_while_github_answers_is_not_rerun(publication
     assert not reruns(publication_repo)
 
 
+def test_a_parent_is_not_rerun_when_main_cannot_be_read_again(publication_repo: PublicationRepo) -> None:
+    # Main moves during the listing, and all three tries to read it then fail.
+    publication_repo.env["FAIL_FETCHES"] = "3 4 5"
+    result = publication_repo.run(run_states=flaky_then_green(), failed_jobs=["base-ci", "CI"],
+                                  main_ci=[failed_parent(publication_repo)],
+                                  advance_main={"dispatches": 0, "path": PARSER}, listing_moves_main=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Cannot safely retry main CI" in result.stdout
+    assert len(publication_repo.dispatched_shas) == 1
+    assert publication_repo.main == (publication_repo.root / "main-moved").read_text().strip()
+    assert not reruns(publication_repo)
+
+
 def test_the_failed_attempt_is_never_read_as_the_rerun(publication_repo: PublicationRepo) -> None:
     result = publication_repo.run(run_states=flaky_then_green(), mutation="stale_attempt")
     # Without the attempt check the stale failure ends the gate before the

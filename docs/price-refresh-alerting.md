@@ -234,8 +234,13 @@ CI run 49989033960 hit the proof job's 45-minute limit. GitHub reported a
 cancellation, not a failure. Each proof shard now runs under a 40-minute
 process deadline (30 seconds to stop after TERM) inside that job limit.
 On a responsive runner this gives a stalled test process time to fail the
-step and the normal failed-job retry a chance to run. A cancellation,
-including a lost runner, still cannot authorize a retry or count as a pass.
+step and the normal failed-job retry a chance to run. A cancelled run, such
+as one that lost a runner, never counts as a pass. The publication step reruns
+its cut-off jobs once, as it does failed ones: those of the snapshot's own run,
+and those of main's push run on the parent that the snapshot's `base-ci` job
+waits for, if that was its first attempt and main has not moved since. On
+2026-12-30 the parent's rerun was still refused after a cancellation, and a
+good snapshot was withheld.
 
 Rounds are bounded: at most six exact-SHA CI dispatches. Their time limits
 count from the job's first step, which records `REFRESH_STARTED_UPTIME` before
@@ -274,9 +279,11 @@ next one, so the deadline checks go on and the run is still cancelled at the
 end. A dispatch that fails or times out may still have started its run, so
 its run is looked for all the same: waited for or cancelled like any other
 if it shows up, given up on 10 minutes after the call returned if not. The
-same holds for every rerun request, however it ends: one that fails or
-times out may still have reached GitHub, and one that succeeded can still
-list its attempt late. The rerun is looked for until 10 minutes after the
+same holds for every rerun request of a snapshot's run, however it ends: one
+that fails or times out may still have reached GitHub, and one that succeeded
+can still list its attempt late. (The parent's rerun on main is looked for only
+four times, 15 seconds apart; if it does not show, the snapshot is withheld.)
+The rerun is looked for until 10 minutes after the
 request returned, and if none appears the step fails, cancelling the run
 once more in case the rerun starts late. That search is checked before any
 read, so polls that fail cannot keep it going. It is timed on the uptime
