@@ -49,27 +49,26 @@ def test_claude_code_uses_anthropic_base_url_and_auth_token(client: TestClient) 
             assert "https://api.trustedrouter.com/v1" not in text
 
 
-def test_messages_model_limit_matches_catalog_and_endpoint(client: TestClient) -> None:
+def test_messages_note_covers_other_models(client: TestClient) -> None:
     response = client.get("/docs/agent-setup")
     assert response.status_code == 200
     soup = BeautifulSoup(response.text, "html.parser")
-    limit = soup.find(id="messages-model-limit")
-    assert limit is not None
+    note = soup.find(id="messages-model-limit")
+    assert note is not None
+    text = note.get_text(" ", strip=True)
+    assert "is not limited to Claude" in text
+    assert "Image input and Anthropic's web search tool work there only with Claude models" in text
+    for code in note.select(".mono"):
+        assert code.get_text() in MODELS
+    assert note.find_parent(class_="panel").find("h2").get_text() == "Model aliases"
+    assert soup.select_one('a[href="/docs/claude-code#other-models"]')
+
+
+def test_control_plane_messages_route_takes_only_marked_models() -> None:
+    """The hosted gateway accepts more; this covers the control plane's own route."""
     supported = {model.id for model in MODELS.values() if model.supports_messages}
-    published = {model.id for model in MODELS.values() if model.provider == "anthropic"}
-    aliases = sorted(supported - published)
     assert supported
-    assert supported == published | set(aliases)
-    alias_copy = (
-        "plus the catalog-marked aliases " + ", ".join(aliases)
-        if aliases else "no TrustedRouter routing aliases are currently marked"
-    )
-    assert limit.get_text(" ", strip=True) == (
-        "The Anthropic Messages endpoint accepts only models the catalog marks as "
-        f"supporting Messages: Anthropic-published models ({alias_copy}); "
-        "use the OpenAI-compatible endpoints for every other model."
-    )
-    assert limit.find_parent(class_="panel").find("h2").get_text() == "Model aliases"
+    assert supported == {model.id for model in MODELS.values() if model.provider == "anthropic"}
     for model in MODELS.values():
         if model.supports_messages:
             assert _require_messages_model({"model": model.id}) is model
