@@ -61,8 +61,8 @@
         "include_reasoning",
         "reasoning_effort"
       ],
-      "input_token_price_per_m": 978000,
-      "output_token_price_per_m": 2933000,
+      "input_token_price_per_m": 992000,
+      "output_token_price_per_m": 2901000,
       "cached_input_token_price_per_m": 30000,
       "pricing_source": "https://www.morphllm.com/api/models/json",
       "routable": true
@@ -267,9 +267,9 @@
       "id": "deepseek/deepseek-v4.1-flash-1017",
       "upstream_id": "morph-dsv41flash-1017",
       "context_length": 1048576,
-      "input_token_price_per_m": 100000,
-      "output_token_price_per_m": 440000,
-      "cached_input_token_price_per_m": 4000,
+      "input_token_price_per_m": 228000,
+      "output_token_price_per_m": 102000,
+      "cached_input_token_price_per_m": 19000,
       "pricing_source": "https://www.morphllm.com/api/models/json",
       "routable": true
     },
@@ -292,11 +292,11 @@
       "context_length": 1048576,
       "pricing_source": "https://www.morphllm.com/api/models/json",
       "routable": true,
-      "input_token_price_per_m": 75000,
+      "input_token_price_per_m": 120000,
       "output_token_price_per_m": 270000,
-      "cached_input_token_price_per_m": 4000
+      "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-12-29T21:46:52Z",
+  "generated_at": "2026-12-30T09:47:23Z",
   "model_count": 12
 }

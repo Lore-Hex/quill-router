@@ -569,8 +569,7 @@
       "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 160000,
-      "cached_input_token_price_per_m": 2400,
-      "missing_since": "2026-12-30"
+      "cached_input_token_price_per_m": 2400
     },
     {
       "display_name": "DeepSeek: DeepSeek V4.1 Flash 1214",
@@ -658,8 +657,7 @@
       "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 300000,
-      "cached_input_token_price_per_m": 3000,
-      "missing_since": "2026-12-30"
+      "cached_input_token_price_per_m": 3000
     },
     {
       "display_name": "Z.AI: GLM-5.4",
@@ -706,6 +704,6 @@
       "cached_input_token_price_per_m": 180000
     }
   ],
-  "generated_at": "2026-12-30T08:46:07Z",
+  "generated_at": "2026-12-30T09:47:23Z",
   "model_count": 16
 }
