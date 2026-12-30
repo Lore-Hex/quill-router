@@ -52,7 +52,7 @@ herdr plugin action invoke trustedrouter.herdr.opencode</code></pre>
 <section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
 <ul>
 <li><strong>"API key daily spend limit exceeded" with money left:</strong> a request is refused when its highest possible cost is more than what is left. Raise the limit, or choose <strong>Low cost</strong> in the panel.</li>
-<li><strong>"sets disableAllHooks" when starting Claude Code:</strong> the add-on needs one hook to keep your Claude login from being sent to TrustedRouter. Remove <span class="mono">disableAllHooks</span> from the settings file it names.</li>
+<li><strong>"sets disableAllHooks" when starting Claude Code:</strong> the add-on needs one hook to keep your Claude login from being sent to TrustedRouter. Removing <span class="mono">disableAllHooks</span> from the settings file it names fixes this, but it also turns your other Claude Code hooks back on. If you don't want that, start Claude Code without the add-on.</li>
 <li><strong>Codex can't search the web:</strong> the add-on turns web search off, because the zero data retention and end-to-end encrypted routes don't allow it.</li>
 <li><strong>The panel says an agent is not installed:</strong> check that it starts in a normal terminal, then restart Herdr.</li>
 </ul>
