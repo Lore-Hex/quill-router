@@ -2649,13 +2649,14 @@ def test_the_refresh_reads_the_quarantine_before_any_provider_refresh() -> None:
     assert "-n price-quarantine" in run and ".workflow_run.id != ${GITHUB_RUN_ID}" in run
     # A state lost to a transient artifact failure would refresh a quarantined
     # provider again: the download is retried before the empty state stands.
-    assert run.index("for attempt in 1 2 3") < run.index("-n price-quarantine")
+    assert run.index("for attempt in 1 2 3; do") < run.index("-n price-quarantine")
     # The price rises that wait travel with it (scripts/pricing/price_rises.py).
     assert run.index('echo "TR_PRICE_RISES=/tmp/price-rises" >> "$GITHUB_ENV"') < run.index("gh run")
     # Only the newest artifact: no fallback that could revive a quarantine.
     assert "sort_by(.created_at) | last" in run and "for run in" not in run
     # Only this workflow's own scheduled or dispatched runs on main may write it.
-    assert '--workflow refresh-prices.yml' in run and 'select(.event == "schedule" or .event == "workflow_dispatch")' in run
+    assert ('select(.headBranch == "main" and (.event == "schedule" or .event == "workflow_dispatch"))'
+            in run and '--workflow refresh-prices.yml' in run)
     assert r"\$trusted | index(\$id)" in run
     assert 'echo "TR_PRICE_QUARANTINE_AT=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" >> "$GITHUB_ENV"' in run
 
@@ -2709,16 +2710,17 @@ def test_the_waiting_price_rises_travel_with_the_quarantine_to_the_next_run(
     (bin_dir / "uv").write_text("#!/bin/sh\n")
     # The artifact holds the saved files, whichever there are, without their directory.
     (bin_dir / "gh").write_text(
-        '#!/bin/sh\ncase "$*" in *"run download"*) cp -R "$SAVED" "$PREVIOUS" ;; *artifacts*) echo 7 ;; *) echo "[7]" ;; esac\n')
+        '#!/bin/sh\ncase "$*" in *"run download"*) cp -R "$SAVED" "$PREVIOUS" ;; *artifacts*) echo 7 ;; *) cat "$RUNS" ;; esac\n')
     (bin_dir / "timeout").write_text('#!/bin/sh\nshift; exec "$@"\n')
     (bin_dir / "date").write_text("#!/bin/sh\necho 2026-12-29T12:40:00Z\n")
     for name in ("uv", "gh", "timeout", "date"):
         (bin_dir / name).chmod(0o700)
+    (tmp_path / "runs").write_text(json.dumps([{**listed(8)[0], "attempt": attempt}, *listed(7)]))
 
     def bash(script: str, root: Path, **env: str) -> None:
         subprocess.run([BASHES[0], "-c", script.replace("/tmp/", f"{root}/")], check=True, timeout=240,  # noqa: S603, S108
                        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "GITHUB_ENV": str(root / "env"), "GITHUB_RUN_ID": "8",
-                            "GITHUB_REPOSITORY": "o/r", "GITHUB_STEP_SUMMARY": str(root / "summary"), "PUBLISHED": "",
+                            "GITHUB_REPOSITORY": "o/r", "GITHUB_STEP_SUMMARY": str(root / "summary"), "RUNS": str(tmp_path / "runs"), "PUBLISHED": "",
                             "ACCEPTED_SHA": "", "ACCEPTED_CI": "", **env})
 
     first, second = tmp_path / "first", tmp_path / "second"
@@ -2736,6 +2738,84 @@ def test_the_waiting_price_rises_travel_with_the_quarantine_to_the_next_run(
     pending = second / "price-rises/pending.json"
     # A run's second attempt starts without them.
     assert pending.exists() is (rises and attempt == 1) and (not pending.exists() or pending.read_text() == "[1]")
+
+
+def listed(*run_ids: int) -> list[dict[str, object]]:
+    return [{"databaseId": run_id, "attempt": 1, "event": "schedule", "headBranch": "main"} for run_id in run_ids]
+
+
+# Newer than any listed run, and never trusted.
+UNTRUSTED = [{"databaseId": 91, "attempt": 1, "event": "schedule", "headBranch": "side"},
+             {"databaseId": 92, "attempt": 1, "event": "push", "headBranch": "main"}]
+
+
+@pytest.mark.parametrize(("attempt", "listings", "sleeps", "trusted"), [
+    (1, [listed(8, 7)], [], "[8,7]"),
+    # A rerun keeps its id: a listing from before it shows the first attempt, and lacks later runs.
+    (2, [listed(8, 7), [*listed(9), {**listed(8)[0], "attempt": 2}, *listed(7)]], ["10"], "[9,8,7]"),
+    # A rerun of a run from before the newest 100: only newer ones are listed.
+    (2, [listed(10, 9)], [], "[10,9]"),
+    # Nothing at all, then a failed call, then without the newest runs, then up to date.
+    (1, [[], None, listed(5), listed(8, 7, 5)], ["10", "20", "30"], "[8,7,5]"),
+    # Another run's id that contains this one's is not this run.
+    (1, [listed(80, 18, 7), listed(8, 7)], ["10"], "[8,7]"),
+    # Dispatched from another branch: listed, so up to date, but not trusted.
+    (1, [[{**listed(8)[0], "event": "workflow_dispatch", "headBranch": "side"}, *listed(7)]], [], "[7]"),
+    # Never up to date: an older state is not used, although one is there.
+    (1, [listed(5)], ["10", "20", "30", "0"], None),
+    (1, [None], ["10", "20", "30", "0"], None),
+], ids=["current", "rerun", "old-rerun", "stale", "other-ids", "side-branch", "always-stale", "always-failed"])
+def test_a_run_listing_without_this_very_run_is_asked_again(
+    tmp_path: Path, attempt: int, listings: list[list[dict[str, object]] | None], sleeps: list[str], trusted: str | None,
+) -> None:
+    """GitHub's run listing was out of date for half an hour on 2026-12-30."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for number in range(1, 5):
+        rows = listings[min(number, len(listings)) - 1]
+        if rows is not None:  # None: the call fails
+            (tmp_path / f"rows-{number}").write_text(json.dumps([*UNTRUSTED, *rows] if rows else []))
+    scripts = {
+        "uv": "",
+        "date": "echo 2026-12-29T12:40:00Z",
+        "sleep": f'echo "$1" >> "{tmp_path}/sleeps"',
+        # Like gh, it prints only the fields that --json names. No saved
+        # state is found, so nothing is downloaded.
+        "gh": f"""
+case "$*" in
+  "run list "*)
+    echo "$*" >> "{tmp_path}/lists"
+    fields=$(echo "$*" | sed 's/.*--json //; s/ .*//')
+    exec jq -c --arg fields "$fields" 'map(with_entries(select(.key as $key | $fields | split(",") | index($key))))' \
+      "{tmp_path}/rows-$(wc -l < "{tmp_path}/lists" | tr -d ' ')" ;;
+  *artifacts*) for filter; do :; done; echo "$filter" > "{tmp_path}/artifact-filter" ;;
+  *) exit 1 ;;
+esac""",
+    }
+    for name, body in scripts.items():
+        (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+        (bin_dir / name).chmod(0o700)
+    result = subprocess.run(  # noqa: S603
+        [BASHES[0], "-c", step(workflow_steps(), "Load provider quarantine")["run"].replace("/tmp/", f"{tmp_path}/")],  # noqa: S108
+        check=False, timeout=240, capture_output=True, text=True,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "GITHUB_ENV": str(tmp_path / "env"), "GITHUB_RUN_ID": "8",
+             "GITHUB_REPOSITORY": "o/r", "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "GITHUB_RUN_ATTEMPT": str(attempt)})
+    # GitHub filters nothing: its filtered listings are the ones that lag.
+    asked = (tmp_path / "lists").read_text().splitlines()
+    assert not any(flag in asked[0] for flag in ("--branch", "--status", "--commit", "--event"))
+    slept = tmp_path / "sleeps"
+    assert (slept.read_text().split() if slept.exists() else []) == sleeps
+    artifacts = tmp_path / "artifact-filter"
+    if trusted is None:
+        assert result.returncode != 0 and len(asked) == 4 and not artifacts.exists()
+        assert "::warning title=Quarantine state unreadable::" in result.stdout
+        # The step may fail (continue-on-error): the refresh then reads this empty state.
+        assert json.loads((tmp_path / "price-quarantine.json").read_text()) == {"quarantined": []}
+        assert not (tmp_path / "price-rises").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert artifacts.read_text().startswith(f"{trusted} as $trusted | ")
+        assert "::warning" not in result.stdout
 
 
 def test_the_price_gate_reads_the_rises_the_refresh_confirmed() -> None:

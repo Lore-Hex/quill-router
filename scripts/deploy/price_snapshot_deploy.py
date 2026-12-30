@@ -27,6 +27,9 @@ track_main=true. The rule, in order:
 1. The delivered release is the commit of the newest deploy.yml run on main
    that delivered a rollout, among its 20 newest successful runs. A
    successful run whose rollout was skipped as superseded delivered nothing.
+   It is searched in a listing of the workflow's newest runs (deploy_runs).
+   Rules 5 to 7 use that listing and a second one taken just before them
+   (both_listings), and a run that either one shows in flight is in flight.
 2. Main's head is the delivered release: nothing is undelivered, so wait.
 3. The waiting snapshots are the commits main has beyond the delivered
    release whose subject starts with SNAPSHOT_SUBJECT_PREFIX. With none,
@@ -96,8 +99,10 @@ c. main's head has a completed, successful ci.yml run (the newest push or
 Otherwise it waits, naming which of them held it.
 
 Every answer the rule needs and cannot get is "unknown": a gh call that
-fails GH_ATTEMPTS times in a row, a commit id that is not 40 hex digits, a
-main that is not ahead of the delivered release, a commit list the API
+fails, or a listing of deploy runs that comes back empty, on every attempt
+(GH_RETRY_SECONDS), a listed run without its id, state, branch or commit, no
+delivery among the DEPLOY_RUN_LIMIT newest runs, a commit id that is not 40
+hex digits, a main that is not ahead of the delivered release, a commit list the API
 truncated, a snapshot without a readable committer date, a run list of an
 unexpected shape. Then the reason goes to stderr, nothing goes to stdout and
 the exit code is 1. The workflow step fails where a person sees it, and the
@@ -144,9 +149,14 @@ ADDITION_TYPES = frozenset({"endpoint_added", "model_added"})
 COMPARE_FILE_LIMIT = 300
 CI_WORKFLOW = "ci.yml"
 # The check runs every hour, and one API blip must not turn the refresh run
-# red: each gh call is asked this many times, this far apart.
-GH_ATTEMPTS = 3
-GH_RETRY_SECONDS: float = 5
+# red: a gh call without an answer is asked again after each of these waits.
+GH_RETRY_SECONDS: tuple[float, ...] = (5, 15, 40)
+# How many of the workflow's newest runs are listed: more than a week of
+# deploys. Failed runs and other branches count too, so this is far more than
+# the successful runs that are opened.
+DEPLOY_RUN_LIMIT = 300
+# How many successful runs are opened in search of one that delivered.
+DELIVERED_SEARCH_LIMIT = 20
 # The retry's pause and the clock (patched in tests).
 _sleep = time.sleep
 _now = time.time
@@ -164,16 +174,22 @@ class Stuck(Exception):
     """A snapshot is past the limit and the check may not dispatch for it; the message says why."""
 
 
-def _gh(args: list[str]) -> object:
-    """One `gh` answer parsed as JSON, asked up to GH_ATTEMPTS times; Unknown when none answers."""
+def _gh(args: list[str], *, never_empty: bool = False) -> object:
+    """One `gh` answer parsed as JSON, asked again after each of GH_RETRY_SECONDS; Unknown when none answers.
 
-    for attempt in range(1, GH_ATTEMPTS + 1):
+    NEVER_EMPTY: the caller knows that the true answer has rows, so an empty
+    list is GitHub's fault and is asked again like a failed call.
+    """
+
+    problem = "gave no answer"
+    for wait in (*GH_RETRY_SECONDS, None):
         answer = _gh_json(args)
-        if answer is not None:
+        if answer is not None and not (never_empty and answer == []):
             return answer
-        if attempt < GH_ATTEMPTS:
-            _sleep(GH_RETRY_SECONDS)
-    raise Unknown(f"gh {' '.join(args[:2])} gave no answer in {GH_ATTEMPTS} attempts")
+        problem = "gave no answer" if answer is None else "listed nothing"
+        if wait is not None:
+            _sleep(wait)
+    raise Unknown(f"gh {' '.join(args[:2])} {problem} in {len(GH_RETRY_SECONDS) + 1} attempts")
 
 
 def commit_sha(value: object, what: str) -> str:
@@ -303,20 +319,54 @@ def waited_too_long(committed: float, now: float) -> bool:
     return now - committed >= SNAPSHOT_MAX_WAIT_SECONDS
 
 
-def active_main_heads(runs: object) -> list[str]:
-    """The distinct commits of the deploy runs on main that have not completed, from `gh run list` JSON."""
+def deploy_runs(repo: str) -> list[dict]:
+    """The newest deploy.yml runs, newest first, whatever their branch, commit or state.
 
-    if not isinstance(runs, list):
-        raise Unknown("the deploy runs on main are not a list")
+    Never filtered by GitHub: a listing with --branch, --status or --commit is
+    a search there, and its index can lag. For half an hour on 2026-12-30 such
+    listings missed a rollout in flight (a second deploy was dispatched) and
+    then listed none of 2,468 successful runs (the refresh run failed).
+    """
+
+    runs = _gh(["run", "list", "--repo", repo, "--workflow", DEPLOY_WORKFLOW, "--limit", str(DEPLOY_RUN_LIMIT),
+                "--json", "databaseId,status,conclusion,headSha,headBranch"], never_empty=True)
+    if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
+        raise Unknown("the deploy runs are not a list of runs")
+    # The rows are picked by these fields, so a row without one would drop out
+    # unseen: a delivery, a rollout in flight or main's own run.
+    for run in runs:
+        needed = {"databaseId": int, "status": str, "headBranch": str}
+        if run.get("status") == "completed":
+            needed["conclusion"] = str
+        for name, kind in needed.items():
+            if type(run.get(name)) is not kind or not run[name]:
+                raise Unknown(f"deploy run {run.get('databaseId')} has no {name}")
+        commit_sha(run.get("headSha"), f"the commit of deploy run {run['databaseId']}")
+    return runs
+
+
+def both_listings(first: list[dict], again: list[dict]) -> list[dict]:
+    """The runs that either listing shows, newest first; one that either shows in flight is in flight.
+
+    AGAIN alone could be the out-of-date one, and a rollout that ended between
+    the two may have delivered the snapshot, which FIRST's delivered release
+    does not say. Waiting for the next hourly check is right in both cases.
+    """
+
+    in_flight = [run for run in first if run["status"] != "completed"]
+    runs = {run["databaseId"]: run for run in (*first, *again, *in_flight)}
+    return sorted(runs.values(), key=lambda run: run["databaseId"], reverse=True)
+
+
+def active_main_heads(runs: list[dict]) -> list[str]:
+    """The distinct commits of the deploy runs on main that have not completed."""
+
     heads: list[str] = []
     for run in runs:
-        if not isinstance(run, dict) or not isinstance(run.get("status"), str) or not run["status"]:
-            raise Unknown("a deploy run on main has no status")
-        if run["status"] == "completed" or run.get("headBranch") != MAIN_BRANCH:
+        if run["status"] == "completed" or run["headBranch"] != MAIN_BRANCH:
             continue
-        head = commit_sha(run.get("headSha"), f"the commit of active deploy run {run.get('databaseId')}")
-        if head not in heads:
-            heads.append(head)
+        if run["headSha"] not in heads:
+            heads.append(run["headSha"])
     return heads
 
 
@@ -331,43 +381,31 @@ def carries(lineage: object) -> bool:
     raise Unknown(f"the compare of the snapshot with an active run's commit has status {status}")
 
 
-def delivered_release(repo: str) -> str:
-    """The commit of the newest deploy run on main that delivered a rollout, among its 20 newest successful runs."""
+def delivered_release(repo: str, runs: list[dict]) -> str:
+    """The commit of the newest deploy run on main that delivered a rollout, among its newest successful runs."""
 
-    runs = _gh(["run", "list", "--repo", repo, "--workflow", DEPLOY_WORKFLOW, "--branch", MAIN_BRANCH,
-                "--status", "success", "--limit", "20", "--json", "databaseId,headSha"])
-    if not isinstance(runs, list):
-        raise Unknown("the successful deploy runs are not a list")
-    for run in runs:  # newest first
-        if not isinstance(run, dict) or not run.get("databaseId"):
-            raise Unknown("a successful deploy run has no id")
+    successful = [run for run in runs if run["headBranch"] == MAIN_BRANCH
+                  and run["status"] == "completed" and run["conclusion"] == "success"][:DELIVERED_SEARCH_LIMIT]
+    for run in successful:  # newest first
         details = _gh(["run", "view", str(run["databaseId"]), "--repo", repo, "--json", "jobs"])
         if not isinstance(details, dict) or not isinstance(details.get("jobs"), list):
             raise Unknown(f"the jobs of deploy run {run['databaseId']} are not a list")
         if delivered(details["jobs"]):
-            return commit_sha(run.get("headSha"), f"the commit of delivered deploy run {run['databaseId']}")
-    raise Unknown(f"none of the {len(runs)} newest successful deploy runs on main delivered a rollout")
+            return run["headSha"]
+    raise Unknown(f"none of the {len(successful)} newest successful deploy runs on main delivered a rollout")
 
 
-def runs_of_head(repo: str, main_sha: str) -> tuple[list[dict], str]:
-    """The deploy runs of main's head, each with a status, and a summary of their states."""
+def runs_of_head(runs: list[dict], main_sha: str) -> tuple[list[dict], str]:
+    """The deploy runs of main's head and a summary of their states."""
 
-    of_head = _gh(["run", "list", "--repo", repo, "--workflow", DEPLOY_WORKFLOW, "--commit", main_sha,
-                   "--limit", "20", "--json", "databaseId,status,conclusion"])
-    if not isinstance(of_head, list) or not all(isinstance(run, dict) for run in of_head):
-        raise Unknown(f"the deploy runs of main's head {main_sha[:9]} are not a list of runs")
-    if not all(isinstance(run.get("status"), str) and run["status"] for run in of_head):
-        raise Unknown(f"a deploy run of main's head {main_sha[:9]} has no status")
-    states = ", ".join(f"{run.get('databaseId')} {run['status']} {run.get('conclusion') or '-'}" for run in of_head)
+    of_head = [run for run in runs if run["headSha"] == main_sha]
+    states = ", ".join(f"{run['databaseId']} {run['status']} {run.get('conclusion') or '-'}" for run in of_head)
     return of_head, states
 
 
-def active_deploy_runs(repo: str) -> object:
-    return _gh(["run", "list", "--repo", repo, "--workflow", DEPLOY_WORKFLOW, "--branch", MAIN_BRANCH,
-                "--limit", "100", "--json", "databaseId,status,headSha,headBranch"])
-
-
-def fast_path(repo: str, main_sha: str, waited: str, changes: list[str] | None, note: str) -> tuple[str, str]:
+def fast_path(
+    repo: str, runs: list[dict], main_sha: str, waited: str, changes: list[str] | None, note: str,
+) -> tuple[str, str]:
     """A snapshot younger than the limit: DISPATCH only for a protective change and when (a)-(c) allow it."""
 
     if changes is None:
@@ -376,13 +414,14 @@ def fast_path(repo: str, main_sha: str, waited: str, changes: list[str] | None, 
         return WAIT, f"{waited}; not protective ({note}), so a rollout may still carry it"
     shown = ", ".join(changes[:5]) + (f" and {len(changes) - 5} more" if len(changes) > 5 else "")
     protective = f"{waited}; protective ({shown})"
-    of_head, states = runs_of_head(repo, main_sha)
+    runs = both_listings(runs, deploy_runs(repo))
+    of_head, states = runs_of_head(runs, main_sha)
     if any(run["status"] != "completed" for run in of_head):
         return WAIT, f"{protective}, and a deploy run of main's head {main_sha[:9]} is in flight ({states}): it carries it"
     if of_head:
         return WAIT, (f"{protective}, but main's head {main_sha[:9]} already had its one automatic deploy "
                       f"({states}); the snapshot waits for a new head or the limit")
-    in_flight = active_main_heads(active_deploy_runs(repo))
+    in_flight = active_main_heads(runs)
     if in_flight:
         return WAIT, (f"{protective}, and deploy run(s) of {', '.join(head[:9] for head in in_flight)} are in "
                       "flight: it coalesces into the next rollout")
@@ -400,9 +439,12 @@ def decide(repo: str, now: float) -> tuple[str, str]:
     and main's head already had its one deploy.
     """
 
-    shipped = delivered_release(repo)
     head = _gh(["api", f"repos/{repo}/commits/{MAIN_BRANCH}"])
     main_sha = commit_sha(head.get("sha") if isinstance(head, dict) else None, "main's head")
+    # After main's head: a delivery takes far longer than these two reads, so
+    # what the listing shows as delivered is on that main.
+    runs = deploy_runs(repo)
+    shipped = delivered_release(repo, runs)
     compare = _gh(["api", f"repos/{repo}/compare/{shipped}...{main_sha}"])
     commits = undelivered_commits(compare)
     if not commits:
@@ -416,12 +458,13 @@ def decide(repo: str, now: float) -> tuple[str, str]:
     if not waited_too_long(committed, now):
         if not isinstance(compare, dict):  # undelivered_commits already refused anything else
             raise Unknown("the compare of the delivered release with main is not an object")
-        return fast_path(repo, main_sha, waited, *protective_changes(compare, now))
-    of_head, states = runs_of_head(repo, main_sha)
+        return fast_path(repo, runs, main_sha, waited, *protective_changes(compare, now))
+    runs = both_listings(runs, deploy_runs(repo))
+    of_head, states = runs_of_head(runs, main_sha)
     if any(run["status"] != "completed" for run in of_head):
         return WAIT, (f"{waited}, and a deploy run of main's head {main_sha[:9]} is in flight ({states}): "
                       "it carries the snapshot")
-    for run_head in active_main_heads(active_deploy_runs(repo)):
+    for run_head in active_main_heads(runs):
         if carries(_gh(["api", f"repos/{repo}/compare/{snapshot_sha}...{run_head}"])):
             return WAIT, f"{waited}, and an active deploy run of {run_head[:9]} carries it"
     if of_head:
