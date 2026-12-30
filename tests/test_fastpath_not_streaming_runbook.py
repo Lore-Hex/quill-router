@@ -397,15 +397,24 @@ def _routers_said(folder: Path, first: int, until: int) -> None:
         for at in range(first, until, 5 * MINUTE)), encoding="utf-8")
 
 
-@pytest.mark.parametrize("flag", ["--not-streaming", "--messages"])
-def test_a_quiet_tenth_is_closed_off_by_the_commands_with_what_is_written(tmp_path: Path, flag: str) -> None:
-    """Items 1 and 3 name what the two commands of a size take in place of its numbers. With
+def _changed_for_a_quiet_tenth() -> list[tuple[str, str, str]]:
+    """Of each item: the number of the close-off's command, and the flag that it takes, with its value."""
+    return [re.findall(r"^The command of (\d) takes `(--[a-z-]+)(?: (\d+))?`", item)[0] for item in _items(QUIET)]
+
+
+@pytest.mark.parametrize("step", [15, 17])
+def test_a_quiet_tenth_is_closed_off_by_the_commands_with_what_is_written(tmp_path: Path, step: int) -> None:
+    """The two items name what the two commands of a size take in place of its numbers. With
     it they pass a tenth that got none, and without it neither does; for step 15 with the
-    flag that its section gives in place of this one's."""
-    asked = _items(QUIET)
-    settles, held = (re.findall(r"`(--[a-z-]+)(?: (\d+))?`", item)[0] for item in (asked[0], asked[2]))
-    read, hundredth = ([flag if word == "--not-streaming" else word for word in _read_of(*names)]
-                       for names in (("--not-streaming", "compared"), ("held-back",)))
+    flag that its own section puts in the place of this one's."""
+    messages = " ".join(RUNBOOK.split("\n## Claude-style requests (/v1/messages)\n", 1)[1].split("\n## ", 1)[0].split())
+    [(theirs, ours)] = re.findall(r"Pass `(--[a-z-]+)` in place of `(--[a-z-]+)`", messages)
+    [(second, *settles), (fourth, *held)] = _changed_for_a_quiet_tenth()
+    close = _items("**A size is closed off**")
+    assert "comparison_day.py" in close[int(second) - 1] and "close_off.py held-back" in close[int(fourth) - 1]
+    read, hundredth = ([theirs if step == 15 and word == ours else word for word in _read_of(*names)]
+                       for names in ((ours, "compared"), ("held-back", ours)))
+    assert _value(hundredth, "--short") == "0"
     start, _ = _window_of(read)
     until = start + comparison_day.QUIET_TENTH_MS
     read, hundredth = _with(read, end=_iso(until)), _with(hundredth, to=_iso(until))
@@ -423,15 +432,14 @@ def test_a_quiet_tenth_is_closed_off_by_the_commands_with_what_is_written(tmp_pa
 def test_a_quarter_takes_a_quiet_tenths_place_and_leaves_no_record_out(monkeypatch: pytest.MonkeyPatch) -> None:
     part = SECTION.split(QUIET, 1)[1].split("\n**", 1)[0]
     first, following = re.findall(r"\(`(\d+)`\)", part)
-    assert (first, following) == ("25", "100")
+    assert (first, following) == ("25", "100") and re.findall(r"(\w+) `--tenth`", part) == ["without"]
     assert _published(_start_settings(monkeypatch, **{PERCENT: first})) == {**STREAMS, "fastpath_not_streaming_percent": 25}
-    # Each item changes a number of the close-off, by where that number stands in it.
-    asked, close = _items(QUIET), _items("**A size is closed off**")
-    assert re.findall(r"The command of (\d)", " ".join(asked)) == ["2", "4"]
-    assert "comparison_day.py" in close[1] and "held-back" in close[3] and "`ClickHouse`" not in close[2]
-    # What closes the records off is 3, from the tenth's end on.
-    [records] = re.findall(r"records \((\d) below\) are closed off with the tenth's E in place of that S", " ".join(part.split()))
-    assert "records are closed off" in close[int(records) - 1]
+    # Each window begins where the one before it ends, and the item that closes records off is one of each's.
+    rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in part.splitlines() if line.startswith("| the ")]
+    windows = [(begins.split(",")[0], ends.split(",")[0], items.split(",")[0]) for begins, ends, items in rows]
+    assert windows == [("the tenth's S", "the tenth's E", "1 to 5"), ("the tenth's E", "the quarter's S", "3"),
+                       ("the quarter's S", "the quarter's E", "1 to 5")]
+    assert "records are closed off" in _items("**A size is closed off**")[3 - 1]
 
 
 def test_the_hundredth_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:

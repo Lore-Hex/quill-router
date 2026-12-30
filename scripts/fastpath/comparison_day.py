@@ -143,10 +143,11 @@ What is checked:
   quarter may take its place (design section 8.1). It is no size that counts for the
   next one. The window is twelve hours or more, and in it the step's own ends, of
   every kind together ("step_ends"), came to fewer than fifty a day
-  ("step_ends_below"), and each is "same": one of any other kind
-  ("step_ends_other") came and was not compared, which is no lack of settles. No
-  process was ended by force, explained or not, since what it had of the step's is
-  not known. No least number is asked, and all else is as of any size.
+  ("step_ends_below"), and nothing came that was not compared ("not_compared"): no end
+  of the step's own but "same", and of all settles no end with a line of its own, since
+  the edge may have it before it read whose it is. No process was ended by force,
+  explained or not, since what it had of the step's is not known. No least number is
+  asked, and all else is as of any size.
 - With --not-streaming WHAT, for --of settle --size alone, it is a size of step 17
   (docs/design/fast-admission-not-streaming.md), and its numbers are of the settles
   of requests that do not stream, which the edge's line has apart in
@@ -1551,9 +1552,9 @@ def day(
             # Of the step's own ends those of its hundredth are there twice.
             own = {word: n for word, n in (not_streaming_ends or messages_ends).items() if not word.startswith("held_back.")}
             below = -(-QUIET_TENTH_A_DAY * (end - start) // DAY_MS)
-            other = sorted(set(own) - {"same"})
-            quiet = sum(own.values()) < below and not other and not forced
-            result.update({"quiet_tenth": True, "step_ends": sum(own.values()), "step_ends_below": below, "step_ends_other": other})
+            not_compared = sorted((set(own) - {"same"}) | {word for word in ends if word.split(".")[0] in APART[of]})
+            quiet = sum(own.values()) < below and not not_compared and not forced
+            result.update({"quiet_tenth": True, "step_ends": sum(own.values()), "step_ends_below": below, "not_compared": not_compared})
         result.update({
             "counts": (
                 whole

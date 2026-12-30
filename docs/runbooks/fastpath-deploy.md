@@ -5232,26 +5232,27 @@ then a half (`50`) rather than all (`100`), read without `--tenth`.
 
 **A tenth that gets next to none** of the step's requests may give its place to a
 quarter (`25`), when the owner says so (section 8.1 too). The quarter is no lower bar:
-it is read as any size, without `--tenth`, and all (`100`) comes next. Before the change
-merges, the tenth's window is given an E, twelve hours or more after S, and is closed off
-by 1 to 5 of "A size is closed off", below, with these three in place of the numbers that
-2 and 4 ask for:
+it is read as any size, without `--tenth`, and all (`100`) comes next. Three windows are
+closed off then, by these of the numbered items of "A size is closed off", below:
+
+| From | To | Items |
+|---|---|---|
+| the tenth's S | the tenth's E, twelve hours or more later and before the change merges | 1 to 5, with the two changes below |
+| the tenth's E | the quarter's S, after its deploy | 3 |
+| the quarter's S | the quarter's E | 1 to 5 |
+
+For the tenth's window alone, in place of the numbers that 2 and 4 ask for:
 
 1. The command of 2 takes `--quiet-tenth`, and has to exit 0. Then nothing that stops a
-   size is in the window, the step's own settles came to fewer than fifty a day, each of
-   them was compared and the same, and no process was ended by force. A tenth that has
-   more of them goes on to its hundred.
-2. The request analytics (ClickHouse, as `AGENTS.md` has it) agree: the workspaces of the
-   tenth that are on the path sent next to none of these requests within the window. Many
-   sent and few compared is a fault in the mark, the ticket or the edge, and no quiet
-   tenth. The first request of a workspace that has no lease yet goes the older way: it
-   is sent and not compared.
-3. The command of 4 takes `--need 0`, and has to exit 0. It asks nothing of the hundredth
-   then, but still that every process has reported all the time.
+   size is in the window, the step's own settles came to fewer than fifty a day, nothing
+   came that was not compared (`not_compared`), and no process was ended by force. A
+   tenth that has more of them goes on to its hundred.
+2. The command of 4 takes `--need 0`, with its `--short` left at `0`, and has to exit 0.
+   It asks nothing of the hundredth then, but still that a router reported all the time.
 
-The quarter's numbers (1, 2 and 4 below) begin at its own S, after its deploy. Its
-records (3 below) are closed off with the tenth's E in place of that S, so that no window
-between the two sizes is left out.
+A request that was not marked, or got no ticket, is in none of these numbers. Python
+settles it as before the step, and a quarter that has too many of them can not fill its
+thousand.
 
 **A size is closed off** a quarter of an hour or more after E:
 

@@ -4508,7 +4508,7 @@ def _of_step(step: int, compared: int, hours: int = 12, **more: int) -> list[str
 def test_a_tenth_got_next_to_none_below_fifty_a_day(step: int, hours: int, compared: int, held: int, quiet: bool) -> None:
     found = _read_quiet(step, _of_step(step, compared, hours, held=held), hours)
     assert found["whole"] and not found["wrong"] and found["counts"] is quiet, found
-    assert (found["step_ends"], found["step_ends_below"], found["step_ends_other"]) == (compared, 50 * hours // 24, [])
+    assert (found["step_ends"], found["step_ends_below"], found["not_compared"]) == (compared, 50 * hours // 24, [])
     assert found["quiet_tenth"] is True and found["served_least"] == found["held_back_least"] == 0
 
 
@@ -4522,21 +4522,31 @@ def test_a_tenth_whose_edge_never_had_one_of_the_step_is_quiet(step: int) -> Non
 
 
 @pytest.mark.parametrize("step", [15, 17])
-@pytest.mark.parametrize("word", ["no_verdict", "expired"])
-def test_one_that_came_and_was_not_compared_is_no_quiet_tenth(step: int, word: str) -> None:
-    """Nothing else tells it from a tenth that got none: it is whole, and nothing in it is wrong."""
-    lines = [*_of_step(step, 0, **{word: 1}), _apart(1, word, "gwa-1", of="settle")]
-    found = _read_quiet(step, lines)
-    assert found["whole"] and not found["wrong"] and found["step_ends"] == 1, found
-    assert found["step_ends_other"] == [word] and not found["counts"]
+@pytest.mark.parametrize(("word", "known"), [("no_verdict", True), ("passed.not_marked", True), ("no_verdict", False), ("gap.not_taken", False)])
+def test_one_that_came_and_was_not_compared_is_no_quiet_tenth(step: int, word: str, known: bool) -> None:
+    """Whether the edge had read whose it is, or ended before that. Nothing else tells it
+    from a tenth that got none: the window is whole, and nothing in it is wrong."""
+    lines = _of_step(step, 0, **{word: 1})
+    lines = lines if known else _left_to_the_streams(lines, word)
+    said = [_apart(1, word, "gwa-1", of="settle")] if word != "passed.not_marked" else []
+    found = _read_quiet(step, [*lines, *said])
+    assert found["whole"] and not found["wrong"] and found["step_ends"] == known, found
+    assert found["not_compared"] == [word] and not found["counts"]
+
+
+def _left_to_the_streams(lines: list[str], word: str) -> list[str]:
+    """The lines with this word in the totals alone, as the edge has it of a settle that it did not take for the step's."""
+    changed = [re.sub(rf'( (?:not_streaming|messages)=.*?),"{re.escape(word)}":1}}', r"\1}", line) for line in lines]
+    assert changed != lines and all(line.count(word) == said.count(word) // 2 for line, said in zip(changed, lines, strict=True))
+    return changed
 
 
 @pytest.mark.parametrize("step", [15, 17])
 def test_what_stops_a_size_stops_a_quiet_tenth(step: int) -> None:
-    """Of the streams too; and a process that was ended by force, however well that is explained."""
-    lines = [*_of_step(step, 0, **{"failed.busy": 1}), _apart(1, "failed.busy", "-", of="settle")]
-    found = _read_quiet(step, [line.replace('"failed.busy":1}\n', "}\n") for line in lines])
-    assert found["wrong"] == {"failed.busy": 1} and not found["counts"], found
+    """A stream's wrong end too; and a process that was ended by force, however well that is explained."""
+    found = _read_quiet(step, _left_to_the_streams(_of_step(step, 0, **{"passed.no_rules": 1}), "passed.no_rules"))
+    assert found["whole"] and found["wrong"] == {"passed.no_rules": 1} and not found["counts"], found
+    assert (found["step_ends"], found["not_compared"], found["ended_by_force"]) == (0, [], {})
     stopped = [_line(START + at * MINUTE, "b2", of="settle", held_back={}, answered=5) for at in (-1, 1, 5)]
     assert _read_quiet(step, _of_step(step, 0))["counts"]
     ended = _read_quiet(step, [*_of_step(step, 0), *stopped], explained=("b2",))

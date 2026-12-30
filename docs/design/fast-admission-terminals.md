@@ -2202,11 +2202,12 @@ its own:
 - **A tenth may get next to none.** One whose step's own settles come to fewer than
   fifty a day, over twelve hours or more, is far from its hundred and shows nothing
   meanwhile. One that has more goes on to its hundred. The owner may then put a quarter
-  in its place, for a step whose settles the edge only compares. A comparison that is
-  broken is as quiet, so it is shown first that every one that came was compared and
-  that few were sent. The tenth's window is closed off without its numbers, and the
-  quarter is the first size: it needs the numbers of a size, not a tenth's, and all
-  comes after it.
+  in its place, for a step whose settles the edge only compares. A comparison that fails
+  is quiet too, so nothing may have come that was not compared. What was not marked, or
+  got no ticket, is in no count of the edge: Python settles it as before the step, and
+  the quarter shows it, since it can not fill its numbers then. The tenth's window is
+  closed off without its numbers, and the quarter is the first size: it needs the numbers
+  of a size, not a tenth's, and all comes after it.
 - **It counts** by the rest of the rules of a day below: every process's totals,
   an end for each request that arrived, no difference, nothing paged. A
   difference written within the ten minutes after its end is one of its own.
