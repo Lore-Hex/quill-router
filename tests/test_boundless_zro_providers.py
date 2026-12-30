@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -10,6 +10,7 @@ import pytest
 from scripts.pricing.providers import boundless, zro
 from tests.provider_holds import row_taken_down_by_refresh
 from trusted_router import refreshed_data
+from trusted_router.pricing_approvals import approved_dated_price_transition
 from trusted_router.provider_manifest_policy import (
     ZRO_ABYSS_1_PRICE_ENDS_AT,
     provider_manifest_row_pricing_deadlines,
@@ -263,9 +264,27 @@ def test_zro_abyss_1_published_below_the_top_up_price_has_an_end():
     # The published file, not the fixture catalog that tests read by default.
     published = Path(__file__).parents[1] / "src/trusted_router/data/provider_models/zro.json"
     raw = json.loads(published.read_text())
-    (row,) = [row for row in raw["models"] if row["id"] == "zro/abyss1"]
-    if row["input_token_price_per_m"] < zro.ABYSS_1_TOP_UP_PRICE.prompt_micro_per_m:
-        assert provider_manifest_row_pricing_deadlines("zro", raw) == {"zro/abyss1": ZRO_ABYSS_1_PRICE_ENDS_AT}
+    for row in raw["models"]:  # Zro may drop the model one day.
+        price = row.get("input_token_price_per_m")
+        if row["id"] == "zro/abyss1" and price and price < zro.ABYSS_1_TOP_UP_PRICE.prompt_micro_per_m:
+            assert provider_manifest_row_pricing_deadlines("zro", raw) == {"zro/abyss1": ZRO_ABYSS_1_PRICE_ENDS_AT}
+
+
+def test_zro_abyss_1_rise_is_approved_whole_and_only_from_january():
+    route, day = "zro/abyss1 [zro:zro:abyss1]", ZRO_ABYSS_1_PRICE_ENDS_AT.date()
+    (ours,) = zro.ABYSS_1_TOP_UP_PRICE.tiers
+    before, after = (300_000, 1_100_000), (ours.prompt_micro_per_m, ours.completion_micro_per_m)
+    cached = ((10_000, 0), (ours.prompt_cached_micro_per_m, 0))
+
+    def approved(old, new, today: date = day, name=route):
+        return approved_dated_price_transition(name, old, new, today=today)
+
+    assert approved(before, after) and approved(*cached, name=route + " cached-input")
+    assert not approved(before, after, day - timedelta(days=1))
+    assert not approved(*cached, day - timedelta(days=1), route + " cached-input")
+    for partial in ((after[0], before[1]), (before[0], after[1]), (after[0], after[1] * 2)):
+        assert not approved(before, partial)
+    assert not approved(before, after, name=route.replace("abyss1", "ergo"))
 
 
 @pytest.mark.parametrize("listed", [True, False])

@@ -237,12 +237,6 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             "zro/abyss1 [zro:zro:abyss1] cached-input",
             "prompt", Decimal("0.000000005"), Decimal("0.00000001"),
         ),
-        # Zro's notice of 2026-12-30: from 2027-01-01 Abyss 1 costs $0.90 input,
-        # $3.30 output, $0.03 cache read per M without a subscription, which is 3x
-        # (ABYSS_1_TOP_UP_PRICE in scripts/pricing/providers/zro.py).
-        ("zro/abyss1 [zro:zro:abyss1]", "prompt", Decimal("3E-7"), Decimal("9E-7")),
-        ("zro/abyss1 [zro:zro:abyss1]", "completion", Decimal("1.1E-6"), Decimal("3.3E-6")),
-        ("zro/abyss1 [zro:zro:abyss1] cached-input", "prompt", Decimal("1E-8"), Decimal("3E-8")),
         # IO's GET https://api.intelligence.io.solutions/api/v1/models, the
         # tariff source named by https://io.net/docs/guides/payment/io-intelligence-payments,
         # verified 2026-11-16 22:51Z and 23:03Z: DeepSeek-V4.1-Flash is

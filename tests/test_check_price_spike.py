@@ -2426,27 +2426,19 @@ def _manifest_rates(tmp_path: Path, slug: str, raw: dict) -> dict[str, dict[str,
     return _load_provider_manifests(directory)
 
 
-@pytest.mark.parametrize(("now", "before_per_m", "after_per_m"), [
-    # The November rise, read from the page.
-    (datetime(2026, 11, 16, tzinfo=UTC), (150_000, 550_000, 5_000), (300_000, 1_100_000, 10_000)),
-    # The January rise for accounts without a subscription. The page still shows the old price.
-    (datetime(2027, 1, 1, tzinfo=UTC), (300_000, 1_100_000, 10_000), (900_000, 3_300_000, 30_000)),
-])
-def test_zro_abyss1_live_table_refresh_passes_only_with_the_approval(
-    tmp_path, monkeypatch, now, before_per_m, after_per_m,
-):
+def test_zro_abyss1_live_table_refresh_passes_only_with_the_approval(tmp_path, monkeypatch):
     """The 2026-11-16 Zro page, through the adapter and manifest writer."""
     from scripts.pricing.providers import zro
 
-    monkeypatch.setattr(zro, "_now", lambda: now)
+    monkeypatch.setattr(zro, "_now", lambda: datetime(2026, 11, 16, tzinfo=UTC))
 
     html = (ROOT / "tests/fixtures/pricing/zro_models_2026-11-16.html").read_text(encoding="utf-8")
     committed = json.loads(zro.MANIFEST_PATH.read_text(encoding="utf-8"))
     (abyss1,) = [row for row in committed["models"] if row["id"] == "zro/abyss1"]
-    # Pin the tariff the refresh compared against.
+    # Pin the launch tariff the refresh compared against.
     before_raw = {"provider": "zro", "models": [{
-        **abyss1, "routable": True, "input_token_price_per_m": before_per_m[0],
-        "output_token_price_per_m": before_per_m[1], "cached_input_token_price_per_m": before_per_m[2],
+        **abyss1, "routable": True, "input_token_price_per_m": 150_000,
+        "output_token_price_per_m": 550_000, "cached_input_token_price_per_m": 5_000,
     }]}
     manifest = tmp_path / "zro.json"
     manifest.write_text(json.dumps(before_raw), encoding="utf-8")
@@ -2468,9 +2460,9 @@ def test_zro_abyss1_live_table_refresh_passes_only_with_the_approval(
         tmp_path / "after", "zro", json.loads(manifest.read_text(encoding="utf-8"))
     )
     assert {axis: Decimal(value) for axis, value in after[_ZRO_ABYSS1].items()} == {
-        "prompt": Decimal(after_per_m[0]).scaleb(-12), "completion": Decimal(after_per_m[1]).scaleb(-12),
+        "prompt": Decimal("0.0000003"), "completion": Decimal("0.0000011"),
     }
-    assert Decimal(after[_ZRO_ABYSS1 + " cached-input"]["prompt"]) == Decimal(after_per_m[2]).scaleb(-12)
+    assert Decimal(after[_ZRO_ABYSS1 + " cached-input"]["prompt"]) == Decimal("0.00000001")
     assert check(before, after)[0] == []
     # Positive control: without the approval the gate holds what the refresh held.
     monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset())
