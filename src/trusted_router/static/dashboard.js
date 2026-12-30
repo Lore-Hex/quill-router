@@ -527,7 +527,7 @@ function applyAuthAwareChrome() {
     removeHeaderSigninControls();
     // Pages with the signup bar keep "Start building" on the bar and on their
     // other page buttons, so every one of them reads the same.
-    const keepLabel = document.querySelector("[data-md-bar]") !== null;
+    const keepLabel = document.querySelectorAll("[data-md-bar]").length > 0;
     document.querySelectorAll('[data-action="open-signin"]').forEach((el) => {
         // The marketing chrome has two of these:
         //   header nav: <button>Sign up</button>
