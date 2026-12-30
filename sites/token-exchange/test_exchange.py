@@ -247,14 +247,14 @@ class ExchangeTests(unittest.TestCase):
         listed = json.loads(
             (Path(__file__).parents[2] / "src" / "trusted_router" / "data" / "token_exchange_origins.json").read_text()
         )
-        self.assertEqual(sorted(listed), sorted(m["domain"] for m in load_markets()))
+        self.assertEqual(sorted(listed), sorted({d for m in load_markets() for d in (m["domain"], m.get("canonical_domain", m["domain"]))}))
 
     def test_the_app_names_every_market_from_the_same_registry(self) -> None:
         # Rule: the collector and the export worker take each domain's market slug from markets.json.
         listed = json.loads(
             (Path(__file__).parents[2] / "src" / "trusted_router" / "data" / "token_exchange_markets.json").read_text()
         )
-        self.assertEqual(listed, {m["domain"]: m["slug"] for m in load_markets()})
+        self.assertEqual(listed, {d: m["slug"] for m in load_markets() for d in (m["domain"], m.get("canonical_domain", m["domain"]))})
 
     def test_publish_refuses_until_the_app_accepts_every_domain(self) -> None:
         with mock.patch.object(deploy, "brochure_gaps", return_value=["newcitytokenexchange.com"]), \

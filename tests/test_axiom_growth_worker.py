@@ -1325,7 +1325,9 @@ def test_exchange_domains_and_markets_match_the_site_registry():
     root = Path(__file__).resolve().parents[1]
     data = json.loads((root / 'src' / 'trusted_router' / 'data' / 'token_exchange_markets.json').read_text())
     markets = json.loads((root / 'sites' / 'token-exchange' / 'markets.json').read_text())
-    assert m.EXCHANGE_MARKETS_BY_DOMAIN == data == {x['domain']: x['slug'] for x in markets}
+    assert m.EXCHANGE_MARKETS_BY_DOMAIN == data == {
+        d: x['slug'] for x in markets for d in (x['domain'], x.get('canonical_domain', x['domain']))
+    }
 
 
 @pytest.mark.parametrize('value', [
