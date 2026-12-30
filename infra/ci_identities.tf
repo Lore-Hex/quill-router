@@ -194,7 +194,6 @@ locals {
     "trustedrouter-sambanova-api-key",
     "trustedrouter-streamlake-api-key",
     "trustedrouter-arcee-api-key",
-    "trustedrouter-inception-api-key",
     "trustedrouter-zero-g-api-key",
     "trustedrouter-tencentcloud-pricing-api-credential",
   ]

@@ -1418,7 +1418,6 @@ def _supplemental_provider_models_and_endpoints(
         "sambanova",
         "arcee",
         "perceptron-inc",
-        "inception",
         "io-net",
         "tencent",
         "scaleway",

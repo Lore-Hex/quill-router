@@ -3253,6 +3253,7 @@ def _hero_model_name(model: Model) -> str:
 # and "never": public-page copy avoids them.
 HERO_FREE_TO_START = STARTER_CREDIT_OFFER[:1].upper() + STARTER_CREDIT_OFFER[1:]
 HERO_BRING_YOUR_OWN_KEY = "Bring your own key"
+HERO_NOT_ON_OFFER = "Not on offer today"
 _HERO_STARTER = "One key "
 
 
@@ -3574,6 +3575,10 @@ def _provider_hero(provider: Provider, credits_model_count: int) -> tuple[str, s
         reach = f"reaches all {credits_model_count} {name} models, with the privacy posture shown on every route."
     elif credits_model_count == 1:
         reach = f"reaches the {name} model, with its privacy posture shown on the route."
+    elif not provider.supports_byok:
+        return HERO_NOT_ON_OFFER, (
+            f"TrustedRouter has no {name} models on offer right now, on credits or on your own key."
+        )
     else:
         return HERO_BRING_YOUR_OWN_KEY, (
             f"Bring your own {name} key and route {name} models through TrustedRouter "
@@ -6309,7 +6314,16 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             ),
             None,
         )
-    description = _provider_description(provider.name, pricing_example)
+    description = (
+        fit_seo_description(
+            (f"TrustedRouter has no {_snippet_name(provider.name)} models on offer right now.",),
+            " Check its routing and privacy labels.",
+            " Read its location notes and sources.",
+            " Compare other providers.",
+            fallback="TrustedRouter has no models from this provider on offer right now.",
+        )
+        if hero_label == HERO_NOT_ON_OFFER else _provider_description(provider.name, pricing_example)
+    )
     return (
         _env()
         .get_template("public/provider_detail.html")
