@@ -58,7 +58,7 @@ def main():
     if len(manifest) != 8:
         raise ValueError("expected eight font objects")
     preview = None
-    hosts = ("nytokenexchange.com", "trustedrouter.com")
+    hosts = ("nytokenexchange.com", "nytex.com", "trustedrouter.com")
     if args.stage_nyte_preview:
         root = args.stage_nyte_preview.resolve(strict=True)
         if Path(tempfile.gettempdir()).resolve() not in root.parents or not (root / "new-york/index.html").is_file():

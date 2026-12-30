@@ -29,30 +29,22 @@ locals {
     { path = "/sitemap.xml", file = "sitemap.xml" },
   ]
   exchange_matchers = flatten([
-    for market in local.exchange_markets : concat([
+    for market in local.exchange_markets : [
       {
-        name          = "exchange-${market.slug}"
-        hosts         = [market.domain]
-        slug          = market.slug
-        redirect      = try(market.forward_to, null)
-        redirect_code = "MOVED_PERMANENTLY_DEFAULT"
+        name     = "exchange-${market.slug}"
+        hosts    = distinct([market.domain, try(market.canonical_domain, market.domain)])
+        slug     = market.slug
+        redirect = try(market.forward_to, null)
       },
       {
         name = "exchange-${market.slug}-aliases"
         hosts = concat(["www.${market.domain}"],
-          [for alias in market.aliases : alias if !contains(try(market.temporary_aliases, []), alias)],
-        [for alias in market.aliases : "www.${alias}" if !contains(try(market.temporary_aliases, []), alias)])
-        slug          = market.slug
-        redirect      = try(market.forward_to, market.domain)
-        redirect_code = "MOVED_PERMANENTLY_DEFAULT"
-      },
-      ], length(try(market.temporary_aliases, [])) == 0 ? [] : [{
-        name          = "exchange-${market.slug}-temporary-aliases"
-        hosts         = flatten([for alias in market.temporary_aliases : [alias, "www.${alias}"]])
-        slug          = market.slug
-        redirect      = market.domain
-        redirect_code = "FOUND"
-    }])
+          [for alias in market.aliases : alias if alias != try(market.canonical_domain, market.domain)],
+        [for alias in market.aliases : "www.${alias}"])
+        slug     = market.slug
+        redirect = try(market.forward_to, market.canonical_domain, market.domain)
+      }
+    ]
   ])
 }
 
@@ -314,7 +306,7 @@ resource "google_compute_url_map" "control" {
         content {
           host_redirect          = default_url_redirect.value
           https_redirect         = true
-          redirect_response_code = path_matcher.value.redirect_code
+          redirect_response_code = "MOVED_PERMANENTLY_DEFAULT"
           strip_query            = false
         }
       }
