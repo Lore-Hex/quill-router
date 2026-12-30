@@ -366,6 +366,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/open-multi-agent",
     "/docs/capy",
     "/docs/paperclip",
+    "/docs/herdr",
     "/docs/cline",
     "/docs/strix",
     "/docs/coder",
@@ -1890,6 +1891,20 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Which base URL do Claude Code agents in Paperclip need?",
              "Use the Messages API connection with https://api.trustedrouter.com and no /v1, because "
              "Claude Code adds /v1/messages itself."),
+        ),
+    ),
+    "docs/herdr": PublicPage(
+        template="public/herdr_docs.html",
+        title="Herdr with TrustedRouter: setup and models",
+        description="Start Claude Code, OpenCode or Codex on TrustedRouter from Herdr with our add-on: setup for the desktop app and the terminal version, and models.",
+        faq_items=(
+            ("How do I use TrustedRouter in Herdr?",
+             "Install the TrustedRouter for Herdr add-on from github.com/Lore-Hex/trustedrouter-herdr, "
+             "add your TrustedRouter key once, then start Claude Code, OpenCode or Codex from it. "
+             "Each agent opens in a new tab."),
+            ("Does the add-on change my Claude Code, OpenCode or Codex settings?",
+             "No. It passes its settings only to the agent it starts. Agents you start any other way "
+             "keep using your own settings and login."),
         ),
     ),
     "docs/capy": PublicPage(
@@ -4386,6 +4401,7 @@ SETUP_GUIDE_PAGES = frozenset({
     "docs/deepseek-harness",
     "docs/freefall",
     "docs/gomodel",
+    "docs/herdr",
     "docs/open-multi-agent",
     "docs/opencode",
     "docs/opencode-deepseek",
@@ -7813,6 +7829,8 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "provider openai with a baseURL, per-agent models and an egress allowlist.",
         f"- [Paperclip with TrustedRouter](https://{domain}/docs/paperclip): "
         "custom connections for Codex, Claude Code, OpenCode and Hermes agents, with the base URL for each.",
+        f"- [Herdr with TrustedRouter](https://{domain}/docs/herdr): "
+        "add-on that starts Claude Code, OpenCode or Codex on TrustedRouter, for the desktop app and the terminal version.",
         f"- [Capy with TrustedRouter](https://{domain}/docs/capy): "
         "custom endpoint setup for the hosted agent platform, adding models by ID, and privacy pools.",
         f"- [Cline with TrustedRouter](https://{domain}/docs/cline): "

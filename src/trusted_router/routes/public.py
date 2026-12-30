@@ -1570,6 +1570,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def paperclip_docs() -> str:
         return public_page_html(settings, "docs/paperclip")
 
+    @public_html_route("/docs/herdr")
+    def herdr_docs() -> str:
+        return public_page_html(settings, "docs/herdr")
+
     @public_html_route("/docs/capy")
     def capy_docs() -> str:
         return public_page_html(settings, "docs/capy")
