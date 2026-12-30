@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -223,6 +224,27 @@ def test_zro_context_is_the_paid_size_not_the_free_allowance():
     html = zro_html().replace("<td>1M</td>", "<td><span>1M</span> <span>(256K on Free)</span></td>")
     assert "256K on Free" in html
     assert zro.discover(zro_catalog(), html) == zro.discover(zro_catalog(), zro_html())
+
+
+@pytest.mark.parametrize("listed,expected", [
+    (("$0.30", "$1.10", "$0.01"), (900_000, 3_300_000, 30_000)),  # The subscribers' price.
+    (("$1.00", "$4.00", "$0.05"), (1_000_000, 4_000_000, 50_000)),  # A later rise.
+])
+def test_zro_abyss_1_costs_us_the_top_up_price_from_january(monkeypatch, listed, expected):
+    html = zro_html("abyss1")
+    for old, new in zip(("$0.15", "$0.50", "$0.03"), listed, strict=True):
+        html = html.replace(f"<td>{old}</td>", f"<td>{new}</td>")
+
+    def rates(native="abyss1", page=html):
+        prices, _rows = zro.discover(zro_catalog(native), page)
+        (tier,) = next(iter(prices.values())).tiers
+        return tier.prompt_micro_per_m, tier.completion_micro_per_m, tier.prompt_cached_micro_per_m
+
+    monkeypatch.setattr(zro, "_now", lambda: zro.ABYSS_1_TOP_UP_FROM - timedelta(seconds=1))
+    assert rates() == tuple(zro._usd(value) for value in listed)
+    monkeypatch.setattr(zro, "_now", lambda: zro.ABYSS_1_TOP_UP_FROM)
+    assert rates() == rates("zro/abyss1") == expected
+    assert rates("glm-5.3-flash", zro_html()) == (150_000, 500_000, 30_000)
 
 
 @pytest.mark.parametrize("old,new", [("$0.15", "$-1"), ("$0.15", "$NaN"), ("$0.03", "$1"),

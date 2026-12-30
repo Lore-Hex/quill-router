@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -26,8 +27,29 @@ URL = f"{BASE_URL}/models"
 PRICING_URL = "https://zro.moonmath.ai/docs/models"
 MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "zro.json"
 MANIFEST_STALE_FALLBACK = True
+# Zro's notice of 2026-12-30: from this time Abyss 1 costs more on an account that
+# pays by top-up and has no subscription, as ours does. The public table may go on
+# showing the subscribers' lower price, so it can raise ours but not lower it.
+ABYSS_1_TOP_UP_FROM = datetime(2027, 1, 1, tzinfo=UTC)
+ABYSS_1_TOP_UP_PRICE = ModelPrice(900_000, 3_300_000, prompt_cached_micro_per_m=30_000)
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _account_price(native_id: str, listed: ModelPrice) -> ModelPrice:
+    """What our account pays for a model that the public table lists at this price."""
+    if native_id != "abyss1" or _now() < ABYSS_1_TOP_UP_FROM:
+        return listed
+    (ours,), (public,) = ABYSS_1_TOP_UP_PRICE.tiers, listed.tiers
+    return ModelPrice(
+        max(ours.prompt_micro_per_m, public.prompt_micro_per_m),
+        max(ours.completion_micro_per_m, public.completion_micro_per_m),
+        prompt_cached_micro_per_m=max(ours.prompt_cached_micro_per_m or 0, public.prompt_cached_micro_per_m or 0),
+    )
 
 
 def canonical_model_id(native_id: str) -> str | None:
@@ -105,7 +127,7 @@ def discover(payload: object, html: str) -> tuple[dict[str, ModelPrice], dict[st
         row: dict[str, Any] = {"id": model_id, "upstream_id": native, "endpoints": ["chat/completions"]}
         if bare in price_table:
             price, context, title = price_table[bare]
-            prices[model_id] = price
+            prices[model_id] = _account_price(bare, price)
             row.update(display_name=title, context_length=context, input_modalities=["text"], output_modalities=["text"],
                        supported_features=["chat", "completion", "streaming", "tools", "reasoning", "prompt_caching"])
         else:
