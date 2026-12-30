@@ -12,7 +12,7 @@
       "id": "refuseless/deepseek-v4.1-flash-1214",
       "upstream_id": "deepseek-v4.1-flash-1214",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "awaiting-price"
     },
     {
       "display_name": "refuseless/deepseek-v4.1-flash-abliterated",
@@ -186,7 +186,7 @@
   ],
   "source": "https://api.refuseless.com/v1/models",
   "pricing_source": "https://api.refuseless.com/v1/models",
-  "generated_at": "2026-12-30T09:47:23Z",
+  "generated_at": "2026-12-30T10:46:03Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }

@@ -50,8 +50,7 @@
       },
       "input_token_price_per_m": 148500,
       "output_token_price_per_m": 420000,
-      "cached_input_token_price_per_m": 57750,
-      "missing_since": "2026-12-30"
+      "cached_input_token_price_per_m": 57750
     },
     {
       "display_name": "GPT OSS 20B",
@@ -346,8 +345,7 @@
       },
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 65000,
-      "cached_input_token_price_per_m": 20000,
-      "missing_since": "2026-12-30"
+      "cached_input_token_price_per_m": 20000
     },
     {
       "display_name": "Qwen3.6 27B",
@@ -506,7 +504,7 @@
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-30T09:47:23Z",
+  "generated_at": "2026-12-30T10:46:03Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }
