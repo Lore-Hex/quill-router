@@ -354,4 +354,7 @@ def test_other_origins_get_no_cors_answer(client: TestClient, sent_messages: lis
 
 def test_exchange_origins_are_exactly_the_canonical_static_site_domains() -> None:
     markets = json.loads((Path(__file__).resolve().parents[1] / "sites" / "token-exchange" / "markets.json").read_text())
-    assert public_routes._EXCHANGE_ORIGINS == {f"https://{market['domain']}" for market in markets}
+    assert public_routes._EXCHANGE_ORIGINS == {
+        f"https://{domain}" for market in markets
+        for domain in (market["domain"], market.get("canonical_domain", market["domain"]))
+    }
