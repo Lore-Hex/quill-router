@@ -238,7 +238,9 @@ step and the normal failed-job retry a chance to run. A cancelled run, such
 as one that lost a runner, never counts as a pass. The publication step reruns
 its cut-off jobs once, as it does failed ones: those of the snapshot's own run,
 and those of main's push run on the parent that the snapshot's `base-ci` job
-waits for, if that was its first attempt and main has not moved since. On
+waits for. The parent is rerun only if that was its first attempt, main has not
+moved since, and `base-ci` (with the `CI` summary) is all that failed in the
+snapshot's run: another failed job there may be the snapshot's own fault. On
 2026-12-30 the parent's rerun was still refused after a cancellation, and a
 good snapshot was withheld.
 

@@ -153,6 +153,29 @@ def test_an_unreadable_or_impossible_state_starts_the_wait_again(tmp_path: Path,
     assert _refreshes(tmp_path, [NEW] * 4) == [False, False, False, True]
 
 
+@pytest.mark.parametrize(("route", "old", "stored", "read", "confirmed"), [
+    (ROUTE, OLD, OLD * 99, OLD * 98, True),
+    (ROUTE, OLD, OLD * 100, OLD * 99, False),  # Only a person approves 100x.
+    # Up from nothing: 2x of the least charge for cached input, 1E-8.
+    (CACHED, Decimal(0), Decimal("2.2E-8"), Decimal("2.5E-8"), True),
+    (CACHED, Decimal(0), Decimal("1.5E-8"), Decimal("2.5E-8"), False),
+])
+def test_a_stored_price_counts_only_if_the_gate_lets_such_a_rise_wait(
+    tmp_path: Path, route: str, old: Decimal, stored: Decimal, read: Decimal, confirmed: bool,
+) -> None:
+    # What the gate itself says of the two prices.
+    before = {**_prices("0.0000005"), route: {"prompt": str(old), "completion": "0"}}
+    for price, waits in ((stored, confirmed), (read, True)):
+        now = {**before, route: {"prompt": str(price), "completion": "0"}}
+        assert _rises_of(before, now) == ([(route, "prompt", old, price)] if waits else [])
+    (tmp_path / "pending.json").write_text(json.dumps([[
+        route, "prompt", str(old), str(stored), str(stored), "2026-12-29T09:00:00+00:00", "2026-12-29T11:40:00+00:00"]]))
+    price = (ModelPrice(77_000, 300_000, prompt_cached_micro_per_m=_micro(read)) if route == CACHED
+             else ModelPrice(_micro(read), 300_000))
+    waiting = PriceRises([], tmp_path, START).waits("together", _read(price), _spike(read, route=route, old=old))
+    assert (waiting is None) == confirmed
+
+
 # --- OpenRouter can only stop a rise ------------------------------------------
 
 @pytest.mark.parametrize(("listed", "published"), [

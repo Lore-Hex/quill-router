@@ -50,8 +50,10 @@ from pathlib import Path
 from scripts.check_price_spike import (
     CACHED_SUFFIX,
     DEFAULT_SPIKE_RATIO,
+    MAX_CONFIRMED_RATIO,
     Change,
     SpikingRoute,
+    rise_ratio,
     route_provider,
 )
 from scripts.pricing.base import ProviderPricingResult
@@ -214,11 +216,14 @@ def _load(path: Path) -> dict[Rise, Readings]:
     readings: dict[Rise, Readings] = {}
     try:
         for route, dim, old, lowest, highest, since, last in json.loads(path.read_text(encoding="utf-8")):
+            rise = str(route), str(dim), Decimal(old)
             low, high, start, end = Decimal(lowest), Decimal(highest), _utc(since), _utc(last)
-            # Every price read was a rise that the gate stops.
-            if not AGREE_BELOW * Decimal(old) <= low <= high or start > end:
+            # Every price read was a rise that waits here: the gate stops it,
+            # and a person need not approve it.
+            least, most = (rise_ratio(rise[0], rise[2], price) for price in (low, high))
+            if not (least >= DEFAULT_SPIKE_RATIO and most < MAX_CONFIRMED_RATIO and low <= high and start <= end):
                 return {}
-            readings[str(route), str(dim), Decimal(old)] = low, high, start, end
+            readings[rise] = low, high, start, end
     except (OSError, ValueError, TypeError, ArithmeticError):
         return {}
     return readings
