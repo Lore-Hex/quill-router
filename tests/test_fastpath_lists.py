@@ -532,8 +532,9 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert settings.fastpath_edge_settle_percent == 100
     assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
     assert not settings.fastpath_edge_settle_not_streaming
-    assert deployed["TR_FASTPATH_EDGE_SETTLE_MESSAGES"] == "false"
-    assert not settings.fastpath_edge_settle_messages
+    # Step 15: and the marked settles of /v1/messages, but for a hundredth of its own.
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_MESSAGES"] == "true"
+    assert settings.fastpath_edge_settle_messages
 
 
 # Settings that rollout.sh sets for production/secret-backed services and that
