@@ -5235,12 +5235,11 @@ quarter (`25`), when the owner says so (section 8.1 too). The quarter is no lowe
 is read as any size, and all (`100`) comes next. Three windows are closed off then, each
 by these of the numbered items of "A size is closed off", below:
 
-| Window | S | E | Items | 2's command also takes | 4's command also takes | 4's `--short` |
-|---|---|---|---|---|---|---|
-| tenth | the tenth's S | the tenth's E | 1, 2, 3, 4, 5 | `--quiet-tenth` | `--need 0` | `0` |
-| between | the tenth's E | the quarter's S | 3 | | | |
-| between, refused | the tenth's S | the quarter's S | 3 | | | |
-| quarter | the quarter's S | the quarter's E | 1, 2, 3, 4, 5 | | | `python_short` |
+| Window | S | E | Items | 2's command also takes | 3's `windows` also takes | 4's command also takes | 4's `--short` |
+|---|---|---|---|---|---|---|---|
+| tenth | the tenth's S | the tenth's E | 1, 2, 3, 4, 5 | `--quiet-tenth` | | `--need 0` | `0` |
+| between | the tenth's E | the quarter's S | 3 | | `--may-be-empty` | | |
+| quarter | the quarter's S | the quarter's E | 1, 2, 3, 4, 5 | | | | `python_short` |
 
 The tenth's E is twelve hours or more after its S, and before the change merges. With what
 the table adds, the tenth is asked for no numbers, and both commands still have to exit 0:
@@ -5248,10 +5247,9 @@ nothing that stops a size is in its window, the step's own settles came to fewer
 a day and than a hundred in all, no settle ended in any way but the usual few (`not_quiet`
 names one that did), no process was ended by force, and no time is without a report in
 `held.txt`. Its `--short` stays 0 whatever 3 printed, since none of the hundredth is asked
-for. A tenth that has more goes on to its hundred. The row `between, refused` is only for a
-time between in which no full record was timed (short ones may have been): when `nothing to
-take a hundredth of` is the one fault of the row above it, 3 is done with this S instead,
-and everything else that it asks still has to hold.
+for. A tenth that has more goes on to its hundred. The time between is asked for no number
+either: it may have no full record that was timed, and everything else that 3 asks still
+has to hold.
 
 The edge counts a settle as the step's only when it is marked and has a ticket, so none of
 this says whether every request that should be is. That is as with any first size, and one

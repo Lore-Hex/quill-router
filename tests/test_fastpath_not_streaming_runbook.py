@@ -390,8 +390,6 @@ def test_the_tenth_command_accepts_a_hundred_after_a_day(tmp_path: Path) -> None
 
 
 QUIET = "**A tenth that gets next to none**"
-# What close_off.py says of a window in which nothing was timed.
-REFUSED = "nothing to take a hundredth of"
 
 
 def _routers_said(folder: Path, first: int, until: int, **held: int) -> None:
@@ -468,61 +466,64 @@ def test_a_quarter_takes_a_quiet_tenths_place_and_leaves_no_record_out(monkeypat
     assert _published(_start_settings(monkeypatch, **{PERCENT: first})) == {**STREAMS, "fastpath_not_streaming_percent": 25}
     # Each window begins where the one before it ends, and each has 3, which closes its records off by every step there is.
     rows = _table(QUIET)
-    assert list(rows) == ["tenth", "between", "between, refused", "quarter"]
-    tenth, between, again, quarter = rows.values()
-    assert again == {**between, "S": tenth["S"]}
+    assert list(rows) == ["tenth", "between", "quarter"]
+    tenth, between, quarter = rows.values()
     assert (tenth["S"], quarter["E"]) == ("the tenth's S", "the quarter's E")
     assert (tenth["E"], between["E"]) == (between["S"], quarter["S"]) == ("the tenth's E", "the quarter's S")
     close = _items("**A size is closed off**")
     every = [str(n) for n in range(1, len(close) + 1)]
-    assert [re.findall(r"\d+", row["Items"]) for row in rows.values()] == [every, ["3"], ["3"], every]
+    assert [re.findall(r"\d+", row["Items"]) for row in rows.values()] == [every, ["3"], every]
     heading = "Closing off a day, or a size"
     steps = re.findall(r"^(\d+)\. ", RUNBOOK.split(f"\n### {heading}\n", 1)[1].split("\n### ", 1)[0], flags=re.M)
     [named] = re.findall(r"\bsteps ((?:\d+(?:,? and |, )?)+)", close[3 - 1])
     assert f'"{heading}"' in close[3 - 1] and re.findall(r"\d+", named) == steps
 
 
-@pytest.mark.parametrize(("between", "first", "again"), [
-    # A full record was timed between the two: the row's own window is the one that counts.
-    ({"settles": 20}, set(), None),
-    # None was, or the load generator's short ones alone. With the tenth's S there is what to
-    # take a hundredth of, and no fault is lost by it.
-    ({"settles": 0}, {REFUSED}, set()),
-    ({"settles": 120, "short": 120, "short_load": 120, "short_timed": 120}, {REFUSED}, set()),
-    ({"settles": 1, "record_missing": 1, "untimed": 1}, {"record_missing=1", "untimed=1", "explain has 1", REFUSED},
-     {"record_missing=1", "untimed=1", "explain has 1"}),
-    ({"settles": 0, "complete": False}, {"1 windows have no complete line", REFUSED}, {"1 windows have no complete line"}),
+NONE_TIMED = "nothing to take a hundredth of"
+
+
+@pytest.mark.parametrize(("between", "faults"), [
+    ({"settles": 20}, set()),
+    # No full record was timed: none at all, or the load generator's short ones alone. Only a size is asked for one.
+    ({"settles": 0}, set()),
+    ({"settles": 120, "short": 120, "short_load": 120, "short_timed": 120}, set()),
+    # What else can be wrong with it still is, however many were timed in the tenth.
+    ({"settles": 20, "over_30s": 1}, {"late is 1 over the windows"}),
+    ({"settles": 1, "record_missing": 1, "untimed": 1}, {"record_missing=1", "untimed=1", "explain has 1"}),
+    ({"settles": 0, "complete": False}, {"1 windows have no complete line"}),
 ])
-def test_the_time_between_two_sizes_is_closed_off_by_its_rows(
-    tmp_path: Path, between: dict[str, Any], first: set[str], again: set[str] | None,
+def test_the_records_of_each_window_of_a_quarter_are_closed_off_by_its_row(
+    tmp_path: Path, between: dict[str, Any], faults: set[str],
 ) -> None:
     """By the command of "Closing off a day, or a size", with the flag that 3 has in place of its `--day-end`."""
-    assert f"`{REFUSED}`" in " ".join(SECTION.split(QUIET, 1)[1].split("\n**", 1)[0].split())
     closing = RUNBOOK.split("\n### Closing off a day, or a size\n", 1)[1].split("\n### ", 1)[0]
     # The reader is the last command of its block, which tests/test_fastpath_close_off.py holds as the shell reads it.
     [block] = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", closing, flags=re.M | re.S) if "--day-end" in block]
     command = shlex.split(block.replace("\\\n", " ").rsplit("&&", 1)[1])
-    # The tenth, twelve hours of it, the hour until the quarter's deploy was over, and half an hour of the quarter.
-    at = {"the tenth's S": 0, "the tenth's E": 720, "the quarter's S": 780}
-    (tmp_path / "windows.txt").write_text("\n".join([
-        *(_window(minutes) for minutes in range(0, 720, 10)), _window(720, **between),
-        *(_window(minutes, settles=0) for minutes in range(730, 780, 10)), *(_window(minutes) for minutes in range(780, 820, 10)),
-    ]) + "\n", encoding="utf-8")
-
     # The two of the reader's flags that 3 names; its third is of the reader of 2.
     [instead] = set(re.findall(r"`(--[a-z-]+)`", _items("**A size is closed off**")[3 - 1])) - {"--day-end", "--tenth"}
+    # Twelve hours of the tenth, the hour until the quarter's deploy was over, and four of the quarter.
+    at = {"the tenth's S": 0, "the tenth's E": 720, "the quarter's S": 780, "the quarter's E": 1020}
 
-    def faults(window: str) -> set[str]:
+    def closed(window: str, *others: str) -> set[str]:
+        (tmp_path / "windows.txt").write_text("\n".join([*others, *(
+            _window(minutes) for minutes in range(0, 1060, 10) if not any(f"window_start={_z(_at(minutes))} " in line for line in others)
+        )]) + "\n", encoding="utf-8")
         row = _table(QUIET)[window]
         start, end = (_z(_at(at[row[name]])) for name in ("S", "E"))
         words = [instead if word == "--day-end" else word for word in _apart(command)]
-        done = _run_in(tmp_path, _with(words, **{"from": start, "through": _z(_at(815)), instead.removeprefix("--"): end}))
+        words = _with(words, **{"from": start, "through": _z(_at(at[row["E"]] + 35)), instead.removeprefix("--"): end})
+        done = _run_in(tmp_path, [*words, *shlex.split(row["3's `windows` also takes"].strip("`"))])
         found: dict[str, Any] = json.loads(done.stdout)
         assert (found["size_from"], found["size_end"], done.returncode) == (start, end, bool(found["faults"])), done
         return {fault.split(":", 1)[0] for fault in found["faults"]}
 
-    assert faults("between") == first
-    assert again is None or faults("between, refused") == again
+    hour = [_window(720, **between), *(_window(minutes, settles=0) for minutes in range(730, 780, 10))]
+    assert closed("between", *hour) == faults and closed("quarter", *hour) == set()
+    # A size, the first one or the next, does not close off with none.
+    for window, first, until in (("tenth", 0, 720), ("quarter", 780, 1020)):
+        assert closed(window) == set()
+        assert closed(window, *(_window(minutes, settles=0) for minutes in range(first, until, 10))) == {NONE_TIMED}
 
 
 def test_the_hundredth_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:

@@ -97,7 +97,7 @@ the policy.
 | Setting | What it does |
 |---|---|
 | `TR_FASTPATH_NOT_STREAMING_PERCENT` | the workspaces, by their share at step 17, whose leased requests that do not stream freeze their prices and are marked, all but a hundredth of them |
-| `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` | the edge answers their settles where step 11's settings have it answer; without it the edge prices every one beside Python and compares |
+| `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` | the edge answers their settles where step 11's settings have it answer; without it the edge prices each marked one with a ticket beside Python and compares |
 | `TR_ASYNC_SETTLE_IMAGE_INPUT` | a request with an image can get a ticket |
 
 There is no setting for frozen prices without marks. The auditor compares each
