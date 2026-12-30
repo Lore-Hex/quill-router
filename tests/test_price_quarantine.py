@@ -2744,13 +2744,17 @@ def listed(*run_ids: int) -> list[dict[str, object]]:
     return [{"databaseId": run_id, "attempt": 1, "event": "schedule", "headBranch": "main"} for run_id in run_ids]
 
 
-SIDE = [{"databaseId": 91, "event": "schedule", "headBranch": "side"}]
+# Newer than any listed run, and never trusted.
+UNTRUSTED = [{"databaseId": 91, "attempt": 1, "event": "schedule", "headBranch": "side"},
+             {"databaseId": 92, "attempt": 1, "event": "push", "headBranch": "main"}]
 
 
 @pytest.mark.parametrize(("attempt", "listings", "sleeps", "trusted"), [
     (1, [listed(8, 7)], [], "[8,7]"),
     # A rerun keeps its id: a listing from before it shows the first attempt, and lacks later runs.
     (2, [listed(8, 7), [*listed(9), {**listed(8)[0], "attempt": 2}, *listed(7)]], ["10"], "[9,8,7]"),
+    # A rerun of a run from before the newest 100: only newer ones are listed.
+    (2, [listed(10, 9)], [], "[10,9]"),
     # Nothing at all, then a failed call, then without the newest runs, then up to date.
     (1, [[], None, listed(5), listed(8, 7, 5)], ["10", "20", "30"], "[8,7,5]"),
     # Another run's id that contains this one's is not this run.
@@ -2760,7 +2764,7 @@ SIDE = [{"databaseId": 91, "event": "schedule", "headBranch": "side"}]
     # Never up to date: an older state is not used, although one is there.
     (1, [listed(5)], ["10", "20", "30", "0"], None),
     (1, [None], ["10", "20", "30", "0"], None),
-], ids=["current", "rerun", "stale", "other-ids", "side-branch", "always-stale", "always-failed"])
+], ids=["current", "rerun", "old-rerun", "stale", "other-ids", "side-branch", "always-stale", "always-failed"])
 def test_a_run_listing_without_this_very_run_is_asked_again(
     tmp_path: Path, attempt: int, listings: list[list[dict[str, object]] | None], sleeps: list[str], trusted: str | None,
 ) -> None:
@@ -2770,8 +2774,7 @@ def test_a_run_listing_without_this_very_run_is_asked_again(
     for number in range(1, 5):
         rows = listings[min(number, len(listings)) - 1]
         if rows is not None:  # None: the call fails
-            pushed = {"databaseId": 92, "event": "push", "headBranch": "main"}
-            (tmp_path / f"rows-{number}").write_text(json.dumps([*SIDE, pushed, *rows]))
+            (tmp_path / f"rows-{number}").write_text(json.dumps([*UNTRUSTED, *rows] if rows else []))
     scripts = {
         "uv": "",
         "date": "echo 2026-12-29T12:40:00Z",
