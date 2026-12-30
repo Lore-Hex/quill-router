@@ -2170,7 +2170,8 @@ a shadow does not do, and step 8's keeps what an unmarked `async-v1`
 settle risks today: the memory handoff's 202, which a crash can lose
 (§4.2). Four things hold the first: the corpus, which runs the new
 path answering and writing; the first size, at which such a fault
-reaches a tenth, with the way back a switch; the daily
+reaches a tenth (or a quarter, where a tenth got next to none), with the
+way back a switch; the daily
 check of the lease's books against the rows (§9), for every settle that
 reached the lease; and §4.6's pages.
 
@@ -2200,8 +2201,8 @@ its own:
   the rest of the rules. The size after it is then a half and not all, and the
   half needs the numbers of a size.
 - **A tenth may get next to none.** One whose step's own settles come to fewer than
-  fifty a day, over twelve hours or more, is far from its hundred and shows nothing
-  meanwhile. One that has more goes on to its hundred. The owner may then put a quarter
+  fifty a day over twelve hours or more, and to fewer than a hundred in all, is far from
+  its hundred and shows nothing meanwhile. One that has more goes on to its hundred. The owner may then put a quarter
   in its place, for a step whose settles the edge only compares. The tenth's window is
   closed off without its numbers, and only if no settle in it ended in any way but the
   usual few. The quarter is then the first size, and begins as any first size does, with

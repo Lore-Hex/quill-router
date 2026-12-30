@@ -5235,19 +5235,20 @@ quarter (`25`), when the owner says so (section 8.1 too). The quarter is no lowe
 is read as any size, and all (`100`) comes next. Three windows are closed off then, each
 by these of the numbered items of "A size is closed off", below:
 
-| Window | S | E | Items | 2's command also takes | 4's command also takes |
-|---|---|---|---|---|---|
-| tenth | the tenth's S | the tenth's E | 1, 2, 3, 4, 5 | `--quiet-tenth` | `--need 0 --short 0` |
-| between | the tenth's E | the quarter's S | 3 | | |
-| quarter | the quarter's S | the quarter's E | 1, 2, 3, 4, 5 | | |
+| Window | S | E | Items | 2's command also takes | 4's command also takes | 4's `--short` |
+|---|---|---|---|---|---|---|
+| tenth | the tenth's S | the tenth's E | 1, 2, 3, 4, 5 | `--quiet-tenth` | `--need 0` | `0` |
+| between | the tenth's E | the quarter's S | 3 | | | |
+| quarter | the quarter's S | the quarter's E | 1, 2, 3, 4, 5 | | | `python_short` |
 
 The tenth's E is twelve hours or more after its S, and before the change merges. With what
 the table adds, the tenth is asked for no numbers, and both commands still have to exit 0:
 nothing that stops a size is in its window, the step's own settles came to fewer than fifty
-a day, no settle ended in any way but the usual few (`not_quiet` names one that did), no
-process was ended by force, and a router reported all the time. A tenth that has more goes
-on to its hundred. If no record was timed between the two, that window is closed off
-from the tenth's S on instead.
+a day and than a hundred in all, no settle ended in any way but the usual few (`not_quiet`
+names one that did), no process was ended by force, and a router reported all the time. Its
+`--short` stays 0 whatever 3 printed, since none of the hundredth is asked for. A tenth that
+has more goes on to its hundred. If 3 refuses the time between the two with `nothing to take
+a hundredth of`, that window is closed off from the tenth's S on instead.
 
 The edge counts a settle as the step's only when it is marked and has a ticket, so none of
 this says whether every request that should be is. That is as with any first size, and one
@@ -5277,8 +5278,8 @@ that does not get its thousand is not closed off.
    What the command does not hold is held here by hand, as in 3 of "Answering
    settles": in what it printed, the `asked.<reason>` of `ends` together are no more
    than one in a hundred of its `answered`, streams and all.
-3. The window's records are closed off by all four numbered steps of "Closing off a
-   day, or a size", with this S and E and, in the third, `--size-end` with E in place
+3. The window's records are closed off by steps 1, 2, 3, 4 of "Closing off a day, or a
+   size", with this S and E and, in the third, `--size-end` with E in place
    of `--day-end`, as "Answering settles" has it. No count of the marked rows is
    taken: 2 has shown the required number of marked settles that do not stream (a
    thousand, or a hundred after a day with `--tenth`).
@@ -5476,12 +5477,17 @@ differences:
 - **Router and settle drain check.** Check `TR_FASTPATH_MESSAGES_PERCENT` and
   `TR_FASTPATH_EDGE_SETTLE_MESSAGES` in place of step 17's two settings in the
   five-service look of "Requests that do not stream".
-- **Gate commands.** Pass `--messages` in place of `--not-streaming` to
-  `comparison_day.py --of settle --size` (`compared` for the percent sizes,
-  `answered` for the edge answer size) and to `close_off.py held-back`. The edge
-  counts these settles in `messages={...}` (never in `not_streaming={...}`), and
-  Python counts step 15's hundredth as `step=15`. In `comparison_day.py` output,
-  check `messages_ends` and `wrong` (`messages.answered`,
+- **Gate commands.** Each takes a flag of this step's:
+
+  | Command | For step 17 | For step 15 |
+  |---|---|---|
+  | `comparison_day.py --of settle --size` | `--not-streaming` | `--messages` |
+  | `close_off.py held-back` | `--not-streaming` | `--messages` |
+
+  The first is given `compared` for the percent sizes and `answered` for the edge
+  answer size, as there. The edge counts these settles in `messages={...}` (never in
+  `not_streaming={...}`), and Python counts step 15's hundredth as `step=15`. In
+  `comparison_day.py` output, check `messages_ends` and `wrong` (`messages.answered`,
   `messages.asked.<reason>`, `compared_beside_the_hundredth`).
 - **Stopping and release floors.** Stopping sets
   `TR_FASTPATH_EDGE_SETTLE_MESSAGES=false` in `scripts/deploy/rollout.sh` and in

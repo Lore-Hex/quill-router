@@ -84,7 +84,7 @@ Both off at first, and then no byte changes on a row, in an answer or in the pol
 | Setting | What it does |
 |---|---|
 | `TR_FASTPATH_MESSAGES_PERCENT` | the workspaces, by their share at step 15, whose messages requests are leased whether they stream or not, freeze their prices, get a ticket where the gateway asks, and are marked, all but a hundredth |
-| `TR_FASTPATH_EDGE_SETTLE_MESSAGES` | the edge answers their settles; without it the edge prices each one with a ticket beside Python and compares |
+| `TR_FASTPATH_EDGE_SETTLE_MESSAGES` | the edge answers their settles; without it the edge prices each marked one with a ticket beside Python and compares |
 
 A percent above 0 needs `TR_FASTPATH_SETTLE_MARK_PERCENT` at 100, as step 17's does, and
 the second needs `TR_FASTPATH_EDGE_SETTLE_PERCENT` at 100. A messages request that does
@@ -98,7 +98,7 @@ not stream is leased with the percent at 0 too, as today.
 2. The gateway asks for tickets. On its own this changes one member of an answer:
    `async_eligible` is `false` where it was absent. It may go out before 1.
 3. The percent, by the sizes of step 17 (its section 5, item 1) and this step's own
-   numbers. The edge compares every settle that has a ticket.
+   numbers. The edge compares every marked settle that has a ticket.
 4. The edge answers.
 
 It is counted apart from step 17, so neither waits for the other. A difference names

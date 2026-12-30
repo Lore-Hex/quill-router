@@ -4542,8 +4542,12 @@ def test_one_that_ended_otherwise_is_no_quiet_tenth(step: int, word: str, known:
 
 def _left_to_the_streams(lines: list[str], word: str) -> list[str]:
     """The lines with this word in the totals alone, as the edge has it of a settle that it did not take for the step's."""
-    changed = [re.sub(rf'( (?:not_streaming|messages)=.*?),"{re.escape(word)}":1}}', r"\1}", line) for line in lines]
-    assert changed != lines and all(line.count(word) == said.count(word) // 2 for line, said in zip(changed, lines, strict=True))
+    def without(said: re.Match[str]) -> str:
+        counts = {name: n for name, n in json.loads(said[2]).items() if name != word}
+        return said[1] + json.dumps(counts, separators=(",", ":"))
+
+    changed = [re.sub(r"( (?:not_streaming|messages)=)(\{[^{}]*\})", without, line) for line in lines]
+    assert changed != lines
     return changed
 
 

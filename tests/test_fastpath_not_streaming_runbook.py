@@ -211,11 +211,11 @@ def _places_in(text: str) -> list[str]:
     return re.findall(r"`(\[(?:'\w+')?\])`", text)
 
 
-def _table(heading: str) -> dict[str, dict[str, str]]:
-    """A part's one table: what each row has under each column's name, by its first cell."""
-    part = SECTION.split(heading, 1)[1].split("\n**", 1)[0]
+def _table(heading: str, section: str = SECTION) -> dict[str, dict[str, str]]:
+    """A part's one table, or a list item's: what each row has under each column's name, by its first cell."""
+    part = re.split(r"\n(?:- )?\*\*", section.split(heading, 1)[1], maxsplit=1)[0]
     head, under, *rows = [[" ".join(cell.split()) for cell in line.strip().strip("|").split("|")]
-                          for line in part.splitlines() if line.startswith("|")]
+                          for line in part.splitlines() if line.lstrip().startswith("|")]
     assert all(re.fullmatch(":?-+:?", cell) for cell in under) and all(len(row) == len(head) for row in (under, *rows))
     found = {row[0]: dict(zip(head[1:], row[1:], strict=True)) for row in rows}
     assert len(found) == len(rows)
@@ -391,56 +391,71 @@ def test_the_tenth_command_accepts_a_hundred_after_a_day(tmp_path: Path) -> None
 QUIET = "**A tenth that gets next to none**"
 
 
-def _routers_said(folder: Path, first: int, until: int) -> None:
-    """A router's lines of a hundredth that had none, every five minutes."""
+def _routers_said(folder: Path, first: int, until: int, **held: int) -> None:
+    """A router's lines every five minutes, and at the end what it held back of the hundredth of `step_17` or `step_15`."""
+    hour = _iso(until - 60 * MINUTE)[:13]
+    totals = {f"{step.replace('_', '=')} admitted={hour}": n for step, n in held.items()}
+    said = [*((at, {}) for at in range(first, until - MINUTE, 5 * MINUTE)), (until - MINUTE, totals)]
     (folder / "held.txt").write_text("".join(
-        f"INFO trusted_router.services.shape_counts metric=settle_held_back process={'ab' * 8} last=0 at_ms={at} totals={{}}\n"
-        for at in range(first, until, 5 * MINUTE)), encoding="utf-8")
+        f"INFO trusted_router.services.shape_counts metric=settle_held_back process={'ab' * 8} last=0 at_ms={at} "
+        f"totals={json.dumps(counts, separators=(',', ':'))}\n" for at, counts in said), encoding="utf-8")
 
 
-def _windows_of_a_quarter() -> list[list[str]]:
-    """The rows of the table: a window, its S and E, its items of the close-off, and what the commands of 2 and 4 also take."""
-    part = SECTION.split(QUIET, 1)[1].split("\n**", 1)[0]
-    rows = [[" ".join(cell.split()) for cell in line.strip().strip("|").split("|")] for line in part.splitlines() if line.startswith("|")]
-    assert rows[0] == ["Window", "S", "E", "Items", "2's command also takes", "4's command also takes"]
-    return rows[2:]
+def _flags_of(step: int) -> dict[str, str]:
+    """By the command of a gate: the flag that step 17's section gives it, and the one to give it for this step."""
+    table = _table("**Gate commands.**", RUNBOOK.split("\n## Claude-style requests (/v1/messages)\n", 1)[1].split("\n## ", 1)[0])
+    commands = {"comparison_day.py --of settle --size": ("--not-streaming", "compared"), "close_off.py held-back": ("held-back",)}
+    assert set(table) == {f"`{command}`" for command in commands}
+    for command, names in commands.items():
+        assert command.split()[0] in _read_of(*names)[1] and table[f"`{command}`"]["For step 17"].strip("`") in _read_of(*names)
+    return {command.split()[0]: table[f"`{command}`"][f"For step {step}"].strip("`") for command in commands}
 
 
 @pytest.mark.parametrize("step", [15, 17])
 def test_the_windows_of_a_quarter_are_read_by_the_commands_with_what_is_written(tmp_path: Path, step: int) -> None:
-    """The tenth got none of the step's: with what its row adds the two commands pass it,
-    and without it neither does. The quarter's adds nothing, so neither passes one that
-    got a tenth's hundred. Step 15's own section says which flag it puts in place of this one's."""
-    messages = " ".join(RUNBOOK.split("\n## Claude-style requests (/v1/messages)\n", 1)[1].split("\n## ", 1)[0].split())
-    [(theirs, ours)] = re.findall(r"`(--[a-z-]+)` in place of `(--[a-z-]+)`", messages)
-    close = _items("**A size is closed off**")
+    """The tenth got none of the step's: with what its row says the two commands pass it. The
+    quarter's row asks a size's numbers, less what Python sent short. Each command takes
+    the flag that the step's own section has for it."""
+    close, flags, rows = _items("**A size is closed off**"), _flags_of(step), _table(QUIET)
     assert "comparison_day.py" in close[2 - 1] and "close_off.py held-back" in close[4 - 1]
-    read, hundredth = ([theirs if step == 15 and word == ours else word for word in _read_of(*names)]
-                       for names in ((ours, "compared"), ("held-back", ours)))
+    read, hundredth = ([flag if word == "--not-streaming" else word for word in _read_of(*names)]
+                       for flag, names in ((flags["comparison_day.py"], ("--not-streaming", "compared")), (flags["close_off.py"], ("held-back",))))
     start, _ = _window_of(read)
     until = start + comparison_day.DAY_MS
     read, hundredth = _with(read, end=_iso(until)), _with(hundredth, to=_iso(until))
-    tenth, _, quarter = _windows_of_a_quarter()
+    member = "messages" if step == 15 else "not_streaming"
 
-    def codes(row: list[str]) -> tuple[int, int]:
-        added = [_apart(shlex.split(cell.strip("`"))) for cell in row[4:]]
-        size, held = _run_in(tmp_path, [*read, *added[0]]), _run_in(tmp_path, [*hundredth, *added[1]])
-        assert json.loads(size.stdout)["messages" if step == 15 else "not_streaming"] == "compared"
-        assert json.loads(held.stdout)["of"] == f"step={step}"
+    def window(compared: int) -> None:
+        _a_window(tmp_path, read, each={"same": compared // 2}, streams={"answered": 9000, "same": 300}, held=0)
+        lines = (tmp_path / "settles.log").read_text(encoding="utf-8")
+        (tmp_path / "settles.log").write_text(lines.replace(" not_streaming=", f" {member}="), encoding="utf-8")
+
+    def codes(window: str, python_short: int) -> tuple[int, int]:
+        row = rows[window]
+        of_2, of_4 = (_apart(shlex.split(row[f"{n}'s command also takes"].strip("`"))) for n in (2, 4))
+        short = {"`0`": "0", "`python_short`": str(python_short)}[row["4's `--short`"]]
+        size, held = _run_in(tmp_path, [*read, *of_2]), _run_in(tmp_path, [*_with(hundredth, short=short), *of_4])
+        # Each flag once: of one that is given twice, which counts is not to be read off the page.
+        assert "--short" not in of_4 and "--need" not in hundredth
+        assert json.loads(size.stdout)[member] == "compared" and json.loads(held.stdout)["of"] == f"step={step}"
         return size.returncode, held.returncode
 
-    _a_window(tmp_path, read, each={"same": 0}, streams={"answered": 9000, "same": 300}, held=0)
+    # None of the step's, and two others that Python sent short.
+    window(0)
     _routers_said(tmp_path, start + 5 * MINUTE, until)
-    assert codes(tenth) == (0, 0) and codes(quarter) == (1, 1)
+    assert codes("tenth", 2) == (0, 0) and codes("quarter", 2) == (1, 1)
     # A hundred, which a tenth with too few is closed off with after a day: too many for the one, too few for the other.
-    _a_window(tmp_path, read, each={"same": 50}, streams={"answered": 9000, "same": 300}, held=0)
-    lines = (tmp_path / "settles.log").read_text(encoding="utf-8")
-    (tmp_path / "settles.log").write_text(lines.replace("not_streaming=", f"{'messages' if step == 15 else 'not_streaming'}="), encoding="utf-8")
+    window(100)
     assert _run_in(tmp_path, [*read, "--tenth"]).returncode == 0
-    assert codes(tenth)[0] == codes(quarter)[0] == 1
+    assert codes("tenth", 0)[0] == codes("quarter", 0)[0] == 1
+    # A size's own numbers: a thousand, and ten of the hundredth when two may be of those sent short.
+    window(1000)
+    for held, code in ((12, 0), (11, 1)):
+        _routers_said(tmp_path, start + 5 * MINUTE, until, **{f"step_{step}": held})
+        assert codes("quarter", 2) == (0, code)
     # A router that says nothing for long still fails the tenth's.
     _routers_said(tmp_path, start + 60 * MINUTE, until)
-    assert codes(tenth)[1] == 1
+    assert codes("tenth", 0)[1] == 1
 
 
 def test_a_quarter_takes_a_quiet_tenths_place_and_leaves_no_record_out(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -448,14 +463,21 @@ def test_a_quarter_takes_a_quiet_tenths_place_and_leaves_no_record_out(monkeypat
     first, following = re.findall(r"\(`(\d+)`\)", part)
     assert (first, following) == ("25", "100")
     assert _published(_start_settings(monkeypatch, **{PERCENT: first})) == {**STREAMS, "fastpath_not_streaming_percent": 25}
-    # Each window begins where the one before it ends, and 3, which closes the records off, is one of each's items.
-    rows = _windows_of_a_quarter()
-    assert [row[0] for row in rows] == ["tenth", "between", "quarter"]
-    assert [row[1] for row in rows[1:]] == [row[2] for row in rows[:-1]]
-    assert (rows[0][1], rows[-1][2]) == ("the tenth's S", "the quarter's E")
-    every = [str(n) for n in range(1, len(_items("**A size is closed off**")) + 1)]
-    assert [row[3].split(", ") for row in rows] == [every, ["3"], every]
-    assert "records are closed off" in _items("**A size is closed off**")[3 - 1]
+    # Each window begins where the one before it ends, and each has 3, which closes its records off by every step there is.
+    rows = _table(QUIET)
+    assert list(rows) == ["tenth", "between", "quarter"]
+    tenth, between, quarter = rows.values()
+    assert (tenth["S"], quarter["E"]) == ("the tenth's S", "the quarter's E")
+    assert (tenth["E"], between["E"]) == (between["S"], quarter["S"]) == ("the tenth's E", "the quarter's S")
+    close = _items("**A size is closed off**")
+    every = ", ".join(str(n) for n in range(1, len(close) + 1))
+    assert [row["Items"] for row in rows.values()] == [every, "3", every]
+    heading = "Closing off a day, or a size"
+    steps = re.findall(r"^(\d+)\. ", RUNBOOK.split(f"\n### {heading}\n", 1)[1].split("\n### ", 1)[0], flags=re.M)
+    assert f'"{heading}"' in close[3 - 1] and re.findall(r"\d+(?:, \d+)+", close[3 - 1]) == [", ".join(steps)]
+    # What the time between is refused with when it has none to take a hundredth of.
+    refused = "nothing to take a hundredth of"
+    assert f"`{refused}`" in " ".join(part.split()) and refused in (ROOT / "scripts/fastpath/close_off.py").read_text(encoding="utf-8")
 
 
 def test_the_hundredth_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:
