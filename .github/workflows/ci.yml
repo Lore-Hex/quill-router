@@ -354,9 +354,16 @@ jobs:
       - name: Wait for the base commit's own ci.yml run to succeed
         run: |
           set -euo pipefail
-          for _ in $(seq 1 300); do
+          # Whole seconds of the runner's uptime, which no clock change moves.
+          uptime_now() {
+            local up rest
+            read -r up rest < "${UPTIME_FILE:-/proc/uptime}"
+            echo "${up%%.*}"
+          }
+          started=$(uptime_now)
+          while [ $(( $(uptime_now) - started )) -lt $(( 75 * 60 )) ]; do
             # One failed read (GitHub answers 502 now and then) is asked again.
-            if ! runs=$(gh api \
+            if ! runs=$(timeout -k 5 25 gh api \
               "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${BASE}&per_page=100" \
               --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | {status, conclusion}]'); then
               echo "::warning title=Base CI::could not read the runs of base ${BASE}; asking again"

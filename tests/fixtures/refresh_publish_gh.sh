@@ -217,6 +217,18 @@ elif [ "${command}" = run ] && [ "${subcommand}" = list ] && [ -n "${commit_arg}
     exit 1
   fi
   answer=$(jq -r "(.main_ci // [{\"status\": \"completed\", \"conclusion\": \"success\", \"event\": \"push\"}]) | ${filter}" "${scenario}")
+  # A merge lands while GitHub answers this listing (`listing_moves_main`), once.
+  if [ "$(jq -r '.listing_moves_main // empty' "${scenario}")" = true ] && [ ! -f "${TMPDIR}/listing-moved" ]; then
+    : > "${TMPDIR}/listing-moved"
+    peer=$(jq -r .advance_main.clone "${scenario}")
+    touch_path=$(jq -r .advance_main.path "${scenario}")
+    "${REAL_GIT}" -C "${peer}" pull -q --ff-only origin main
+    printf 'during the listing\n' >> "${peer}/${touch_path}"
+    "${REAL_GIT}" -C "${peer}" add -- "${touch_path}"
+    "${REAL_GIT}" -C "${peer}" commit -qm "Main update during the listing"
+    "${REAL_GIT}" -C "${peer}" push -q origin HEAD:main
+    "${REAL_GIT}" -C "${peer}" rev-parse HEAD > "${TMPDIR}/main-moved"
+  fi
   record_event main-ci "${commit_arg}" "${answer}"
   printf '%s\n' "${answer}"
 elif [ "${command}" = run ] && [ "${subcommand}" = list ]; then

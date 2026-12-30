@@ -1043,6 +1043,13 @@ jobs:
             run_id=$(jq -er 'select(.event == "push" and .status == "completed" and .attempt == 1 and
               (.conclusion | IN("failure", "cancelled", "timed_out"))) | .databaseId | numbers' <<<"${base_run}") || return 1
             rerun_time_left || return 1
+            # Main may have moved while GitHub answered. Its old head's run is
+            # left alone then: the next round checks the new one.
+            fetch_main
+            if [ "$(git rev-parse origin/main)" != "${PUBLISH_BASE}" ]; then
+              ci_superseded=1
+              return 0
+            fi
             echo "::warning title=Base CI retry::Retrying failed jobs of main CI ${run_id} for ${PUBLISH_BASE}"
             timeout -k 10 120 gh run rerun "${run_id}" --failed --repo "${GITHUB_REPOSITORY}" || \
               echo "::warning::Checking whether the base CI retry started despite the request error"
@@ -1456,6 +1463,10 @@ jobs:
                       if [ -n "${base_only}" ] && ! recover_base_ci; then
                         echo "::error title=Base CI::Cannot safely retry main CI for ${PUBLISH_BASE}; snapshot withheld"
                         exit 1
+                      fi
+                      if [ -n "${ci_superseded}" ]; then
+                        echo "main moved past ${PUBLISH_BASE} before its CI could be retried; checking a fresh round on main"
+                        break
                       fi
                       if [ -z "${base_only}" ] && failure_reproduces "${ci_run_id}"; then
                         echo "::warning title=Snapshot CI failure reproduced::ci run ${ci_run_id} attempt ${attempt} failed tests that fail again offline on ${SNAPSHOT_SHA}; not rerunning them"
