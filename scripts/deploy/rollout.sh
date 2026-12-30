@@ -1050,10 +1050,11 @@ ENV_VARS=(
   # Step 11: of this share of the workspaces the edge answers a marked settle by
   # itself, once the lease's owner has given it the win. One in a hundred of
   # those stays Python's, and is compared. A size is changed here and in
-  # tests/test_fastpath_lists.py together. The way back is "0", deployed to every
-  # region; should the edge's own 5xx roll that deploy back, the settle route goes
-  # to weight 0 first (docs/runbooks/fastpath-deploy.md, "Answering settles", "To
-  # stop").
+  # tests/test_fastpath_lists.py together. The way back is "0", with both answers
+  # below "false" in the same change (no router starts with either on and this
+  # below 100), deployed to every region; should the edge's own 5xx roll that
+  # deploy back, the settle route goes to weight 0 first
+  # (docs/runbooks/fastpath-deploy.md, "Answering settles", "To stop").
   "TR_FASTPATH_EDGE_SETTLE_PERCENT=100"
   # Step 17 (docs/design/fast-admission-not-streaming.md): the edge answers the
   # marked settles of requests that do not stream where step 11 answers streams
