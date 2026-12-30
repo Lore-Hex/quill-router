@@ -85,9 +85,9 @@ Fields, all required:
   ticketed, so the edge passes them. Both members are absent with the switch
   off; null and false are refused.
   Its optional ``image_input`` is ``true`` when ``async_settle_image_input``
-  is on (docs/design/fast-admission-not-streaming.md section 2): a chat or
-  responses request whose ``input_modalities`` name nothing but text and
-  images can get a ticket. Absent when off; null and false are refused.
+  is on (docs/design/fast-admission-not-streaming.md section 2): a chat,
+  responses or messages request whose ``input_modalities`` name nothing but
+  text and images can get a ticket. Absent when off; null and false are refused.
 
 Nineteen top-level fields are optional:
 

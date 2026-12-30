@@ -1399,7 +1399,7 @@ class Settings(BaseSettings):
     async_settle_enabled: bool = False
     # Permit ordinary decide async eligibility; off preserves the previous answer.
     async_settle_decide_route: bool = False
-    # A chat or responses request with an image can get a ticket
+    # A chat, responses or messages request with an image can get a ticket
     # (docs/design/fast-admission-not-streaming.md section 2, "Images"); the edge
     # reads it as the policy's async_settle.image_input. Off, any input_modalities
     # keeps one from a request, as before.

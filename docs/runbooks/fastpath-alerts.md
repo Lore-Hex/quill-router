@@ -593,17 +593,34 @@ many waited to be; a node that is killed first writes no such line. A release fr
 before that line (a9ddb48ee is one) writes the difference only after it has
 looked for the other record, with the members in it.
 
-Any difference, in step 10 or in step 11, blocks the next size and restarts the
+Any difference, in step 10, 11, 15 or 17, blocks the next size and restarts the
 hold (`docs/design/fast-admission-terminals.md` section 8.1). In step 11 that
 is one of the reference hundredth or one of a workspace that the edge does not
-answer yet, which is compared all the same.
+answer yet, which is compared all the same. From step 17's first size on it can
+be a request that does not stream, and from step 15's one of `/v1/messages`.
+
 Read the named authorization row and its lease record by primary key at low
-priority; if step 11 is answering settles and the cause is not immediately
-cleared, stop edge settle answers first, by the whole change that "To stop" in
-"Answering settles" of `fastpath-deploy.md` has, with
-`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` cleared: with
-`TR_FASTPATH_EDGE_SETTLE_PERCENT=0` alone a router does not start while the
-answers of a later step are on. Then add the cause to the synthetic match corpus before restarting the hold.
+priority. The row's `stage_d_reason` says which it is: `ok` for a stream,
+`leased_not_streaming` for a request that does not stream, and `leased_messages` for
+one of `/v1/messages`, whether it streams or not. The settle itself was Python's, since the edge compares none that it answers. But the edge may answer
+others of the same kind with the same fault. So stop those answers first, at once
+while a size is counted, and otherwise if the cause is not cleared at once
+(`fastpath-deploy.md`):
+
+- **A stream**, whoever answered it: "To stop" in "Answering settles", whenever the
+  edge answers any stream's settle, with `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` cleared
+  too. It is one whole change: with `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` alone a router
+  does not start while the answers of a later step are on.
+- **A request that does not stream**: the table at "To stop" in "Requests that do
+  not stream" has the stop for each fault. For one in the marks or in what reads
+  them that is the full one, which sets `TR_FASTPATH_NOT_STREAMING_PERCENT` to `0`.
+  The stop of a stream leaves that share as it is, and customers go on getting
+  the marks.
+- **A `/v1/messages` request**: "Stopping and release floors" in "Claude-style
+  requests (/v1/messages)", which sets `TR_FASTPATH_EDGE_SETTLE_MESSAGES` to `false`
+  and, for a fault in the marks or in what reads them, its share to `0`.
+
+Then add the cause to the synthetic match corpus before restarting the hold.
 
 ## Edge heartbeat differences (`heartbeat_differs`)
 

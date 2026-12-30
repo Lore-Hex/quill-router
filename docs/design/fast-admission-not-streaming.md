@@ -125,8 +125,8 @@ members. A node refuses a policy with a member that it does not know, so no sett
 goes on before every node and every router runs a release with both changes. Then,
 each in production before the next, and none before step 11 answers for all:
 
-1. a tenth, a half, all of the percent, the edge comparing every settle that has a
-   ticket;
+1. a tenth and then all of the percent, with a half between them when the tenth has
+   too few, the edge comparing every settle of a marked one that has a ticket;
 2. images get tickets, and the edge answers a marked stream's with one from then on,
    since step 11 does. Not before 1 is at all: a settle with a ticket that is not
    marked costs Python more commits than one on the older wire, and a marked one

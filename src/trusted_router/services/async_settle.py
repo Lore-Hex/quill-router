@@ -625,8 +625,8 @@ def has_authorize_feature_extras(body: Any) -> bool:
 
 def modalities_keep_a_ticket(body: Any, settings: Settings) -> bool:
     """Whether the request's input_modalities keep a ticket from it. Any that
-    is there does, null too, unless async_settle_image_input is on and a chat or
-    responses request names nothing but text and images: those routes charge the
+    is there does, null too, unless async_settle_image_input is on and a chat,
+    responses or messages request names nothing but text and images: those routes charge the
     tokens that the provider reports, an image's among them, at the endpoint's
     rates, and no settle reads the list."""
     if "input_modalities" not in body.model_fields_set:

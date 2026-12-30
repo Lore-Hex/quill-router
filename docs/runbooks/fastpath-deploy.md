@@ -5141,7 +5141,10 @@ design):
 
 1. `TR_FASTPATH_NOT_STREAMING_PERCENT`, in `scripts/deploy/fastpath_lists.sh`: the
    share of the workspaces whose requests that do not stream are marked so. The
-   edge leaves each of their settles to Python and compares it.
+   edge leaves their settles to Python, and compares each of a marked one that has
+   a ticket. One request in a hundred has its prices frozen and no mark: the edge does
+   not compare it, and the auditor's comparer still does. Nor does the edge compare a
+   settle on the older wire.
 2. `TR_ASYNC_SETTLE_IMAGE_INPUT`, added to `ENV_VARS` in
    `scripts/deploy/rollout.sh` once every workspace is marked so (it is absent
    there today and defaults to `false`): a chat or responses request with an image
@@ -5160,7 +5163,8 @@ design):
 **Before the first size**, all of these hold:
 
 1. Step 11's last size, every workspace, is closed off ("Answering settles"), and
-   no size of another step is under way: a difference is to have one cause.
+   no size of another step is under way: a difference is to have one cause. Step
+   15's alone may be, by "Beside step 17" in "Claude-style requests (/v1/messages)".
 2. The corpus, the calendar and the faults have passed on the releases that run,
    and each shape signature that production counted has its case, by 1 of
    "Answering settles".
@@ -5371,11 +5375,14 @@ release"), between a floor's From and its To.
    `leased_not_streaming`. One that does not cannot settle such a row. Most rows go some
    thirty days after they ended, but one that waits for a dead intent or a quarantined
    settle has no such end (section 7 of the design), so no day comes by itself on
-   which a release from before them could. This exits 0 for a release that reads them:
+   which a release from before them could. A router from before #4050 reads them but
+   for one: an unmarked request of several candidates, whose settle comes on the older
+   wire after its route was held. It waits there for a heartbeat, which one that does
+   not stream never has, and the settle is answered 503. This exits 0 for a release
+   that holds #4050, and so reads them all:
 
    ```bash
-   git grep -qw leased_not_streaming HEAD -- src/trusted_router/stage_d.py \
-     && git grep -qw leased_not_streaming HEAD -- fastpath/internal/gwauth/stage_d.go
+   git merge-base --is-ancestor c0505f352e8698b284cef81f134d6a1139d0e1bc HEAD
    ```
 
 2. The release reads the members of the policy that these settings publish. The first
@@ -5396,7 +5403,9 @@ lease is told `Stream` false and no `Ceiling`, and the edge gives a ticket with 
 request that it leases when the gateway asks for one (`X-TR-Settlement-Mode`). One
 that Python leases itself, since the edge passed it on, is frozen and marked too and
 gets no ticket, as with chat: it settles on the older wire and is in none of the
-edge's counts. Two settings do it, one after the other (section 5 of the design):
+edge's counts. Only a workspace on the operator's overlap list
+(`TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES`) gets tickets with those too. Two
+settings do it, one after the other (section 5 of the design):
 
 1. `TR_FASTPATH_MESSAGES_PERCENT`, in `scripts/deploy/fastpath_lists.sh`: the
    share of workspaces at step 15 whose leased `/v1/messages` requests freeze
@@ -5418,6 +5427,16 @@ differences:
   is `[]`, `['false']` or `['true']`. "Then images" is no part of step 15, and "images
   are live" no condition of its answers: while they are off, a request with an image
   settles on the older wire.
+- **Beside step 17.** A percent of step 15 and one of step 17 may change in one
+  release, or either while the other's size is under way. A difference still has one
+  cause: it names its authorization, whose row says `leased_messages` or
+  `leased_not_streaming`, and each step's comparisons and its hundredth are counted
+  apart. Two that change in one release have the same S and E, and the settles are
+  taken once and read twice, with `--messages` and with `--not-streaming`. Each read
+  holds every settle too, so a fault in either's blocks both. But each has its own
+  thousand and its own ten of the hundredth, and one that is short of them holds back
+  its own next size and not the other's. A fault stops the step that its row names,
+  and both when its cause is in what they share or is not known yet.
 - **Gateway tickets.** The gateway asks for tickets on `/v1/messages` with
   `X-TR-Settlement-Mode: async-v1`. That release may go out before or after the
   router and node release; while the percent is `0`, authorize answers

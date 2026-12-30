@@ -930,9 +930,11 @@ const (
 )
 
 // frozen is whether a settle is billed by the prices frozen when it was let in: a
-// stream's, unless it has a receipt's fee, which they do not price
+// stream's, and a leased request's that does not stream (step 17) or is of
+// /v1/messages (step 15), unless it has a receipt's fee, which they do not price
 // (billing_pricing_snapshot in stage_d.py). At OpenAI's priority tier it is billed
-// by the catalog all the same, though only at an endpoint it was let in to.
+// by the code's own rates all the same (openai_service_tiers.py), though only at an
+// endpoint it was let in to.
 func (c *settleCompare) frozen() bool {
 	reason, _ := c.admission["stage_d_reason"].(string)
 	return (reason == gwauth.StageDOK || gwauth.LeasedSnapshot(reason)) &&
@@ -956,8 +958,10 @@ func endpointOf(model, provider any) any {
 // served by the one that these say (_select_authorized_endpoint).
 //
 // A stream has its prices frozen for each of them, as both write them to the
-// byte, whether or not they come to bill it. Streams are all that Stage A is to
-// take over (fastpath_marks.lease_mark), so the prices of anything else are held
+// byte, whether or not they come to bill it, and so has a leased request that does
+// not stream, once step 17 covers its workspace, and one of /v1/messages, once step
+// 15 does. No other is marked
+// (fastpath_marks.lease_mark), so the prices of anything else are held
 // to Python's row alone: how Python prices its own routes is not compared here.
 func (c *settleCompare) holdCandidates(prefix string) {
 	diffs, auth := &c.diffs, c.admission
