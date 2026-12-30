@@ -8,10 +8,16 @@ nobody had entered yet kept its whole price list as it was: four providers were
 stuck that way on that day, one of them for 1.8 days, each over a single model.
 
 A rise below MAX_CONFIRMED_RATIO is now confirmed when the provider's own price
-API (PRICE_FEEDS) has stated exactly this price for the model in every refresh
-for about three hours. A glitch or a price that jumps for one hour is gone by
-then. A lower price of that provider for the model on OpenRouter stops it, if
-the refresh got one from there.
+API (PRICE_FEEDS) has stated a rise of 2x or more from the published price in
+every refresh for about three hours. A glitch or a price that jumps for one
+hour is no rise by then. The latest price is published. The prices read meanwhile
+need not be equal: some providers move theirs every hour or two, and waiting for
+one exact number held Morph's list all night on 2026-12-30. But the highest has
+to be less than 2x the lowest, the change that needs no approval anyway; one
+that is further away starts the three hours again. So one wrong reading can
+publish only while a real rise is being confirmed, and only below 2x the lowest
+price read for it. A lower price of that
+provider for the model on OpenRouter stops it, if the refresh got one from there.
 
 Everything else waits for a person as before: a price read from a web page (a
 reader that takes the wrong column takes it every hour), one that depends on
@@ -41,7 +47,15 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from scripts.check_price_spike import CACHED_SUFFIX, Change, SpikingRoute, route_provider
+from scripts.check_price_spike import (
+    CACHED_SUFFIX,
+    DEFAULT_SPIKE_RATIO,
+    MAX_CONFIRMED_RATIO,
+    Change,
+    SpikingRoute,
+    rise_ratio,
+    route_provider,
+)
 from scripts.pricing.base import ProviderPricingResult
 from trusted_router.model_aliases import _OPENROUTER_MODEL_ID_ALIASES, _ROUTER_MODEL_ID_ALIASES
 
@@ -49,6 +63,9 @@ from trusted_router.model_aliases import _OPENROUTER_MODEL_ID_ALIASES, _ROUTER_M
 CONFIRM_AFTER = timedelta(hours=2, minutes=30)
 # A longer time between two readings means that a refresh in between read none.
 MAX_GAP = timedelta(minutes=100)
+# Prices read for one rise agree while the highest is less than this many times
+# the lowest: the gate's own limit.
+AGREE_BELOW = Decimal(DEFAULT_SPIKE_RATIO)
 # Prices are read in microdollars per million tokens, and compared per token.
 MICRODOLLARS_PER_M = Decimal(10**12)
 
@@ -62,15 +79,20 @@ PRICE_FEEDS = frozenset({
     "primalabs", "river", "sail_research", "sambanova", "telnyx", "tinfoil", "together", "venice", "wafer", "zero_g",
 })
 
+# A route's price and the published one that it rose from.
+Rise = tuple[str, str, Decimal]
+# The lowest and highest price read for it, since when, and when last.
+Readings = tuple[Decimal, Decimal, datetime, datetime]
+
 
 class PriceRises:
     def __init__(self, listed_models: Iterable[object], directory: Path | None, now: datetime) -> None:
         self._listed = _lowest_listed(listed_models)
         self._directory = directory
         self._now = now
-        # Since when every refresh has read a rise, and when the last one did.
+        # What every refresh has read for a rise, up to the last one.
         self._before = _load(directory / "pending.json") if directory else {}
-        self._pending: dict[Change, tuple[datetime, datetime]] = {}
+        self._pending: dict[Rise, Readings] = {}
         self.confirmed: dict[Change, str] = {}
 
     @classmethod
@@ -96,7 +118,8 @@ class PriceRises:
         return SpikingRoute(route, (*route.reasons, *said), route.rises)
 
     def _waits(self, slug: str, result: ProviderPricingResult, change: Change) -> str | None:
-        route, dim, _old, new = change
+        route, dim, old, new = change
+        rise = route, dim, old
         base = route.removesuffix(CACHED_SUFFIX)
         model_id = base.partition(" [")[0]
         dim = "input_cache_read" if base != route else dim
@@ -106,11 +129,14 @@ class PriceRises:
         if listed is not None and listed < new:
             return f"waits for an approval: OpenRouter lists {listed}"
 
-        since, last = self._before.get(change, (self._now, self._now))
-        if not timedelta(0) <= self._now - last <= MAX_GAP:
-            since = self._now
-        self._pending[change] = since, self._now
+        lowest, highest, since, last = self._before.get(rise, (new, new, self._now, self._now))
+        lowest, highest = min(lowest, new), max(highest, new)
+        if not timedelta(0) <= self._now - last <= MAX_GAP or highest >= AGREE_BELOW * lowest:
+            lowest, highest, since = new, new, self._now
+        self._pending[rise] = lowest, highest, since, self._now
         said = f"its price API has said so since {since:%Y-%m-%dT%H:%MZ}"
+        if lowest != highest:
+            said += f", from {lowest} to {highest}"
         if self._now - since < CONFIRM_AFTER:
             return f"waits about three hours: {said}"
         self.confirmed[change] = said
@@ -122,15 +148,11 @@ class PriceRises:
         if self._directory is None:
             return
         self._directory.mkdir(parents=True, exist_ok=True)
-        (self._directory / "confirmed.json").write_text(
-            json.dumps([_stated(change) for change in sorted(self.confirmed)], indent=2) + "\n", encoding="utf-8")
-        (self._directory / "pending.json").write_text(json.dumps(
-            [[*_stated(change), since.isoformat(), last.isoformat()]
-             for change, (since, last) in sorted(self._pending.items())], indent=2) + "\n", encoding="utf-8")
-
-
-def _stated(change: Change) -> list[str]:
-    return [str(part) for part in change]
+        confirmed = [[str(part) for part in change] for change in sorted(self.confirmed)]
+        pending = [[route, dim, str(old), str(lowest), str(highest), since.isoformat(), last.isoformat()]
+                   for (route, dim, old), (lowest, highest, since, last) in sorted(self._pending.items())]
+        for name, rows in (("confirmed.json", confirmed), ("pending.json", pending)):
+            (self._directory / name).write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
 
 
 def _just_read(result: ProviderPricingResult, model_id: str) -> dict[str, Decimal]:
@@ -190,12 +212,21 @@ def _lowest_listed(models: Iterable[object]) -> dict[tuple[str, str | None, str]
     return lowest
 
 
-def _load(path: Path) -> dict[Change, tuple[datetime, datetime]]:
+def _load(path: Path) -> dict[Rise, Readings]:
+    readings: dict[Rise, Readings] = {}
     try:
-        return {(str(route), str(dim), Decimal(old), Decimal(new)): (_utc(since), _utc(last))
-                for route, dim, old, new, since, last in json.loads(path.read_text(encoding="utf-8"))}
+        for route, dim, old, lowest, highest, since, last in json.loads(path.read_text(encoding="utf-8")):
+            rise = str(route), str(dim), Decimal(old)
+            low, high, start, end = Decimal(lowest), Decimal(highest), _utc(since), _utc(last)
+            # Every price read was a rise that waits here: the gate stops it,
+            # and a person need not approve it.
+            least, most = (rise_ratio(rise[0], rise[2], price) for price in (low, high))
+            if not (least >= DEFAULT_SPIKE_RATIO and most < MAX_CONFIRMED_RATIO and low <= high and start <= end):
+                return {}
+            readings[rise] = low, high, start, end
     except (OSError, ValueError, TypeError, ArithmeticError):
         return {}
+    return readings
 
 
 def _utc(text: str) -> datetime:

@@ -1583,6 +1583,15 @@ class Rise(str):
         return value
 
 
+def rise_ratio(route: str, before: Decimal, now: Decimal) -> Decimal:
+    """How many times the old price the new one is; 0 for most prices that were 0."""
+    if before == 0 and route.endswith(CACHED_SUFFIX):
+        # A customer pays the least charge for cached input that the
+        # provider gives away.
+        return Decimal(_customer_price(int(now * MICRODOLLARS_PER_M))) / _customer_price(0)
+    return now / before if before > 0 else Decimal(0)
+
+
 def _compare(
     route: str, prev: dict[str, str], cur: dict[str, str], spike: Decimal, drop: Decimal,
     confirmed: Collection[Change] | None = None,
@@ -1600,11 +1609,7 @@ def _compare(
     both_zeroed = prev_p > 0 and prev_c > 0 and cur_p == 0 and cur_c == 0
     for dim, prv, curv in (("prompt", prev_p, cur_p), ("completion", prev_c, cur_c)):
         # Literal 2× spike on either dimension.
-        ratio = curv / prv if prv > 0 else Decimal(0)
-        if prv == 0 and route.endswith(CACHED_SUFFIX):
-            # A customer pays the least charge for cached input that the
-            # provider gives away.
-            ratio = Decimal(_customer_price(int(curv * MICRODOLLARS_PER_M))) / _customer_price(0)
+        ratio = rise_ratio(route, prv, curv)
         change = (route, dim, prv, curv)
         if ratio >= spike and not (approved_pair or change in APPROVED_ENDPOINT_PRICE_TRANSITIONS):
             line = f"{route} {dim}: {prv} → {curv} (×{ratio:.2f} ≥ ×{spike})"
