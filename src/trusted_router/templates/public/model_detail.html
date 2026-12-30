@@ -594,8 +594,9 @@ print(response.choices[0].message.content)
   </div>
 </section>
 
-{# The model and its price, for visitors reading below the hero. #}
-{% call signup_bar(name, ".md-hero .md-cta", ".md-code .md-cta, .md-closing, .site-footer") %}
+{# The model and its price, for visitors reading below the hero. Signed-in
+   visitors have no hero button, so the bar waits for the prices instead. #}
+{% call signup_bar(name, ".md-hero .md-stats, .md-hero .md-cta", ".md-code .md-cta, .md-closing, .site-footer") %}
       {# One provider's own prices: the hero's lowest input and lowest output can
          come from two providers. #}
       {% set best = page.launch_offer or page.rows|selectattr("cheapest")|first or page.rows|first %}

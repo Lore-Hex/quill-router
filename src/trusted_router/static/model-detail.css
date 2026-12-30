@@ -269,7 +269,7 @@
 }
 
 /* Signed in, the hero's button would repeat the header's "Console" on the same
- * screen. The page shell sets the class before first paint, so nothing moves. */
+ * screen; the signup bar follows instead. The page shell sets the class before first paint, so nothing moves. */
 html.signed-in .md-hero .md-actions {
   display: none;
 }
