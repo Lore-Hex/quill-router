@@ -96,6 +96,7 @@ def test_a_delisting_after_the_date_takes_no_route_from_settlement(
         {**LYCEUM_ROW, "id": "fixture/embed", "upstream_id": "embed", "model_type": "embedding",
          "endpoints": ["embeddings"], "output_token_price_per_m": 0, "cached_input_token_price_per_m": None},
         {**LYCEUM_ROW, "id": "fixture/unreadable", "upstream_id": "unreadable", "context_length": float("inf")},
+        {**LYCEUM_ROW, "id": "fixture/malformed", "upstream_id": "malformed", "endpoints": 1},
         {**LYCEUM_ROW, "id": "fixture/unpriced", "upstream_id": "unpriced", "input_token_price_per_m": None},
     ]
     del rows[1]["cached_input_token_price_per_m"]
@@ -115,6 +116,28 @@ def test_a_delisting_after_the_date_takes_no_route_from_settlement(
     assert set(kept[0]) == {
         f"{model}@deepinfra/{usage}" for model in (LYCEUM_MODEL, "fixture/embed") for usage in ("prepaid", "byok")
     }
+
+
+def test_a_decision_route_keeps_the_price_its_hold_preserved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    model = "decisionmodelsio-eu/s1-pro-3"
+    provider = "decisionmodelsio-eu"
+    raw = json.loads((catalog_ingest._PROVIDER_MODELS_DIR / f"{provider}.json").read_text())
+    row = next(each for each in raw["models"] if each["id"] == model)
+    sold = {"input_token_price_per_m": 84_000, "output_token_price_per_m": 0}
+    row = {key: value for key, value in row.items() if key not in {
+        "settlement_prices", "decision_contract_hold", "decision_image_input_price_per_m", "missing_since",
+    }} | {"routable": True, "routable_reason": None, **sold}
+    held = {**row, "routable": False, "routable_reason": "decision-fixed-questions-unsupported",
+            "decision_contract_hold": "decision-fixed-questions-unsupported",
+            "input_token_price_per_m": 900_000, "settlement_prices": sold}
+    kept = []
+    for name, each in {"sold": row, "held": held}.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / f"{provider}.json").write_text(json.dumps({**raw, "models": [each]}))
+        kept.append(_retired_routes(tmp_path / name, monkeypatch))
+    assert kept[0] == kept[1] and set(kept[0]) == {f"{model}@{provider}/prepaid"}
 
 
 @pytest.mark.parametrize("fails", [
@@ -144,7 +167,13 @@ def test_an_alias_of_a_retired_route_lets_no_replacement_in(
     stored = STORE.get_gateway_authorization(prior["authorization_id"])
     assert stored is not None
     # Its retirement names moonshotai/Kimi-K2.6, the ID that this one lists.
-    monkeypatch.setattr(stored, "candidate_endpoint_ids", ["moonshotai/kimi-k2.6@nebius/prepaid"])
+    gone = "moonshotai/kimi-k2.6@nebius/prepaid"
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (provider_lifecycle._Retirement(
+        provider="nebius", model_ids=frozenset({"moonshotai/Kimi-K2.6"}), upstream_ids=frozenset(),
+        effective_at=catalog_registry.CATALOG_RESOLVED_AT - timedelta(seconds=1),
+    ),))
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, gone, raising=False)
+    monkeypatch.setattr(stored, "candidate_endpoint_ids", [gone])
     monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
     offered = [(catalog.MODELS[LYCEUM_MODEL], catalog.MODEL_ENDPOINTS[LYCEUM_ENDPOINT])]
     with pytest.raises(HTTPException) as refused:

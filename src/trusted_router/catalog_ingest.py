@@ -1321,16 +1321,32 @@ def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> 
     )
 
 
+def _decision_row_as_sold(row: dict[str, Any]) -> dict[str, Any] | None:
+    """A held decision row at the prices kept for settlement, or None if it has none."""
+    old_prices = row.get("settlement_prices")
+    if (
+        row.get("routable") is not False
+        or row.get("model_type") != "decision"
+        or not isinstance(old_prices, dict)
+        or set(old_prices) != {"input_token_price_per_m", "output_token_price_per_m"}
+    ):
+        return None
+    return {
+        **row, **old_prices, "routable": True,
+        "decision_contract_hold": None, "decision_image_input_price_per_m": None,
+    }
+
+
 def _as_before_retirement(provider_slug: str, row: dict[str, Any], *, ended_by: datetime) -> dict[str, Any] | None:
     """A manifest row whose route had retired by then, as it was while sold, else
     None. Its provider delists it soon after the date, which changes no price
     that it was sold at. A row that the parsers would raise on is left out."""
     model_id = row.get("id")
-    if not isinstance(model_id, str) or not _numbers_are_readable(row):
+    if not isinstance(model_id, str) or not isinstance(row.get("endpoints"), list) or not _numbers_are_readable(row):
         return None
     if not provider_model_retired(provider_slug, model_id, str(row.get("upstream_id") or model_id), at=ended_by):
         return None
-    return {**row, "routable": True, "routable_reason": None}
+    return _decision_row_as_sold(row) or {**row, "routable": True, "routable_reason": None}
 
 
 def _supplemental_provider_models_and_endpoints(
@@ -1495,18 +1511,9 @@ def _supplemental_provider_models_and_endpoints(
             if held_decisions_only:
                 # Separate settlement-only inventory. A failed canary or new
                 # billing contract must not strand already-authorized calls.
-                old_prices = raw_model.get("settlement_prices")
-                if (
-                    raw_model.get("routable") is not False
-                    or raw_model.get("model_type") != "decision"
-                    or not isinstance(old_prices, dict)
-                    or set(old_prices) != {"input_token_price_per_m", "output_token_price_per_m"}
-                ):
+                raw_model = _decision_row_as_sold(raw_model)
+                if raw_model is None:
                     continue
-                raw_model = {
-                    **raw_model, **old_prices, "routable": True,
-                    "decision_contract_hold": None, "decision_image_input_price_per_m": None,
-                }
             # Use the same tariff parser on both sides of a rolling delisting.
             # Archived routes never contribute to the public models or endpoints.
             # An operator's listed hold archives the row too. The listing itself
