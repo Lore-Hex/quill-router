@@ -460,7 +460,7 @@ def host_brand_script(page: str) -> str:
         return ""
     data = json.dumps(hosts, separators=(",", ":")).replace("<", "\\u003c")
     if page == "manage":
-        return ("<script>(()=>{if(" + data + "[location.hostname])location.replace("
+        return ("<script>(()=>{if(location.hostname==='nytex.com'||" + data + "[location.hostname])location.replace("
                 "'https://nytokenexchange.com'+location.pathname+location.search+location.hash)})()</script>")
     names_seller = page in {"buy", "reserved-terms"}
     return (
@@ -485,12 +485,14 @@ def host_brand_script(page: str) -> str:
 
 
 def search_canonical(document: str, market: dict) -> str:
-    """Change only the search canonical; serving URLs and application origins stay put."""
-    domain = market.get("canonical_domain", market["domain"])
-    return document.replace(
-        f'rel="canonical" href="https://{market["domain"]}/',
-        f'rel="canonical" href="https://{domain}/',
-    )
+    """Prefer the public site for discovery and keep private management on its original origin."""
+    if "canonical_domain" not in market:
+        return document
+    public = "https://" + market["canonical_domain"]
+    serving = "https://" + market["domain"]
+    for attr in ('rel="canonical" href="', 'property="og:url" content="', 'href="'):
+        document = document.replace(attr + serving + "/", attr + public + "/")
+    return document.replace('href="/manage-reservation"', f'href="{serving}/manage-reservation"')
 
 
 def render_nyte(
@@ -564,7 +566,7 @@ def render_nyte(
             late_head = f'<link rel="stylesheet" href="/assets/nyte-v2/buy-v3.css?v={buy_v3_version}">' + late_head
     # New York's pages list no other markets; city home pages keep their footer rail.
     market_links = MARKET_RAIL.replace("{{links}}", "".join(
-        '<a data-cta="footer_market" href="https://' + html.escape(other["domain"], quote=True) + '/"'
+        '<a data-cta="footer_market" href="https://' + html.escape(other.get("canonical_domain", other["domain"]), quote=True) + '/"'
         + (' aria-current="page"' if other["slug"] == market["slug"] else '')
         + '>' + html.escape(other["region"]) + '</a>' for other in load_markets()
         # Forwarded markets 301 to New York, so the rail skips them (a city keeps its own entry).

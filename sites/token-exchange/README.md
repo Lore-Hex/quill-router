@@ -5,12 +5,13 @@ Developers and coding agents should use that guide to preserve the approved
 shared design, regional copy, evidence scope and social-image process.
 
 Static enterprise acquisition sites for 13 markets and 31 owned domains.
-The global site is **thetokenexchange.com**; New York is **nytokenexchange.com**.
-`nytex.com` and `www.nytex.com` temporarily redirect (302) to New York, preserving
-the request path and query string. DNS remains in `exchange-nytex-com`;
-retain the Google verification TXT and certificate authorization CNAME there.
-New York continues serving from `nytokenexchange.com`; its HTML canonical tags and sitemap URLs use `nytex.com`. This is a search preference, not a guarantee that Google selects the redirecting domain.
-`markets.json` separates the serving `domain`, optional search `canonical_domain`, and `temporary_aliases` from ordinary permanent aliases.
+The global site is **thetokenexchange.com**; New York serves the same site on **nytex.com** and **nytokenexchange.com**.
+New York's canonical domain serves directly from the same bucket. Its www and
+other aliases redirect permanently to nytex.com, preserving paths and queries.
+Retain the Google verification TXT and certificate authorization CNAME in
+`exchange-nytex-com`. Reservation management stays on nytokenexchange.com with
+noindex and is excluded from the sitemap. Deploy both exchange origins in
+the public app before routing a new canonical domain.
 Its `scope` field records a city, region or global audience. The header market
 picker and footer share one ordered directory and highlight the current market.
 

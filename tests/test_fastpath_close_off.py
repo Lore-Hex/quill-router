@@ -4314,9 +4314,27 @@ def test_windows_size_end_supports_mid_minute_heartbeat_sizes_and_delayed_work(
         ["windows", "--from", s, "--through", r, "--size-end", s, str(wpath)],
         ["windows", "--from", s, "--through", "2026-12-28T11:00:00Z", "--size-end", e, str(wpath)],
         ["windows", "--from", "2026-12-28T10:30:00Z", "--through", r, "--size-end", e, "--of", "100", str(wpath)],
+        # A settle size and a day each ask for a number of their own.
+        ["windows", "--from", "2026-12-28T10:30:00Z", "--through", r, "--of", "100", "--may-be-empty", str(wpath)],
+        ["windows", "--from", "2026-12-28T10:30:00Z", "--through", "2026-12-29T10:45:00Z", "--day-end", "2026-12-29T10:30:00Z",
+         "--may-be-empty", str(wpath)],
     ):
         assert close_off.main(bad_args) == 2
         capsys.readouterr()
+
+
+def test_a_window_that_may_be_empty_is_held_to_all_but_a_number_timed() -> None:
+    """A late one within the window or after its end is a fault with none on time beside it."""
+    def faults(first: dict[str, int], after: dict[str, int], *, may_be_empty: bool = True) -> list[str]:
+        lines = [_window(0, **first), _window(10, **after)]
+        found = close_off.close_windows(
+            close_off.read_windows(lines), start=DAY, through=_at(15), size_end=_at(10), may_be_empty=may_be_empty)
+        return [fault.split(":", 1)[0] for fault in found["faults"]]
+
+    none, one, late = {"settles": 0}, {"settles": 1}, {"settles": 1, "over_30s": 1}
+    assert faults(none, none) == faults(none, one) == faults(one, none) == []
+    assert faults(none, none, may_be_empty=False) == faults(none, one, may_be_empty=False) == ["nothing to take a hundredth of"]
+    assert faults(none, late) == faults(late, none) == ["late is 1 over the windows"]
 
 
 def test_comparison_day_to_heartbeat_apart_round_trip_blocks_swapped_apart_files(

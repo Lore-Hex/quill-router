@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -38,6 +39,7 @@ from tests.test_fastpath_answering_settles_runbook import (
     _value,
     comparison_day,
 )
+from tests.test_fastpath_close_off import _at, _window, _z
 from tests.test_fastpath_lists import env_vars_of
 from tests.test_fastpath_p1 import _source_at
 from tests.test_settle_drain_deploy import router_revision, worker_plan
@@ -210,11 +212,11 @@ def _places_in(text: str) -> list[str]:
     return re.findall(r"`(\[(?:'\w+')?\])`", text)
 
 
-def _table(heading: str) -> dict[str, dict[str, str]]:
-    """A part's one table: what each row has under each column's name, by its first cell."""
-    part = SECTION.split(heading, 1)[1].split("\n**", 1)[0]
+def _table(heading: str, section: str = SECTION) -> dict[str, dict[str, str]]:
+    """A part's one table, or a list item's: what each row has under each column's name, by its first cell."""
+    part = re.split(r"\n(?:- )?\*\*", section.split(heading, 1)[1], maxsplit=1)[0]
     head, under, *rows = [[" ".join(cell.split()) for cell in line.strip().strip("|").split("|")]
-                          for line in part.splitlines() if line.startswith("|")]
+                          for line in part.splitlines() if line.lstrip().startswith("|")]
     assert all(re.fullmatch(":?-+:?", cell) for cell in under) and all(len(row) == len(head) for row in (under, *rows))
     found = {row[0]: dict(zip(head[1:], row[1:], strict=True)) for row in rows}
     assert len(found) == len(rows)
@@ -385,6 +387,143 @@ def test_the_tenth_command_accepts_a_hundred_after_a_day(tmp_path: Path) -> None
     # A shorter one is no tenth.
     short = _with(words, end=_iso(start + comparison_day.DAY_MS - MINUTE), tenth=None)
     assert _run_in(tmp_path, short).returncode == 2
+
+
+QUIET = "**A tenth that gets next to none**"
+
+
+def _routers_said(folder: Path, first: int, until: int, **held: int) -> None:
+    """A router's lines every five minutes, and at the end what it held back of the hundredth of `step_17` or `step_15`."""
+    hour = _iso(until - 60 * MINUTE)[:13]
+    totals = {f"{step.replace('_', '=')} admitted={hour}": n for step, n in held.items()}
+    said = [*((at, {}) for at in range(first, until - MINUTE, 5 * MINUTE)), (until - MINUTE, totals)]
+    (folder / "held.txt").write_text("".join(
+        f"INFO trusted_router.services.shape_counts metric=settle_held_back process={'ab' * 8} last=0 at_ms={at} "
+        f"totals={json.dumps(counts, separators=(',', ':'))}\n" for at, counts in said), encoding="utf-8")
+
+
+def _flags_of(step: int) -> dict[str, str]:
+    """By the command of a gate: the flag that step 17's section gives it, and the one to give it for this step."""
+    table = _table("**Gate commands.**", RUNBOOK.split("\n## Claude-style requests (/v1/messages)\n", 1)[1].split("\n## ", 1)[0])
+    commands = {"comparison_day.py --of settle --size": ("--not-streaming", "compared"), "close_off.py held-back": ("held-back",)}
+    assert set(table) == {f"`{command}`" for command in commands}
+    for command, names in commands.items():
+        assert command.split()[0] in _read_of(*names)[1] and table[f"`{command}`"]["For step 17"].strip("`") in _apart(_read_of(*names))
+    return {command.split()[0]: table[f"`{command}`"][f"For step {step}"].strip("`") for command in commands}
+
+
+@pytest.mark.parametrize("step", [15, 17])
+def test_the_windows_of_a_quarter_are_read_by_the_commands_with_what_is_written(tmp_path: Path, step: int) -> None:
+    """The tenth got none of the step's: with what its row says the two commands pass it. The
+    quarter's row asks a size's numbers, less what Python sent short. Each command takes
+    the flag that the step's own section has for it."""
+    close, flags, rows = _items("**A size is closed off**"), _flags_of(step), _table(QUIET)
+    assert "comparison_day.py" in close[2 - 1] and "close_off.py held-back" in close[4 - 1]
+    read, hundredth = ([flag if word == "--not-streaming" else word for word in _apart(_read_of(*names))]
+                       for flag, names in ((flags["comparison_day.py"], ("--not-streaming", "compared")), (flags["close_off.py"], ("held-back",))))
+    start, _ = _window_of(read)
+    until = start + comparison_day.DAY_MS
+    read, hundredth = _with(read, end=_iso(until)), _with(hundredth, to=_iso(until))
+    member = "messages" if step == 15 else "not_streaming"
+
+    def window(compared: int) -> None:
+        _a_window(tmp_path, read, each={"same": compared // 2}, streams={"answered": 9000, "same": 300}, held=0)
+        lines = (tmp_path / "settles.log").read_text(encoding="utf-8")
+        (tmp_path / "settles.log").write_text(lines.replace(" not_streaming=", f" {member}="), encoding="utf-8")
+
+    def codes(window: str, python_short: int) -> tuple[int, int]:
+        row = rows[window]
+        of_2, of_4 = (_apart(shlex.split(row[f"{n}'s command also takes"].strip("`"))) for n in (2, 4))
+        short = {"`0`": "0", "`python_short`": str(python_short)}[row["4's `--short`"]]
+        size, held = _run_in(tmp_path, [*read, *of_2]), _run_in(tmp_path, [*_with(hundredth, short=short), *of_4])
+        # Each flag once: of one that is given twice, which counts is not to be read off the page.
+        assert "--short" not in of_4 and "--need" not in hundredth
+        assert json.loads(size.stdout)[member] == "compared" and json.loads(held.stdout)["of"] == f"step={step}"
+        return size.returncode, held.returncode
+
+    # None of the step's, and two others that Python sent short.
+    window(0)
+    _routers_said(tmp_path, start + 5 * MINUTE, until)
+    assert codes("tenth", 2) == (0, 0) and codes("quarter", 2) == (1, 1)
+    # A hundred, which a tenth with too few is closed off with after a day: too many for the one, too few for the other.
+    window(100)
+    assert _run_in(tmp_path, [*read, "--tenth"]).returncode == 0
+    assert codes("tenth", 0)[0] == codes("quarter", 0)[0] == 1
+    # A size's own numbers: a thousand, and ten of the hundredth when two may be of those sent short.
+    window(1000)
+    for held, code in ((12, 0), (11, 1)):
+        _routers_said(tmp_path, start + 5 * MINUTE, until, **{f"step_{step}": held})
+        assert codes("quarter", 2) == (0, code)
+    # A router that says nothing for long still fails the tenth's.
+    _routers_said(tmp_path, start + 60 * MINUTE, until)
+    assert codes("tenth", 0)[1] == 1
+
+
+def test_a_quarter_takes_a_quiet_tenths_place_and_leaves_no_record_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    part = SECTION.split(QUIET, 1)[1].split("\n**", 1)[0]
+    first, following = re.findall(r"\(`(\d+)`\)", part)
+    assert (first, following) == ("25", "100")
+    assert _published(_start_settings(monkeypatch, **{PERCENT: first})) == {**STREAMS, "fastpath_not_streaming_percent": 25}
+    # Each window begins where the one before it ends, and each has 3, which closes its records off by every step there is.
+    rows = _table(QUIET)
+    assert list(rows) == ["tenth", "between", "quarter"]
+    tenth, between, quarter = rows.values()
+    assert (tenth["S"], quarter["E"]) == ("the tenth's S", "the quarter's E")
+    assert (tenth["E"], between["E"]) == (between["S"], quarter["S"]) == ("the tenth's E", "the quarter's S")
+    close = _items("**A size is closed off**")
+    every = [str(n) for n in range(1, len(close) + 1)]
+    assert [re.findall(r"\d+", row["Items"]) for row in rows.values()] == [every, ["3"], every]
+    heading = "Closing off a day, or a size"
+    steps = re.findall(r"^(\d+)\. ", RUNBOOK.split(f"\n### {heading}\n", 1)[1].split("\n### ", 1)[0], flags=re.M)
+    [named] = re.findall(r"\bsteps ((?:\d+(?:,? and |, )?)+)", close[3 - 1])
+    assert f'"{heading}"' in close[3 - 1] and re.findall(r"\d+", named) == steps
+
+
+NONE_TIMED = "nothing to take a hundredth of"
+
+
+@pytest.mark.parametrize(("between", "faults"), [
+    ({"settles": 20}, set()),
+    # No full record was timed: none at all, or the load generator's short ones alone. Only a size is asked for one.
+    ({"settles": 0}, set()),
+    ({"settles": 120, "short": 120, "short_load": 120, "short_timed": 120}, set()),
+    # What else can be wrong with it still is, however many were timed in the tenth.
+    ({"settles": 20, "over_30s": 1}, {"late is 1 over the windows"}),
+    ({"settles": 1, "record_missing": 1, "untimed": 1}, {"record_missing=1", "untimed=1", "explain has 1"}),
+    ({"settles": 0, "complete": False}, {"1 windows have no complete line"}),
+])
+def test_the_records_of_each_window_of_a_quarter_are_closed_off_by_its_row(
+    tmp_path: Path, between: dict[str, Any], faults: set[str],
+) -> None:
+    """By the command of "Closing off a day, or a size", with the flag that 3 has in place of its `--day-end`."""
+    closing = RUNBOOK.split("\n### Closing off a day, or a size\n", 1)[1].split("\n### ", 1)[0]
+    # The reader is the last command of its block, which tests/test_fastpath_close_off.py holds as the shell reads it.
+    [block] = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", closing, flags=re.M | re.S) if "--day-end" in block]
+    command = shlex.split(block.replace("\\\n", " ").rsplit("&&", 1)[1])
+    # The two of the reader's flags that 3 names; its third is of the reader of 2.
+    [instead] = set(re.findall(r"`(--[a-z-]+)`", _items("**A size is closed off**")[3 - 1])) - {"--day-end", "--tenth"}
+    # Twelve hours of the tenth, the hour until the quarter's deploy was over, and four of the quarter.
+    at = {"the tenth's S": 0, "the tenth's E": 720, "the quarter's S": 780, "the quarter's E": 1020}
+
+    def closed(window: str, *others: str) -> set[str]:
+        (tmp_path / "windows.txt").write_text("\n".join([*others, *(
+            _window(minutes) for minutes in range(0, 1060, 10) if not any(f"window_start={_z(_at(minutes))} " in line for line in others)
+        )]) + "\n", encoding="utf-8")
+        row = _table(QUIET)[window]
+        start, end = (_z(_at(at[row[name]])) for name in ("S", "E"))
+        words = [instead if word == "--day-end" else word for word in _apart(command)]
+        words = _with(words, **{"from": start, "through": _z(_at(at[row["E"]] + 35)), instead.removeprefix("--"): end})
+        done = _run_in(tmp_path, [*words, *shlex.split(row["3's `windows` also takes"].strip("`"))])
+        found: dict[str, Any] = json.loads(done.stdout)
+        assert (found["size_from"], found["size_end"], done.returncode) == (start, end, bool(found["faults"])), done
+        return {fault.split(":", 1)[0] for fault in found["faults"]}
+
+    hour = [_window(720, **between), *(_window(minutes, settles=0) for minutes in range(730, 780, 10))]
+    assert closed("between", *hour) == faults and closed("quarter", *hour) == set()
+    # A size, the first one or the next, does not close off with none.
+    for window, first, until in (("tenth", 0, 720), ("quarter", 780, 1020)):
+        assert closed(window) == set()
+        assert closed(window, *(_window(minutes, settles=0) for minutes in range(first, until, 10))) == {NONE_TIMED}
 
 
 def test_the_hundredth_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:
