@@ -1182,10 +1182,11 @@ ENV_VARS=(
   "TR_ASYNC_SETTLE_DECIDE_ROUTE=true"
   # Step 17 (docs/design/fast-admission-not-streaming.md, section 5): a chat,
   # responses or messages request with an image can get a ticket as one without
-  # an image can. Only while every workspace's requests that do not stream are
-  # marked (TR_FASTPATH_NOT_STREAMING_PERCENT="100"): a settle with a ticket and
-  # no mark costs Python more commits than one on the older wire. The way back
-  # is "false", deployed to every region: tickets already given keep settling
+  # an image can. Only while the marks of requests that do not stream are at
+  # every workspace (TR_FASTPATH_NOT_STREAMING_PERCENT="100"): a settle with a
+  # ticket and no mark costs Python more commits than one on the older wire.
+  # Changed here and in tests/test_fastpath_lists.py together. The way back is
+  # "false", deployed to every region: tickets already given keep settling
   # (docs/runbooks/fastpath-deploy.md, "Then images" and "To stop").
   "TR_ASYNC_SETTLE_IMAGE_INPUT=true"
   # Purpose signer, design runbook step 2 and the 2026-10-09 decisions: the key
