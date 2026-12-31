@@ -28,7 +28,7 @@ def test_provider_application_collects_complete_integration_and_energy_profile(
         "Downstream inference operators:",
         "Ownership / parent company:",
         "Operational metadata: fields and retention period:",
-        "ZDR terms: policy URL or applicable agreement:",
+        "Public ZDR policy URL (required for ZDR):",
         "ZDR scope: models, tiers, regions, account opt-ins, exceptions:",
         "Dynamic placement and cross-region failover:",
         "Region pinning: exact parameter, values, and guarantee:",
@@ -59,6 +59,9 @@ def test_provider_application_collects_complete_integration_and_energy_profile(
         assert field in application, field
 
     assert "headquarters address is not an inference-location guarantee" in response.text
+    evidence = soup.select_one('[aria-labelledby="provider-evidence-heading"]').get_text(" ", strip=True)
+    assert "To qualify for ZDR, you must link to a public policy" in evidence
+    assert "A private agreement alone is not enough" in evidence
     assert "No training is not the same as zero retention" in response.text
     assert "not the public catalog" in response.text
     assert "Exclude third-party BYOK passthrough" in response.text
@@ -105,6 +108,7 @@ def test_provider_approval_precedes_scoped_pr_and_private_signed_reviews(client:
     for link in section.select('a[href^="#"]'):
         assert soup.find(id=link["href"][1:]), link
     submission = section.select_one("#provider-evidence-list").get_text()
+    assert "Public ZDR policy URL:" in submission
     for field in ("full commit SHA", "full attestation bundle", "per-endpoint verdicts", "Signed receipt"):
         assert field in submission
     prompt = soup.select_one("#provider-review-prompt").get_text()

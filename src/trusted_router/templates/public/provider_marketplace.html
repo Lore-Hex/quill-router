@@ -39,7 +39,7 @@
     <ol class="plain-list">
       <li><strong>Fork <a href="https://github.com/Lore-Hex/quill-router/fork">Lore-Hex/quill-router</a>.</strong> Open a complete pull request against <code>main</code> for your provider only. Include routing, model IDs, capabilities, automatic catalog and pricing refresh, usage accounting, documentation and tests.</li>
       <li><strong>Test end to end.</strong> Run the <a href="#provider-check-heading">provider checker</a> and <a href="https://github.com/Lore-Hex/quill-router/blob/main/AGENTS.md">repository checks</a>. In staging, pin your provider with fallback off. Verify real synthetic requests, streaming where supported, usage and cost. All required CI checks must pass on the submitted commit.</li>
-      <li><strong>Prove each confidential endpoint.</strong> Include zero data retention terms and <a href="#confidential-onboarding">full attestations</a> for every serving path. Test that invalid evidence stops inference.</li>
+      <li><strong>Prove each confidential endpoint.</strong> Link to your public zero data retention (ZDR) policy and provide <a href="#confidential-onboarding">full attestations</a> for every serving path. Test that invalid evidence stops inference.</li>
     </ol>
     <p><a href="https://github.com/Lore-Hex/quill-router/blob/main/.github/PULL_REQUEST_TEMPLATE/new-provider.md">Use the new provider PR template</a>. Keep credentials, private reports and raw evidence out of GitHub.</p>
   </div>
@@ -57,7 +57,8 @@
 PR URL, full commit SHA and passing CI run:
 End-to-end test commands, results and date:
 Each model, endpoint, region and release digest:
-ZDR terms, verifier and full attestation bundle:
+Public ZDR policy URL:
+Verifier and full attestation bundle:
 
 Attach for each of at least two reviewers:
 Actual model ID and per-endpoint verdicts:
@@ -95,7 +96,7 @@ Receipt verification result:</code></pre>
 
 Confirm that the PR adds only this provider. Check discovery, exact pricing, usage, streaming and end-to-end tests with fallback disabled.
 
-For each confidential endpoint, trace the encrypted request and response through every hop. Check ZDR, signed reference measurements, fresh vendor attestations, workload key binding, CPU, all GPUs, switches, replicas, weight integrity and failure tests. Look for plaintext in logs and fallback paths.
+For each confidential endpoint, check that the linked public ZDR policy covers its prompts and outputs. Trace the encrypted request and response through every hop. Check signed reference measurements, fresh vendor attestations, workload key binding, CPU, all GPUs, switches, replicas, weight integrity and failure tests. Look for plaintext in logs and fallback paths.
 
 Give a separate PASS, FAIL or NOT TESTED for each requirement with supporting evidence. State the commit and release in your verdict. Confirm end-to-end confidentiality only if all checks pass. Do not infer a pass from an HTTP 200 or a provider claim. Never request secrets or change production.</code></pre>
       </div>
@@ -189,7 +190,7 @@ Compliance reports:
 Data retention: prompts, outputs, files, caches, logs, backups:
 Operational metadata: fields and retention period:
 Training use: provider and downstream operators:
-ZDR terms: policy URL or applicable agreement:
+Public ZDR policy URL (required for ZDR):
 ZDR scope: models, tiers, regions, account opt-ins, exceptions:
 Deletion process and abuse-monitoring exceptions:
 Serving regions / residency: every inference country or region:
@@ -253,7 +254,7 @@ API key: DO NOT INCLUDE</code></pre>
     <ul class="check-list">
       <li><strong>Content and metadata.</strong> Give retention and deletion rules for prompts, outputs, uploaded files, prompt caches, logs, and backups separately. List retained operational metadata and its retention period.</li>
       <li><strong>Training and exceptions.</strong> Cover your own service and all subprocessors, including abuse monitoring, human access, and opt-in or opt-out settings.</li>
-      <li><strong>Applicable ZDR terms.</strong> Link the inference-specific policy or provide the agreement for our account through an agreed secure channel. Identify covered models, tiers, regions, and required settings. No training is not the same as zero retention.</li>
+      <li><strong>Zero data retention (ZDR).</strong> To qualify for ZDR, you must link to a public policy that explicitly states you do not retain prompts or outputs. A private agreement alone is not enough. Identify the covered models, tiers, regions, and required settings. No training is not the same as zero retention.</li>
       <li><strong>Confidential inference.</strong> Supply verifier instructions, attestation endpoints, source and immutable releases, and expected measurements. Explain encryption-key binding, GPU and downstream verification, and whether operators can access workload memory or keys. SOC 2 or encryption in transit alone does not establish E2EE.</li>
     </ul>
   </div>
