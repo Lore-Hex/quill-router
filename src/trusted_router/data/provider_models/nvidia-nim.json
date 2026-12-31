@@ -2,7 +2,7 @@
   "provider": "nvidia-nim",
   "source": "https://integrate.api.nvidia.com/v1/models",
   "pricing_source": "https://docs.api.nvidia.com/nim/docs/run-anywhere",
-  "generated_at": "2026-12-31T08:46:09Z",
+  "generated_at": "2026-12-31T09:46:54Z",
   "model_count": 137,
   "models": [
     {
@@ -2447,7 +2447,6 @@
       "upstream_id": "thinkingmachines/inkling-2-small",
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "canary_failures": 2,
       "routable": true
     },
     {

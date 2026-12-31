@@ -329,7 +329,7 @@
   ],
   "source": "https://api.arcee.ai/api/v1/models",
   "pricing_source": "https://api.arcee.ai/api/v1/models",
-  "generated_at": "2026-12-31T08:46:08Z",
+  "generated_at": "2026-12-31T09:46:54Z",
   "price_scale": "microdollars_per_million",
   "model_count": 14
 }
