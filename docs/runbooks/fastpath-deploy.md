@@ -5328,7 +5328,8 @@ older wire, and a marked one costs none either way). `TR_ASYNC_SETTLE_IMAGE_INPU
 defaults to `false`, and has no line in `scripts/deploy/rollout.sh` until now, unless
 images were on before and that line says `false`. Give `ENV_VARS` in
 `scripts/deploy/rollout.sh` this exact line, in place of the one that it has, or else
-beside `"TR_ASYNC_SETTLE_DECIDE_ROUTE=true"`, and deploy every region. There may be
+beside `"TR_ASYNC_SETTLE_DECIDE_ROUTE=true"`, and give `tests/test_fastpath_lists.py`
+its value, both in one change, and deploy every region. There may be
 one such line, not two. CI takes it only with
 the percent at `100` and a pinned release that reads `image_input`
 (`tests/test_edge_policy_new_members.py`):
@@ -5389,10 +5390,10 @@ earlier. The settle drain's line has the routers' `TR_FASTPATH_NOT_STREAMING_PER
 and is otherwise as it was.
 
 In a stop of this section each setting goes to its value in the file that 1 to 3 at the
-top name for it, the answers' also where `tests/test_fastpath_lists.py` has it. With its
-line out: taken out of `ENV_VARS`. No deploy may have images on with the marks off
-(section 5 of the design), and CI refuses one: if a full stop has to be more than one
-deploy, images go off first.
+top name for it, the answers' and the images' also where `tests/test_fastpath_lists.py`
+has it. With its line out: taken out of `ENV_VARS`, and there an empty list. No deploy
+may have images on with the marks off (section 5 of the design), and CI refuses one: if
+a full stop has to be more than one deploy, images go off first.
 
 A deploy whose billing gate rolls it back, since the edge itself answers with a 5xx,
 is no stop: then the settle route goes to weight `0` first ("The way back" of

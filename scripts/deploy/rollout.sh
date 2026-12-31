@@ -1185,6 +1185,15 @@ ENV_VARS=(
   # snapshot-sync retry keeps its frozen price (docs/runbook.md, "Decide
   # async settlement").
   "TR_ASYNC_SETTLE_DECIDE_ROUTE=true"
+  # Step 17 (docs/design/fast-admission-not-streaming.md, section 5): a chat,
+  # responses or messages request with an image can get a ticket as one without
+  # an image can. Only while the marks of requests that do not stream are at
+  # every workspace (TR_FASTPATH_NOT_STREAMING_PERCENT="100"): a settle with a
+  # ticket and no mark costs Python more commits than one on the older wire.
+  # Changed here and in tests/test_fastpath_lists.py together. The way back is
+  # "false", deployed to every region: tickets already given keep settling
+  # (docs/runbooks/fastpath-deploy.md, "Then images" and "To stop").
+  "TR_ASYNC_SETTLE_IMAGE_INPUT=true"
   # Purpose signer, design runbook step 2 and the 2026-10-09 decisions: the key
   # file is the Secret Manager mount declared in SECRET_ENVS, pinned as a literal
   # so no revision inherits a path. kid/issuer/audience are the public identity
