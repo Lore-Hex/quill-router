@@ -67,6 +67,7 @@ def _catalogs(*instants: datetime) -> list[dict[str, Any]]:
     return [json.loads(output) for output in outputs]
 
 
+@pytest.mark.live_catalog
 def test_every_dated_retirement_keeps_its_price_for_settlement_only() -> None:
     before, after = _catalogs(
         min(each.effective_at for each in provider_lifecycle.provider_retirements()) - timedelta(days=1),
@@ -144,12 +145,14 @@ def test_a_decision_route_keeps_the_price_its_hold_preserved(
 
 @pytest.mark.parametrize(("change", "price"), [
     ({}, 1), ({"routable": False, "routable_reason": "delisted-upstream"}, 1),
+    ({"routable": False, "routable_reason": "delisted-upstream", "missing_since": "2100-01-01"}, 1),
+    ({"routable": False, "routable_reason": "delisted-upstream", "missing_since": "2020-01-01"}, 2),
     ({"routable": False, "routable_reason": "provider-canary-failed"}, 2),
 ])
 def test_the_price_kept_is_of_the_source_that_sold_the_route(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: dict[str, Any], price: int,
 ) -> None:
-    """The snapshot, when the manifest's own row was on hold."""
+    """The snapshot, when the manifest's own row had stopped selling before the date."""
     _serve(monkeypatch, tmp_path)
     manifest, snapshot = _priced(1), _priced(2)
     _retire(monkeypatch)

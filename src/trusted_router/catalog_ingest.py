@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from typing import Any
 
 from trusted_router import provider_contracts, refreshed_data, tencent_media
@@ -1337,6 +1337,18 @@ def _decision_row_as_sold(row: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _stopped_selling_before_retirement(route: tuple[str, str, str], row: dict[str, Any]) -> bool:
+    if row.get("routable") is not False:
+        return False
+    if row.get("routable_reason") != "delisted-upstream":
+        return True
+    try:
+        gone = date.fromisoformat(str(row.get("missing_since")))
+    except ValueError:
+        return False
+    return not provider_model_retired(*route, at=datetime.combine(gone, time.max, tzinfo=UTC))
+
+
 def _as_before_retirement(
     provider_slug: str, row: dict[str, Any], *, ended_by: datetime, held: bool | None = None,
 ) -> dict[str, Any] | None:
@@ -1344,16 +1356,15 @@ def _as_before_retirement(
     None. Its provider delists it soon after the date, which changes no price
     that it was sold at. A row that the parsers would raise on is left out.
 
-    held, unless None, takes only the rows on hold for another reason than that
-    delisting (True), or only the others (False)."""
-    if held is not None and held is not (
-        row.get("routable") is False and row.get("routable_reason") != "delisted-upstream"
-    ):
-        return None
+    held, unless None, takes only the rows that no longer sold when the date came
+    (True), or only the others (False)."""
     model_id = row.get("id")
     if not isinstance(model_id, str) or not isinstance(row.get("endpoints"), list) or not _numbers_are_readable(row):
         return None
-    if not provider_model_retired(provider_slug, model_id, str(row.get("upstream_id") or model_id), at=ended_by):
+    route = (provider_slug, model_id, str(row.get("upstream_id") or model_id))
+    if not provider_model_retired(*route, at=ended_by):
+        return None
+    if held is not None and held is not _stopped_selling_before_retirement(route, row):
         return None
     return _decision_row_as_sold(row) or {**row, "routable": True, "routable_reason": None}
 

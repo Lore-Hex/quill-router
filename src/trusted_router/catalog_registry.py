@@ -1978,7 +1978,7 @@ def _archive_retired_catalog_rows() -> None:
     before_any = datetime.min.replace(tzinfo=UTC)
     refused = set(_REFUSED_UNPRICED_ROWS)
     # The first to have a route keeps it. A manifest outranks the snapshot, but not
-    # with a row on hold: a route of that name was then sold from the snapshot.
+    # with a row that no longer sold: the snapshot then sold the route.
     readers: tuple[Callable[[], tuple[dict[str, Model], dict[str, ModelEndpoint]]], ...] = (
         lambda: _supplemental_provider_models_and_endpoints(
             at=before_any, ended_by=CATALOG_RESOLVED_AT, ended_held=False),
