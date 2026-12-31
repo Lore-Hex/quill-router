@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 
 from trusted_router import design_billing, fortanix_launch, provider_lifecycle
-from trusted_router.catalog_aliases import consolidate_model_routes
+from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES, consolidate_model_routes
 from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-compat
     _EMBEDDING_SPECS,
     _MODEL_PROVIDER_PRIVACY_OVERRIDES,
@@ -166,9 +166,11 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
 from trusted_router.catalog_deployment import apply_gateway_admission_holds
 from trusted_router.catalog_ingest import (  # noqa: F401 - used by import-time build below
     _AUTHOR_TO_PROVIDER_SLUG,
+    _EXPIRED_PROVIDER_MANIFEST,
     _INGEST_PATH,
     _PROVIDER_DEPRECATED_UPSTREAM_MODELS,
     _PROVIDER_MODELS_DIR,
+    _REFUSED_UNPRICED_ROWS,
     _apply_provider_manifest_expiry,
     _author_provider,
     _build_endpoints,
@@ -1042,7 +1044,9 @@ DELISTED_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {
 # held, so by itself it prices no settlement: a refund charges nothing, and a
 # settlement needs the prices its authorization froze, or its fingerprint of the
 # very price that the row has (stage_d.was_sold_at). Credential-gated chat
-# routes dropped in this region by apply_gateway_admission_holds go here too.
+# routes dropped in this region by apply_gateway_admission_holds go here too, and
+# so does every route, chat or not, that ended on its announced retirement date
+# (_archive_retired): requests authorized before the date finish after it.
 HELD_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {}
 _SUPPLEMENTAL_MODELS, _SUPPLEMENTAL_ENDPOINTS = _supplemental_provider_models_and_endpoints(
     at=CATALOG_RESOLVED_AT, delisted=DELISTED_CHAT_SETTLEMENT_ROUTES,
@@ -1432,11 +1436,13 @@ _VIDEO_MODELS: dict[str, Model] = {
 }
 MODELS.update(_VIDEO_MODELS)
 
+_RETIRED_SPEECH_MODELS: dict[str, Model] = {}
 for _speech in SPEECH_MODELS.values():
     # Speech routes honor scheduled retirements like video routes: a retired
     # single-provider speech model is not listed with a dead route.
-    if provider_model_retired(_speech.provider, _speech.id, _speech.upstream_id, at=CATALOG_RESOLVED_AT):
-        continue
+    _speech_retired = provider_model_retired(
+        _speech.provider, _speech.id, _speech.upstream_id, at=CATALOG_RESOLVED_AT,
+    )
     if _speech.provider == "azure":
         # Foundry chat agreements must not silently extend to Speech preview.
         _MODEL_PROVIDER_PRIVACY_OVERRIDES[(_speech.id, "azure")] = ModelProviderPrivacyOverride(
@@ -1451,7 +1457,7 @@ for _speech in SPEECH_MODELS.values():
             provider_confidential_compute=False, provider_e2ee=False,
             provider_policy="No verified audio-specific retention commitment.", provider_policy_url=_speech.pricing_source,
         )
-    MODELS[_speech.id] = Model(
+    (_RETIRED_SPEECH_MODELS if _speech_retired else MODELS)[_speech.id] = Model(
         id=_speech.id, name=_speech.name, provider=_speech.provider,
         upstream_id=_speech.upstream_id, context_length=8192 if _speech.token_billed else 0,
         supports_chat=False, supports_messages=False,
@@ -1943,6 +1949,40 @@ CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS = {
     identity: endpoint for identity, endpoint in MODEL_ENDPOINTS.items()
     if closed_weight_route_disallowed(endpoint.provider, endpoint.model_id)
 }
+
+
+def _archive_retired(models: dict[str, Model], endpoints: dict[str, ModelEndpoint]) -> None:
+    """Keep the routes among these that have retired by date, for settlement only."""
+    for identity, endpoint in endpoints.items():
+        model = models.get(endpoint.model_id)
+        if model is not None and provider_model_retired(
+            endpoint.provider, endpoint.model_id, endpoint.upstream_id, at=CATALOG_RESOLVED_AT,
+        ):
+            HELD_CHAT_SETTLEMENT_ROUTES.setdefault(
+                identity, (model, replace(endpoint, catalog_valid_until=_EXPIRED_PROVIDER_MANIFEST)),
+            )
+
+
+def _archive_retired_catalog_rows() -> None:
+    """The two catalog readers leave a retired row out, so read them once more as
+    if nothing had retired. A row its provider has since delisted counts too."""
+    before_any = datetime.min.replace(tzinfo=UTC)
+    refused = set(_REFUSED_UNPRICED_ROWS)
+    archived: dict[str, tuple[Model, ModelEndpoint]] = {}
+    _archive_retired(*_supplemental_provider_models_and_endpoints(
+        at=before_any, delisted=archived, held=archived,
+    ))
+    for identity, (model, endpoint) in archived.items():
+        _archive_retired({model.id: model}, {identity: endpoint})
+    _archive_retired(*_ingested_models_and_endpoints(at=before_any))
+    # A retired row without a price is not news.
+    _REFUSED_UNPRICED_ROWS.intersection_update(refused)
+
+
+# Provider manifests outrank the snapshot, and both outrank the static rows.
+_archive_retired_catalog_rows()
+_archive_retired(MODELS, MODEL_ENDPOINTS)
+_archive_retired(_RETIRED_SPEECH_MODELS, _build_endpoints(_RETIRED_SPEECH_MODELS))
 MODEL_ENDPOINTS = _filter_unserved_provider_endpoints(
     MODEL_ENDPOINTS,
     explicit_model_ids=frozenset(_VIDEO_MODELS) | frozenset(SPEECH_MODELS) | frozenset(TRANSCRIPTION_MODELS) | {FETCH_MODEL_ID, design_billing.MODEL},
@@ -2009,6 +2049,13 @@ for _proxy_id, _backing_id in PRIVATE_PROXY_MODEL_TARGETS.items():
 # Copy listing aliases' routes after normalization: reviewed contracts are keyed
 # by the alias's own id, so a copy made earlier lost what they grant (tools).
 consolidate_model_routes(MODELS, MODEL_ENDPOINTS)
+# Requests were authorized on those copies too, so a retired route keeps its own.
+for _model, _endpoint_row in tuple(HELD_CHAT_SETTLEMENT_ROUTES.values()):
+    if (_target := MODEL_LISTING_ALIASES.get(_model.id)) is not None:
+        _archive_retired({_target: replace(_model, id=_target)}, {
+            (_identity := f"{_target}@{_endpoint_row.id.rpartition('@')[2]}"):
+            replace(_endpoint_row, id=_identity, model_id=_target),
+        })
 
 
 def _has_confidential_route(model_id: str) -> bool:
@@ -2153,6 +2200,7 @@ if not provider_model_retired(
     "fortanix", _fortanix_endpoint.model_id, _fortanix_endpoint.upstream_id, at=CATALOG_RESOLVED_AT
 ):
     MODEL_ENDPOINTS[_fortanix_endpoint.id] = _fortanix_endpoint
+_archive_retired(MODELS, {_fortanix_endpoint.id: _fortanix_endpoint})
 
 # A separate public ID keeps historical operator-only requests and benchmarks private.
 _fortanix_public_model = replace(
@@ -2202,11 +2250,14 @@ if not provider_model_retired(
     at=CATALOG_RESOLVED_AT,
 ):
     MODEL_ENDPOINTS[_fortanix_public_endpoint.id] = _fortanix_public_endpoint
+_archive_retired(MODELS, {_fortanix_public_endpoint.id: _fortanix_public_endpoint})
 
 # Rerank inference uses its dedicated authorization resolver. Rerank rows skip
 # the chat build's filters, so apply the scheduled retirements here too.
+_ALL_RERANK_MODELS = _rerank_models()
+_archive_retired(_ALL_RERANK_MODELS, _build_endpoints(_ALL_RERANK_MODELS))
 _RERANK_MODELS = {
-    key: model for key, model in _rerank_models().items()
+    key: model for key, model in _ALL_RERANK_MODELS.items()
     if key not in MODELS
     and not provider_model_retired(model.provider, model.id, model.upstream_id, at=CATALOG_RESOLVED_AT)
 }

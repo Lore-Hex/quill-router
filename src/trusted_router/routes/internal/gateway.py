@@ -166,6 +166,7 @@ from trusted_router.provider_contracts import (
     provider_model_has_private_price_tier_basis,
     provider_model_uses_passthrough_retail_price,
 )
+from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.provider_locations import inference_location_metadata
 from trusted_router.provider_reliability import is_provider_funding_failure
 from trusted_router.receipt_keys import (
@@ -3879,6 +3880,7 @@ def _authorization_endpoint_candidates(
     privacy_excluded = False
     modality_excluded = False
     aligned_excluded = False
+    retired = False
     for endpoint_id in endpoint_ids:
         endpoint = (
             featherless_on_demand.frozen(authorization, endpoint_id)
@@ -3907,6 +3909,11 @@ def _authorization_endpoint_candidates(
         # A retired id can stand for a route with an id of its own. The
         # authorization does not hold that one.
         if available is not None and not (endpoint.id == endpoint_id and available(endpoint)):
+            continue
+        # A replay hands out routes to call. The provider no longer answers on one
+        # that has retired, though a process started before that still lists it.
+        if provider_model_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id):
+            retired = True
             continue
         # A replay never restores a route the request's privacy floor now
         # excludes.
@@ -3963,12 +3970,12 @@ def _authorization_endpoint_candidates(
     if not candidates:
         from trusted_router.catalog_registry import HELD_CHAT_SETTLEMENT_ROUTES
 
-        if any(endpoint_id in HELD_CHAT_SETTLEMENT_ROUTES for endpoint_id in endpoint_ids):
+        if retired or any(endpoint_id in HELD_CHAT_SETTLEMENT_ROUTES for endpoint_id in endpoint_ids):
             # Settlement and refund accept only the routes this authorization
             # holds, so a replay must not hand out a different one.
             raise api_error(
                 409,
-                "This authorization's routes are on hold; retry with a new idempotency key",
+                "This authorization's routes are on hold or retired; retry with a new idempotency key",
                 ErrorType.BAD_REQUEST,
             )
     return candidates or fallback

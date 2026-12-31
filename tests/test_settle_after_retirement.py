@@ -1,0 +1,201 @@
+"""A request authorized before a route's announced retirement date finishes after it.
+
+The catalog leaves a retired route out when it is built, so a process started
+after the date had no endpoint to settle or refund with: the 503 was retried in
+vain and the credit reservation stayed open.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from tests.pinned_manifests import serve_manifest_rows
+from tests.test_settle_endpoint_missing_here import (
+    LYCEUM_ENDPOINT,
+    LYCEUM_MODEL,
+    LYCEUM_ROW,
+    _authorize,
+    _terminal,
+    _unsettled,
+)
+from tests.test_settle_held_chat_routes import _freeze_prices
+from trusted_router import catalog, catalog_ingest, catalog_registry, provider_lifecycle
+from trusted_router.provider_lifecycle import latest_scheduled_cutover
+from trusted_router.storage import STORE
+
+ARGS = {"endpoint_id": LYCEUM_ENDPOINT, "model_id": LYCEUM_MODEL}
+OTHER_ENDPOINT = f"{LYCEUM_MODEL}@novita/prepaid"
+
+# Prints each route sold, and each kept for settlement, with its price.
+_CATALOG = """
+import json
+from trusted_router import catalog_registry as r
+from trusted_router.provider_lifecycle import latest_scheduled_cutover, provider_model_retired
+from trusted_router.stage_d import tariffs
+end = latest_scheduled_cutover()
+kept = {**{key: row[1] for key, row in r.HELD_CHAT_SETTLEMENT_ROUTES.items()}, **r.HELD_PREPAID_SETTLEMENT_ENDPOINTS}
+print(json.dumps({
+    "sold": {key: [tariffs([each]), provider_model_retired(each.provider, each.model_id, each.upstream_id, at=end)]
+             for key, each in r.MODEL_ENDPOINTS.items()},
+    "kept": {key: tariffs([each]) for key, each in kept.items()},
+}))
+"""
+
+
+def _catalogs(*instants: datetime) -> list[dict[str, Any]]:
+    """The catalog that a process started at each instant builds."""
+    running = [subprocess.Popen(  # noqa: S603 - this interpreter, a constant script
+        [sys.executable, "-c", _CATALOG], stdout=subprocess.PIPE, text=True,
+        env={**os.environ, "TR_ENVIRONMENT": "test", "TR_STORAGE_BACKEND": "memory",
+             "TR_LIFECYCLE_CLOCK_OVERRIDE": at.strftime("%Y-%m-%dT%H:%M:%SZ")},
+    ) for at in instants]
+    outputs = [process.communicate()[0] for process in running]
+    assert [process.returncode for process in running] == [0] * len(running)
+    return [json.loads(output) for output in outputs]
+
+
+def test_every_dated_retirement_keeps_its_price_for_settlement_only() -> None:
+    before, after = _catalogs(
+        min(each.effective_at for each in provider_lifecycle.provider_retirements()) - timedelta(days=1),
+        latest_scheduled_cutover() + timedelta(days=1),
+    )
+    retiring = {key: price for key, (price, retires) in before["sold"].items() if retires}
+    assert len(retiring) > 20
+    assert not retiring.keys() & after["sold"].keys()
+    assert {key: after["kept"].get(key) for key in retiring} == retiring
+
+
+def _serve(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
+    serve_manifest_rows(monkeypatch, directory, "lyceum", [LYCEUM_ROW])
+
+
+def _retire(monkeypatch: pytest.MonkeyPatch, provider: str = "lyceum") -> None:
+    retirement = provider_lifecycle._Retirement(
+        provider=provider, model_ids=frozenset({LYCEUM_MODEL}), upstream_ids=frozenset({LYCEUM_MODEL}),
+        effective_at=catalog_registry.CATALOG_RESOLVED_AT - timedelta(seconds=1),
+    )
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (*provider_lifecycle._RETIREMENTS, retirement))
+
+
+def _restart(monkeypatch: pytest.MonkeyPatch, directory: Path, **changes: Any) -> None:
+    """What a process started after the retirement has, by the registry's own code."""
+    manifest = directory / "served_provider_models" / "lyceum.json"
+    raw = json.loads(manifest.read_text())
+    manifest.write_text(json.dumps({**raw, "models": [{**LYCEUM_ROW, **changes}]}))
+    # Today's real catalog may keep this route as delisted, which would settle it too.
+    monkeypatch.setattr(catalog_registry, "DELISTED_CHAT_SETTLEMENT_ROUTES", {})
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, LYCEUM_ENDPOINT)
+    monkeypatch.delitem(catalog.MODELS, LYCEUM_MODEL)
+    with monkeypatch.context() as patch:
+        patch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", manifest.parent)
+        _, sold = catalog_ingest._supplemental_provider_models_and_endpoints(at=catalog_registry.CATALOG_RESOLVED_AT)
+        assert LYCEUM_ENDPOINT not in sold
+        catalog_registry._archive_retired_catalog_rows()
+    assert LYCEUM_ENDPOINT in catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES
+
+
+def _reserved(raw_key: str) -> int:
+    key = STORE.get_key_by_raw(raw_key)
+    assert key is not None
+    money = STORE.credit_money.get(key.workspace_id)
+    return money.reserved_microdollars if money else 0
+
+
+@pytest.mark.parametrize("path", ["settle", "refund"])
+@pytest.mark.parametrize("row", [
+    {}, {"routable": False, "routable_reason": "delisted-upstream", "missing_since": "2026-12-18"},
+], ids=["still-listed", "delisted-since"])
+def test_a_request_finishes_on_a_process_started_after_the_retirement(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    path: str, row: dict[str, Any],
+) -> None:
+    _serve(monkeypatch, tmp_path)
+    reserved = _reserved(inference_key)
+    control = _authorize(client, inference_key, "control", model=LYCEUM_MODEL, provider="lyceum")
+    expected = _terminal(client, control, **ARGS, path=path).json()["data"]["cost_microdollars"]
+    assert (expected > 0) is (path == "settle")
+    prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
+    _retire(monkeypatch)
+    _restart(monkeypatch, tmp_path, **row)
+
+    result = _terminal(client, prior, **ARGS, path=path)
+    assert result.status_code == 200, result.text
+    assert result.json()["data"]["cost_microdollars"] == expected
+    assert _reserved(inference_key) == reserved
+    assert not _unsettled(prior)
+
+
+def test_a_price_changed_since_is_never_charged(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The price frozen at authorization is charged. Without one, a changed price is not."""
+    _serve(monkeypatch, tmp_path)
+    control = _authorize(client, inference_key, "control", model=LYCEUM_MODEL, provider="lyceum")
+    expected = _terminal(client, control, **ARGS).json()["data"]["cost_microdollars"]
+    frozen = _authorize(client, inference_key, "frozen", model=LYCEUM_MODEL, provider="lyceum")
+    prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
+    _freeze_prices(frozen)
+    _retire(monkeypatch)
+    _restart(monkeypatch, tmp_path, input_token_price_per_m=9_000_000)
+    assert _terminal(client, frozen, **ARGS).json()["data"]["cost_microdollars"] == expected
+    assert _terminal(client, prior, **ARGS).status_code == 503
+    assert _unsettled(prior)
+    assert _terminal(client, prior, **ARGS, path="refund").status_code == 200
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_replay_never_hands_out_a_retired_route(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, restarted: bool,
+) -> None:
+    """A process that was already running still lists the route after the date."""
+    _serve(monkeypatch, tmp_path)
+    key = STORE.get_key_by_raw(inference_key)
+    assert key is not None
+    payload = {
+        "api_key_lookup_hash": key.lookup_hash, "idempotency_key": "replayed", "model": LYCEUM_MODEL,
+        "provider": {"only": ["lyceum"], "allow_fallbacks": False},
+        "estimated_input_tokens": 1_000, "max_output_tokens": 200,
+    }
+    first = client.post("/internal/gateway/authorize", json=payload)
+    assert first.status_code == 200, first.text
+    prior = first.json()["data"]
+    _retire(monkeypatch)
+    if restarted:
+        _restart(monkeypatch, tmp_path)
+    replay = client.post("/internal/gateway/authorize", json=payload)
+    assert replay.status_code in ({400, 404, 409, 503} if restarted else {400, 409}), replay.text
+    assert LYCEUM_ENDPOINT not in replay.text
+    assert _unsettled(prior)
+    assert _terminal(client, prior, **ARGS, path="refund").status_code == 200
+
+
+def test_a_replay_keeps_the_routes_that_have_not_retired(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from trusted_router.routes.internal import gateway
+
+    """Its only route retired, it asks for a new request: settlement takes no other."""
+    _serve(monkeypatch, tmp_path / "lyceum")
+    serve_manifest_rows(monkeypatch, tmp_path / "novita", "novita", [LYCEUM_ROW])
+    prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
+    stored = STORE.get_gateway_authorization(prior["authorization_id"])
+    assert stored is not None
+    monkeypatch.setattr(stored, "candidate_endpoint_ids", [LYCEUM_ENDPOINT, OTHER_ENDPOINT])
+    _retire(monkeypatch)
+    offered = gateway._authorization_endpoint_candidates(stored, [])
+    assert [endpoint.id for _, endpoint in offered] == [OTHER_ENDPOINT]
+    monkeypatch.setattr(stored, "candidate_endpoint_ids", [LYCEUM_ENDPOINT])
+    with pytest.raises(HTTPException) as refused:
+        gateway._authorization_endpoint_candidates(stored, offered)
+    assert refused.value.status_code == 409
