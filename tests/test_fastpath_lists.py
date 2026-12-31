@@ -524,6 +524,8 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     each workspace marked is one that the pilot covers and async settle does not
     shadow (docs/design/fast-admission-terminals.md section 4.1)."""
     deployed, settings = _check_deployed_marks_and_step_sizes(monkeypatch, rollout)
+    # Step 17's images: a request with an image can get a ticket as one without can.
+    assert [value for name, value in env_vars_of(rollout) if name == "TR_ASYNC_SETTLE_IMAGE_INPUT"] == ["true"]
     # Step 11: the edge answers the marked settles of every workspace, none of
     # them by name, but for the hundredth that Python answers and it compares.
     assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "100"
