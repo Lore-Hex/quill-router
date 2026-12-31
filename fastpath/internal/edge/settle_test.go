@@ -3303,105 +3303,156 @@ func withRequestID(t *testing.T, c settleVectorCase, id string) settleVectorCase
 	return c
 }
 
+// requestIDForms are the two forms of a record that may stand for each other:
+// neither its generation nor its activity row names a gateway request id, and both
+// name id. It does not matter which of them full is.
+func requestIDForms(t *testing.T, full []byte, id string) (without, with string) {
+	t.Helper()
+	const none = `\"gateway_request_id\":null`
+	given := `\"gateway_request_id\":\"` + id + `\"`
+	without = inRecordRows(string(full), func(rows string) string {
+		rows = strings.ReplaceAll(rows, given, none)
+		if n := strings.Count(rows, none); n != 2 {
+			t.Fatalf("the record says a request id in %d places, want its generation and its activity row: %s", n, full)
+		}
+		return rows
+	})
+	return without, inRecordRows(without, func(rows string) string { return strings.ReplaceAll(rows, none, given) })
+}
+
+// inRecordRows is the record full with its generation and activity row changed,
+// and its authorization before them as it is, whose payload names the id too.
+func inRecordRows(full string, change func(rows string) string) string {
+	at := strings.Index(full, `"generation":{`)
+	return full[:at] + change(full[at:])
+}
+
 // TestSettleRecordsMayDifferInTheRequestID: the edge and Python do not learn in the
 // same moment to write the authorization's gateway_request_id into the generation
 // and the activity row of an async-v1 settle. A record that has it in both and one
 // that has it in neither are the same settle's. Nothing else about it is let by.
 func TestSettleRecordsMayDifferInTheRequestID(t *testing.T) {
-	const none, given = `\"gateway_request_id\":null`, `\"gateway_request_id\":\"rlog_0123456789abcdef0123456789abcdef\"`
 	base := settleVectorNamed(t, "chat_stream_minimal")
-	id := "rlog_0123456789abcdef0123456789abcdef"
-	named := withRequestID(t, base, id)
-
+	const id, another = "rlog_0123456789abcdef0123456789abcdef", "rlog_ffffffffffffffffffffffffffffffff"
+	charge := fmt.Sprintf(`"charge":%d`, base.Expect.Ask.Charge)
 	for _, tc := range []struct {
 		name  string
-		c     settleVectorCase
-		other func(full string) string
+		other func(without, with string) string // Python's record
 		end   string
 	}{
-		{"in neither", named, func(full string) string { return full }, "same"},
-		{"in both", named, func(full string) string { return strings.ReplaceAll(full, none, given) }, "same"},
-		{"in one alone", named, func(full string) string { return strings.Replace(full, none, given, 1) }, "differs"},
-		{"another's", named, func(full string) string {
-			return strings.ReplaceAll(full, none, strings.Replace(given, "rlog_0", "rlog_1", 1))
+		{"in neither", func(without, _ string) string { return without }, "same"},
+		{"in both", func(_, with string) string { return with }, "same"},
+		{"another's", func(_, with string) string {
+			return inRecordRows(with, func(rows string) string { return strings.ReplaceAll(rows, id, another) })
 		}, "differs"},
-		{"in both, and another charge", named, func(full string) string {
-			return strings.Replace(strings.ReplaceAll(full, none, given), `"charge":200`, `"charge":201`, 1)
-		}, "differs"},
-		{"in both, and the authorization has none", base, func(full string) string { return strings.ReplaceAll(full, none, given) }, "differs"},
+		{"in both, and another charge", func(_, with string) string { return strings.Replace(with, charge, charge+"0", 1) }, "differs"},
+		{"in neither, and another charge", func(without, _ string) string { return strings.Replace(without, charge, charge+"0", 1) }, "differs"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
-				row, _, ours, _ := withSealedEnvelope(t, tc.c, "lease-request-id")
-				if n := strings.Count(string(ours), none); n != 2 {
-					t.Fatalf("our record has no id in %d places, want its generation and its activity row: %s", n, ours)
-				}
-				theirs := tc.other(string(ours))
-				if (theirs == string(ours)) != (tc.name == "in neither") {
+				c := withRequestID(t, base, id)
+				row, _, ours, _ := withSealedEnvelope(t, c, "lease-request-id")
+				without, with := requestIDForms(t, ours, id)
+				theirs := tc.other(without, with)
+				if tc.end == "differs" && (theirs == without || theirs == with) {
 					t.Fatal("the other record is not the one meant")
 				}
 				digest := sha256.Sum256([]byte(theirs))
-				h := newSettleHarness(t, tc.c, nil, nil, nil)
+				h := newSettleHarness(t, c, nil, nil, nil)
 				h.rows.by[row.AuthorizationID] = row
 				h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
 					return frontdoor.DispositionAnswer{Status: frontdoor.Settled, Outcome: "settled",
-						Cost: tc.c.Expect.Ask.Charge, CostKnown: true, Digest: digest[:]}
+						Cost: c.Expect.Ask.Charge, CostKnown: true, Digest: digest[:]}
 				}
-				h.post(t, tc.c.Body, nil)
+				h.post(t, c.Body, nil)
 				h.waitInflight()
 				ended, lines := h.assertPairs(t), h.linesWith(settleDiffPrefix)
 				if ended[0]["end"] != tc.end || (len(lines) > 0) != (tc.end == "differs") {
 					t.Fatalf("ended %+v with the lines %v, want %s", ended, lines, tc.end)
 				}
-				// Whichever of the two learns it first.
-				if back := otherRequestIDDigest([]byte(theirs)); tc.name == "in both" {
-					want := sha256.Sum256(ours)
-					if !bytes.Equal(back, want[:]) {
-						t.Fatal("a record with the id is not taken for one without")
-					}
-				}
 			})
 		})
 	}
-	// Whatever else a record holds is written again as it was.
+}
+
+// The same rule, from either side: whichever of the two forms the edge's own
+// record has. Each has the other, and a record that is neither has none.
+func TestOtherRequestIDDigest(t *testing.T) {
+	const id, another = "rlog_fedcba9876543210fedcba9876543210", "rlog_ffffffffffffffffffffffffffffffff"
+	is := func(got []byte, want string) bool {
+		digest := sha256.Sum256([]byte(want))
+		return bytes.Equal(got, digest[:])
+	}
 	held := 0
 	for _, c := range settleVectors(t) {
-		if c.Expect.Ask == nil {
+		if c.Expect.Ask == nil || c.Settle == nil {
 			continue
 		}
 		c = withRequestID(t, c, id)
-		parsed, why := asyncsettle.Read([]byte(c.Body), c.Rules.toAsyncRules(), c.Now)
+		settle := c.Settle.toAsyncSettle()
+		ask, why := asyncsettle.Compose(&settle, c.Row.toSettleRow(t), c.ProviderName)
 		if why != asyncsettle.ReasonNone {
 			t.Fatalf("%s: %s", c.Name, why)
 		}
-		ask, why := asyncsettle.Compose(parsed, c.Row.toSettleRow(t), c.ProviderName)
-		if why != asyncsettle.ReasonNone {
-			t.Fatalf("%s: %s", c.Name, why)
-		}
-		full := string(ask.Settle.Full)
-		theirs := strings.ReplaceAll(full, none, given)
-		want := sha256.Sum256([]byte(theirs))
-		if strings.Count(full, none) != 2 || !bytes.Equal(otherRequestIDDigest(ask.Settle.Full), want[:]) {
-			t.Errorf("%s: its record with the id is not known as the same settle's", c.Name)
+		without, with := requestIDForms(t, ask.Settle.Full, id)
+		if !is(otherRequestIDDigest([]byte(without)), with) || !is(otherRequestIDDigest([]byte(with)), without) {
+			t.Errorf("%s: the two forms of its record are not known as the same settle's", c.Name)
 		}
 		held++
 	}
 	if held < 50 {
 		t.Fatalf("%d shared settles have a record, want 50 or more", held)
 	}
-	_, _, ours, _ := withSealedEnvelope(t, named, "lease-request-id")
+
+	_, _, ours, _ := withSealedEnvelope(t, withRequestID(t, settleVectorNamed(t, "chat_stream_minimal"), id), "lease-request-id")
+	without, with := requestIDForms(t, ours, id)
 	accented := func(full string) string { return strings.Replace(full, `"kind":"settle"`, `"kind":"s\u00e9ttle"`, 1) }
-	want := sha256.Sum256([]byte(accented(strings.ReplaceAll(string(ours), none, given))))
-	if !bytes.Equal(otherRequestIDDigest([]byte(accented(string(ours)))), want[:]) {
+	if accented(with) == with || !is(otherRequestIDDigest([]byte(accented(without))), accented(with)) {
 		t.Error("a letter that is not ASCII is not written as Python writes it")
 	}
-	if _, _, ours, _ := withSealedEnvelope(t, base, "lease-request-id"); otherRequestIDDigest(ours) != nil {
-		t.Error("a record whose authorization has no id has another")
+	const none = `\"gateway_request_id\":null`
+	given := `\"gateway_request_id\":\"` + id + `\"`
+	// The rows with old replaced by new in the first of the two, the last, or both.
+	put := func(full, which, old, new string) string {
+		return inRecordRows(full, func(rows string) string {
+			first, last := strings.Index(rows, old), strings.LastIndex(rows, old)
+			if first < 0 || first == last {
+				t.Fatalf("%q is not in both rows", old)
+			}
+			if which != "first" {
+				rows = rows[:last] + new + rows[last+len(old):]
+			}
+			if which != "last" {
+				rows = rows[:first] + new + rows[first+len(old):]
+			}
+			return rows
+		})
 	}
-	for _, broken := range []string{"", "{}", `{"authorization":{"gateway_request_id":"` + id + `"}}`,
-		`{"authorization":{"gateway_request_id":"` + id + `"},"generation":{"payload":"{}"},"activity":{"payload":"{}"}}`} {
-		if got := otherRequestIDDigest([]byte(broken)); got != nil {
-			t.Errorf("%q has the other record %x", broken, got)
+	others := strings.Replace(given, id, another, 1)
+	for name, full := range map[string]string{
+		"the first row alone names it":      put(without, "first", none, given),
+		"the last row alone names it":       put(without, "last", none, given),
+		"both name another's":               put(with, "both", given, others),
+		"the first row names another's":     put(with, "first", given, others),
+		"the last row names another's":      put(with, "last", given, others),
+		"another's and none":                put(without, "first", none, others),
+		"none and another's":                put(without, "last", none, others),
+		"both name no text":                 put(without, "both", none, `\"gateway_request_id\":7`),
+		"both name an empty one":            put(without, "both", none, `\"gateway_request_id\":\"\"`),
+		"the first row says nothing of one": put(without, "first", none, `\"gateway_request\":null`),
+		"the last row says nothing of one":  put(without, "last", none, `\"gateway_request\":null`),
+		"a row is no JSON":                  put(without, "last", none, `gateway_request_id`),
+		"the authorization has none":        strings.Replace(without, `"gateway_request_id":"`+id+`"`, `"gateway_request_id":null`, 1),
+		"the authorization's is empty":      strings.Replace(without, `"gateway_request_id":"`+id+`"`, `"gateway_request_id":""`, 1),
+		"it is cut off":                     without[:len(without)-1],
+		"it is no record":                   `{"authorization":{"gateway_request_id":"` + id + `"}}`,
+		"it is nothing":                     "",
+	} {
+		if full == without || full == with {
+			t.Fatalf("%s: the record is not the one meant", name)
+		}
+		if got := otherRequestIDDigest([]byte(full)); got != nil {
+			t.Errorf("%s: it has another form", name)
 		}
 	}
 }

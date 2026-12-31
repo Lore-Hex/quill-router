@@ -492,8 +492,8 @@ func (s *settles) compareWinner(job *settleJob, authID string, pyStatus int, ask
 // full's do not, or do not where full's do. An async-v1 settle has no id of its
 // own, so both used to be written without the one that the authorization has.
 // Python and the edge do not learn to write it in the same moment, and which of
-// the two a record says decides nothing. Nil if the authorization has none, or
-// full is not such a record.
+// the two a record says decides nothing. Nil if the authorization has none, or if
+// full's two rows don't both name that one or both name none.
 func otherRequestIDDigest(full []byte) []byte {
 	tree, err := pyjson.Decode(full)
 	top, _ := tree.(pyjson.Object)
@@ -502,7 +502,8 @@ func otherRequestIDDigest(full []byte) []byte {
 	if err != nil || id == "" {
 		return nil
 	}
-	for _, name := range []string{"generation", "activity"} {
+	var has, other any = nil, id
+	for i, name := range []string{"generation", "activity"} {
 		event, _ := memberOf(top, name).(pyjson.Object)
 		text, _ := memberOf(event, "payload").(string)
 		tree, err := pyjson.Decode([]byte(text))
@@ -511,22 +512,24 @@ func otherRequestIDDigest(full []byte) []byte {
 		if err != nil || at < 0 {
 			return nil
 		}
-		if payload[at].Value == nil {
-			payload[at].Value = id
-		} else {
-			payload[at].Value = nil
+		if i == 0 && payload[at].Value == other {
+			has, other = other, has
 		}
+		if payload[at].Value != has {
+			return nil
+		}
+		payload[at].Value = other
 		written, err := pyjson.Canonical(payload)
 		if err != nil {
 			return nil
 		}
 		event[slices.IndexFunc(event, func(m pyjson.Member) bool { return m.Key == "payload" })].Value = string(written)
 	}
-	other, err := pyjson.Dumps(top, pyjson.Options{EnsureASCII: true})
+	written, err := pyjson.Dumps(top, pyjson.Options{EnsureASCII: true})
 	if err != nil {
 		return nil
 	}
-	digest := sha256.Sum256(other)
+	digest := sha256.Sum256(written)
 	return digest[:]
 }
 
