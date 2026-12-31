@@ -12,8 +12,7 @@
       "id": "lebrel/deepseek--deepseek-v4-pro",
       "upstream_id": "deepseek/deepseek-v4-pro",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "lebrel/deepseek--deepseek-v4.1-flash",
@@ -26,8 +25,7 @@
       "id": "lebrel/deepseek--deepseek-v4.1-flash",
       "upstream_id": "deepseek/deepseek-v4.1-flash",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "Lebrel DeepSeek V4.1 Flash Uncensored",
@@ -66,8 +64,7 @@
       "id": "lebrel/moonshotai--kimi-k3",
       "upstream_id": "moonshotai/kimi-k3",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "lebrel/moonshotai--kimi-k3.1-pro",
@@ -80,8 +77,7 @@
       "id": "lebrel/moonshotai--kimi-k3.1-pro",
       "upstream_id": "moonshotai/kimi-k3.1-pro",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "lebrel/qwen--qwen3.8-flash",
@@ -94,8 +90,7 @@
       "id": "lebrel/qwen--qwen3.8-flash",
       "upstream_id": "qwen/qwen3.8-flash",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "lebrel/qwen--qwen3.8-max",
@@ -108,8 +103,7 @@
       "id": "lebrel/qwen--qwen3.8-max",
       "upstream_id": "qwen/qwen3.8-max",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "lebrel/qwen--qwen4-max",
@@ -122,8 +116,7 @@
       "id": "lebrel/qwen--qwen4-max",
       "upstream_id": "qwen/qwen4-max",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "lebrel/z-ai--glm-5.3",
@@ -136,8 +129,7 @@
       "id": "lebrel/z-ai--glm-5.3",
       "upstream_id": "z-ai/glm-5.3",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "lebrel/z-ai--glm-5.3-flash",
@@ -150,8 +142,7 @@
       "id": "lebrel/z-ai--glm-5.3-flash",
       "upstream_id": "z-ai/glm-5.3-flash",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "lebrel/z-ai--glm-5.4",
@@ -164,13 +155,12 @@
       "id": "lebrel/z-ai--glm-5.4",
       "upstream_id": "z-ai/glm-5.4",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     }
   ],
   "source": "https://attested.lebrel.ai/v1/models",
   "pricing_source": "https://lebrel.ai/pricing",
-  "generated_at": "2026-12-31T00:53:24Z",
+  "generated_at": "2026-12-31T01:07:54Z",
   "price_scale": "microdollars_per_million",
   "model_count": 11
 }

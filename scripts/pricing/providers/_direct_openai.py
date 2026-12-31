@@ -185,6 +185,9 @@ class DirectOpenAIProvider:
         self._fetched = True
         return result
 
+    def _canary_options(self, native_id: str) -> dict[str, Any]:
+        return {"extra_body": self.spec.canary_extra_body}
+
     def _price_rows(
         self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
     ) -> ProviderPricingResult:
@@ -279,8 +282,8 @@ class DirectOpenAIProvider:
                     **({"stop_on_rate_limit": True} if limit is not None else {}),
                     **({"require_visible_content": True} if self.spec.canary_require_visible_content else {}),
                     endpoint_path=self.spec.canary_endpoint_path,
-                    extra_body=self.spec.canary_extra_body,
                     prompt=self.spec.canary_prompt,
+                    **self._canary_options(self.upstream_id_map[model_id]),
                 )
                 if passed and self.spec.stream_check is not None:
                     passed = self.spec.stream_check(

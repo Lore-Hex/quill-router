@@ -151,6 +151,11 @@ def verified_stream(
         event = json.loads(data)
         if not isinstance(event, dict) or "error" in event:
             return False
+        if exact_edition and any(
+            not isinstance(obj, dict) or obj.get("usage_estimated", False) is not False
+            for obj in (event, event.get("ou") or {}, event.get("usage") or {})
+        ):
+            return False
         if exact_edition and event.get("model") != model:
             if not (stopped and "model" not in event and not event.get("choices") and event.get("usage")):
                 return False

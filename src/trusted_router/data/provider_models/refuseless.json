@@ -12,33 +12,59 @@
       "id": "refuseless/deepseek-v4.1-flash-1214",
       "upstream_id": "deepseek-v4.1-flash-1214",
       "routable": false,
-      "routable_reason": "awaiting-price"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "refuseless/deepseek-v4.1-flash-abliterated",
+      "display_name": "deepseek-v4.1-flash-abliterated",
       "title": "deepseek-v4.1-flash-abliterated",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "refuseless/deepseek-v4.1-flash-abliterated",
       "upstream_id": "deepseek-v4.1-flash-abliterated",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 380000,
+      "cached_input_token_price_per_m": 13000
     },
     {
-      "display_name": "refuseless/deepseek-v4.1-flash-abliterated-fast",
+      "display_name": "deepseek-v4.1-flash-abliterated-fast",
       "title": "deepseek-v4.1-flash-abliterated-fast",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "refuseless/deepseek-v4.1-flash-abliterated-fast",
       "upstream_id": "deepseek-v4.1-flash-abliterated-fast",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 450000,
+      "cached_input_token_price_per_m": 25000
     },
     {
       "display_name": "refuseless/deepseek-v4.1-flash-fast",
@@ -51,7 +77,7 @@
       "id": "refuseless/deepseek-v4.1-flash-fast",
       "upstream_id": "deepseek-v4.1-flash-fast",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "refuseless/ergo-1.0",
@@ -64,20 +90,33 @@
       "id": "refuseless/ergo-1.0",
       "upstream_id": "ergo-1.0",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "refuseless/glm-5.3-abliterated",
+      "display_name": "glm-5.3-abliterated",
       "title": "glm-5.3-abliterated",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "refuseless/glm-5.3-abliterated",
       "upstream_id": "glm-5.3-abliterated",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 2000000,
+      "cached_input_token_price_per_m": 150000
     },
     {
       "display_name": "GLM 5.3 Flash Abliterated",
@@ -106,17 +145,30 @@
       "cached_input_token_price_per_m": 25000
     },
     {
-      "display_name": "refuseless/glm-5.4-abliterated",
+      "display_name": "glm-5.4-abliterated",
       "title": "glm-5.4-abliterated",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "refuseless/glm-5.4-abliterated",
       "upstream_id": "glm-5.4-abliterated",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 2000000,
+      "cached_input_token_price_per_m": 150000
     },
     {
       "display_name": "refuseless/kimi-3.1-pro-fast",
@@ -129,7 +181,7 @@
       "id": "refuseless/kimi-3.1-pro-fast",
       "upstream_id": "kimi-3.1-pro-fast",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "refuseless/kimi-k3.1-pro",
@@ -142,20 +194,33 @@
       "id": "refuseless/kimi-k3.1-pro",
       "upstream_id": "kimi-k3.1-pro",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "refuseless/kimi-k3.1-pro-abliterated",
+      "display_name": "kimi-k3.1-pro-abliterated",
       "title": "kimi-k3.1-pro-abliterated",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "refuseless/kimi-k3.1-pro-abliterated",
       "upstream_id": "kimi-k3.1-pro-abliterated",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 2800000,
+      "cached_input_token_price_per_m": 140000
     },
     {
       "display_name": "refuseless/minimax-m3.1-flash",
@@ -168,25 +233,38 @@
       "id": "refuseless/minimax-m3.1-flash",
       "upstream_id": "minimax-m3.1-flash",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "refuseless/qwen4-35b-abliterated",
+      "display_name": "qwen4-35b-abliterated",
       "title": "qwen4-35b-abliterated",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "refuseless/qwen4-35b-abliterated",
       "upstream_id": "qwen4-35b-abliterated",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 160000,
+      "cached_input_token_price_per_m": 8500
     }
   ],
   "source": "https://api.refuseless.com/v1/models",
   "pricing_source": "https://api.refuseless.com/v1/models",
-  "generated_at": "2026-12-31T00:53:24Z",
+  "generated_at": "2026-12-31T01:07:53Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }

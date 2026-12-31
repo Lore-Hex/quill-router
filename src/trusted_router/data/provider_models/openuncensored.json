@@ -12,8 +12,7 @@
       "id": "openuncensored/abliterated-large-flash",
       "upstream_id": "abliterated-large-flash",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/abliterated-large-v2",
@@ -26,8 +25,7 @@
       "id": "openuncensored/abliterated-large-v2",
       "upstream_id": "abliterated-large-v2",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/abliterated-model",
@@ -40,8 +38,7 @@
       "id": "openuncensored/abliterated-model",
       "upstream_id": "abliterated-model",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/aion-labs-aion-3-0",
@@ -54,8 +51,7 @@
       "id": "openuncensored/aion-labs-aion-3-0",
       "upstream_id": "aion-labs-aion-3-0",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/aion-labs-aion-3-0-mini",
@@ -68,8 +64,7 @@
       "id": "openuncensored/aion-labs-aion-3-0-mini",
       "upstream_id": "aion-labs-aion-3-0-mini",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/aion-labs-aion-3-5",
@@ -82,8 +77,7 @@
       "id": "openuncensored/aion-labs-aion-3-5",
       "upstream_id": "aion-labs-aion-3-5",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/aion-labs-aion-3-5-mini",
@@ -96,8 +90,7 @@
       "id": "openuncensored/aion-labs-aion-3-5-mini",
       "upstream_id": "aion-labs-aion-3-5-mini",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/aion-rp-llama-3.1-8b",
@@ -110,8 +103,7 @@
       "id": "openuncensored/aion-rp-llama-3.1-8b",
       "upstream_id": "aion-rp-llama-3.1-8b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/cyberheabsy",
@@ -124,8 +116,7 @@
       "id": "openuncensored/cyberheabsy",
       "upstream_id": "cyberheabsy",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/cydonia-24b-v4.1",
@@ -138,8 +129,7 @@
       "id": "openuncensored/cydonia-24b-v4.1",
       "upstream_id": "cydonia-24b-v4.1",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/deepseek-r1-distill-qwen-32b-abliterated",
@@ -152,34 +142,57 @@
       "id": "openuncensored/deepseek-r1-distill-qwen-32b-abliterated",
       "upstream_id": "deepseek-r1-distill-qwen-32b-abliterated",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "openuncensored/deepseek-rsi",
+      "display_name": "deepseek-rsi",
       "title": "deepseek-rsi",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/deepseek-rsi",
       "upstream_id": "deepseek-rsi",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1500000,
+      "cached_input_token_price_per_m": 20000
     },
     {
-      "display_name": "openuncensored/deepseek-rsi-thinking",
+      "display_name": "deepseek-rsi-thinking",
       "title": "deepseek-rsi-thinking",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/deepseek-rsi-thinking",
       "upstream_id": "deepseek-rsi-thinking",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1500000,
+      "cached_input_token_price_per_m": 20000
     },
     {
       "display_name": "openuncensored/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic",
@@ -192,86 +205,157 @@
       "id": "openuncensored/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic",
       "upstream_id": "deepseek-v4-pro-qwen3.5-9b-uncensored-heretic",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "openuncensored/deepseek-v4.1-flash-0910-uncensored",
+      "display_name": "deepseek-v4.1-flash-0910-uncensored",
       "title": "deepseek-v4.1-flash-0910-uncensored",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/deepseek-v4.1-flash-0910-uncensored",
       "upstream_id": "deepseek-v4.1-flash-0910-uncensored",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 15000
     },
     {
-      "display_name": "openuncensored/deepseek-v4.1-flash-0910-uncensored-thinking",
+      "display_name": "deepseek-v4.1-flash-0910-uncensored-thinking",
       "title": "deepseek-v4.1-flash-0910-uncensored-thinking",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/deepseek-v4.1-flash-0910-uncensored-thinking",
       "upstream_id": "deepseek-v4.1-flash-0910-uncensored-thinking",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 15000
     },
     {
-      "display_name": "openuncensored/deepseek-v4.1-flash-1017-heretic",
+      "display_name": "deepseek-v4.1-flash-1017-heretic",
       "title": "deepseek-v4.1-flash-1017-heretic",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/deepseek-v4.1-flash-1017-heretic",
       "upstream_id": "deepseek-v4.1-flash-1017-heretic",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 15000
     },
     {
-      "display_name": "openuncensored/deepseek-v4.1-flash-1017-heretic-thinking",
+      "display_name": "deepseek-v4.1-flash-1017-heretic-thinking",
       "title": "deepseek-v4.1-flash-1017-heretic-thinking",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/deepseek-v4.1-flash-1017-heretic-thinking",
       "upstream_id": "deepseek-v4.1-flash-1017-heretic-thinking",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 15000
     },
     {
-      "display_name": "openuncensored/deepseek-v4.1-flash-1017-uncensored",
+      "display_name": "deepseek-v4.1-flash-1017-uncensored",
       "title": "deepseek-v4.1-flash-1017-uncensored",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/deepseek-v4.1-flash-1017-uncensored",
       "upstream_id": "deepseek-v4.1-flash-1017-uncensored",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 15000
     },
     {
-      "display_name": "openuncensored/deepseek-v4.1-flash-1017-uncensored-thinking",
+      "display_name": "deepseek-v4.1-flash-1017-uncensored-thinking",
       "title": "deepseek-v4.1-flash-1017-uncensored-thinking",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/deepseek-v4.1-flash-1017-uncensored-thinking",
       "upstream_id": "deepseek-v4.1-flash-1017-uncensored-thinking",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 15000
     },
     {
       "display_name": "OpenUncensored DeepSeek V4.1 Flash 1214 Uncensored",
@@ -299,43 +383,79 @@
       "cached_input_token_price_per_m": 15000
     },
     {
-      "display_name": "openuncensored/deepseek-v4.1-flash-1214-uncensored-thinking",
+      "display_name": "deepseek-v4.1-flash-1214-uncensored-thinking",
       "title": "deepseek-v4.1-flash-1214-uncensored-thinking",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/deepseek-v4.1-flash-1214-uncensored-thinking",
       "upstream_id": "deepseek-v4.1-flash-1214-uncensored-thinking",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 15000
     },
     {
-      "display_name": "openuncensored/deepseek-v4.1-flash-uncensored",
+      "display_name": "deepseek-v4.1-flash-uncensored",
       "title": "deepseek-v4.1-flash-uncensored",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/deepseek-v4.1-flash-uncensored",
       "upstream_id": "deepseek-v4.1-flash-uncensored",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 15000
     },
     {
-      "display_name": "openuncensored/deepseek-v4.1-flash-uncensored-thinking",
+      "display_name": "deepseek-v4.1-flash-uncensored-thinking",
       "title": "deepseek-v4.1-flash-uncensored-thinking",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/deepseek-v4.1-flash-uncensored-thinking",
       "upstream_id": "deepseek-v4.1-flash-uncensored-thinking",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 15000
     },
     {
       "display_name": "openuncensored/ergo-uncensored",
@@ -348,8 +468,7 @@
       "id": "openuncensored/ergo-uncensored",
       "upstream_id": "ergo-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-26b-a4b-it-chimeraxheretic",
@@ -362,8 +481,7 @@
       "id": "openuncensored/gemma-4-26b-a4b-it-chimeraxheretic",
       "upstream_id": "gemma-4-26b-a4b-it-chimeraxheretic",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-26b-a4b-uncensored",
@@ -376,8 +494,7 @@
       "id": "openuncensored/gemma-4-26b-a4b-uncensored",
       "upstream_id": "gemma-4-26b-a4b-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-31b-cognitive-unshackled",
@@ -390,8 +507,7 @@
       "id": "openuncensored/gemma-4-31b-cognitive-unshackled",
       "upstream_id": "gemma-4-31b-cognitive-unshackled",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-31b-gembrain-uncensored-heretic",
@@ -404,8 +520,7 @@
       "id": "openuncensored/gemma-4-31b-gembrain-uncensored-heretic",
       "upstream_id": "gemma-4-31b-gembrain-uncensored-heretic",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-31b-sdft-heretic-rp",
@@ -418,8 +533,7 @@
       "id": "openuncensored/gemma-4-31b-sdft-heretic-rp",
       "upstream_id": "gemma-4-31b-sdft-heretic-rp",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-uncensored",
@@ -432,8 +546,7 @@
       "id": "openuncensored/gemma-4-uncensored",
       "upstream_id": "gemma-4-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/glm-4.6-derestricted-v5",
@@ -446,8 +559,7 @@
       "id": "openuncensored/glm-4.6-derestricted-v5",
       "upstream_id": "glm-4.6-derestricted-v5",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/glm-5.3-flash-apex-abliterated",
@@ -460,21 +572,32 @@
       "id": "openuncensored/glm-5.3-flash-apex-abliterated",
       "upstream_id": "glm-5.3-flash-apex-abliterated",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "openuncensored/glm-5.3-flash-uncensored",
+      "display_name": "glm-5.3-flash-uncensored",
       "title": "glm-5.3-flash-uncensored",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/glm-5.3-flash-uncensored",
       "upstream_id": "glm-5.3-flash-uncensored",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 110000,
+      "output_token_price_per_m": 450000,
+      "cached_input_token_price_per_m": 45000
     },
     {
       "display_name": "openuncensored/glm-5.3-uncensored",
@@ -487,8 +610,7 @@
       "id": "openuncensored/glm-5.3-uncensored",
       "upstream_id": "glm-5.3-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/glm-5.4-uncensored",
@@ -501,8 +623,7 @@
       "id": "openuncensored/glm-5.4-uncensored",
       "upstream_id": "glm-5.4-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/grayline-qwen3-8b",
@@ -515,8 +636,7 @@
       "id": "openuncensored/grayline-qwen3-8b",
       "upstream_id": "grayline-qwen3-8b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/hermes-4-405b",
@@ -529,8 +649,7 @@
       "id": "openuncensored/hermes-4-405b",
       "upstream_id": "hermes-4-405b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/hy4-uncensored",
@@ -543,8 +662,7 @@
       "id": "openuncensored/hy4-uncensored",
       "upstream_id": "hy4-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/inkling-2-mini-uncensored",
@@ -575,17 +693,29 @@
       "unresolved_since": "2026-12-29"
     },
     {
-      "display_name": "openuncensored/kimi-k3.1-pro-uncensored",
+      "display_name": "kimi-k3.1-pro-uncensored",
       "title": "kimi-k3.1-pro-uncensored",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/kimi-k3.1-pro-uncensored",
       "upstream_id": "kimi-k3.1-pro-uncensored",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 2250000,
+      "output_token_price_per_m": 4500000,
+      "cached_input_token_price_per_m": 225000
     },
     {
       "display_name": "openuncensored/l3-lunaris-8b",
@@ -598,8 +728,7 @@
       "id": "openuncensored/l3-lunaris-8b",
       "upstream_id": "l3-lunaris-8b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/l3.1-euryale-70b",
@@ -612,8 +741,7 @@
       "id": "openuncensored/l3.1-euryale-70b",
       "upstream_id": "l3.1-euryale-70b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/ling-3.1-flash-uncensored",
@@ -626,8 +754,7 @@
       "id": "openuncensored/ling-3.1-flash-uncensored",
       "upstream_id": "ling-3.1-flash-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/magnum-v4-72b",
@@ -640,8 +767,7 @@
       "id": "openuncensored/magnum-v4-72b",
       "upstream_id": "magnum-v4-72b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/meta-llama-3-70b-instruct-abliterated-v3.5",
@@ -654,8 +780,7 @@
       "id": "openuncensored/meta-llama-3-70b-instruct-abliterated-v3.5",
       "upstream_id": "meta-llama-3-70b-instruct-abliterated-v3.5",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/mimo-v2.6-flash-abliterated",
@@ -668,8 +793,7 @@
       "id": "openuncensored/mimo-v2.6-flash-abliterated",
       "upstream_id": "mimo-v2.6-flash-abliterated",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/mimo-v2.6-flash-uncensored",
@@ -682,8 +806,7 @@
       "id": "openuncensored/mimo-v2.6-flash-uncensored",
       "upstream_id": "mimo-v2.6-flash-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/mimo-v2.6-flash-uncensored-thinking",
@@ -696,34 +819,57 @@
       "id": "openuncensored/mimo-v2.6-flash-uncensored-thinking",
       "upstream_id": "mimo-v2.6-flash-uncensored-thinking",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "openuncensored/muse-glimmer-1.5-30b-uncensored",
+      "display_name": "muse-glimmer-1.5-30b-uncensored",
       "title": "muse-glimmer-1.5-30b-uncensored",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/muse-glimmer-1.5-30b-uncensored",
       "upstream_id": "muse-glimmer-1.5-30b-uncensored",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 262144,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 30000
     },
     {
-      "display_name": "openuncensored/muse-glimmer-1.5-30b-uncensored-thinking",
+      "display_name": "muse-glimmer-1.5-30b-uncensored-thinking",
       "title": "muse-glimmer-1.5-30b-uncensored-thinking",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/muse-glimmer-1.5-30b-uncensored-thinking",
       "upstream_id": "muse-glimmer-1.5-30b-uncensored-thinking",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 262144,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 30000
     },
     {
       "display_name": "openuncensored/mythomax-l2-13b",
@@ -736,34 +882,57 @@
       "id": "openuncensored/mythomax-l2-13b",
       "upstream_id": "mythomax-l2-13b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "openuncensored/nemochonk-nano-95b-a7b-uncensored",
+      "display_name": "nemochonk-nano-95b-a7b-uncensored",
       "title": "nemochonk-nano-95b-a7b-uncensored",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/nemochonk-nano-95b-a7b-uncensored",
       "upstream_id": "nemochonk-nano-95b-a7b-uncensored",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 262144,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 30000
     },
     {
-      "display_name": "openuncensored/nemochonk-nano-95b-a7b-uncensored-thinking",
+      "display_name": "nemochonk-nano-95b-a7b-uncensored-thinking",
       "title": "nemochonk-nano-95b-a7b-uncensored-thinking",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/nemochonk-nano-95b-a7b-uncensored-thinking",
       "upstream_id": "nemochonk-nano-95b-a7b-uncensored-thinking",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 262144,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 30000
     },
     {
       "display_name": "openuncensored/neuraldaredevil-8b-abliterated",
@@ -776,8 +945,7 @@
       "id": "openuncensored/neuraldaredevil-8b-abliterated",
       "upstream_id": "neuraldaredevil-8b-abliterated",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/olafangensan-glm-4.7-flash-heretic",
@@ -790,8 +958,7 @@
       "id": "openuncensored/olafangensan-glm-4.7-flash-heretic",
       "upstream_id": "olafangensan-glm-4.7-flash-heretic",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/qwen3.5-27b-blossom-v6.4-derestricted",
@@ -804,8 +971,7 @@
       "id": "openuncensored/qwen3.5-27b-blossom-v6.4-derestricted",
       "upstream_id": "qwen3.5-27b-blossom-v6.4-derestricted",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/qwen3.5-27b-bluestar-v3-derestricted",
@@ -818,8 +984,7 @@
       "id": "openuncensored/qwen3.5-27b-bluestar-v3-derestricted",
       "upstream_id": "qwen3.5-27b-bluestar-v3-derestricted",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/qwen3.6-35b-a3b-uncensored",
@@ -836,69 +1001,129 @@
       "unresolved_since": "2026-12-29"
     },
     {
-      "display_name": "openuncensored/qwen3.8-27b-uncensored",
+      "display_name": "qwen3.8-27b-uncensored",
       "title": "qwen3.8-27b-uncensored",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/qwen3.8-27b-uncensored",
       "upstream_id": "qwen3.8-27b-uncensored",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 30000
     },
     {
-      "display_name": "openuncensored/qwen3.8-27b-uncensored-fast",
+      "display_name": "qwen3.8-27b-uncensored-fast",
       "title": "qwen3.8-27b-uncensored-fast",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/qwen3.8-27b-uncensored-fast",
       "upstream_id": "qwen3.8-27b-uncensored-fast",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 30000
     },
     {
-      "display_name": "openuncensored/qwen3.8-27b-uncensored-thinking",
+      "display_name": "qwen3.8-27b-uncensored-thinking",
       "title": "qwen3.8-27b-uncensored-thinking",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/qwen3.8-27b-uncensored-thinking",
       "upstream_id": "qwen3.8-27b-uncensored-thinking",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 30000
     },
     {
-      "display_name": "openuncensored/qwen4-35b-a3b-uncensored",
+      "display_name": "qwen4-35b-a3b-uncensored",
       "title": "qwen4-35b-a3b-uncensored",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/qwen4-35b-a3b-uncensored",
       "upstream_id": "qwen4-35b-a3b-uncensored",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 30000
     },
     {
-      "display_name": "openuncensored/qwen4-35b-a3b-uncensored-thinking",
+      "display_name": "qwen4-35b-a3b-uncensored-thinking",
       "title": "qwen4-35b-a3b-uncensored-thinking",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/qwen4-35b-a3b-uncensored-thinking",
       "upstream_id": "qwen4-35b-a3b-uncensored-thinking",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1000000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 30000
     },
     {
       "display_name": "openuncensored/remm-slerp-l2-13b",
@@ -911,8 +1136,7 @@
       "id": "openuncensored/remm-slerp-l2-13b",
       "upstream_id": "remm-slerp-l2-13b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/skyfall-36b-v2",
@@ -925,8 +1149,7 @@
       "id": "openuncensored/skyfall-36b-v2",
       "upstream_id": "skyfall-36b-v2",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/unslopnemo-12b",
@@ -939,8 +1162,7 @@
       "id": "openuncensored/unslopnemo-12b",
       "upstream_id": "unslopnemo-12b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/venice-uncensored",
@@ -953,8 +1175,7 @@
       "id": "openuncensored/venice-uncensored",
       "upstream_id": "venice-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/venice-uncensored-role-play",
@@ -967,8 +1188,7 @@
       "id": "openuncensored/venice-uncensored-role-play",
       "upstream_id": "venice-uncensored-role-play",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/weaver",
@@ -981,13 +1201,12 @@
       "id": "openuncensored/weaver",
       "upstream_id": "weaver",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     }
   ],
   "source": "https://api.openuncensored.com/v1/models",
-  "pricing_source": "https://api.openuncensored.com/v1/models/deepseek-v4.1-flash-1214-uncensored",
-  "generated_at": "2026-12-31T00:53:24Z",
+  "pricing_source": "https://api.openuncensored.com/v1/models",
+  "generated_at": "2026-12-31T01:08:23Z",
   "price_scale": "microdollars_per_million",
   "model_count": 71
 }
