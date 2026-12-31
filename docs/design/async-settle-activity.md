@@ -1,6 +1,7 @@
 # What an async settle says of its request
 
-Status: the readers are built (the router and the edge). Nobody sends it yet.
+Status: the readers are built (the router and the edge), and the setting that
+lets the gateway send it, which is off. Nobody sends it yet.
 
 ## The gap
 
@@ -84,9 +85,13 @@ know. So:
 
 1. The routers read it, in every region.
 2. The nodes read it: a release of the edge, and its pin.
-3. A setting makes the authorize answers say that `activity` may be sent, from
-   the router and from the edge alike. It is off until 1 and 2 are done, and is
-   the way back for all that follows.
+3. `TR_ASYNC_SETTLE_ACTIVITY=true` on the routers. Each answer to an authorize
+   that has a ticket then also has `settlement_activity: true`. The edge asks a
+   router for its tickets and passes the word on, so the one setting covers its
+   answers too, and nothing of it is in the edge's policy. It is off until 1 and
+   2 are done, and is the way back for all that follows. A node from before 2
+   takes no ticket from a router that says it, and its requests settle on the
+   older wire.
 4. The gateway sends it when the answer to that request's own authorize said so.
    It builds the settle once and sends the same bytes on every try.
 

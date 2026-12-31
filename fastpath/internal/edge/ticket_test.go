@@ -719,6 +719,8 @@ func TestEdgeTicketWireFixture(t *testing.T) {
 		DecideRequest json.RawMessage `json:"decide_request"`
 		Issued        json.RawMessage `json:"issued"`
 		Declined      json.RawMessage `json:"declined"`
+		// Issued, with the word that the settle may have an activity.
+		IssuedActivity json.RawMessage `json:"issued_activity"`
 	}
 	if err := json.Unmarshal(raw, &fixture); err != nil {
 		t.Fatal(err)
@@ -771,8 +773,25 @@ func TestEdgeTicketWireFixture(t *testing.T) {
 	if err := json.Unmarshal(fixture.Issued, &issued); err != nil {
 		t.Fatal(err)
 	}
-	if ticket.SettlementTicket != issued["settlement_ticket"] || ticket.StatusURL != issued["settlement_status_url"] {
+	if ticket.SettlementTicket != issued["settlement_ticket"] || ticket.StatusURL != issued["settlement_status_url"] || ticket.Activity {
 		t.Fatalf("issued answer read as %+v", ticket)
+	}
+	permitted := *ticket
+	permitted.Activity = true
+	if ticket, stage := parseTicket(fixture.IssuedActivity, ticketStatusURL(body.AuthorizationID)); ticket == nil || *ticket != permitted || stage != "" {
+		t.Fatalf("issued answer that permits an activity: ticket %+v stage %q", ticket, stage)
+	}
+	for _, other := range []string{`"settlement_activity": false`, `"settlement_activity": null`, `"settlement_activity": 1`, `"settlement_activities": true`} {
+		raw := bytes.Replace(fixture.IssuedActivity, []byte(`"settlement_activity": true`), []byte(other), 1)
+		if bytes.Equal(raw, fixture.IssuedActivity) {
+			t.Fatal("the fixture is written in another way")
+		}
+		if ticket, stage := parseTicket(raw, ticketStatusURL(body.AuthorizationID)); ticket != nil || stage != "parse" {
+			t.Errorf("%s: ticket %+v stage %q", other, ticket, stage)
+		}
+	}
+	if ticket, stage := parseTicket([]byte(`{"async_eligible":false,"settlement_activity":true}`), "x"); ticket != nil || stage != "parse" {
+		t.Errorf("a permission without a ticket: ticket %+v stage %q", ticket, stage)
 	}
 	if ticket, stage := parseTicket(fixture.Declined, ticketStatusURL(body.AuthorizationID)); ticket != nil || stage != "" {
 		t.Fatalf("declined answer: ticket %+v stage %q", ticket, stage)

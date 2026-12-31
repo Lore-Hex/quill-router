@@ -147,6 +147,12 @@ func parseTicket(raw []byte, statusURL string) (*gwauth.Ticket, string) {
 	if len(fields) == 1 && !eligible {
 		return nil, ""
 	}
+	// Python writes it only when it is so.
+	activity, said := fields["settlement_activity"]
+	if said && activity != true {
+		return nil, "parse"
+	}
+	delete(fields, "settlement_activity")
 	ticket, ok := fields["settlement_ticket"].(string)
 	if !ok || len(fields) != 3 || len(ticket) > 4096 || !compactTicket.MatchString(ticket) {
 		return nil, "parse"
@@ -160,7 +166,7 @@ func parseTicket(raw []byte, statusURL string) (*gwauth.Ticket, string) {
 	if !ok || status != statusURL {
 		return nil, "parse"
 	}
-	return &gwauth.Ticket{Eligible: eligible, SettlementTicket: ticket, StatusURL: status}, ""
+	return &gwauth.Ticket{Eligible: eligible, SettlementTicket: ticket, StatusURL: status, Activity: said}, ""
 }
 
 type ticketResult struct {

@@ -302,6 +302,9 @@ type Ticket struct {
 	Eligible         bool
 	SettlementTicket string
 	StatusURL        string
+	// Activity says that the settle may have an activity
+	// (docs/design/async-settle-activity.md).
+	Activity bool
 }
 
 // replayThenCost is where the 200 writes invocation_nonce when it has one:
@@ -334,6 +337,9 @@ func (c Composed) WithTicket(ticket Ticket) (Composed, error) {
 	members[0].Value = ticket.Eligible
 	members = append(members, pyjson.Member{Key: "settlement_ticket", Value: ticket.SettlementTicket},
 		pyjson.Member{Key: "settlement_status_url", Value: ticket.StatusURL})
+	if ticket.Activity {
+		members = append(members, pyjson.Member{Key: "settlement_activity", Value: true})
+	}
 	after, err := pyjson.DumpsPydantic(members)
 	if err != nil {
 		return c, err

@@ -960,7 +960,9 @@ backdated by 60 seconds; expiration is that time plus the configured ticket
 TTL (300 seconds by default, bounded to at most 300).
 
 On signing, the response has exactly `async_eligible`, `settlement_ticket`
-(compact JWS), and `settlement_status_url`. The last is `/v1/settlements/`
+(compact JWS), and `settlement_status_url`, and besides them
+`settlement_activity: true` while `TR_ASYNC_SETTLE_ACTIVITY` is on
+(`async-settle-activity.md`, "The order"). The status URL is `/v1/settlements/`
 plus `quote(authorization_id + '.settle', safe='')`. The eligibility boolean
 comes from `timing.eligible(..., projection=True)` and equals the signed
 claim. A ticket may accompany `async_eligible: false`, as in Python's own
@@ -972,7 +974,8 @@ The edge places async members between `stage_d` and `tags`, in this order:
 
 - Shape B: `async_eligible: false`, `billing_snapshot`, `billing_snapshot_hash`.
 - Shape C: `async_eligible`, `billing_snapshot`, `billing_snapshot_hash`,
-  `settlement_ticket`, `settlement_status_url`.
+  `settlement_ticket`, `settlement_status_url`, and `settlement_activity` when
+  the ticket's answer has it.
 
 An eligible ticket changes one member outside them. Python's 200 carries
 `invocation_nonce`, the authorization's own, right after `idempotent_replay`

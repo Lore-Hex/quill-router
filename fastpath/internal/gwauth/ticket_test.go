@@ -29,8 +29,8 @@ func TestTicketRenderEqualsResponseDataForBothHeads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, eligible := range []bool{false, true} {
-		ticket := Ticket{Eligible: eligible, SettlementTicket: "a.b.c", StatusURL: "/v1/settlements/" + in.AuthorizationID + ".settle"}
+	for i, eligible := range []bool{false, true, true} {
+		ticket := Ticket{Eligible: eligible, SettlementTicket: "a.b.c", StatusURL: "/v1/settlements/" + in.AuthorizationID + ".settle", Activity: i == 2}
 		got, err := composed.WithTicket(ticket)
 		if err != nil {
 			t.Fatal(err)
@@ -43,6 +43,9 @@ func TestTicketRenderEqualsResponseDataForBothHeads(t *testing.T) {
 		async.Members[0].Value = eligible
 		async.Members = append(async.Members, pyjson.Member{Key: "settlement_ticket", Value: ticket.SettlementTicket},
 			pyjson.Member{Key: "settlement_status_url", Value: ticket.StatusURL})
+		if i == 2 {
+			async.Members = append(async.Members, pyjson.Member{Key: "settlement_activity", Value: true})
+		}
 		for _, readBack := range []bool{false, true} {
 			tags := mergeTags(in.KeyTags, in.RequestTags)
 			if readBack {

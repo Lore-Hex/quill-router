@@ -382,6 +382,19 @@ def test_a_workspace_outside_the_pilot_set_gets_the_admission_off_answer(allowli
     assert {k: pilot[k] for k in list(off)[1:]} == {k: off[k] for k in list(off)[1:]}
 
 
+@pytest.mark.parametrize('ticketed', [True, False])
+def test_the_answer_with_a_ticket_says_that_the_settle_may_have_an_activity(ticketed):
+    def answer(**changes):
+        config = settings(async_settle_pilot_cap_micro=5000000, **changes)
+        config.async_settle_enabled = ticketed
+        return projection(authorization=authorization(), endpoints=[endpoint()], requested=Eligibility(),
+                          runtime=runtime(), settings=config, now=1_800_000_000)
+
+    on, off = answer(async_settle_activity=True), answer()
+    assert ('settlement_ticket' in off) is ticketed and 'settlement_activity' not in off
+    assert on == {**off, **({'settlement_activity': True} if ticketed else {})} and list(on)[:len(off)] == list(off)
+
+
 @pytest.mark.parametrize('allowlist', ['', 'ws-v1', 'other,ws-v1'])
 @pytest.mark.parametrize('overlap', ['', 'other', 'ws-v1'])
 @pytest.mark.parametrize('fastpath', ['', 'other', 'ws-v1', 'other,ws-v1'])
