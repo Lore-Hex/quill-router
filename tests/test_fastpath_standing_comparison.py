@@ -241,7 +241,7 @@ def test_a_minute_in_which_one_was_answered_is_counted(kind: str, what: str) -> 
         ({"answered": 9}, "9"),
         ({"answered": 10}, "10"),
         ({"answered": 120}, "120"),
-        ({"answered": 2001}, "2001"),
+        ({"answered": 20001}, "20001"),
         ({"passed": 42, "answered": 1}, "1"),
         ({"unanswered": 5, "answered": 9, "same": 1}, "9"),
         ({"answered": 10, "unanswered": 3}, "10"),
@@ -310,6 +310,7 @@ def test_answered_without_comparison_pages_per_region_while_the_route_carries_ev
     assert re.search(r"^  for_each\s+= local\.fastpath_compared$", raw, re.M)
     assert re.search(r"^  enabled\s+= each\.value\.on$", raw, re.M)
     assert raw.count("conditions {") == 1
+    assert "lifecycle" not in raw  # an ignored change would leave it off at a weight of 100
     assert "notification_channels = local.fastpath_alert_channels" in raw
     assert 'display_name = "TR Fast path: ${each.key}s answered and none compared"' in raw
     assert "google_logging_metric.fastpath_answered[each.key].name" in raw
@@ -373,18 +374,27 @@ def test_answered_without_comparison_pages_per_region_while_the_route_carries_ev
         assert {kind: alt[kind].get("enabled") for kind in ("settle", "heartbeat")} == expected_enabled
 
 
-def test_the_documents_give_the_new_policies_window_and_what_a_step_of_the_weight_changes() -> None:
-    region = " ".join(_read("docs", "design", "fast-admission-regions.md").split())
-    listed = " ".join(RUNBOOK.split("\n## ")[0].split())
-    section = " ".join(RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0].split())
-    for text in (region, listed, section):
-        assert "over the last twelve hours" in text and "over the last six hours" not in text
-        assert "more than 2,000 settles, or 20,000 heartbeats" in text
-    # The route map, and both of the settle's policies.
-    deploy = " ".join(_read("docs", "runbooks", "fastpath-deploy.md").split())
-    names = "**TR Fast path: no settle compared** and **TR Fast path: settles answered and none compared**"
-    assert f"changes two more things in place: it switches the policies {names} on or off" in deploy
-    assert f"from 100 it is `3 to change`, the other two being the policies {names}, which it switches off" in deploy
+def _paragraph(text: str, of: str) -> str:
+    """The one paragraph, or entry of a list, that has these words, on one line."""
+    (found,) = [part for part in (" ".join(part.split()) for part in re.split(r"\n\n|\n(?=[-*0-9.]+ )", text)) if of in part]
+    return found
+
+
+def test_the_documents_give_the_new_policies_numbers_and_what_a_step_of_the_weight_changes() -> None:
+    design = _read("docs", "design", "fast-admission-regions.md")
+    section = RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0]
+    for text in (_paragraph(design, "heartbeats answered and none compared`"),
+                 _paragraph(RUNBOOK.split("\n## ")[0], "heartbeats answered and none compared**"),
+                 _paragraph(section, "or **heartbeats answered and none compared**")):
+        said = text[text.index("answered and none compared"):]
+        assert re.search(r"last twelve hours\b.*\b2,000 settles\b.*\b20,000 heartbeats\b", said), text
+    # The weight 100 is the policies' switch: past it, and back, the URL map and both of the settle's.
+    deploy = _read("docs", "runbooks", "fastpath-deploy.md")
+    for words, numbers in (("A step to 100, or away from it,", r"A step to 100, or away from it, changes two more "),
+                           ("from 100 it is", r"from 100 it is `3 to change`, the other two ")):
+        text = _paragraph(deploy, words)
+        assert re.search(numbers, text), text
+        assert "**TR Fast path: no settle compared**" in text and "**TR Fast path: settles answered and none compared**" in text
 
 
 def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:

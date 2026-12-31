@@ -428,14 +428,14 @@ its route, when nothing at all is compared in any of those regions for about
 twelve hours. The check of section 6 gives neither a point, since its requests
 are no gateway's and the edge compares none of them, and a region outside
 `local.fastpath_edge_regions` cannot keep them quiet. From step 10 on the
-balancer can send to both regions, so either region keeps the twelve-hour
-absence policy quiet. A second pair of policies, `TR Fast path: settles answered
+balancer can send to both regions, so what either of them compares keeps the
+twelve-hour absence policy quiet. A second pair of policies, `TR Fast path: settles answered
 and none compared` and `TR Fast path: heartbeats answered and none compared`,
 follows the traffic per region: a region pages when over the last twelve hours it
 answered more than 2,000 settles, or 20,000 heartbeats, and compared none of them
 (`fastpath_settle_answered` and `fastpath_heartbeat_answered`, extracted from
 `ends`). The heartbeats' number is the larger one because the hundredth is chosen
-by authorization: a stream's heartbeats are all compared or all answered. A quiet
+by authorization: a stream's heartbeats are all held back or none is. A quiet
 region stays under both and does not page, while a busy one that stops comparing
 does. With no traffic anywhere, only the twelve-hour absence policy speaks.
 

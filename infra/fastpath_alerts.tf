@@ -806,18 +806,18 @@ resource "google_logging_metric" "fastpath_answered" {
 # How many of a kind a region answers in twelve hours before none compared is a
 # fault. One authorization in a hundred is held back and compared, chosen by its
 # hash. Each has one settle, so 2000 settles with none compared have a chance of
-# about 0.99^2000 = 2e-9. A stream's heartbeats are all held back or all
-# answered, so what counts is the streams: 20000 heartbeats are 2000 streams at
-# ten each. A few very long streams could still page alone, and the runbook says
-# how to tell.
+# about 0.99^2000 = 2e-9. A stream's heartbeats are all held back or none is, so
+# what counts is the streams: 20000 heartbeats are 2000 streams at ten each. A
+# few hundred very long streams could still page alone, and the runbook says how
+# to tell.
 locals {
   fastpath_answered_least = { settle = 2000, heartbeat = 20000 }
 }
 
 # Per-region watch alongside fastpath_compared_absent. With nothing answered or
-# compared in any region only fastpath_compared_absent speaks; with traffic in
-# two regions, either keeps it quiet, and only this policy speaks. A region that
-# answered fewer has no part in it.
+# compared in any region only fastpath_compared_absent speaks; what one of two
+# regions compares keeps it quiet, and then only this policy speaks of the other.
+# A region that answered fewer has no part in it.
 resource "google_monitoring_alert_policy" "fastpath_answered_uncompared" {
   for_each     = local.fastpath_compared
   project      = local.gcp_project_id

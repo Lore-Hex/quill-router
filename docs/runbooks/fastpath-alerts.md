@@ -700,9 +700,14 @@ its `--freshness`.
   answered-and-none-compared alert): the edge is answering without holding back
   its reference hundredth, or the comparison fails before it counts `same` or
   `differs`. Check `ends`, `reasons`, and the edge policy on that region's
-  nodes. For heartbeats, first see how many streams there were (no more than the
-  settles of the same twelve hours): the hundredth is chosen by stream, so with a few hundred
-  very long ones none may have been chosen, and nothing is wrong.
+  nodes. A heartbeat is held back by its stream, so a few hundred very long
+  streams can go by with none held back. `held_back` in the region's lines
+  `fastpath edge heartbeats total:` has what became of those that were, since the
+  process began. If it grew over these hours, some were held back and not one was
+  compared: that is a fault. If it did not grow, take it for a fault too, unless
+  the streams that were open in the region in these hours are counted and were no
+  more than a few hundred. Settles do not count them: a stream can be open still,
+  or end without one.
 - No line at all: see whether the nodes run (`fastpath-p1.md`), then the journal
   on a node.
 - Lines with `arrived=0`: the edge took none in to compare. See a settle line's

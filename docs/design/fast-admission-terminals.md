@@ -2179,10 +2179,10 @@ reached the lease; and §4.6's pages.
 #### The standing comparison
 
 A comparison on a route that carries everything runs for as long as the route
-does, so since 2026-12-24 it is watched all the time, by three alerts
-(`infra/fastpath_alerts.tf`): one for each difference, one for about twelve hours
-without a point that says one was compared, and one for a region that answered
-many in twelve hours and compared none. From step 11 on, a gate or a size is read over a
+does, so since 2026-12-24 it is watched all the time, by two alerts
+(`infra/fastpath_alerts.tf`): one for each difference, and one for about twelve hours
+without a point that says one was compared. For a second region a third was added:
+one that answered many in twelve hours and compared none. From step 11 on, a gate or a size is read over a
 window that ends at least ten minutes before it is read, in place of a day of
 its own:
 
