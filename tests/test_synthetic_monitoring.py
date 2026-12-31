@@ -4319,6 +4319,18 @@ _NON_BUDGET_FAILURES = [
         "provider_timeout", "error", id="provider_408",
     ),
     pytest.param(
+        _json_response(408, {"error": {"type": "invalid_request_error", "code": "1001", "message": "timed out"}}),
+        "provider_timeout", "error", id="provider_408_private_code",
+    ),
+    pytest.param(
+        _json_response(408, {"error": {"type": "provider_error", "source": "provider", "message": "timed out"}}),
+        "provider_timeout", "error", id="provider_408_generic",
+    ),
+    pytest.param(
+        _json_response(400, {"error": {"type": "invalid_request_error", "code": 408, "message": "messages: field required"}}),
+        "probe_config_error", "unsupported", id="http_400_private_code_408",
+    ),
+    pytest.param(
         lambda _request: httpx.Response(200, content=(
             b'data: {"error":{"type":"invalid_request_error","code":408,"message":"engine stream timed out"}}\n\n'
         )),
@@ -5456,7 +5468,10 @@ def test_the_dead_route_report_needs_proof_that_only_this_route_is_dead(
     ([("unsupported", "provider_auth_config", 401, 0)] * 20, ["configuration"]),
     ([("error", "provider_error", 503, hour) for hour in range(6)], ["availability"]),
     ([("unsupported", "provider_funding", 402, 0)], []),
-], ids=["recovered", "funding-burst", "configuration", "refused-key", "outage", "one-402"])
+    # A provider's own 408s: a burst may pass, hours of them are an outage.
+    ([("error", "provider_timeout", 408, 0)] * 6, []),
+    ([("error", "provider_timeout", 408, hour) for hour in range(6)], ["availability"]),
+], ids=["recovered", "funding-burst", "configuration", "refused-key", "outage", "one-402", "408-burst", "408-outage"])
 @pytest.mark.parametrize("old", [
     ("unsupported", "provider_funding", 402), ("unsupported", "probe_config_error", 400),
     ("error", "provider_error", 400), ("error", "provider_error", 503), ("success", None, None),

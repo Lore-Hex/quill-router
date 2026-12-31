@@ -16,7 +16,10 @@ from trusted_router.provider_manifest_policy import (
     ROW_ONLY_PRICE_DEADLINES,
     SELF_RENEWING_SALE_ENDS,
 )
-from trusted_router.provider_reliability import PROVIDER_FUNDING_ERROR_TYPE
+from trusted_router.provider_reliability import (
+    PROVIDER_FUNDING_ERROR_TYPE,
+    PROVIDER_TIMEOUT_ERROR_TYPE,
+)
 from trusted_router.storage_models import (
     ProviderBenchmarkSample,
     SyntheticProbeSample,
@@ -122,6 +125,7 @@ _TRANSIENT_ERROR_TYPES = frozenset(
         "ReadError",
         "WriteError",
         "RemoteProtocolError",
+        PROVIDER_TIMEOUT_ERROR_TYPE,
     }
 )
 _TRANSIENT_ERROR_STATUSES = frozenset({429, 500, 502, 503, 504, 529})

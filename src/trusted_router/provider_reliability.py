@@ -84,6 +84,7 @@ _ACCOUNT_FUNDING_MARKERS = (
 # TrustedRouter-funded route once it has hidden the provider's text, and what
 # a configured-route probe records for the same answer.
 PROVIDER_FUNDING_ERROR_TYPE = "provider_funding"
+PROVIDER_TIMEOUT_ERROR_TYPE = "provider_timeout"
 _ACCOUNT_FUNDING_TYPES = frozenset(
     {
         "billing_hard_limit_reached",

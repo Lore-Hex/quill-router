@@ -42,6 +42,7 @@ from trusted_router.provider_error_detail import (
 )
 from trusted_router.provider_reliability import (
     PROVIDER_FUNDING_ERROR_TYPE,
+    PROVIDER_TIMEOUT_ERROR_TYPE,
     ModelDeadlines,
     is_provider_funding_failure,
     model_deadlines,
@@ -2321,6 +2322,8 @@ def _route_probe_error_type(
     status: int | None,
     message: str | None,
     error: dict[str, Any] | None,
+    *,
+    http_status: int | None,
 ) -> str:
     """What a configured-route probe records for an error answer.
 
@@ -2328,9 +2331,10 @@ def _route_probe_error_type(
     engine's timeouts invalid_request_error, which reads as a mistake in our
     request and kept a route that was down out of the outage hold (Sentry
     QUILL-ROUTER-RH). Our own router's 408 is about our request.
+    http_status is the response's own: status can be a provider's private code.
     """
-    if status == 408 and error_type == "probe_config_error" and (error or {}).get("source") != "router":
-        return "provider_timeout"
+    if http_status == 408 and (error or {}).get("source") != "router" and not is_router_origin_error(error_type):
+        return PROVIDER_TIMEOUT_ERROR_TYPE
     return _provider_funding_error_type(error_type, status, message, error)
 
 
@@ -2658,6 +2662,7 @@ async def _rotation_stream_attempt(
                         error_status=error_status,
                         error_type=_route_probe_error_type(
                             error_type, error_status, message, _response_error_object(response),
+                            http_status=response.status_code,
                         ),
                         error_message=message,
                         error_detail=_response_error_detail(response),
@@ -2678,7 +2683,10 @@ async def _rotation_stream_attempt(
                         region=monitor_region,
                         elapsed_ms=observation.elapsed_milliseconds,
                         error_status=status or 502,
-                        error_type=_route_probe_error_type(error_type, status, message, tap.error),
+                        # A stream that has begun can state its status only in the error.
+                        error_type=_route_probe_error_type(
+                            error_type, status, message, tap.error, http_status=status,
+                        ),
                         error_message=message,
                         error_detail=detail_from_error(None, response.headers),
                     )
