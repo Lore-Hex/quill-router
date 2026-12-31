@@ -406,10 +406,10 @@
   },
   "heabsy": {
     "card_version": 2,
-    "model_count": 17,
+    "model_count": 18,
     "name": "Heabsy",
     "privacy": "Policy documented",
-    "route_count": 17,
+    "route_count": 18,
     "route_mode": "Prepaid",
     "slug": "heabsy"
   },
@@ -748,10 +748,10 @@
   },
   "openuncensored": {
     "card_version": 2,
-    "model_count": 23,
+    "model_count": 22,
     "name": "OpenUncensored",
     "privacy": "Policy documented",
-    "route_count": 23,
+    "route_count": 22,
     "route_mode": "Prepaid",
     "slug": "openuncensored"
   },

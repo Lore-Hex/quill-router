@@ -44,9 +44,7 @@
       "supports_reasoning": true,
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 480000,
-      "cached_input_token_price_per_m": 2400,
-      "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-12-27T04:46:27Z"
+      "cached_input_token_price_per_m": 2400
     },
     {
       "display_name": "DeepSeek-V4.1-Flash-1017",
@@ -525,7 +523,7 @@
   ],
   "source": "https://api.river.ai/v1/models",
   "pricing_source": "https://console.river.ai/api/public/pricing",
-  "generated_at": "2026-12-31T03:45:37Z",
+  "generated_at": "2026-12-31T04:59:59Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }

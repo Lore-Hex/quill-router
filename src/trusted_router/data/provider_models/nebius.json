@@ -1,7 +1,7 @@
 {
   "provider": "nebius",
   "source": "https://api.tokenfactory.nebius.com/v1/models?verbose=true",
-  "generated_at": "2026-12-31T03:45:37Z",
+  "generated_at": "2026-12-31T04:59:59Z",
   "model_count": 58,
   "models": [
     {
