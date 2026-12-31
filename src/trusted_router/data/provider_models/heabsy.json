@@ -342,30 +342,56 @@
       "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "heabsy/deepseek-v4.1-flash",
+      "display_name": "DeepSeek V4.1 Flash",
       "title": "deepseek-v4.1-flash",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/deepseek-v4.1-flash",
       "upstream_id": "deepseek-v4.1-flash",
       "routable": false,
-      "routable_reason": "partner-hosted"
+      "routable_reason": "awaiting-canary",
+      "context_length": 1048576,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 258300,
+      "output_token_price_per_m": 1033000,
+      "cached_input_token_price_per_m": 5200
     },
     {
-      "display_name": "heabsy/deepseek-v4.1-flash-1017",
+      "display_name": "DeepSeek V4.1 Flash 1017",
       "title": "deepseek-v4.1-flash-1017",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/deepseek-v4.1-flash-1017",
       "upstream_id": "deepseek-v4.1-flash-1017",
       "routable": false,
-      "routable_reason": "partner-hosted"
+      "routable_reason": "awaiting-canary",
+      "context_length": 2600000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 258300,
+      "output_token_price_per_m": 1033000,
+      "cached_input_token_price_per_m": 5200
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1017 Uncensored",
@@ -865,17 +891,29 @@
       "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "heabsy/kimi-k3.1-pro-abl",
+      "display_name": "Kimi K3.1 Pro Abliterated",
       "title": "kimi-k3.1-pro-abl",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/kimi-k3.1-pro-abl",
       "upstream_id": "kimi-k3.1-pro-abl",
-      "routable": false,
-      "routable_reason": "partner-hosted"
+      "routable": true,
+      "context_length": 1048576,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 200000
     },
     {
       "display_name": "heabsy/kokoro-82m",
@@ -1727,7 +1765,7 @@
   ],
   "source": "https://api.heabsy.com/v1/models",
   "pricing_source": "https://heabsy.com/models",
-  "generated_at": "2026-12-31T02:46:39Z",
+  "generated_at": "2026-12-31T04:27:20Z",
   "price_scale": "microdollars_per_million",
   "model_count": 112
 }

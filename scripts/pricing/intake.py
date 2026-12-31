@@ -14,6 +14,9 @@ from scripts.pricing.base import fetch_html, fetch_json
 
 Row = dict[str, Any]
 HEABSY = "https://heabsy.com/models"
+# The API sets owned_by=heabsy even for resales. Require the exact serving
+# label from the price table; the location alone does not establish ownership.
+_HEABSY_HOSTS = {"Heabsy · EEA", "Heabsy · United Kingdom", "Heabsy · United States"}
 LEBREL = "https://lebrel.ai/pricing"
 OU = "https://api.openuncensored.com/v1/models"
 CATALOGS = {
@@ -125,7 +128,7 @@ def _heabsy_table(html: str) -> dict[str, Candidate]:
         except ValueError:
             result[native] = Candidate(native, HEABSY, hold="invalid-rate")
             continue
-        hold = "review-required" if values[1] == "Heabsy · EEA" else "third-party"
+        hold = "review-required" if values[1] in _HEABSY_HOSTS else "third-party"
         label = link.find("span")
         result[native] = Candidate(native, HEABSY, rates, hold, name=label.get_text(strip=True) if label else "")
     return result

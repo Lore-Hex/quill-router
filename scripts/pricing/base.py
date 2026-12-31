@@ -937,7 +937,10 @@ def reconcile_manifest_tombstones(
     # River's reader sets this again on every refresh for each priced model it
     # does not know. Once the model is added there, a live test decides, as for
     # a new model. One that is gone keeps the reason, as above.
-    renewed_hold_reasons = {"awaiting-gateway-support"}
+    # Open editions also recheck hosting on every discovery. A returning
+    # direct offer must pass both canaries; the writer re-applies current
+    # partner exclusions even when a mass prune keeps the old snapshot.
+    renewed_hold_reasons = {"awaiting-gateway-support", "partner-hosted"}
     today = missing_date or datetime.now(UTC).date().isoformat()
     existing_ids = {
         row["id"]
