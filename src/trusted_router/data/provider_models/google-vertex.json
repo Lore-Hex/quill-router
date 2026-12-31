@@ -3,7 +3,7 @@
   "provider": "google-vertex",
   "source": "https://aiplatform.googleapis.com/v1beta1/publishers/google/models",
   "pricing_source": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
-  "generated_at": "2026-12-31T04:59:59Z",
+  "generated_at": "2026-12-31T05:46:46Z",
   "model_count": 55,
   "models": [
     {
@@ -15,9 +15,6 @@
       "title": "google/gemini-3.6-flash",
       "context_length": 1048576,
       "max_output_tokens": 65536,
-      "input_token_price_per_m": 750000,
-      "output_token_price_per_m": 3750000,
-      "cached_input_token_price_per_m": 75000,
       "model_type": "chat",
       "features": [
         "reasoning"
@@ -32,7 +29,10 @@
       "endpoints": [
         "chat/completions"
       ],
-      "status": 1
+      "status": 1,
+      "input_token_price_per_m": 750000,
+      "output_token_price_per_m": 3750000,
+      "cached_input_token_price_per_m": 75000
     },
     {
       "display_name": "google/gemini-1.5-pro-002",
@@ -1386,7 +1386,7 @@
   ],
   "price_scale": "microdollars_per_million",
   "retirement_page": {
-    "read_at": "2026-12-31T04:55:47+00:00",
+    "read_at": "2026-12-31T05:42:23+00:00",
     "models": {
       "chat-bison": {
         "on": "2025-04-21",
