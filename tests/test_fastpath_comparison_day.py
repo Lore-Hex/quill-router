@@ -4033,7 +4033,7 @@ def _size_lines(of: str, end: int, served: int, held: int) -> list[str]:
 def _window(of: str, length: int, *words: str) -> str | None:
     """Why the command refuses a window, or none. It reads no file before that."""
     said = io.StringIO()
-    argv = ["--of", of, "--size", *words, "--start", _iso(START), "--end", _iso(START + length), "--served", "no.txt"]
+    argv = ["--of", of, "--size", *words, "--start", _iso(START), "--end", _iso(START + length), "--served", "/nowhere/no.txt"]
     with contextlib.redirect_stderr(said), pytest.raises(SystemExit) as refused:
         comparison_day.main([*argv, "--passes", "no.log"] if of in comparison_day.PASSES else argv)
     assert refused.value.code == 2
@@ -4601,6 +4601,110 @@ def test_what_may_be_asked_whether_it_is_quiet(words: dict[str, Any], why: str |
     with pytest.raises(ValueError, match=re.escape(told)):
         comparison_day.day([], "settle", START, end, {}, size=True, quiet_tenth=True,
                            **{name: value or True for name, value in asked.items()})
+
+
+def _read_few(step: int, lines: list[str], explained: tuple[str, ...] = (), few: bool = True) -> dict[str, Any]:
+    """A size of six hours of the step's, with the flag for one whose requests mostly have no ticket, or without it."""
+    found, _ = _judge(
+        lines, "settle", START, SETTLE_SIZE_END, _served_for(lines, "settle", SETTLE_SIZE_END), explained, size=True,
+        few_tickets=few, passes=_passes_for(lines, "settle"), **{"messages" if step == 15 else "not_streaming": "compared"})
+    return dict(found)
+
+
+@pytest.mark.parametrize("step", [15, 17])
+@pytest.mark.parametrize("compared", [0, 8, 999, 1000])
+def test_a_size_with_few_tickets_is_asked_for_no_thousand(step: int, compared: int) -> None:
+    lines = _of_step(step, compared, 6)
+    found = _read_few(step, lines)
+    assert found["whole"] and not found["wrong"] and found["counts"] and found["not_quiet"] == [], found
+    assert (found["served"], found["served_least"], found["held_back_least"], found["few_tickets"]) == (compared, 0, 0, True)
+    # It is no quiet tenth, and without the flag it is any size, which says nothing of the flag.
+    assert "quiet_tenth" not in found and "step_ends" not in found
+    plain = _read_few(step, lines, few=False)
+    assert plain["counts"] is (compared >= 1000) and plain["served_least"] == 1000 and "few_tickets" not in plain, plain
+
+
+@pytest.mark.parametrize("step", [15, 17])
+def test_few_tickets_does_not_excuse_a_window_in_which_nothing_was_compared(step: int) -> None:
+    """The step's own may be none, and one of a stream's shows that the edge compares at all. So does one of its own."""
+    flag = {"messages" if step == 15 else "not_streaming": "compared"}
+    for streams, counts in ((0, False), (1, True)):
+        lines = _settle_size(answered=9000, held=streams, others=0)
+        found, _ = _judge(lines, "settle", START, SETTLE_SIZE_END, _served_for(lines, "settle", SETTLE_SIZE_END), size=True,
+                          few_tickets=True, passes=_passes_for(lines, "settle"), **flag)
+        assert found["whole"] and not found["wrong"] and found["not_quiet"] == [], found
+        assert (found["compared"], found["served"], found["counts"]) == (streams, 0, counts), found
+    own = "messages" if step == 15 else "not_streaming"
+    lines = [_line(at, of="settle", held_back={}, answered=9000, same=n, **{own: {"same": n}})
+             for at in (START - 11 * MINUTE, *range(START - MINUTE, SETTLE_SIZE_END + 11 * MINUTE, MINUTE))
+             for n in (1 if at <= START + MINUTE else 2,)]
+    found = _read_few(step, lines)
+    assert (found["compared"], found["served"], found["counts"]) == (1, 1, True), found
+
+
+def test_the_command_says_that_few_tickets_is_for_a_quarter_alone(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as shown:
+        comparison_day.main(["--help"])
+    # The words after the flag, up to the next one: none of another flag's.
+    [told] = re.findall(r" --few-tickets((?: (?!--)\S+)*)", " ".join(capsys.readouterr().out.split()))
+    assert shown.value.code == 0
+    assert all(words in told for words in ("for a quarter alone", "only once the owner", "never for all")), told
+
+
+@pytest.mark.parametrize("step", [15, 17])
+def test_few_tickets_does_not_excuse_a_window_that_is_not_whole(step: int) -> None:
+    lines = _of_step(step, 8, 6)
+    silent = [line for line in lines if not START + HOUR < int(line.split(" at_ms=", 1)[1].split()[0]) < START + 2 * HOUR]
+    assert 0 < len(silent) < len(lines) and _read_few(step, lines)["counts"]
+    found = _read_few(step, silent)
+    assert not found["whole"] and not found["counts"] and found["not_quiet"] == [], found
+
+
+@pytest.mark.parametrize("step", [15, 17])
+@pytest.mark.parametrize(("word", "known"), [("no_verdict", True), ("no_verdict", False), ("passed.price", False), ("gap.not_taken", False)])
+def test_few_tickets_does_not_excuse_a_comparison_that_did_not_come_about(step: int, word: str, known: bool) -> None:
+    """Few compared is what a broken comparison looks like too. An end like these stops no
+    other size, and nothing in it is wrong or missing."""
+    lines = _of_step(step, 1000, 6, **{word: 1})
+    lines = lines if known else _left_to_the_streams(lines, word)
+    said = [_apart(1, word, "gwa-1", of="settle")] if word in comparison_day.SETTLE_APART_WORDS else []
+    found = _read_few(step, [*lines, *said])
+    assert found["whole"] and not found["wrong"] and found["not_quiet"] == [word] and not found["counts"], found
+    assert _read_few(step, [*lines, *said], few=False)["counts"]
+
+
+@pytest.mark.parametrize("step", [15, 17])
+def test_what_stops_a_size_stops_one_with_few_tickets(step: int) -> None:
+    """A wrong end, of the step's own or of a stream's, and a process ended by force, however well that is explained."""
+    lines = _left_to_the_streams(_of_step(step, 0, 6, **{"passed.no_rules": 1}), "passed.no_rules")
+    assert _read_few(step, lines)["wrong"] == {"passed.no_rules": 1} and not _read_few(step, lines)["counts"]
+    too_soon = _read_few(step, (_step_15 if step == 15 else _step_17)(1, 0))
+    assert too_soon["wrong"] == {f"{'messages' if step == 15 else 'not_streaming'}.answered": 1} and not too_soon["counts"], too_soon
+    assert too_soon["not_quiet"] == []
+    stopped = [_line(START + at * MINUTE, "b2", of="settle", held_back={}, answered=5) for at in (-1, 1, 5)]
+    for compared in (8, 1000):
+        ended = _read_few(step, [*_of_step(step, compared, 6), *stopped], explained=("b2",))
+        assert ended["whole"] and ended["ended_by_force"] == {"b2": START + 5 * MINUTE} and not ended["counts"], ended
+    assert _read_few(step, [*_of_step(step, 1000, 6), *stopped], explained=("b2",), few=False)["counts"]
+
+
+@pytest.mark.parametrize(("words", "why"), [
+    ({}, "is for a size with"), ({"not_streaming": "answered"}, "is for a size with"), ({"messages": "answered"}, "is for a size with"),
+    ({"not_streaming": "compared", "tenth": None}, "is for a size with"),
+    ({"messages": "compared", "quiet_tenth": None}, "is for a size with"),
+    ({"messages": "compared"}, None), ({"not_streaming": "compared"}, None),
+])
+def test_what_may_have_few_tickets(words: dict[str, Any], why: str | None) -> None:
+    """The function and the command refuse the same."""
+    flags = [f"--{name.replace('_', '-')}" + (f"={value}" if value else "") for name, value in words.items()]
+    told = _window("settle", DAY, "--few-tickets", *flags)
+    if why is None:
+        assert told is None
+        return
+    assert told is not None and why in told and "--few-tickets" in told
+    with pytest.raises(ValueError, match=re.escape(told)):
+        comparison_day.day([], "settle", START, START + DAY, {}, size=True, few_tickets=True,
+                           **{name: value or True for name, value in words.items()})
 
 
 def test_a_wrong_end_fails_a_tenth() -> None:
