@@ -315,8 +315,8 @@ STREAMLAKE_QWEN3_30B_THINKING_RETIREMENT_AT = datetime(2026, 10, 25, 17, 17, tzi
 STREAMLAKE_QWEN3_VL_THINKING_RETIREMENT_AT = datetime(2026, 10, 28, 13, 3, tzinfo=UTC)
 # From December 30 19:07 UTC every probe was refused with HTTP 400 "The requested
 # model has been deprecated and is no longer available" (last success 16:39 UTC).
-# Its public catalog still lists the model. Dated by our sixth refusal in a row,
-# when the route was taken off sale; not an upstream cutover claim.
+# Its public catalog still lists the model. Dated by our sixth refusal in a row;
+# not an upstream cutover claim.
 STREAMLAKE_KIMI_K27_CODE_RETIREMENT_AT = datetime(2026, 12, 31, 18, 59, tzinfo=UTC)
 DEEPSEEK_V4_PRICING_EFFECTIVE_AT = datetime(2026, 8, 16, 16, 0, tzinfo=UTC)
 DEEPSEEK_V41_FLASH_EFFECTIVE_AT = datetime(2026, 9, 10, 4, 0, tzinfo=UTC)
