@@ -196,8 +196,9 @@ class Reply(NamedTuple):
 
 def _charge(event: Any) -> int | None:
     """What an event of a stream, or a whole reply, says that the request cost: with
-    its usage, or as the settlement, which can come before that and says the same."""
-    for where, name in (("usage", "total_cost_microdollars"), ("trusted_router_settlement", "cost_microdollars")):
+    its usage, under either of two names, or as the settlement, which can come
+    before that and says the same."""
+    for where, name in (("usage", "total_cost_microdollars"), ("trusted_router_settlement", "cost_microdollars"), ("usage", "cost_microdollars")):
         for holder in (event, event.get("response")):
             said = holder.get(where) if isinstance(holder, dict) else None
             told = said.get(name) if isinstance(said, dict) else None
@@ -226,8 +227,24 @@ def _end(route: str, event: dict[str, Any], stream: bool) -> bool | None:
     return all(reason in ENDS[route] for reason in reasons) if reasons else None
 
 
+def _parts(text: str) -> list[tuple[str, str]]:
+    """The events of a stream, each by its name and its data, also one at the end
+    that broke off. A line ends in CR or LF alone, and not where a text of Unicode does."""
+    parts, name, data = [], "", []
+    for line in [*re.split(r"\r\n|\r|\n", text), ""]:
+        if line.startswith("event:"):
+            name = line[6:].strip()
+        elif line.startswith("data:"):
+            data.append(line[5:].strip())
+        elif not line:
+            if data:
+                parts.append((name, "\n".join(data)))
+            name, data = "", []
+    return parts
+
+
 def _event(text: str) -> dict[str, Any] | None:
-    """An event, or None for what broke off in the middle of one and for [DONE]."""
+    """An event, or None for [DONE] and for what is none."""
     try:
         event = json.loads(text)
     except ValueError:
@@ -243,12 +260,15 @@ def read(route: str, stream: bool, status: int, text: str) -> Reply:
         return Reply(status, False, None, error if isinstance(error, str) and _ERROR_TYPE.fullmatch(error) else "")
     charges: list[int] = []
     try:
-        # A line of a stream ends in CR or LF alone, and not where a text of Unicode does.
-        lines = [line[5:].strip() for line in re.split(r"[\r\n]+", text) if line.startswith("data:")] if stream else [text]
-        events = [event for line in lines if (event := _event(line)) is not None]
+        parts = _parts(text) if stream else [("", text)]
+        read_as = [_event(data) for _, data in parts]
+        events = [event for event in read_as if event is not None]
         charges = [charge for event in events if (charge := _charge(event)) is not None]
         ends = [end for event in events if (end := _end(route, event, stream)) is not None]
-        closed = {"chat": not stream or lines[-1:] == ["[DONE]"], "responses": True,
+        # An error can be one by its name alone, and what can't be read may be one
+        # too. Only the last may be anything: [DONE], or cut off.
+        ends += [False for name, _ in parts if name == "error"] + [False for event in read_as[:-1] if event is None]
+        closed = {"chat": not stream or bool(parts) and parts[-1][1] == "[DONE]", "responses": True,
                   "messages": any(event.get("type") == ("message_stop" if stream else "message") for event in events)}
         return Reply(status, bool(ends) and all(ends) and closed[route], charges[-1] if charges else None)
     except (KeyError, TypeError, AttributeError):  # not of the form, but it may have said what it cost

@@ -3017,9 +3017,12 @@ first, and go on only when their authorizations' rows give the step's own reason
 (`stage_d_reason`) and their settles come by `async-v1`. The reason is
 `leased_messages` for every Claude-style request, and `leased_not_streaming` for
 the chat and Responses requests that don't stream. The script streams every
-second kind on those two routes as well: such a request belongs to no step here,
-and only the others are to be looked at and counted. One with a picture gets a
-ticket only where `TR_ASYNC_SETTLE_IMAGE_INPUT` is on. A lease and a ticket alone
+second kind on those two routes as well. Such a request belongs to no step here:
+leave it out when you look for the step's reason, and it adds nothing to the
+step's thousand. It isn't left out of anything else: the closing looks at every
+settle, and a difference or a failure of a streamed one stops the size as any
+other does. One with a picture gets a ticket only where
+`TR_ASYNC_SETTLE_IMAGE_INPUT` is on. A lease and a ticket alone
 don't show it: while a step has a part of the workspaces only, the workspace can
 be outside that part, and what it sends then counts for nothing. Do not make a
 key for it, and do not use the load test's workspace, which must have none, nor
@@ -3047,22 +3050,35 @@ whenever the last line has a `no cost told`, also after a run that ended with 0.
   case in the corpus before a size begins. The kinds of the older wire can be
   made at any time. Those of `async-v1` on a route that has no tickets yet can
   only be made once the step's first percent is live, so S would pass before
-  they are known. Then run the script for twenty minutes with the kinds and the
-  models of the later run, wait until its kinds are written, read them, add the
-  new ones and check again as `fastpath-terminal-counts.md` says ("Check the day
-  files against the corpus"), and take as S the first tenth minute after the last
-  check that names none. A settle that Python saw is not in the logs yet: each
-  process writes its kinds once a minute, one line at a time. So begin to read
-  three minutes or more after the run's last settle, and once the latest line of
-  every process says `more=0`. What a process had not written when it ended, or
-  what a broken line held, is lost (the same page, "Each of the following is a
-  limit on the evidence"): after a deploy or a gap in that time make the run
-  again. S
-  may be later than "A size starts at S" has it, and never earlier. A kind that
+  they are known. Then make a first run of twenty minutes or more with the kinds
+  and the models of the later run, long enough for each of them to have its turn:
+  the script says at its start how many kinds of request it has, and at its end
+  how many it sent. See that every process has written what it counted (below),
+  read the kinds, add the new ones and check again as `fastpath-terminal-counts.md`
+  says ("Check the day files against the corpus"), and take as S the first tenth
+  minute after the last check that names none. S may be later than "A size starts
+  at S" has it, and never earlier. A kind that
   turns up after S is added at once. The size goes on if the new case passes with
   no change of the code compared, and begins again after one ("Answering
   settles", 3 of "Before the first size"). The next size waits for the case
   either way.
+- *A settle that Python saw is not in the logs yet.* Each process writes its
+  kinds once a minute, one line at a time, and the day files don't say which
+  process a line is of. So read the settles and the lines once more, each with its
+  process, three minutes or more after the run's last settle. `START` is when the
+  run began, `END` a minute after its last line, both like
+  `2026-12-31T20:00:00Z`:
+
+```bash
+gcloud logging read "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"trusted-router\" AND timestamp>=\"$START\" AND (textPayload:\"trusted_router.services.shape_counts metric=settle_shapes\" OR (httpRequest.requestUrl=~\"/internal/gateway/(settle|refund)\" AND httpRequest.status=200))" --project=quill-cloud-proxy --limit=60000 --format='value(timestamp,labels.instanceId,httpRequest.latency,textPayload)' > kinds_written.txt
+python3 scripts/fastpath/kinds_written.py kinds_written.txt --start "$START" --end "$END"
+```
+
+  It exits 0 when every process that settled in that time has since written a
+  line that held all of its count (`more=0`). After a 1 read again a few minutes
+  later. A process that has ended by then never writes the rest, and what a broken
+  line held is lost too (`fastpath-terminal-counts.md`, "Each of the following is
+  a limit on the evidence"). So if it still exits 1, or 2, make the run again.
 - *The kinds that are read are those of the settles that Python saw.* While the
   edge only compares, that is every one of a step. Once the edge answers the step
   it is a sample: the hundredth that stays Python's, and besides it the settles
@@ -3070,6 +3086,10 @@ whenever the last line has a `no cost told`, also after a run that ended with 0.
   answered. So a check that names no new kind then doesn't show that all that the
   script sent has a case. Make the run of twenty minutes while the edge only
   compares.
+- *It is in the statistics like a customer's.* The title that it sends
+  (`TrustedRouter bake traffic`) keeps it out of nothing: its answers count for
+  the providers' speed and success, and its tokens for the models. Look at those
+  numbers with that in mind while it runs.
 - *A picture on a Claude-style request* needs a gateway that passes it on.
   Take `--without picture,picture_result` out once every gateway in use does.
 
