@@ -2,30 +2,17 @@
   "provider": "refuseless",
   "models": [
     {
-      "display_name": "deepseek-v4.1-flash-1214",
+      "display_name": "refuseless/deepseek-v4.1-flash-1214",
       "title": "deepseek-v4.1-flash-1214",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "refuseless/deepseek-v4.1-flash-1214",
       "upstream_id": "deepseek-v4.1-flash-1214",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 16000,
-      "output_token_price_per_m": 80000,
-      "cached_input_token_price_per_m": 2200
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "deepseek-v4.1-flash-abliterated",
@@ -80,56 +67,30 @@
       "cached_input_token_price_per_m": 25000
     },
     {
-      "display_name": "deepseek-v4.1-flash-fast",
+      "display_name": "refuseless/deepseek-v4.1-flash-fast",
       "title": "deepseek-v4.1-flash-fast",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "refuseless/deepseek-v4.1-flash-fast",
       "upstream_id": "deepseek-v4.1-flash-fast",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 262144,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 14000,
-      "output_token_price_per_m": 90000,
-      "cached_input_token_price_per_m": 2000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "ergo-1.0",
+      "display_name": "refuseless/ergo-1.0",
       "title": "ergo-1.0",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "refuseless/ergo-1.0",
       "upstream_id": "ergo-1.0",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 50000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "glm-5.3-abliterated",
@@ -210,56 +171,30 @@
       "cached_input_token_price_per_m": 150000
     },
     {
-      "display_name": "kimi-3.1-pro-fast",
+      "display_name": "refuseless/kimi-3.1-pro-fast",
       "title": "kimi-3.1-pro-fast",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "refuseless/kimi-3.1-pro-fast",
       "upstream_id": "kimi-3.1-pro-fast",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 4500000,
-      "cached_input_token_price_per_m": 150000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "kimi-k3.1-pro",
+      "display_name": "refuseless/kimi-k3.1-pro",
       "title": "kimi-k3.1-pro",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "refuseless/kimi-k3.1-pro",
       "upstream_id": "kimi-k3.1-pro",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 250000,
-      "output_token_price_per_m": 2500000,
-      "cached_input_token_price_per_m": 150000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "kimi-k3.1-pro-abliterated",
@@ -288,30 +223,17 @@
       "cached_input_token_price_per_m": 140000
     },
     {
-      "display_name": "minimax-m3.1-flash",
+      "display_name": "refuseless/minimax-m3.1-flash",
       "title": "minimax-m3.1-flash",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "refuseless/minimax-m3.1-flash",
       "upstream_id": "minimax-m3.1-flash",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 512000,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 20000,
-      "output_token_price_per_m": 80000,
-      "cached_input_token_price_per_m": 2000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "qwen4-35b-abliterated",
@@ -342,7 +264,7 @@
   ],
   "source": "https://api.refuseless.com/v1/models",
   "pricing_source": "https://api.refuseless.com/v1/models",
-  "generated_at": "2026-12-31T00:55:40Z",
+  "generated_at": "2026-12-31T01:07:53Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }

@@ -12,34 +12,20 @@
       "id": "lebrel/deepseek--deepseek-v4-pro",
       "upstream_id": "deepseek/deepseek-v4-pro",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "DeepSeek V4.1 Flash 1214",
+      "display_name": "lebrel/deepseek--deepseek-v4.1-flash",
       "title": "deepseek/deepseek-v4.1-flash",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "lebrel/deepseek--deepseek-v4.1-flash",
       "upstream_id": "deepseek/deepseek-v4.1-flash",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 393216,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 140000,
-      "output_token_price_per_m": 560000,
-      "cached_input_token_price_per_m": 6000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "Lebrel DeepSeek V4.1 Flash Uncensored",
@@ -68,217 +54,113 @@
       "cached_input_token_price_per_m": 10000
     },
     {
-      "display_name": "Kimi K3",
+      "display_name": "lebrel/moonshotai--kimi-k3",
       "title": "moonshotai/kimi-k3",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "lebrel/moonshotai--kimi-k3",
       "upstream_id": "moonshotai/kimi-k3",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 3300000,
-      "output_token_price_per_m": 16500000,
-      "cached_input_token_price_per_m": 330000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "Kimi K3.1 Pro",
+      "display_name": "lebrel/moonshotai--kimi-k3.1-pro",
       "title": "moonshotai/kimi-k3.1-pro",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "lebrel/moonshotai--kimi-k3.1-pro",
       "upstream_id": "moonshotai/kimi-k3.1-pro",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 1950000,
-      "output_token_price_per_m": 9750000,
-      "cached_input_token_price_per_m": 195000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "Qwen3.8 Flash",
+      "display_name": "lebrel/qwen--qwen3.8-flash",
       "title": "qwen/qwen3.8-flash",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "lebrel/qwen--qwen3.8-flash",
       "upstream_id": "qwen/qwen3.8-flash",
-      "routable": true,
-      "context_length": 1000000,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 150000,
-      "output_token_price_per_m": 490000,
-      "cached_input_token_price_per_m": 16000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "Qwen3.8 Max",
+      "display_name": "lebrel/qwen--qwen3.8-max",
       "title": "qwen/qwen3.8-max",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "lebrel/qwen--qwen3.8-max",
       "upstream_id": "qwen/qwen3.8-max",
-      "routable": true,
-      "context_length": 1000000,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 6000000,
-      "cached_input_token_price_per_m": 250000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "Qwen4 Max",
+      "display_name": "lebrel/qwen--qwen4-max",
       "title": "qwen/qwen4-max",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "lebrel/qwen--qwen4-max",
       "upstream_id": "qwen/qwen4-max",
-      "routable": true,
-      "context_length": 1000000,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 1400000,
-      "output_token_price_per_m": 4200000,
-      "cached_input_token_price_per_m": 70000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "GLM-5.3",
+      "display_name": "lebrel/z-ai--glm-5.3",
       "title": "z-ai/glm-5.3",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "lebrel/z-ai--glm-5.3",
       "upstream_id": "z-ai/glm-5.3",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 1260000,
-      "output_token_price_per_m": 3960000,
-      "cached_input_token_price_per_m": 234000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "GLM-5.3 Flash",
+      "display_name": "lebrel/z-ai--glm-5.3-flash",
       "title": "z-ai/glm-5.3-flash",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "lebrel/z-ai--glm-5.3-flash",
       "upstream_id": "z-ai/glm-5.3-flash",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 170000,
-      "output_token_price_per_m": 560000,
-      "cached_input_token_price_per_m": 34000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "GLM-5.4",
+      "display_name": "lebrel/z-ai--glm-5.4",
       "title": "z-ai/glm-5.4",
       "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "lebrel/z-ai--glm-5.4",
       "upstream_id": "z-ai/glm-5.4",
-      "routable": true,
-      "context_length": 1048576,
-      "max_output_tokens": 131072,
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 1260000,
-      "output_token_price_per_m": 3960000,
-      "cached_input_token_price_per_m": 234000
+      "routable": false,
+      "routable_reason": "partner-hosted"
     }
   ],
   "source": "https://attested.lebrel.ai/v1/models",
   "pricing_source": "https://lebrel.ai/pricing",
-  "generated_at": "2026-12-31T00:55:41Z",
+  "generated_at": "2026-12-31T01:07:54Z",
   "price_scale": "microdollars_per_million",
   "model_count": 11
 }

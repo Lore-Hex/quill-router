@@ -44,9 +44,8 @@ def load_markets() -> list[dict]:
             assert re.fullmatch(r"[a-z0-9-]+\.[a-z]+", domain)
             assert domain not in domains
             domains.add(domain)
-        assert set(market.get("temporary_aliases", [])) <= set(market["aliases"])
         assert market.get("canonical_domain", market["domain"]) in [market["domain"], *market["aliases"]]
-        assert not (market.get("temporary_aliases") and market.get("forward_to"))
+        assert not (market.get("canonical_domain") and market.get("forward_to"))
         assert len(market["sectors"]) == 3
     # A forwarded market 301s to another market's canonical domain, never to
     # one that is itself forwarded.
@@ -75,7 +74,7 @@ def tracked_url(url: str, market: dict, intent: str) -> str:
 
 def market_links(markets: list[dict], current: dict) -> str:
     return "".join(
-        f'<a href="https://{html.escape(m["domain"], quote=True)}/"'
+        f'<a href="https://{html.escape(m.get("canonical_domain", m["domain"]), quote=True)}/"'
         + (' aria-current="page"' if m["slug"] == current["slug"] else "")
         + f">{html.escape(m['region'])}</a>"
         for m in markets
@@ -230,7 +229,7 @@ def build(output: Path) -> None:
         if market["slug"] == "new-york":
             provider_page = "".join(
                 f'<url><loc>https://{canonical_domain}{entry["route"]}</loc></url>'
-                for key, entry in PAGES.items() if key not in ("home", "not-found") and entry.get("builder") != "anchor"
+                for key, entry in PAGES.items() if key not in ("home", "not-found", "manage") and entry.get("builder") != "anchor"
             )
         (folder / "sitemap.xml").write_text(
             f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://{canonical_domain}/</loc></url>{provider_page}</urlset>'

@@ -12,9 +12,7 @@
       "id": "openuncensored/abliterated-large-flash",
       "upstream_id": "abliterated-large-flash",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/abliterated-large-v2",
@@ -27,9 +25,7 @@
       "id": "openuncensored/abliterated-large-v2",
       "upstream_id": "abliterated-large-v2",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/abliterated-model",
@@ -42,9 +38,7 @@
       "id": "openuncensored/abliterated-model",
       "upstream_id": "abliterated-model",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/aion-labs-aion-3-0",
@@ -57,9 +51,7 @@
       "id": "openuncensored/aion-labs-aion-3-0",
       "upstream_id": "aion-labs-aion-3-0",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/aion-labs-aion-3-0-mini",
@@ -72,9 +64,7 @@
       "id": "openuncensored/aion-labs-aion-3-0-mini",
       "upstream_id": "aion-labs-aion-3-0-mini",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/aion-labs-aion-3-5",
@@ -87,9 +77,7 @@
       "id": "openuncensored/aion-labs-aion-3-5",
       "upstream_id": "aion-labs-aion-3-5",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/aion-labs-aion-3-5-mini",
@@ -102,9 +90,7 @@
       "id": "openuncensored/aion-labs-aion-3-5-mini",
       "upstream_id": "aion-labs-aion-3-5-mini",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/aion-rp-llama-3.1-8b",
@@ -117,8 +103,7 @@
       "id": "openuncensored/aion-rp-llama-3.1-8b",
       "upstream_id": "aion-rp-llama-3.1-8b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/cyberheabsy",
@@ -131,9 +116,7 @@
       "id": "openuncensored/cyberheabsy",
       "upstream_id": "cyberheabsy",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/cydonia-24b-v4.1",
@@ -146,8 +129,7 @@
       "id": "openuncensored/cydonia-24b-v4.1",
       "upstream_id": "cydonia-24b-v4.1",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/deepseek-r1-distill-qwen-32b-abliterated",
@@ -160,8 +142,7 @@
       "id": "openuncensored/deepseek-r1-distill-qwen-32b-abliterated",
       "upstream_id": "deepseek-r1-distill-qwen-32b-abliterated",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "deepseek-rsi",
@@ -224,8 +205,7 @@
       "id": "openuncensored/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic",
       "upstream_id": "deepseek-v4-pro-qwen3.5-9b-uncensored-heretic",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "deepseek-v4.1-flash-0910-uncensored",
@@ -488,8 +468,7 @@
       "id": "openuncensored/ergo-uncensored",
       "upstream_id": "ergo-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-26b-a4b-it-chimeraxheretic",
@@ -502,8 +481,7 @@
       "id": "openuncensored/gemma-4-26b-a4b-it-chimeraxheretic",
       "upstream_id": "gemma-4-26b-a4b-it-chimeraxheretic",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-26b-a4b-uncensored",
@@ -516,8 +494,7 @@
       "id": "openuncensored/gemma-4-26b-a4b-uncensored",
       "upstream_id": "gemma-4-26b-a4b-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-31b-cognitive-unshackled",
@@ -530,8 +507,7 @@
       "id": "openuncensored/gemma-4-31b-cognitive-unshackled",
       "upstream_id": "gemma-4-31b-cognitive-unshackled",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-31b-gembrain-uncensored-heretic",
@@ -544,8 +520,7 @@
       "id": "openuncensored/gemma-4-31b-gembrain-uncensored-heretic",
       "upstream_id": "gemma-4-31b-gembrain-uncensored-heretic",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-31b-sdft-heretic-rp",
@@ -558,8 +533,7 @@
       "id": "openuncensored/gemma-4-31b-sdft-heretic-rp",
       "upstream_id": "gemma-4-31b-sdft-heretic-rp",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/gemma-4-uncensored",
@@ -572,8 +546,7 @@
       "id": "openuncensored/gemma-4-uncensored",
       "upstream_id": "gemma-4-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/glm-4.6-derestricted-v5",
@@ -586,8 +559,7 @@
       "id": "openuncensored/glm-4.6-derestricted-v5",
       "upstream_id": "glm-4.6-derestricted-v5",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/glm-5.3-flash-apex-abliterated",
@@ -600,8 +572,7 @@
       "id": "openuncensored/glm-5.3-flash-apex-abliterated",
       "upstream_id": "glm-5.3-flash-apex-abliterated",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "glm-5.3-flash-uncensored",
@@ -639,9 +610,7 @@
       "id": "openuncensored/glm-5.3-uncensored",
       "upstream_id": "glm-5.3-uncensored",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/glm-5.4-uncensored",
@@ -654,8 +623,7 @@
       "id": "openuncensored/glm-5.4-uncensored",
       "upstream_id": "glm-5.4-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/grayline-qwen3-8b",
@@ -668,8 +636,7 @@
       "id": "openuncensored/grayline-qwen3-8b",
       "upstream_id": "grayline-qwen3-8b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/hermes-4-405b",
@@ -682,8 +649,7 @@
       "id": "openuncensored/hermes-4-405b",
       "upstream_id": "hermes-4-405b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/hy4-uncensored",
@@ -696,9 +662,7 @@
       "id": "openuncensored/hy4-uncensored",
       "upstream_id": "hy4-uncensored",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/inkling-2-mini-uncensored",
@@ -764,8 +728,7 @@
       "id": "openuncensored/l3-lunaris-8b",
       "upstream_id": "l3-lunaris-8b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/l3.1-euryale-70b",
@@ -778,8 +741,7 @@
       "id": "openuncensored/l3.1-euryale-70b",
       "upstream_id": "l3.1-euryale-70b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/ling-3.1-flash-uncensored",
@@ -792,9 +754,7 @@
       "id": "openuncensored/ling-3.1-flash-uncensored",
       "upstream_id": "ling-3.1-flash-uncensored",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/magnum-v4-72b",
@@ -807,8 +767,7 @@
       "id": "openuncensored/magnum-v4-72b",
       "upstream_id": "magnum-v4-72b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/meta-llama-3-70b-instruct-abliterated-v3.5",
@@ -821,8 +780,7 @@
       "id": "openuncensored/meta-llama-3-70b-instruct-abliterated-v3.5",
       "upstream_id": "meta-llama-3-70b-instruct-abliterated-v3.5",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/mimo-v2.6-flash-abliterated",
@@ -835,9 +793,7 @@
       "id": "openuncensored/mimo-v2.6-flash-abliterated",
       "upstream_id": "mimo-v2.6-flash-abliterated",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/mimo-v2.6-flash-uncensored",
@@ -850,9 +806,7 @@
       "id": "openuncensored/mimo-v2.6-flash-uncensored",
       "upstream_id": "mimo-v2.6-flash-uncensored",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/mimo-v2.6-flash-uncensored-thinking",
@@ -865,9 +819,7 @@
       "id": "openuncensored/mimo-v2.6-flash-uncensored-thinking",
       "upstream_id": "mimo-v2.6-flash-uncensored-thinking",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "muse-glimmer-1.5-30b-uncensored",
@@ -930,8 +882,7 @@
       "id": "openuncensored/mythomax-l2-13b",
       "upstream_id": "mythomax-l2-13b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "nemochonk-nano-95b-a7b-uncensored",
@@ -994,8 +945,7 @@
       "id": "openuncensored/neuraldaredevil-8b-abliterated",
       "upstream_id": "neuraldaredevil-8b-abliterated",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/olafangensan-glm-4.7-flash-heretic",
@@ -1008,9 +958,7 @@
       "id": "openuncensored/olafangensan-glm-4.7-flash-heretic",
       "upstream_id": "olafangensan-glm-4.7-flash-heretic",
       "routable": false,
-      "routable_reason": "delisted-upstream",
-      "unresolved_since": "2026-12-29",
-      "missing_since": "2026-12-30"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/qwen3.5-27b-blossom-v6.4-derestricted",
@@ -1023,8 +971,7 @@
       "id": "openuncensored/qwen3.5-27b-blossom-v6.4-derestricted",
       "upstream_id": "qwen3.5-27b-blossom-v6.4-derestricted",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/qwen3.5-27b-bluestar-v3-derestricted",
@@ -1037,8 +984,7 @@
       "id": "openuncensored/qwen3.5-27b-bluestar-v3-derestricted",
       "upstream_id": "qwen3.5-27b-bluestar-v3-derestricted",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/qwen3.6-35b-a3b-uncensored",
@@ -1190,8 +1136,7 @@
       "id": "openuncensored/remm-slerp-l2-13b",
       "upstream_id": "remm-slerp-l2-13b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/skyfall-36b-v2",
@@ -1204,8 +1149,7 @@
       "id": "openuncensored/skyfall-36b-v2",
       "upstream_id": "skyfall-36b-v2",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/unslopnemo-12b",
@@ -1218,8 +1162,7 @@
       "id": "openuncensored/unslopnemo-12b",
       "upstream_id": "unslopnemo-12b",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/venice-uncensored",
@@ -1232,8 +1175,7 @@
       "id": "openuncensored/venice-uncensored",
       "upstream_id": "venice-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/venice-uncensored-role-play",
@@ -1246,8 +1188,7 @@
       "id": "openuncensored/venice-uncensored-role-play",
       "upstream_id": "venice-uncensored-role-play",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "openuncensored/weaver",
@@ -1260,403 +1201,12 @@
       "id": "openuncensored/weaver",
       "upstream_id": "weaver",
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-29"
-    },
-    {
-      "display_name": "abliterated-model via abliteration-ai",
-      "title": "abliterated-model",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/abliteration-ai--abliterated-model",
-      "upstream_id": "abliterated-model",
-      "context_length": 262144,
-      "routable": false,
-      "routable_reason": "awaiting-canary",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 100000
-    },
-    {
-      "display_name": "cyberheabsy via heabsy",
-      "title": "cyberheabsy",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/heabsy--cyberheabsy",
-      "upstream_id": "cyberheabsy",
-      "context_length": 1000000,
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 1500000,
-      "output_token_price_per_m": 4500000,
-      "cached_input_token_price_per_m": 270000
-    },
-    {
-      "display_name": "glm-5.3-uncensored via heabsy",
-      "title": "glm-5.3-uncensored",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/heabsy--glm-5.3-uncensored",
-      "upstream_id": "glm-5.3-uncensored",
-      "context_length": 1000000,
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 1575000,
-      "output_token_price_per_m": 2835000,
-      "cached_input_token_price_per_m": 378000
-    },
-    {
-      "display_name": "mimo-v2.6-flash-abliterated via heabsy",
-      "title": "mimo-v2.6-flash-abliterated",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/heabsy--mimo-v2.6-flash-abliterated",
-      "upstream_id": "mimo-v2.6-flash-abliterated",
-      "context_length": 1000000,
-      "routable": false,
-      "routable_reason": "awaiting-canary",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 500000,
-      "output_token_price_per_m": 1500000,
-      "cached_input_token_price_per_m": 270000
-    },
-    {
-      "display_name": "mimo-v2.6-flash-uncensored via heabsy",
-      "title": "mimo-v2.6-flash-uncensored",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/heabsy--mimo-v2.6-flash-uncensored",
-      "upstream_id": "mimo-v2.6-flash-uncensored",
-      "context_length": 1000000,
-      "routable": false,
-      "routable_reason": "awaiting-canary",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 462400,
-      "output_token_price_per_m": 1499900,
-      "cached_input_token_price_per_m": 147400
-    },
-    {
-      "display_name": "mimo-v2.6-flash-uncensored-thinking via heabsy",
-      "title": "mimo-v2.6-flash-uncensored-thinking",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/heabsy--mimo-v2.6-flash-uncensored-thinking",
-      "upstream_id": "mimo-v2.6-flash-uncensored-thinking",
-      "context_length": 1000000,
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 462400,
-      "output_token_price_per_m": 1499900,
-      "cached_input_token_price_per_m": 147400
-    },
-    {
-      "display_name": "hy4-uncensored via lyber",
-      "title": "hy4-uncensored",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/lyber--hy4-uncensored",
-      "upstream_id": "hy4-uncensored",
-      "context_length": 1000000,
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 1350000,
-      "output_token_price_per_m": 3750000,
-      "cached_input_token_price_per_m": 100000
-    },
-    {
-      "display_name": "ling-3.1-flash-uncensored via lyber",
-      "title": "ling-3.1-flash-uncensored",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/lyber--ling-3.1-flash-uncensored",
-      "upstream_id": "ling-3.1-flash-uncensored",
-      "context_length": 1000000,
-      "routable": false,
-      "routable_reason": "awaiting-canary",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 290000,
-      "output_token_price_per_m": 990000,
-      "cached_input_token_price_per_m": 29000
-    },
-    {
-      "display_name": "abliterated-large-flash via venice",
-      "title": "abliterated-large-flash",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/venice--abliterated-large-flash",
-      "upstream_id": "abliterated-large-flash",
-      "context_length": 1000000,
-      "routable": false,
-      "routable_reason": "awaiting-canary",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 1250000,
-      "output_token_price_per_m": 2500000,
-      "cached_input_token_price_per_m": 125000
-    },
-    {
-      "display_name": "abliterated-large-v2 via venice",
-      "title": "abliterated-large-v2",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/venice--abliterated-large-v2",
-      "upstream_id": "abliterated-large-v2",
-      "context_length": 1000000,
-      "routable": false,
-      "routable_reason": "awaiting-canary",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 3000000,
-      "output_token_price_per_m": 5000000,
-      "cached_input_token_price_per_m": 300000
-    },
-    {
-      "display_name": "aion-labs-aion-3-0 via venice",
-      "title": "aion-labs-aion-3-0",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/venice--aion-labs-aion-3-0",
-      "upstream_id": "aion-labs-aion-3-0",
-      "context_length": 128000,
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 3750000,
-      "output_token_price_per_m": 7500000,
-      "cached_input_token_price_per_m": 937500
-    },
-    {
-      "display_name": "aion-labs-aion-3-0-mini via venice",
-      "title": "aion-labs-aion-3-0-mini",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/venice--aion-labs-aion-3-0-mini",
-      "upstream_id": "aion-labs-aion-3-0-mini",
-      "context_length": 128000,
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 875000,
-      "output_token_price_per_m": 1750000,
-      "cached_input_token_price_per_m": 225000
-    },
-    {
-      "display_name": "aion-labs-aion-3-5 via venice",
-      "title": "aion-labs-aion-3-5",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/venice--aion-labs-aion-3-5",
-      "upstream_id": "aion-labs-aion-3-5",
-      "context_length": 262144,
-      "routable": false,
-      "routable_reason": "awaiting-canary",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 3750000,
-      "output_token_price_per_m": 7500000,
-      "cached_input_token_price_per_m": 937500
-    },
-    {
-      "display_name": "aion-labs-aion-3-5-mini via venice",
-      "title": "aion-labs-aion-3-5-mini",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/venice--aion-labs-aion-3-5-mini",
-      "upstream_id": "aion-labs-aion-3-5-mini",
-      "context_length": 262144,
-      "routable": false,
-      "routable_reason": "awaiting-canary",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 875000,
-      "output_token_price_per_m": 1750000,
-      "cached_input_token_price_per_m": 225000
-    },
-    {
-      "display_name": "olafangensan-glm-4.7-flash-heretic via venice",
-      "title": "olafangensan-glm-4.7-flash-heretic",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
-      "status": 1,
-      "id": "openuncensored/venice--olafangensan-glm-4.7-flash-heretic",
-      "upstream_id": "olafangensan-glm-4.7-flash-heretic",
-      "context_length": 200000,
-      "routable": false,
-      "routable_reason": "awaiting-canary",
-      "supported_parameters": [
-        "max_tokens"
-      ],
-      "input_token_price_per_m": 70000,
-      "output_token_price_per_m": 400000,
-      "cached_input_token_price_per_m": 35000
+      "routable_reason": "partner-hosted"
     }
   ],
   "source": "https://api.openuncensored.com/v1/models",
   "pricing_source": "https://api.openuncensored.com/v1/models",
-  "generated_at": "2026-12-31T00:56:29Z",
+  "generated_at": "2026-12-31T01:08:23Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 86
+  "model_count": 71
 }
