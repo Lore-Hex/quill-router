@@ -1768,9 +1768,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "Create a key at Console → API Keys, run /connect, choose TrustedRouter, "
              "enter the key, then run /models. A saved account takes precedence over "
              "TRUSTEDROUTER_API_KEY in the server environment."),
-            ("Why is the OpenCode selector trustedrouter/trustedrouter/zdr?",
+            ("Why is the OpenCode selector trustedrouter/trustedrouter/e2e?",
              "The first trustedrouter is the OpenCode provider ID. Everything after "
-             "the first slash is the TrustedRouter model ID, trustedrouter/zdr."),
+             "the first slash is the TrustedRouter model ID, trustedrouter/e2e."),
             ("How do I see every TrustedRouter model in OpenCode?",
              "On OpenCode 2.6 or later, add a discovery block with format openrouter "
              "and path /v1/models to the trustedrouter provider in opencode.jsonc, "
@@ -1804,8 +1804,8 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "A specific model ID can be served by any provider on its model page. For private "
              "work, choose trustedrouter/trusted: it runs only on Trusted-tier confidential "
              "endpoints from Tinfoil, Privatemode and Maple, prefers DeepSeek V4.1 Flash, and fails "
-             "instead of falling back to a less private provider. The trustedrouter/zdr and "
-             "trustedrouter/e2e pools also restrict providers. All three choose the model too."),
+             "instead of falling back to a less private provider. trustedrouter/e2e also "
+             "stays on confidential providers, across a wider set of them. Both choose the model too."),
         ),
     ),
     "docs/gomodel": PublicPage(
@@ -1848,7 +1848,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "${TRUSTEDROUTER_API_KEY}, then run term-llm ask --provider trustedrouter followed by a prompt."),
             ("How do I pick a TrustedRouter model in term-llm?",
              "Put the model ID after the provider name and a colon, as in "
-             "trustedrouter:anthropic/claude-sonnet-5.5 or trustedrouter:trustedrouter/zdr. "
+             "trustedrouter:anthropic/claude-sonnet-5.5 or trustedrouter:trustedrouter/confidential. "
              "term-llm models --provider trustedrouter lists the live catalog."),
         ),
     ),
@@ -1919,7 +1919,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "choose Test, keep Chat completions and choose Connect."),
             ("Why does Capy show only some TrustedRouter models?",
              "Capy turns on the models that match its own catalog. Add any other TrustedRouter "
-             "model, such as trustedrouter/zdr, with Add model and its full ID."),
+             "model, such as trustedrouter/confidential, with Add model and its full ID."),
             ("Does Capy charge for tokens served through TrustedRouter?",
              "No. Capy doesn't charge for tokens served by your own connection; TrustedRouter "
              "bills them. Cloud threads still need a Capy plan or credits for machine time."),

@@ -7,7 +7,7 @@
 <h2>Quick start</h2>
 <p>Using Claude Code? See <a href="/docs/claude-code">Claude Code setup and session costs</a>.</p>
 <p>OpenCode lists TrustedRouter as a built-in provider.</p>
-<ol><li>Create a key in <a href="/console/api-keys">Console → API Keys</a>; TrustedRouter inference keys start with <code>sk-tr-</code>.</li><li>Run <code>/connect</code> in OpenCode, choose <strong>TrustedRouter</strong>, and paste the key.</li><li>Run <code>/models</code> and choose {% if opencode_aliases|selectattr("model.id", "equalto", "trustedrouter/zdr")|list %}<code>trustedrouter/trustedrouter/zdr</code>{% else %}a model from the <a href="/models">catalog</a>{% endif %}.</li></ol>
+<ol><li>Create a key in <a href="/console/api-keys">Console → API Keys</a>; TrustedRouter inference keys start with <code>sk-tr-</code>.</li><li>Run <code>/connect</code> in OpenCode, choose <strong>TrustedRouter</strong>, and paste the key.</li><li>Run <code>/models</code> and choose {% if opencode_aliases|selectattr("model.id", "equalto", "trustedrouter/e2e")|list %}<code>trustedrouter/trustedrouter/e2e</code>{% else %}a model from the <a href="/models">catalog</a>{% endif %}.</li></ol>
 <pre><code>/connect
 /models</code></pre>
 <p>TrustedRouter gives OpenCode one key across {{ public_catalog_claim() }} and 100+ providers, provider fallback and <a href="/docs/spend-controls">per-key spend limits</a>.</p>
@@ -53,8 +53,8 @@
 </tbody></table></div>{% else %}<p>Choose a current model and its limits from the <a href="/models">model catalog</a>.</p>{% endif %}
 {% if opencode_limits %}<p><a href="https://models.dev/">models.dev</a> lists 1,000,000 context tokens for each alias as of the check date. {% set overrides = opencode_limits.providers.trustedrouter.models %}{% for model_id in overrides %}{% if not loop.first %}{{ " and " if loop.last else ", " }}{% endif %}<code>{{ model_id.split("/", 1)[1] }}</code>{% endfor %} {{ "has" if overrides|length == 1 else "have" }} lower served limits and {{ "needs" if overrides|length == 1 else "need" }} the override below{% if opencode_aliases|length > overrides|length %}; the others are at or above the catalog figure and need none{% endif %}. This context-only override is V2 only: the 1.x model limit requires both <code>context</code> and <code>output</code>, and TrustedRouter publishes no alias output limit. See the <a href="https://opencode.ai/config.json">OpenCode schema</a>.</p>{% endif %}
 {{ config_example(opencode_limits, "v2", "Alias context limit overrides — OpenCode V2", compact=true) }}
-<h3>Why is it <code>trustedrouter/trustedrouter/zdr</code>?</h3>
-<p>The first <code>trustedrouter</code> is OpenCode's provider ID. Everything after the first slash, <code>trustedrouter/zdr</code>, is the model ID sent to TrustedRouter.</p>
+<h3>Why is it <code>trustedrouter/trustedrouter/e2e</code>?</h3>
+<p>The first <code>trustedrouter</code> is OpenCode's provider ID. Everything after the first slash, <code>trustedrouter/e2e</code>, is the model ID sent to TrustedRouter.</p>
 <p>Run <code>opencode models</code> in the shell to list models, or use <code>/models</code> in the TUI. See <a href="https://opencode.ai/docs/models/">OpenCode model selection</a> and <a href="https://opencode.ai/docs/config/">configuration locations and precedence</a>.</p>
 </section>
 {% if opencode_model %}<section class="content-section" id="custom-model">
@@ -85,8 +85,8 @@
 </section>{% endif %}
 <section class="content-section" id="coding">
 <h2>Which alias should I choose for coding?</h2>
-<p>Start with <code>trustedrouter/cheap</code> for inexpensive trials, <code>trustedrouter/zdr</code> for ZDR routes, or <code>trustedrouter/synth-code</code> for code-tuned synthesis.</p>
-<p>Use <code>trustedrouter/e2e</code> when all eligible routes must provide verified confidential compute, provider E2EE and explicit ZDR. Synth makes several model calls per request, so it costs more than a single-model request. See <a href="/docs/agent-setup">agent setup</a> and <a href="/docs/synth">Synth</a>.</p>
+<p>For private code, start with <code>trustedrouter/e2e</code>. It runs only on confidential providers, which run the model on verified confidential-computing hardware with end-to-end encryption and zero data retention, and usually costs more than the cheapest routes. Use <code>trustedrouter/cheap</code> for inexpensive trials, or <code>trustedrouter/synth-code</code> for code-tuned synthesis.</p>
+<p>Synth makes several model calls per request, so it costs more than a single-model request. See <a href="/docs/agent-setup">agent setup</a> and <a href="/docs/synth">Synth</a>.</p>
 </section>
 <section class="content-section" id="budget">
 <h2>Keep the agent's bill bounded</h2>
