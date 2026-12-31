@@ -82,13 +82,14 @@ TR_FASTPATH_HEARTBEAT_MARK_PERCENT="100"
 # their candidates' prices on the authorization row and take lease_mark="settle"
 # (step 17 of docs/design/fast-admission-not-streaming.md;
 # services/fastpath_marks.py). Requires TR_FASTPATH_SETTLE_MARK_PERCENT="100".
-# Rendered by rollout.sh and copied by the settle-drain worker. A quarter, in the
-# place of a tenth that got next to none of these requests: the edge leaves their
-# settles to Python and compares the marked ones' that have a ticket.
+# Rendered by rollout.sh and copied by the settle-drain worker. Every workspace,
+# the last size of the marks: of its requests that would be marked otherwise, one
+# in a hundred has its prices frozen and no mark. The edge still leaves these
+# settles to Python and compares each marked one's that comes as async-v1.
 # docs/runbooks/fastpath-deploy.md, "Requests that do not stream", has the steps
 # and the floors below which no release goes back from here on. 0 here stops new
 # freezing and marks, and existing marked rows keep theirs until settled.
-TR_FASTPATH_NOT_STREAMING_PERCENT="25"
+TR_FASTPATH_NOT_STREAMING_PERCENT="100"
 
 # TR_FASTPATH_MESSAGES_PERCENT: share of workspaces, by a hash of the id at
 # step 15, whose leased /v1/messages requests (streaming and non-streaming)
