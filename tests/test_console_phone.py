@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from trusted_router import phone_verification
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.services import notify as notify_module
@@ -159,7 +160,8 @@ class TestVerifying:
         assert "This number is blocked until you complete" in page.text
         assert 'href="/console/account/verification?error=identity_required">identity verification</a>' in page.text
 
-    def test_a_wrong_code_does_not_verify(self, client, carrier) -> None:
+    def test_a_wrong_code_does_not_verify(self, client, carrier, monkeypatch) -> None:
+        monkeypatch.setattr(phone_verification, "new_code", lambda: "619164")
         client.post(
             "/console/settings/phone/start",
             headers={"Origin": "http://testserver"},

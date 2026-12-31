@@ -14,6 +14,7 @@ import logging
 import pytest
 from fastapi.testclient import TestClient
 
+from trusted_router import phone_verification
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.services import notify as notify_module
@@ -220,6 +221,7 @@ class TestSettingsRoutes:
 
     def test_a_wrong_code_does_not_verify(self, client, user_headers, monkeypatch) -> None:
         fake = _Telephony()
+        monkeypatch.setattr(phone_verification, "new_code", lambda: "619164")
         monkeypatch.setattr(notify_module, "get_telephony_service", lambda s: fake)
         client.post(
             "/notify/phone/start",

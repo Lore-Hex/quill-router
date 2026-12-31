@@ -78,6 +78,14 @@ class TestRegionalPolicy:
 
 
 class TestVerification:
+    @pytest.fixture(autouse=True)
+    def _known_codes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Drawn at random, a code can be the wrong one that a test sends, equal the
+        # code before it, or stand in its own salt by chance.
+        codes = iter(("619164", "274350"))
+        monkeypatch.setattr(pv, "new_code", lambda: next(codes))
+        monkeypatch.setattr(pv, "new_hash_salt", lambda: "ab" * 32)
+
     def test_a_pending_number_is_not_reachable(self) -> None:
         # Otherwise "start verification" would itself be a way to send someone
         # a message, which is the whole thing this gate exists to prevent.
@@ -115,8 +123,9 @@ class TestVerification:
         user = _user()
         code = pv.begin(user, "+13059511381")
 
-        assert code not in (user.phone_code_hash or "")
-        assert code not in (user.phone_code_salt or "")
+        assert code == "619164"
+        assert user.phone_code_hash and code not in user.phone_code_hash
+        assert user.phone_code_salt and code not in user.phone_code_salt
 
     def test_a_wrong_code_counts_down_and_says_so(self) -> None:
         user = _user()
