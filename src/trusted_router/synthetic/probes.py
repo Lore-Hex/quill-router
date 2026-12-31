@@ -2317,25 +2317,37 @@ def _provider_funding_error_type(
     return error_type
 
 
-def _route_probe_error_type(
+def _route_probe_error(
     error_type: str,
     status: int | None,
     message: str | None,
     error: dict[str, Any] | None,
     *,
     http_status: int | None,
-) -> str:
-    """What a configured-route probe records for an error answer.
+) -> tuple[str, int | None]:
+    """The error type and status a configured-route probe records.
 
-    HTTP 408 is a timeout, whatever type comes with it. PrimaLabs labels its own
+    HTTP 408 is a timeout, whatever comes with it. PrimaLabs labels its own
     engine's timeouts invalid_request_error, which reads as a mistake in our
     request and kept a route that was down out of the outage hold (Sentry
     QUILL-ROUTER-RH). Our own router's 408 is about our request.
     http_status is the response's own: status can be a provider's private code.
     """
-    if http_status == 408 and (error or {}).get("source") != "router" and not is_router_origin_error(error_type):
-        return PROVIDER_TIMEOUT_ERROR_TYPE
-    return _provider_funding_error_type(error_type, status, message, error)
+    source = (error or {}).get("source")
+    ours = source == "router" or (source != "provider" and is_router_origin_error(error_type))
+    if http_status == 408 and not ours:
+        return PROVIDER_TIMEOUT_ERROR_TYPE, http_status
+    return _provider_funding_error_type(error_type, status, message, error), status
+
+
+def _stated_http_status(error: dict[str, Any] | None) -> int | None:
+    """The HTTP status an error inside a begun stream states; code only when nothing else does."""
+    for key in ("status", "status_code", "code"):
+        try:
+            return int((error or {})[key])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
 
 
 class _StreamErrorTap:
@@ -2654,16 +2666,17 @@ async def _rotation_stream_attempt(
                 if response.status_code != 200:
                     await response.aread()
                     error_type, error_status, message = _response_error(response)
+                    error_type, error_status = _route_probe_error(
+                        error_type, error_status, message, _response_error_object(response),
+                        http_status=response.status_code,
+                    )
                     return _rotation_error_sample(
                         served_provider,
                         served_model,
                         region=monitor_region,
                         elapsed_ms=_elapsed_ms_with_clock(started, clock),
                         error_status=error_status,
-                        error_type=_route_probe_error_type(
-                            error_type, error_status, message, _response_error_object(response),
-                            http_status=response.status_code,
-                        ),
+                        error_type=error_type,
                         error_message=message,
                         error_detail=_response_error_detail(response),
                     )
@@ -2677,16 +2690,17 @@ async def _rotation_stream_attempt(
                 )
                 if observation.stream_error is not None:
                     error_type, status, message = observation.stream_error
+                    error_type, status = _route_probe_error(
+                        error_type, status, message, tap.error,
+                        http_status=_stated_http_status(tap.error),
+                    )
                     return _rotation_error_sample(
                         served_provider,
                         served_model,
                         region=monitor_region,
                         elapsed_ms=observation.elapsed_milliseconds,
                         error_status=status or 502,
-                        # A stream that has begun can state its status only in the error.
-                        error_type=_route_probe_error_type(
-                            error_type, status, message, tap.error, http_status=status,
-                        ),
+                        error_type=error_type,
                         error_message=message,
                         error_detail=detail_from_error(None, response.headers),
                     )
