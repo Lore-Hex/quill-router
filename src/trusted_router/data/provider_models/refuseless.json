@@ -108,7 +108,7 @@
       "status": 1,
       "id": "refuseless/glm-5.3-abliterated",
       "upstream_id": "glm-5.3-abliterated",
-      "routable": true,
+      "routable": false,
       "context_length": 1048576,
       "max_output_tokens": 131072,
       "supported_parameters": [
@@ -117,7 +117,8 @@
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 2000000,
       "cached_input_token_price_per_m": 150000,
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GLM 5.3 Flash Abliterated",
@@ -265,7 +266,7 @@
   ],
   "source": "https://api.refuseless.com/v1/models",
   "pricing_source": "https://api.refuseless.com/v1/models",
-  "generated_at": "2026-12-31T21:45:29Z",
+  "generated_at": "2026-12-31T22:46:12Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }
