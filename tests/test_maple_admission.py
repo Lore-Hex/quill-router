@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import pytest
 
 from tests.fixture_routes import serve_on_fixture_route
+from tests.lifecycle_clock import catalog_predates
 from tests.pinned_manifests import serve_committed_route
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import model_vendor_provider_slugs
@@ -24,6 +25,7 @@ from trusted_router.provider_contracts import (
     provider_model_available_from_gateway_region,
     qualified_gateway_origin_names,
 )
+from trusted_router.provider_lifecycle import MAPLE_INKLING_UNCENSORED_RETIREMENT_AT
 from trusted_router.routing_snapshot import _gateway_regions
 
 
@@ -143,7 +145,8 @@ def test_maple_checkpoint_names_its_weights_author_not_host():
 ])
 @pytest.mark.parametrize("privacy", ["confidential", "trusted"])
 @pytest.mark.parametrize("model,native", [
-    ("amazon/ergo", "ergo"), (MAPLE_INKLING_MODEL_ID, MAPLE_INKLING_NATIVE_ID),
+    ("amazon/ergo", "ergo"),
+    *(((MAPLE_INKLING_MODEL_ID, MAPLE_INKLING_NATIVE_ID),) if catalog_predates(MAPLE_INKLING_UNCENSORED_RETIREMENT_AT) else ()),
     (MAPLE_UNCENSORED_1214_MODEL_ID, MAPLE_UNCENSORED_1214_NATIVE_ID),
     (DEEPSEEK_FLASH_1214, MAPLE_FLASH_1214_NATIVE_ID),
 ])

@@ -30,6 +30,10 @@ from trusted_router.provider_contracts import (
     maple_gateway_regions,
     maple_managed_endpoint,
 )
+from trusted_router.provider_lifecycle import (
+    MAPLE_INKLING_UNCENSORED_RETIREMENT_AT,
+    provider_model_retired,
+)
 from trusted_router.provider_manifest_policy import (
     UNSERVED_ROUTE_HELD_AT_FIELD,
     UNSERVED_ROUTE_HOLD_REASON,
@@ -343,6 +347,9 @@ def fetch() -> ProviderPricingResult:
     html = fetch_html(PRICING_URL)
     priced_names = verify_pricing_page(html)
     discovered = parse_catalog(fetch_html(MODEL_DOCS_URL))
+    # Maple may drop a retired model's price before its capability row.
+    discovered = {key: row for key, row in discovered.items()
+                  if key not in _retired() or row["display_name"] in priced_names}
     if any(row["model_type"] == "chat" and row["display_name"] not in priced_names
            for row in discovered.values()):
         raise RuntimeError("maple: release-pinned model price missing or duplicated")
@@ -362,12 +369,21 @@ _RETIRED = {
 }
 
 
+def _retired() -> dict[str, tuple[str, str]]:
+    """The models Maple no longer serves, with the native ID and date of each."""
+    if not provider_model_retired(SLUG, MAPLE_INKLING_MODEL_ID, MAPLE_INKLING_NATIVE_ID):
+        return _RETIRED
+    ended = MAPLE_INKLING_UNCENSORED_RETIREMENT_AT.date().isoformat()
+    return {**_RETIRED, MAPLE_INKLING_MODEL_ID: (MAPLE_INKLING_NATIVE_ID, ended)}
+
+
 def _retire_delisted(rows: list[Any]) -> None:
+    retired = _retired()
     # Preserve historical tariffs without restoring a different upstream checkpoint.
     for row in rows:
-        if not isinstance(row, dict) or row.get("id") not in _RETIRED:
+        if not isinstance(row, dict) or row.get("id") not in retired:
             continue
-        native, retired_at = _RETIRED[row["id"]]
+        native, retired_at = retired[row["id"]]
         if row.get("upstream_id") != native:
             continue
         if row.get("routable") is False and row.get("routable_reason") not in {
@@ -384,6 +400,7 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     expected_prices = {key for key, row in _DISCOVERED.items() if row["model_type"] == "chat"}
     if result.slug != SLUG or set(result.prices) != expected_prices or not _DISCOVERED:
         raise RuntimeError("maple: fresh reviewed price/capability fetch required")
+    retired = _retired()
     holds = {key: row["routable_reason"] for key, row in _DISCOVERED.items()
              if row.get("routable") is False}
     if MANIFEST_PATH.exists():
@@ -391,11 +408,11 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
             if row.get("routable") is False and row.get("routable_reason") == "provider-canary-failed":
                 holds[row["id"]] = "provider-canary-failed"
             elif (row.get("routable") is False and row.get("routable_reason") == UNSERVED_ROUTE_HOLD_REASON
-                  and row["id"] not in _RETIRED
+                  and row["id"] not in retired
                   and _DISCOVERED.get(row["id"], {}).get("routable") is True):
                 # Only the route-health hold workflow may lift this hold.
                 holds[row["id"]] = UNSERVED_ROUTE_HOLD_REASON
-    for key in _RETIRED:
+    for key in retired:
         holds.setdefault(key, "delisted-upstream")
     return write_discovered_chat_manifest(
         result, manifest_path=MANIFEST_PATH, discovered_rows=_DISCOVERED,

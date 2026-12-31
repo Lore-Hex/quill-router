@@ -52,7 +52,7 @@ from pydantic import ValidationError
 from starlette.requests import Request
 
 from tests.gateway_origin_contract import CREDENTIAL_REGIONS, reviewed_regions
-from tests.lifecycle_clock import CATALOG_CLOCK
+from tests.lifecycle_clock import CATALOG_CLOCK, catalog_predates
 from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
 from tests.settle_budget_clock import pin_settle_handler_budgets
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
@@ -62,6 +62,7 @@ from trusted_router.catalog_data import PRIVATE_PROXY_MODEL_TARGETS
 from trusted_router.config import Settings
 from trusted_router.credit_refusal_read import CREDIT_REFUSAL_READ_HEADER
 from trusted_router.errors import api_error
+from trusted_router.provider_lifecycle import MAPLE_INKLING_UNCENSORED_RETIREMENT_AT
 from trusted_router.routes.internal import gateway
 from trusted_router.routing import (
     NormalizedRoutingInputs,
@@ -785,7 +786,7 @@ def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, r
 
 
 @pytest.mark.parametrize("model,allows_tools", [
-    ("benthecarman/inkling-2-small-uncensored", True),
+    *((("benthecarman/inkling-2-small-uncensored", True),) if catalog_predates(MAPLE_INKLING_UNCENSORED_RETIREMENT_AT) else ()),
     ("deepseek/deepseek-v4.1-flash-1214", False),
     ("benthecarman/deepseek-v4.1-flash-1214-uncensored", True),
 ])

@@ -2745,7 +2745,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_e2ee=True,
         provider_policy=(
             "On qualified gateways, the managed DeepSeek V4.1 Flash 1214, DeepSeek V4.1 Flash 1214 Uncensored, "
-            "and Inkling 2 Small Uncensored "
+            "and (until January 2, 2027) Inkling 2 Small Uncensored "
             "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
             "Each request verifies the Maple front's AWS Nitro attestation and accepts "
             "only a measurement Maple has signed for production or TrustedRouter has "

@@ -3,8 +3,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from bs4 import BeautifulSoup
 
-from trusted_router import catalog_ingest
+from scripts.pricing.providers import maple
+from tests.test_maple_pricing import _pages_of_december_26
+from trusted_router import catalog_ingest, provider_lifecycle
 from trusted_router.provider_lifecycle import provider_model_retired, provider_retirements
 
 MODEL = "benthecarman/inkling-2-small-uncensored"
@@ -37,3 +40,41 @@ def test_stale_maple_manifest_cannot_restore_it(
     allowed = catalog_ingest._authoritative_provider_model_ids
     assert MODEL in allowed("maple", at=CUTOFF - timedelta(seconds=1))
     assert MODEL not in allowed("maple", at=CUTOFF + timedelta(days=1))
+
+
+@pytest.mark.parametrize("still_listed", [True, False])
+@pytest.mark.parametrize("still_priced", [True, False])
+def test_the_refresh_survives_each_step_of_maples_delisting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, still_listed: bool, still_priced: bool,
+) -> None:
+    pages = _pages_of_december_26()
+    monkeypatch.setattr(maple, "MANIFEST_PATH", tmp_path / "maple.json")
+    monkeypatch.setattr(maple, "_DISCOVERED", {})
+    monkeypatch.setattr(maple, "fetch_html", pages.__getitem__)
+
+    def refresh(at: datetime) -> dict[str, dict[str, object]]:
+        monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: at)
+        maple.write_provider_manifest(maple.fetch())
+        return {row["id"]: row for row in json.loads(maple.MANIFEST_PATH.read_text())["models"]}
+
+    before = refresh(CUTOFF - timedelta(seconds=1))
+    assert before[MODEL]["routable"] is True
+    if not still_priced:
+        pages[maple.PRICING_URL] = _without_row(pages[maple.PRICING_URL], "Inkling 2 Small Uncensored")
+    if not still_listed:
+        pages[maple.MODEL_DOCS_URL] = _without_row(pages[maple.MODEL_DOCS_URL], f"<code>{NATIVE}</code>")
+    for _ in range(2):
+        after = refresh(CUTOFF)
+        assert after[MODEL]["routable"] is False
+        assert after[MODEL]["routable_reason"] == "delisted-upstream"
+        for kept in REPLACEMENTS:
+            assert after[kept].get("routable") == before[kept].get("routable")
+
+
+def _without_row(page: str, text: str) -> str:
+    soup = BeautifulSoup(page, "html.parser")
+    rows = [row for row in soup.find_all("tr") if text in str(row)]
+    assert rows, text
+    for row in rows:
+        row.decompose()
+    return str(soup)
