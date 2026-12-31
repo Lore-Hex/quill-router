@@ -430,10 +430,14 @@
       "id": "moonshotai/kimi-k2.7-code",
       "upstream_id": "Kimi-K2.7-Code",
       "context_length": 262144,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 4000000,
-      "cached_input_token_price_per_m": 190000
+      "cached_input_token_price_per_m": 190000,
+      "unserved_prior_routable": true,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-31T19:46:07Z",
+      "unserved_hold_count": 1
     },
     {
       "display_name": "Qwen3-235B-A22B-Instruct-2507",
@@ -1016,7 +1020,7 @@
       "cached_input_token_price_per_m": 200000
     }
   ],
-  "generated_at": "2026-12-31T18:46:49Z",
+  "generated_at": "2026-12-31T19:46:06Z",
   "model_count": 43,
   "pricing_source": "https://www.streamlake.ai/document/DOC/mgrnm4xm362hvp5wyce"
 }

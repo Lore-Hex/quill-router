@@ -1000,10 +1000,10 @@
   },
   "streamlake": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 20,
     "name": "StreamLake",
     "privacy": "Policy documented",
-    "route_count": 21,
+    "route_count": 20,
     "route_mode": "Prepaid",
     "slug": "streamlake"
   },
