@@ -269,7 +269,7 @@
     }
   ],
   "source": "https://api.primalabs.ai/v1/models",
-  "generated_at": "2026-12-31T22:46:12Z",
+  "generated_at": "2026-12-31T23:45:59Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }
