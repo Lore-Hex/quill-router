@@ -81,28 +81,25 @@ def test_every_dated_retirement_keeps_its_price_for_settlement_only() -> None:
     assert {key: after["kept"].get(key) for key in retiring} == retiring
 
 
-# The refresh drops a retired route from the snapshot, and no manifest has these.
-# They need an archive of their own before 2027-04-30.
-_ONLY_IN_THE_SNAPSHOT = {
-    "mistralai/mistral-large-2512@mistral/prepaid", "mistralai/mistral-large-2512@mistral/byok",
-}
-
-
-def test_no_other_dated_route_is_lost_when_the_refresh_drops_it_from_the_snapshot(
+def test_only_one_dated_route_is_lost_when_the_refresh_drops_it_from_the_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """No manifest has that one. It needs an archive of its own before its date."""
     end = latest_scheduled_cutover()
-    snapshot = catalog_registry._ingested_models_and_endpoints(at=datetime.min.replace(tzinfo=UTC))[1]
+    snapshot = catalog_registry._ingested_models_and_endpoints(at=datetime.min.replace(tzinfo=UTC))[0]
     retiring = {
-        key for key, each in snapshot.items()
-        if key in catalog.MODEL_ENDPOINTS
+        key: each for key, each in catalog.MODEL_ENDPOINTS.items()
+        if each.model_id in snapshot
         and provider_lifecycle.provider_model_retired(each.provider, each.model_id, each.upstream_id, at=end)
     }
     monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
     monkeypatch.setattr(catalog_registry, "CATALOG_RESOLVED_AT", end)
     monkeypatch.setattr(catalog_registry, "_ingested_models_and_endpoints", lambda **_: ({}, {}))
     catalog_registry._archive_retired_catalog_rows()
-    assert retiring - catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES.keys() <= _ONLY_IN_THE_SNAPSHOT
+    lost = {(each.provider, each.model_id) for key, each in retiring.items()
+            if key not in catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES}
+    known = ("mistral", "mistralai/mistral-large-2512")
+    assert lost == ({known} if any((each.provider, each.model_id) == known for each in retiring.values()) else set())
 
 
 def _retired_routes(directory: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
@@ -148,11 +145,12 @@ def test_a_delisting_after_the_date_takes_no_route_from_settlement(
     }
 
 
+@pytest.mark.parametrize("quoted", [False, True])
 @pytest.mark.parametrize("retired", [False, True])
-def test_a_refresh_erases_no_price_of_a_retired_route(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, retired: bool,
+def test_a_refresh_changes_no_price_of_a_retired_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, retired: bool, quoted: bool,
 ) -> None:
-    """Its provider may still list it, though we no longer read a price for it."""
+    """Its provider may still list it, at another price or at none that we read."""
     if retired:
         _retire(monkeypatch)
     path = tmp_path / "lyceum.json"
@@ -162,15 +160,18 @@ def test_a_refresh_erases_no_price_of_a_retired_route(
     price = ModelPrice(prompt_micro_per_m=5, completion_micro_per_m=6)
     for _ in range(2):  # hourly
         write_discovered_chat_manifest(
-            ProviderPricingResult(slug="lyceum", source="api", prices={row["id"]: price for row in others}),
+            ProviderPricingResult(slug="lyceum", source="api", prices={
+                row["id"]: price for row in (others + [LYCEUM_ROW] if quoted else others)}),
             manifest_path=path, source_url="https://example.test",
             discovered_rows={row["id"]: {"id": row["id"], "upstream_id": row["upstream_id"]}
                              for row in (LYCEUM_ROW, *others)},
         )
     row = next(each for each in json.loads(path.read_text())["models"] if each["id"] == LYCEUM_MODEL)
-    assert (row["routable"], row["routable_reason"]) == (False, "price-unavailable")
+    if not quoted:
+        assert (row["routable"], row["routable_reason"]) == (False, "price-unavailable")
     fields = ("input_token_price_per_m", "output_token_price_per_m", "cached_input_token_price_per_m")
-    assert [row.get(key) for key in fields] == [LYCEUM_ROW.get(key) if retired else None for key in fields]
+    fresh = [5, 6, None] if quoted else [None] * 3
+    assert [row.get(key) for key in fields] == ([LYCEUM_ROW.get(key) for key in fields] if retired else fresh)
 
 
 def test_a_decision_route_keeps_the_price_its_hold_preserved(
