@@ -2209,6 +2209,17 @@ its own:
   and only if no settle in it ended in any way but the usual few. The quarter is then the
   first size, and begins as any first size does, with nothing shown of the step yet: it
   needs the numbers of a size, not a tenth's, and all comes after it.
+- **That quarter may have few tickets.** The edge compares a marked settle only when it
+  comes with a ticket, and a request with an image gets none until images are on, which
+  is after every workspace is marked (`fast-admission-not-streaming.md`, section 5). A
+  quarter that has mostly such requests shows its marks, by its records and by its
+  hundredth, which count them with a ticket or without, and hardly any of the edge's
+  comparison, however long it runs. The owner may then let all follow it, for a step
+  whose settles the edge only compares. The quarter is closed off as a size is, with its
+  hundredth's ten and its records, but for its thousand, and only if no settle in it
+  ended in any way but the usual few: few compared is also what a broken comparison
+  looks like. All is then the first size to show the comparison, and nothing follows it,
+  neither images nor the answers, before it has the numbers of a size.
 - **It counts** by the rest of the rules of a day below: every process's totals,
   an end for each request that arrived, no difference, nothing paged. A
   difference written within the ten minutes after its end is one of its own.

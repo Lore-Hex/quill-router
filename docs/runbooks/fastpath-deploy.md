@@ -5253,7 +5253,21 @@ has to hold.
 
 The edge counts a settle as the step's only when it is marked and has a ticket, so none of
 this says whether every request that should be is. That is as with any first size, and one
-that does not get its thousand is not closed off.
+that does not get its thousand is not closed off, but for this:
+
+**A quarter with few tickets.** A request with an image gets no ticket before "Then
+images", below, so its settle is marked and the edge compares nothing. A quarter that has
+mostly such requests stays short of its thousand however long it runs. The nodes count
+them as `unasked.false_only.input_modalities` in `tickets`
+(`docs/runbooks/fastpath-terminal-counts.md`), those of every workspace together. When the
+owner says so (section 8.1 too), all (`100`) comes next without the thousand. The quarter
+is closed off by every one of the numbered items of "A size is closed off", below, with
+`--few-tickets` added to 2's command and nothing added to the others. 2 then asks for no
+thousand. It holds everything else that it holds of a size, and also that no settle ended
+in any way but the usual few (`not_quiet` names one that did) and that no process was ended
+by force. The ten that 4 asks for are counted with a ticket or without, and show that the
+step had about a thousand requests. All (`100`) is not closed off with this flag: it needs
+its thousand before "Then images" and "Then the answers".
 
 **A size is closed off** a quarter of an hour or more after E:
 

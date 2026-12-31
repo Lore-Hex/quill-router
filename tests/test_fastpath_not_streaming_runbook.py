@@ -390,6 +390,7 @@ def test_the_tenth_command_accepts_a_hundred_after_a_day(tmp_path: Path) -> None
 
 
 QUIET = "**A tenth that gets next to none**"
+FEW_TICKETS = "**A quarter with few tickets.**"
 
 
 def _routers_said(folder: Path, first: int, until: int, **held: int) -> None:
@@ -457,6 +458,37 @@ def test_the_windows_of_a_quarter_are_read_by_the_commands_with_what_is_written(
     # A router that says nothing for long still fails the tenth's.
     _routers_said(tmp_path, start + 60 * MINUTE, until)
     assert codes("tenth", 0)[1] == 1
+
+
+@pytest.mark.parametrize("step", [15, 17])
+def test_a_quarter_with_few_tickets_is_read_by_the_commands_with_what_is_written(tmp_path: Path, step: int) -> None:
+    """With the flag that the text adds to 2's command, a quarter counts without its thousand,
+    and not without the ten of its hundredth, which 4's command asks for as it is written."""
+    text = SECTION.split(FEW_TICKETS, 1)[1].split("\n**", 1)[0]
+    [added] = set(re.findall(r"`(--[a-z-]+)`", text))
+    assert re.findall(r"\(`(\d+)`\)", text)[0] == "100"
+    flags = _flags_of(step)
+    read, hundredth = ([flag if word == "--not-streaming" else word for word in _apart(_read_of(*names))]
+                       for flag, names in ((flags["comparison_day.py"], ("--not-streaming", "compared")), (flags["close_off.py"], ("held-back",))))
+    start, end = _window_of(read)
+    member = "messages" if step == 15 else "not_streaming"
+
+    def size(compared: int, **others: int) -> tuple[int, dict[str, Any]]:
+        _a_window(tmp_path, read, each={"same": compared // 2}, streams={"answered": 9000, "same": 300, **others}, held=0)
+        lines = (tmp_path / "settles.log").read_text(encoding="utf-8")
+        (tmp_path / "settles.log").write_text(lines.replace(" not_streaming=", f" {member}="), encoding="utf-8")
+        done = _run_in(tmp_path, [*read, added])
+        return done.returncode, json.loads(done.stdout)
+
+    for compared, held, ten in ((8, 10, 0), (0, 10, 0), (8, 9, 1)):
+        _routers_said(tmp_path, start + 5 * MINUTE, end, **{f"step_{step}": held})
+        code, found = size(compared)
+        assert (code, found["served"], found["not_quiet"]) == (0, compared, []), found
+        assert (_run_in(tmp_path, read).returncode, _run_in(tmp_path, hundredth).returncode) == (1, ten)
+    # A settle that ended otherwise is named by what the text says of it, and nothing else is wrong with the window.
+    code, found = size(8, **{"passed.price": 1})
+    assert (code, found["whole"], found["wrong"], found["not_quiet"]) == (1, True, {}, ["passed.price"]), found
+    assert "`not_quiet`" in text
 
 
 def test_a_quarter_takes_a_quiet_tenths_place_and_leaves_no_record_out(monkeypatch: pytest.MonkeyPatch) -> None:
