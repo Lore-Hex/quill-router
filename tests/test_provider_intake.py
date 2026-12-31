@@ -212,82 +212,101 @@ def test_refresh_adds_priced_siblings_only_after_live_checks(monkeypatch, tmp_pa
     assert sorted(checked) == sorted([native, "new-chat"])
 
 
-def test_lebrel_new_route_requires_matching_flat_tariff_and_live_primary(monkeypatch):
-    native = "qwen/new-chat"
-    host = {"name": "alibaba/model-studio", "model": "new-chat"}
-    card_rates = dict(currencyUnit="microusd", tokenDenominator=1_000_000, version="router-v3")
-    api = dict(version="router-v3", reservation_bps=0, fee_bps=0, effective_at=1)
-    for field, token, amount in [("input", "input", 120_000), ("cachedInput", "cached_input", 30_000),
-                                 ("output", "output", 400_000)]:
-        card_rates[field + "MicrousdPerMillionTokens"] = amount
-        card_rates["long" + field[0].upper() + field[1:] + "MicrousdPerMillionTokens"] = amount
-        api[token + "_microusd_per_million_tokens"] = amount
+def test_lebrel_new_edition_requires_own_id_and_matching_flat_tariff(monkeypatch):
+    native = "lebrel/new-edition"
+    rates = dict(currencyUnit="microusd", tokenDenominator=1_000_000, version="router-v3")
+    for field, amount in [("input", 330_000), ("cachedInput", 10_000), ("output", 1_320_000)]:
+        rates[field + "MicrousdPerMillionTokens"] = amount
+        rates["long" + field[0].upper() + field[1:] + "MicrousdPerMillionTokens"] = amount
     card = dict(modelId=native, displayName="Example", selectable=True, availability="online",
-                pricing=card_rates, upstream=host, context=dict(servedMaxTokens=65536, servedOutputTokens=8192))
-    item = dict(id=native, owned_by="lebrel-router", lebrel=dict(pricing=api, upstreams=[host.copy()]))
+                pricing=rates, context=dict(servedMaxTokens=65536, servedOutputTokens=8192))
+    item = dict(id=native, owned_by="lebrel", lebrel={"kind": "edition"})
 
     def page(_):
-        data = {"trafficOpen": True, "routes": [card], "editions": []}
+        data = {"trafficOpen": True, "routes": [], "editions": [card]}
         tree = [None] * 3 + [{"children": [None] * 3 + [{"initialCatalog": data}]}]
-        return "<script>self.rsc.push(" + json.dumps("1:" + json.dumps(tree)) + ")</script>"
+        return LEBREL.replace(intake.EDITION, native) + "<script>self.rsc.push(" + json.dumps("1:" + json.dumps(tree)) + ")</script>"
 
     monkeypatch.setattr(intake, "fetch_html", page)
     candidate = next(intake._lebrel([item]))
-    assert (candidate.context, candidate.output, candidate.rates) == (65536, 8192, intake.Rates(120000, 30000, 400000))
-    card_rates["peakSchedule"] = {}
+    assert (candidate.context, candidate.output, candidate.rates) == (65536, 8192, intake.Rates(330000, 10000, 1320000))
+    rates["peakSchedule"] = {}
     assert next(intake._lebrel([item])).rates is None
-    del card_rates["peakSchedule"]
-    api["input_microusd_per_million_tokens"] += 1
+    del rates["peakSchedule"]
+    rates["inputMicrousdPerMillionTokens"] += 1
     assert next(intake._lebrel([item])).rates is None
-    api["input_microusd_per_million_tokens"] -= 1
-    host["model"] += "-other"
-    assert next(intake._lebrel([item])).rates is None
+    assert not open_edition_model("lebrel", "qwen/new-edition")
+    assert provider_model_operator_held("lebrel", "lebrel/qwen--new-edition", "qwen/new-edition")
 
 
-@pytest.mark.parametrize("slug,native,host,wire", [
-    ("openuncensored", "example", "venice", "example"),
-    ("lebrel", "deepseek/deepseek-v4.1-flash", "alibaba/model-studio", "deepseek-v4.1-flash-1214"),
-])
-def test_new_relay_checks_wire_id_and_host_before_serving(slug, native, host, wire, tmp_path, monkeypatch):
+def test_openuncensored_only_qualifies_own_host(tmp_path, monkeypatch):
     from scripts.pricing.providers._open_edition import OpenEditionCatalog
 
+    slug, native = "openuncensored", "new-edition"
     adapter = OpenEditionCatalog(slug, "Sample", 4096, 2048, tmp_path / "fixture.json")
-    if slug == "openuncensored":
-        adapter.hosts[native] = host
-    mid = adapter.model_id(native)
-    assert "--" in mid and not provider_model_operator_held(slug, mid, native)
     options = adapter._canary_options(native)
-    assert options["expected_model"] == wire
-    ou = slug == "openuncensored"
-    assert options["extra_body"] == ({"routing": {"only": [host], "allow_fallbacks": False}} if ou else {})
-    field = "x-ou-provider" if ou else "x-lebrel-upstream"
-    headers = {field: host, "x-ou-model": native, "x-ou-attempts": "1"}
+    assert options["extra_body"] == {"routing": {"only": [slug], "allow_fallbacks": False}}
+    headers = {"x-ou-provider": slug, "x-ou-model": native, "x-ou-attempts": "1"}
     payload = {"choices": [{"finish_reason": "stop"}]}
     check = options["receipt_check"]
     assert check(httpx.Response(200, headers=headers), payload)
     assert not check(httpx.Response(200, headers=headers), dict(payload, ou={"usage_estimated": True}))
     usage = dict(prompt_tokens=6, completion_tokens=2, total_tokens=8)
-    row = dict(model=wire, choices=[dict(delta={"content": "PONG"}, finish_reason="stop")], usage=usage)
+    row = dict(model=native, choices=[dict(delta={"content": "PONG"}, finish_reason="stop")], usage=usage)
 
     def post(url, **kw):
-        assert kw["json"]["model"] == native
+        assert kw["json"]["model"] == native and kw["json"]["routing"] == options["extra_body"]["routing"]
         return httpx.Response(200, headers=headers, text="data: " + json.dumps(row) + "\n\ndata: [DONE]\n\n")
 
     monkeypatch.setattr(httpx, "post", post)
-    assert adapter._stream_check(adapter.spec.base_url, "fixture", native, 32)
-    row["model"] = "other"
-    assert not adapter._stream_check(adapter.spec.base_url, "fixture", native, 32)
-    row["model"] = wire
-    headers[field] = "other"
+    assert adapter.spec.stream_check(adapter.spec.base_url, "fixture", native, 32)
+    headers["x-ou-provider"] = "venice"
     assert not check(httpx.Response(200, headers=headers), payload)
-    assert not adapter._stream_check(adapter.spec.base_url, "fixture", native, 32)
+    assert not adapter.spec.stream_check(adapter.spec.base_url, "fixture", native, 32)
+    assert provider_model_operator_held(slug, slug + "/venice--new-edition", native)
 
 
-def test_promotion_uses_active_price_and_new_heabsy_partner_uses_exact_table_row(monkeypatch):
+def test_refresh_drops_rehosted_and_new_partner_models_before_any_probe(tmp_path, monkeypatch):
+    from scripts.pricing.providers import _direct_openai, _open_edition
+
+    slug = "heabsy"
+    launch = OPEN_CHAT_EDITIONS[slug]
+    rows = [dict(id=mid, owned_by=slug, context_length=8192) for mid in (launch, "new-id", "gemini-4-argon")]
+    monkeypatch.setattr(_open_edition, "inventory", lambda *_: rows)
+    monkeypatch.setenv("HEABSY_API_KEY", "fixture")
+    checked = []
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: checked.append(kw["model"]) or True)
+    monkeypatch.setattr(_open_edition, "_stream", lambda *_: True)
+    adapter = _open_edition.OpenEditionCatalog(slug, "Qwen", 8192, None, tmp_path / "fixture.json")
+    price_row = HEABSY[HEABSY.index('<tr><td>'):HEABSY.index('</table>')]
+    partner = price_row.replace("Heabsy · EEA", "partner-hosted")
+    def page(_):
+        return HEABSY.replace(price_row, price_row.replace("new-id", launch) + current +
+                              partner.replace("new-id", "gemini-4-argon"))
+
+    current = price_row
+    monkeypatch.setattr(intake, "fetch_html", page)
+    first = adapter.fetch()
+    assert sorted(checked) == sorted([launch, "new-id"])
+    assert "heabsy/gemini-4-argon" not in first.prices
+    adapter.write_provider_manifest(first)
+    checked.clear()
+    current = partner
+    second = adapter.fetch()
+    assert checked == []
+    assert set(second.prices) == {"heabsy/" + launch}
+    adapter.write_provider_manifest(second)
+    saved = json.loads(adapter.manifest_path.read_text())["models"]
+    assert {r["upstream_id"] for r in saved if r.get("routable", True)} == {launch}
+    current = price_row
+    adapter.fetch()
+    assert checked == ["new-id"]
+
+
+def test_refuseless_promotion_uses_active_price_but_not_partner_only_offers():
     pricing = dict(input_per_m=0.3, cached_input_per_m=0.1, output_per_m=1.2)
-    row = dict(id="new", owned_by="refuseless",
+    row = dict(id="new", owned_by="refuseless", abliterated=True,
                pricing=dict(pricing, currency="USD", discounted=True, regular=dict(pricing, input_per_m=2)))
     assert next(intake._refuseless([row])).rates == intake.Rates(300000, 100000, 1200000)
-    monkeypatch.setattr(intake, "fetch_html", lambda _: HEABSY.replace("Heabsy · EEA", "Partner"))
-    assert next(intake._heabsy([{"id": "new-id"}])).rates == intake.Rates(370000, 25000, 1500000)
-    assert next(intake._heabsy([{"id": "new-id-thinking"}])).rates is None
+    row["abliterated"] = False
+    assert next(intake._refuseless([row])).hold == "third-party"

@@ -11,7 +11,6 @@ from typing import Any
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import fetch_html, fetch_json
-from trusted_router.provider_contracts import OPEN_CHAT_RELAYS
 
 Row = dict[str, Any]
 HEABSY = "https://heabsy.com/models"
@@ -42,7 +41,6 @@ class Candidate:
     rates: Rates | None = None
     hold: str = "review-required"
     name: str = ""
-    relay: str = ""
     context: int | None = None
     output: int | None = None
 
@@ -149,8 +147,8 @@ def _heabsy(rows: list[Row]) -> Iterator[Candidate]:
     return _published(rows, _heabsy_table(fetch_html(HEABSY)), HEABSY)
 
 
-def _online_host(row: Row, name: str) -> Row | None:
-    providers = [p for p in row["providers"] if p.get("name") == name]
+def _own_gpu(row: Row) -> Row | None:
+    providers = [p for p in row["providers"] if p.get("name") == "openuncensored"]
     if len(providers) != 1 or row.get("available") is not True:
         return None
     provider = providers[0]
@@ -159,47 +157,32 @@ def _online_host(row: Row, name: str) -> Row | None:
     return provider
 
 
-def _ou_candidate(row: Row, url: str, hosts: tuple[str, ...]) -> Candidate:
-    native = row["id"]
-    reason = "unconfirmed-host"
-    for host in hosts:
-        provider = _online_host(row, host)
-        if not provider or provider.get("supports_streaming") is not True:
-            continue
-        p = provider.get("pricing")
-        if not isinstance(p, dict) or p.get("known") is not True or set(p) != {
-            "known", "input_per_mtok", "output_per_mtok", "cache_read_per_mtok",
-        }:
-            reason = "unknown-tariff"
-            continue
-        try:
-            rates = _rates(p["input_per_mtok"], p["cache_read_per_mtok"], p["output_per_mtok"])
-        except ValueError:
-            reason = "invalid-rate"
-            continue
-        return Candidate(native, url, rates, relay="" if host == "openuncensored" else host)
-    return Candidate(native, url, hold=reason)
-
-
 def _openuncensored(rows: list[Row]) -> Iterator[Candidate]:
     for row in rows:
         native = row["id"]
-        # A direct listing never fails over to a partner, even when offline.
-        direct = any(p.get("name") == "openuncensored" for p in row["providers"])
-        hosts = tuple(h for h in (("openuncensored",) if direct else OPEN_CHAT_RELAYS)
-                      if _online_host(row, h))
-        if not hosts or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", native) or ".." in native or row.get("modality") != "text":
+        if not _own_gpu(row) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", native) or ".." in native or row.get("modality") != "text":
             yield Candidate(native, OU, hold="no-direct-chat")
             continue
         # Summary rates describe the cheapest route, not the pinned host.
         url = f"{OU}/{native}"
         detail = fetch_json(url, whole=True, follow_redirects=False)
-        if detail.get("id") != native or any(
-            detail.get(k) != row[k] for k in ("base_model", "context_length") if k in row
-        ):
+        provider = _own_gpu(detail)
+        if (detail.get("id") != native or not provider or provider.get("supports_streaming") is not True
+                or any(detail.get(k) != row[k] for k in ("base_model", "context_length") if k in row)):
             yield Candidate(native, url, hold="unconfirmed-host")
             continue
-        yield _ou_candidate(detail, url, hosts)
+        p = provider.get("pricing")
+        if not isinstance(p, dict) or p.get("known") is not True or set(p) != {
+            "known", "input_per_mtok", "output_per_mtok", "cache_read_per_mtok",
+        }:
+            yield Candidate(native, url, hold="unknown-tariff")
+            continue
+        try:
+            rates = _rates(p["input_per_mtok"], p["cache_read_per_mtok"], p["output_per_mtok"])
+        except ValueError:
+            yield Candidate(native, url, hold="invalid-rate")
+            continue
+        yield Candidate(native, url, rates)
 
 
 def _lebrel_cards(page: BeautifulSoup) -> dict[str, Row]:
@@ -236,50 +219,12 @@ def _lebrel_flat(card: Row) -> Rates | None:
     return Rates(*values)
 
 
-def lebrel_receipt(native: str) -> tuple[str, str]:
-    """The primary serving pair checked by the gateway, not a suffix guess."""
-    if native == "deepseek/deepseek-v4.1-flash":
-        return "alibaba/model-studio", "deepseek-v4.1-flash-1214"
-    if native == "z-ai/glm-5.3-flash":
-        return "zai/api-flash", "glm-5.3-flash"
-    lab, _, name = native.partition("/")
-    if lab in {"qwen", "moonshotai", "z-ai"} and name:
-        return "alibaba/model-studio", name
-    return "", native
-
-
-def _lebrel_route(row: Row, card: Row) -> Candidate:
-    native = row["id"]
-    pair = lebrel_receipt(native)
-    primary = card.get("upstream") or {}
-    upstreams = row["lebrel"].get("upstreams") or []
-    if (not pair[0] or not isinstance(primary, dict)
-            or (primary.get("name"), primary.get("model")) != pair
-            or not any(isinstance(u, dict) and (u.get("name"), u.get("model")) == pair for u in upstreams)):
-        return Candidate(native, LEBREL, hold="unconfirmed-host")
-    api = row.get("lebrel", {}).get("pricing") or {}
-    rates = _lebrel_flat(card)
-    prefix = ("input", "cached_input", "output")
-    fields = {f + "_microusd_per_million_tokens" for f in prefix}
-    if (rates is None or set(api) != fields | {"reservation_bps", "version", "effective_at", "fee_bps"}
-            or api["version"] != "router-v3" or card["pricing"]["version"] != api["version"]
-            or not all(type(api[k]) is int for k in fields)
-            or rates != Rates(*(api[f + "_microusd_per_million_tokens"] for f in prefix))):
-        return Candidate(native, LEBREL, hold="tariff-review")
-    limits = card["context"]
-    return Candidate(native, LEBREL, rates, "router-list", card["displayName"],
-                     context=limits["servedMaxTokens"], output=limits["servedOutputTokens"])
-
-
 def _lebrel(rows: list[Row]) -> Iterator[Candidate]:
     page = BeautifulSoup(fetch_html(LEBREL), "html.parser")
     cards = _lebrel_cards(page)
     for row in rows:
         native = row["id"]
         evidence = cards.get(native, {})
-        if row.get("owned_by") == "lebrel-router":
-            yield _lebrel_route(row, evidence)
-            continue
         if row.get("lebrel", {}).get("kind") != "edition" or row.get("owned_by") != "lebrel":
             yield Candidate(native, CATALOGS["lebrel"], hold="third-party")
             continue

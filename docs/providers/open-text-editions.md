@@ -18,13 +18,13 @@ For the current list see [Heabsy](/providers/heabsy), [Lebrel](/providers/lebrel
 
 Lebrel is the ordinary Open endpoint. Its hostname does not establish
 attestation, ZDR or end-to-end encryption. [Refuseless](https://refuseless.com/trust)
-can use partner capacity. Heabsy lists both its own and third-party models.
-OpenUncensored routes pin one host, disable fallback and require the model,
-host and single-attempt response headers. The bare edition ID always refers
-to its own host. A priced partner edition has a separate `host--model` ID.
-Lebrel's relayed models use `lab--model` IDs. The public pricing card and API
-must agree on the primary host and exact wire model, including revisions.
-The gateway checks that host and stream identity, not just the model suffix.
+lists its abliterated editions on its own fleet but may use partner capacity
+at peak load. Do not list its partner-only models. Heabsy must mark an offer
+as served by Heabsy itself. OpenUncensored must have a configured online
+own-host offer; request only that host with no fallback, and verify model,
+host and single-attempt headers. Only Lebrel's own editions qualify, not
+its routed third-party catalog. Recheck hosting on every refresh, even for
+models that previously passed.
 
 ## Refresh and verification
 

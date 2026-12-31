@@ -20,6 +20,7 @@ from scripts.pricing.providers._metered_chat import verified_stream
 from trusted_router.provider_contracts import OPEN_CHAT_EDITIONS, open_edition_model
 
 _PROMPT = "Reply with only PONG."
+_OU_PIN = {"routing": {"only": ["openuncensored"], "allow_fallbacks": False}}
 _SOURCES = {
     "heabsy": intake.HEABSY,
     "refuseless": intake.CATALOGS["refuseless"],
@@ -30,6 +31,7 @@ _EXPECTED = {
     "heabsy": "review-required", "refuseless": "overflow-review",
     "openuncensored": "review-required", "lebrel": "standard-list-only",
 }
+_NOT_DIRECT = {"third-party", "no-direct-chat", "unconfirmed-host"}
 
 
 def inventory(slug: str, key: str) -> list[intake.Row]:
@@ -42,36 +44,29 @@ def discover(slug: str, key: str) -> list[intake.Candidate]:
     return list(intake.ADAPTERS[slug](inventory(slug, key)))
 
 
-def _pin(host: str) -> dict[str, Any]:
-    return {"routing": {"only": [host], "allow_fallbacks": False}} if host else {}
+def _own_host(response: httpx.Response, native: str) -> bool:
+    return (response.headers.get_list("x-ou-provider") == ["openuncensored"]
+            and response.headers.get_list("x-ou-attempts") == ["1"]
+            and response.headers.get_list("x-ou-model") == [native])
 
 
-def _receipt(response: httpx.Response, native: str, host: str, upstream: str) -> bool:
-    if upstream:
-        return response.headers.get_list("x-lebrel-upstream") == [upstream]
-    return not host or (
-        response.headers.get("x-ou-provider") == host and response.headers.get("x-ou-attempts") == "1"
-        and response.headers.get("x-ou-model") == native
-    )
-
-
-def _stream(url: str, key: str, native: str, limit: int, *, host: str = "") -> bool:
+def _stream(url: str, key: str, native: str, limit: int) -> bool:
+    own = url + "/models" == intake.OU
     payload = {
         "model": native, "stream": True, "stream_options": {"include_usage": True},
         "messages": [{"role": "user", "content": _PROMPT}], "max_tokens": limit,
-        **_pin(host),
+        **(_OU_PIN if own else {}),
     }
     try:
         response = httpx.post(url + "/chat/completions", headers={"Authorization": f"Bearer {key}"},
                               json=payload, timeout=PROVIDER_FETCH_TIMEOUT, follow_redirects=False)
         if response.status_code == 429:
             raise ProviderCanaryRateLimited()
-        lebrel = url + "/models" == intake.CATALOGS["lebrel"]
-        upstream, wire = intake.lebrel_receipt(native) if lebrel else ("", native)
-        if not _receipt(response, native, host, upstream):
+        if own and not _own_host(response, native):
             return False
         return response.status_code == 200 and verified_stream(
-            response.text.splitlines(), wire, exact_edition=True, incremental=lebrel,
+            response.text.splitlines(), native, exact_edition=True,
+            incremental=url + "/models" == intake.CATALOGS["lebrel"],
         )
     except (httpx.HTTPError, AttributeError, TypeError, ValueError):
         return False
@@ -85,7 +80,7 @@ class OpenEditionCatalog(DirectOpenAIProvider):
         self.context = context
         self.output = output
         self.joined: dict[str, ModelPrice] = {}
-        self.hosts: dict[str, str] = {}
+        self._hosting_holds: dict[str, str] = {}
         super().__init__(DirectOpenAIProviderSpec(
             slug=slug, base_url=intake.CATALOGS[slug].removesuffix("/models"),
             api_key_env=slug.upper() + "_API_KEY", catalog_url=intake.CATALOGS[slug],
@@ -94,12 +89,12 @@ class OpenEditionCatalog(DirectOpenAIProvider):
             explicit_model_map={self.native: self.model}, canary_require_usage=True,
             canary_require_message=True, canary_require_model_match=True, canary_batch_limit=6,
             canary_max_tokens=256, canary_prompt=_PROMPT, canary_expected_content="PONG",
-            canary_renamed=True, stream_check=self._stream_check,
+            canary_renamed=True, stream_check=_stream,
+            canary_extra_body=_OU_PIN if slug == "openuncensored" else {},
         ), manifest_path=path)
 
     def model_id(self, native_id: str) -> str | None:
-        host = self.hosts.get(native_id, "")
-        model = open_edition_model(self.spec.slug, native_id, relay="" if host == self.spec.slug else host)
+        model = open_edition_model(self.spec.slug, native_id)
         if model:
             return model
         # Retain unsupported inventory for coverage, never for dispatch.
@@ -108,23 +103,21 @@ class OpenEditionCatalog(DirectOpenAIProvider):
         return self.spec.slug + "/" + native_id.replace("/", "--").lower()
 
     def _canary_options(self, native_id: str) -> dict[str, Any]:
-        host = self.hosts.get(native_id, "")
-        upstream, wire = intake.lebrel_receipt(native_id) if self.spec.slug == "lebrel" else ("", native_id)
-
         def check(response: httpx.Response, payload: dict[str, Any]) -> bool:
             choices = payload.get("choices")
-            return (_receipt(response, native_id, host, upstream) and "error" not in payload
-                    and isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict)
+            if self.spec.slug == "openuncensored" and not _own_host(response, native_id):
+                return False
+            return ("error" not in payload and isinstance(choices, list)
+                    and len(choices) == 1 and isinstance(choices[0], dict)
                     and choices[0].get("finish_reason") == "stop"
                     and all(isinstance(obj, dict) and obj.get("usage_estimated", False) is False
                             for obj in (payload, payload.get("ou", {}), payload.get("usage", {}))))
 
-        return {"extra_body": _pin(host), "receipt_check": check, "expected_model": wire}
+        return {**super()._canary_options(native_id), "receipt_check": check}
 
-    def _stream_check(self, url: str, key: str, native: str, limit: int) -> bool:
-        if native in self.hosts:
-            return _stream(url, key, native, limit, host=self.hosts[native])
-        return _stream(url, key, native, limit)
+    def _operator_holds(self, prices: dict[str, ModelPrice]) -> dict[str, str]:
+        # Apply hosting policy even if the mass-prune guard keeps the old inventory.
+        return {**self._hosting_holds, **super()._operator_holds(prices)}
 
     def _chat(self, raw: intake.Row, candidate: intake.Candidate) -> intake.Row | None:
         slug = self.spec.slug
@@ -134,14 +127,16 @@ class OpenEditionCatalog(DirectOpenAIProvider):
         if native == self.native:
             source = f"{intake.OU}/{native}" if slug == "openuncensored" else _SOURCES[slug]
             if (candidate.hold != _EXPECTED[slug] or not candidate.rates or candidate.source != source
-                    or candidate.relay or (slug == "openuncensored"
+                    or (slug == "openuncensored"
                     and raw.get("base_model") != "deepseek-ai/DeepSeek-V4.1-Flash-1214")):
                 raise ValueError(f"{slug}: serving contract or rate unavailable")
             if slug == "lebrel" and context is None and output is None:
                 context, output = self.context, self.output
             if context != self.context or (self.output is not None and output != self.output):
                 raise ValueError(f"{slug}: changed launch limits")
-        if (not candidate.rates or not open_edition_model(slug, native, relay=candidate.relay)
+        # Re-evaluate hosting on every refresh, including already healthy IDs.
+        # A listed price or a successful response is not proof of a direct offer.
+        if (candidate.hold != _EXPECTED[slug] or not candidate.rates or not open_edition_model(slug, native)
                 or raw.get("type", "chat") not in ("chat", "text")
                 or raw.get("modality", "text") != "text"
                 or raw.get("available", True) is not True
@@ -156,8 +151,6 @@ class OpenEditionCatalog(DirectOpenAIProvider):
             if not isinstance(values, list) or "text" not in values:
                 return None
         name = self.name if native == self.native else candidate.name or native
-        if candidate.relay:
-            name += f" via {candidate.relay}"
         row: intake.Row = {"id": native, "name": name, "context_length": context,
                            "input_modalities": ["text"], "output_modalities": ["text"]}
         if output is not None:
@@ -169,34 +162,38 @@ class OpenEditionCatalog(DirectOpenAIProvider):
     ) -> ProviderPricingResult:
         slug = self.spec.slug
         self.joined.clear()
-        self.hosts.clear()
+        self._hosting_holds.clear()
         self.upstream_id_map.clear()
         pending: dict[str, intake.Row] = {}
         selected: list[intake.Row] = []
         inventory_by_id = {row["id"]: row for row in rows}
         for candidate in intake.ADAPTERS[slug](rows):
             native = candidate.native_id
-            if slug == "openuncensored":
-                self.hosts[native] = candidate.relay or slug
             model = self.model_id(native)
             if model is None:
                 continue
             if model in pending or model in self.joined:
                 raise ValueError("ambiguous new model identity")
-            chat = self._chat(inventory_by_id[native], candidate)
+            if candidate.hold in _NOT_DIRECT:
+                self._hosting_holds[model] = "partner-hosted"
+                chat = None
+            else:
+                chat = self._chat(inventory_by_id[native], candidate)
             rates = candidate.rates
             if not chat or not rates:
-                if native == self.native:
+                if native == self.native and model not in self._hosting_holds:
                     raise ValueError(f"{slug}: launch contract changed")
                 pending[model] = {
                     "id": model, "upstream_id": native, "routable": False,
-                    "routable_reason": "awaiting-gateway-support" if candidate.rates else "awaiting-price",
+                    "routable_reason": self._hosting_holds.get(
+                        model, "awaiting-gateway-support" if candidate.rates else "awaiting-price"
+                    ),
                     "endpoints": [], "input_modalities": [], "output_modalities": [],
                 }
                 continue
             self.joined[model] = ModelPrice(rates.prompt, rates.completion, prompt_cached_micro_per_m=rates.cached)
             selected.append(chat)
-        if self.model not in self.joined:
+        if self.model not in self.joined and self.model not in self._hosting_holds:
             raise ValueError(f"{slug}: missing authorized edition")
         result = super()._price_rows(api_key, catalog_url, selected)
         for row in self.discovered_rows.values():

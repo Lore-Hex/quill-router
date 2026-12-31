@@ -459,25 +459,19 @@ OPEN_CHAT_EDITIONS = {
 }
 
 
-OPEN_CHAT_RELAYS = ("heabsy", "lyber", "venice", "abliteration-ai", "refuseless")
-
-
-def open_edition_model(slug: str, native: str | None = None, *, relay: str = "") -> str:
-    """Mirror the gateway's unambiguous public ID for a managed text route."""
+def open_edition_model(slug: str, native: str | None = None) -> str:
+    """Only direct model identities; no relay or nested publisher IDs."""
     if slug not in OPEN_CHAT_EDITIONS:
         return ""
     native = OPEN_CHAT_EDITIONS[slug] if native is None else native
-    parts = native.split("/")
-    if len(parts) != (2 if slug == "lebrel" else 1) or any(
-        not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,126}", part)
-        or "--" in part or ".." in part or part.endswith("-") for part in parts
-    ):
-        return ""
-    if relay:
-        if slug != "openuncensored" or relay not in OPEN_CHAT_RELAYS:
+    if slug == "lebrel":
+        if not native.startswith("lebrel/"):
             return ""
-        return f"{slug}/{relay}--{native}"
-    return f"{slug}/" + native.removeprefix(slug + "/").replace("/", "--")
+        native = native.removeprefix("lebrel/")
+    if (not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,126}", native)
+            or "--" in native or ".." in native or native.endswith("-")):
+        return ""
+    return f"{slug}/{native}"
 
 
 RIVER_MODELS = {
@@ -784,10 +778,7 @@ def provider_model_operator_held(
     if provider_slug == "general-reasoning":
         return model_id != RELIC_MODEL or native_id != RELIC_NATIVE
     if provider_slug in OPEN_CHAT_EDITIONS:
-        relay = ""
-        if provider_slug == "openuncensored" and "--" in model_id:
-            relay = model_id.removeprefix("openuncensored/").split("--", 1)[0]
-        expected = open_edition_model(provider_slug, native_id, relay=relay)
+        expected = open_edition_model(provider_slug, native_id)
         return not expected or model_id != expected
     if provider_slug == "river":
         return RIVER_MODELS.get(native_id) != model_id

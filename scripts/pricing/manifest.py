@@ -627,7 +627,7 @@ def models_requiring_canary(
         or existing[model_id].get("routable_reason")
         in {
             failure_reason, "delisted-upstream", "awaiting-price", "awaiting-canary",
-            "awaiting-gateway-support",
+            "awaiting-gateway-support", "partner-hosted",
         }
         or upstream_ids is not None
         and existing[model_id].get("upstream_id") != upstream_ids[model_id]

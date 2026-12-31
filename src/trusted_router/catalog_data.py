@@ -2225,7 +2225,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_headquarters_country=PROVIDER_JURISDICTION_SK,
         stores_content=True, provider_zero_data_retention=False,
         provider_confidential_compute=False, provider_e2ee=False,
-        provider_policy="Heabsy serves models on its own infrastructure and through partners. No retention or confidential compute guarantee.",
+        provider_policy="Heabsy lists these models on its own infrastructure. No retention or confidential compute guarantee.",
         provider_policy_url="https://heabsy.com/privacy",
     ),
     "lebrel": Provider(
@@ -2234,14 +2234,14 @@ PROVIDERS: dict[str, Provider] = {
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
         stores_content=True, provider_zero_data_retention=False,
         provider_confidential_compute=False, provider_e2ee=False,
-        provider_policy="Lebrel serves its own editions and routes other models to third parties. TrustedRouter does not verify the serving hardware or weights on these routes.",
+        provider_policy="Only Lebrel's own editions are listed. TrustedRouter does not verify the serving hardware or weights on these routes.",
         provider_policy_url="https://lebrel.ai/privacy",
     ),
     "openuncensored": Provider(
         slug="openuncensored", name="OpenUncensored", supports_prepaid=True, supports_byok=False,
         stores_content=True, provider_zero_data_retention=False,
         provider_confidential_compute=False, provider_e2ee=False,
-        provider_policy="Routes are pinned to OpenUncensored or the partner named in the model ID. No retention or confidential compute guarantee.",
+        provider_policy="Pinned to OpenUncensored's own servers. No retention or confidential compute guarantee on this route.",
         provider_policy_url="https://openuncensored.com/privacy",
     ),
     "refuseless": Provider(

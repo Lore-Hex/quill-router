@@ -218,7 +218,6 @@ def probe_openai_chat(
     extra_body: dict[str, Any] | None = None,
     prompt: str = "Reply PONG",
     receipt_check: Callable[[httpx.Response, dict[str, Any]], bool] | None = None,
-    expected_model: str | None = None,
 ) -> bool:
     """Run a minimal paid-path canary without logging response content."""
 
@@ -269,7 +268,7 @@ def probe_openai_chat(
         return False
     if not isinstance(payload, dict):
         return False
-    if require_model_match and payload.get("model") != (expected_model or model):
+    if require_model_match and payload.get("model") != model:
         return False
     if receipt_check is not None and not receipt_check(response, payload):
         return False
