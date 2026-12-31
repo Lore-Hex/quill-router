@@ -45,6 +45,13 @@ TOOL_AND_IMAGE_PROFILES = frozenset({
     "us.anthropic.claude-sonnet-5-5",
     "us.anthropic.claude-opus-5-5",
 })
+# Reviewed for pictures alone: their model cards list image input, and each route
+# answered about a picture sent to it.
+IMAGE_PROFILES = TOOL_AND_IMAGE_PROFILES | {
+    "us.anthropic.claude-sonnet-5-6",
+    "us.anthropic.claude-sonnet-5",
+    "us.anthropic.claude-opus-4-8",
+}
 RETENTION_REGIONS = ("us-east-1", "us-east-2", "us-west-2")
 LONG_CONTEXT_ROW = "Claude Haiku 5.5 - Long Context"
 HEADERS = (
@@ -233,7 +240,7 @@ def model_metadata(html: str, model: str) -> dict[str, Any]:
     return {
         "id": model, "upstream_id": profile,
         "display_name": next(name for name, model_id in (MODELS | PENDING_MODELS).items() if model_id == model),
-        **limits, "input_modalities": ["text", "image"] if reviewed else ["text"],
+        **limits, "input_modalities": ["text", "image"] if profile in IMAGE_PROFILES else ["text"],
         "output_modalities": ["text"],
         "supported_features": ["streaming", "function-calling", "tool-choice"] if reviewed else ["streaming"],
         "endpoints": ["chat/completions"],

@@ -1627,15 +1627,15 @@ def test_azure_manifest_serializes_grok_43_long_context_price_tiers(
 
 @pytest.mark.parametrize(
     "model_id",
-    [*sorted(sync._IMAGE_CANARY_MODEL_IDS), "cohere/command-a"],  # noqa: SLF001
+    [*sorted(sync._IMAGE_CANARY_MODEL_IDS), "cohere/command-a",  # noqa: SLF001
+     "anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6"],
 )
-def test_azure_manifest_advertises_images_only_after_required_canary_models(
+def test_azure_manifest_advertises_images_only_where_they_were_answered(
     model_id: str,
 ) -> None:
     row = sync.manifest_row(_canary_candidate(model_id), azure.ModelPrice(1, 2))
 
-    expected = ["text", "image"] if model_id in sync._IMAGE_CANARY_MODEL_IDS else ["text"]  # noqa: SLF001
-    assert row["input_modalities"] == expected
+    assert row["input_modalities"] == (["text"] if model_id == "cohere/command-a" else ["text", "image"])
 
 
 def test_azure_admission_isolates_failed_capability_canary(
@@ -1901,7 +1901,7 @@ def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
         row["id"]
         for row in rows
         if row["input_modalities"] == ["text", "image"]
-    } == sync._IMAGE_CANARY_MODEL_IDS  # noqa: SLF001
+    } == sync._IMAGE_CANARY_MODEL_IDS | {"anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6"}  # noqa: SLF001
     assert all(
         row["input_modalities"] in (["text"], ["text", "image"])
         for row in rows

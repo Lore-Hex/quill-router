@@ -213,14 +213,19 @@ def test_runtime_refresh_keeps_zdr_function_route(monkeypatch, name, pinned):
     assert [endpoint.id for _, endpoint in candidates] == [bedrock.id]
 
 
-@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5", "anthropic/claude-opus-4.8", "anthropic/claude-sonnet-5.6"])
-def test_other_runtime_profiles_do_not_inherit_capabilities(model):
+@pytest.mark.parametrize(("model", "modalities"), [
+    ("anthropic/claude-sonnet-5", ["text", "image"]),
+    ("anthropic/claude-opus-4.8", ["text", "image"]),
+    ("anthropic/claude-sonnet-5.6", ["text", "image"]),
+    ("anthropic/claude-opus-5.6", ["text"]),
+])
+def test_other_runtime_profiles_state_only_what_was_reviewed(model, modalities):
     card = (
         "<ul><li>Context window: 200K tokens</li><li>Max output tokens: 64K</li></ul>"
-        f"<table><tr><td>bedrock-runtime</td><td>{runtime.PROFILES[model]}</td></tr></table>"
+        f"<table><tr><td>bedrock-runtime</td><td>{(runtime.PROFILES | runtime.PENDING_PROFILES)[model]}</td></tr></table>"
     )
     row = runtime.model_metadata(card, model)
-    assert row["input_modalities"] == ["text"]
+    assert row["input_modalities"] == modalities
     assert row["supported_features"] == ["streaming"]
 
 
