@@ -1768,9 +1768,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "Create a key at Console → API Keys, run /connect, choose TrustedRouter, "
              "enter the key, then run /models. A saved account takes precedence over "
              "TRUSTEDROUTER_API_KEY in the server environment."),
-            ("Why is the OpenCode selector trustedrouter/trustedrouter/e2e?",
+            ("Why is the OpenCode selector trustedrouter/trustedrouter/zdr?",
              "The first trustedrouter is the OpenCode provider ID. Everything after "
-             "the first slash is the TrustedRouter model ID, trustedrouter/e2e."),
+             "the first slash is the TrustedRouter model ID, trustedrouter/zdr."),
             ("How do I see every TrustedRouter model in OpenCode?",
              "On OpenCode 2.6 or later, add a discovery block with format openrouter "
              "and path /v1/models to the trustedrouter provider in opencode.jsonc, "

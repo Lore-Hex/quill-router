@@ -5,7 +5,7 @@
 <div class="content-document" data-content-toc>
 <p><a href="https://github.com/paperclipai/paperclip">Paperclip</a> is an open-source app for running a team of AI agents. It connects to TrustedRouter through its custom API connections, so one TrustedRouter key can serve its Codex, Claude Code, OpenCode and Hermes agents. We followed these steps in Paperclip 2026.1221.0 on <time datetime="2026-12-29">December 29, 2026</time>.</p>
 <section class="content-section" id="why"><h2>Why run Paperclip on TrustedRouter</h2>
-<p>Agents in Paperclip run for a long time without you. One TrustedRouter key gives them {{ public_catalog_claim() }}, on one bill, with <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a> on the key. You also choose <a href="/who-can-see-your-data">which providers may see a prompt</a>, including confidential ones, which run the model on verified confidential-computing hardware.</p>
+<p>Agents in Paperclip run for a long time without you. One TrustedRouter key gives them {{ public_catalog_claim() }}, on one bill, with <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a> on the key. You also choose <a href="/who-can-see-your-data">which providers may see a prompt</a>, including confidential ones, which run open models on verified confidential-computing hardware and can cost several times more.</p>
 </section>
 <section class="content-section" id="connection"><h2>Pick the connection for your agent</h2>
 <p>Each kind of agent speaks one API format, and Paperclip has a connection for each format. The base URL is different for Claude Code.</p>
@@ -31,7 +31,7 @@
 <p><strong>For Claude Code agents, start with a Claude model</strong>, such as <code>anthropic/claude-sonnet-5.5</code>. The Messages API also accepts other models and the routes below, but some Claude Code features <a href="/docs/claude-code#other-models">do not work with them</a>, and we have not tested them inside Paperclip. Codex, OpenCode and Hermes agents can use any of them.</p>
 <div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
 <tr>{% call cell("Model ID", true) %}<code>trustedrouter/auto</code>{% endcall %}{% call cell("What it does") %}TrustedRouter picks a model and provider for each request.{% endcall %}</tr>
-<tr>{% call cell("Model ID", true) %}<code>trustedrouter/confidential</code>{% endcall %}{% call cell("What it does") %}Runs only on confidential providers, which run the model on verified confidential-computing hardware. Usually costs more than the cheapest routes.{% endcall %}</tr>
+<tr>{% call cell("Model ID", true) %}<code>trustedrouter/confidential</code>{% endcall %}{% call cell("What it does") %}For private code or data. Runs only on confidential providers, which run open models on verified confidential-computing hardware. Can cost several times more than other routes; see <a href="/models">current prices</a>.{% endcall %}</tr>
 </tbody></table></div>
 <p>These routes can change models between requests. For an agent that should behave the same way each day, name one model from the <a href="/models">catalog</a>.</p>
 </section>

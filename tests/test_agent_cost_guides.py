@@ -294,7 +294,7 @@ def test_guide_descriptions_are_complete(client: TestClient, path: str) -> None:
         assert not description.endswith(("...", "…"))
 
 
-@pytest.mark.parametrize("removed", [(), ("e2e",), ("fast",), ("fast", "synth"),
+@pytest.mark.parametrize("removed", [(), ("zdr",), ("fast",), ("fast", "synth"),
                                     ("fast", "synth", "synth-code"), tuple(guides.ALIAS_POLICIES)])
 def test_opencode_alias_copy_follows_available_lists(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, fixed_catalog: None, removed: tuple[str, ...],
@@ -303,12 +303,12 @@ def test_opencode_alias_copy_follows_available_lists(
                                          if key not in {f"trustedrouter/{alias}" for alias in removed}})
     soup = BeautifulSoup(client.get(PAGES[0]).text, "html.parser")
     step = soup.select("#quick-start ol li")[2]
-    if "e2e" in removed:
+    if "zdr" in removed:
         assert step.get_text() == "Run /models and choose a model from the catalog."
         assert step.select_one('a[href="/models"]')
     else:
-        assert step.get_text() == "Run /models and choose trustedrouter/trustedrouter/e2e."
-        assert [code.get_text() for code in step.select("code")] == ["/models", "trustedrouter/trustedrouter/e2e"]
+        assert step.get_text() == "Run /models and choose trustedrouter/trustedrouter/zdr."
+        assert [code.get_text() for code in step.select("code")] == ["/models", "trustedrouter/trustedrouter/zdr"]
     section = soup.select_one("#models")
     assert section.select_one("p").get_text() == (
         "TrustedRouter appears in OpenCode's catalog with seven built-in aliases; "
