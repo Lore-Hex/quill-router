@@ -83,10 +83,10 @@ policy opens an incident at `WARNING` and notifies no one:
   (`terminal_c1_route_enabled`) and its weight is `100`. See
   [Nothing compared](#nothing-compared).
 - **TR Fast path: settles answered and none compared** and **TR Fast path:
-  heartbeats answered and none compared**, when over the last six hours a single
-  region answered more than 2,000 of the kind
-  (`logging.googleapis.com/user/fastpath_settle_answered` or
-  `fastpath_heartbeat_answered`, `_sum`) and compared none
+  heartbeats answered and none compared**, when over the last twelve hours a
+  single region answered more than 2,000 settles, or 20,000 heartbeats
+  (`logging.googleapis.com/user/fastpath_settle_answered` and
+  `fastpath_heartbeat_answered`, `_sum`), and compared none
   (`fastpath_settle_compared` or `fastpath_heartbeat_compared`): watches each
   region on its own while it answers traffic, so one busy region cannot hide
   another that stopped comparing. Each is on with the same route weight `100`.
@@ -667,8 +667,8 @@ among the `ends` of its minute line, and one that it answered itself as
 `answered` among `ends`. The first pair pages when for about twelve hours
 Monitoring has had no point of a compared line from any node of the regions
 that the balancer sends to (`local.fastpath_edge_regions`). The second pair
-pages per region when over the last six hours a region answered more than 2,000
-of the kind and compared none; its incident carries the `region` label. Read the
+pages per region when over the last twelve hours a region answered more than
+2,000 settles, or 20,000 heartbeats, and compared none; its incident carries the `region` label. Read the
 lines of the route that the mail names (`heartbeats` in the place of `settles`
 for a heartbeat), one a minute from each node. With two regions behind the
 balancer, change the zone filter below to take both
@@ -700,7 +700,9 @@ its `--freshness`.
   answered-and-none-compared alert): the edge is answering without holding back
   its reference hundredth, or the comparison fails before it counts `same` or
   `differs`. Check `ends`, `reasons`, and the edge policy on that region's
-  nodes.
+  nodes. For heartbeats, first see how many streams there were (no more than the
+  settles of the same twelve hours): the hundredth is chosen by stream, so with a few hundred
+  very long ones none may have been chosen, and nothing is wrong.
 - No line at all: see whether the nodes run (`fastpath-p1.md`), then the journal
   on a node.
 - Lines with `arrived=0`: the edge took none in to compare. See a settle line's

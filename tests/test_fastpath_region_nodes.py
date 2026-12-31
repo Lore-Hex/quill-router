@@ -358,9 +358,9 @@ def test_the_balancer_sends_to_the_pair_that_serves() -> None:
 
 
 def test_nothing_compared_is_said_of_the_nodes_that_the_balancer_sends_to() -> None:
-    single = Infra().of("google_monitoring_alert_policy.fastpath_compared_absent")
-    both = Infra(local={"fastpath_edge_regions": ["us-central1", "us-east4"]}).of(
-        "google_monitoring_alert_policy.fastpath_compared_absent"
+    single, both = (
+        Infra(local={"fastpath_edge_regions": regions}).of("google_monitoring_alert_policy.fastpath_compared_absent")
+        for regions in (["us-central1"], ["us-central1", "us-east4"])
     )
     cases = [
         (

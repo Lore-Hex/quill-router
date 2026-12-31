@@ -803,14 +803,21 @@ resource "google_logging_metric" "fastpath_answered" {
   }
 }
 
-# Per-region watch alongside fastpath_compared_absent. With no traffic in any
-# region, or an edge that passes everything on to Python, nothing is answered
-# and only fastpath_compared_absent speaks; with traffic in two regions,
-# fastpath_compared_absent is kept quiet by either and only this policy speaks.
-# One in a hundred of what the edge answers is held back and compared, chosen
-# by a hash of the authorization, so 2000 answered in a row with none compared
-# has a chance of about 0.99^2000 = 2e-9; a region that got some requests for a
-# few minutes stays under it.
+# How many of a kind a region answers in twelve hours before none compared is a
+# fault. One authorization in a hundred is held back and compared, chosen by its
+# hash. Each has one settle, so 2000 settles with none compared have a chance of
+# about 0.99^2000 = 2e-9. A stream's heartbeats are all held back or all
+# answered, so what counts is the streams: 20000 heartbeats are 2000 streams at
+# ten each. A few very long streams could still page alone, and the runbook says
+# how to tell.
+locals {
+  fastpath_answered_least = { settle = 2000, heartbeat = 20000 }
+}
+
+# Per-region watch alongside fastpath_compared_absent. With nothing answered or
+# compared in any region only fastpath_compared_absent speaks; with traffic in
+# two regions, either keeps it quiet, and only this policy speaks. A region that
+# answered fewer has no part in it.
 resource "google_monitoring_alert_policy" "fastpath_answered_uncompared" {
   for_each     = local.fastpath_compared
   project      = local.gcp_project_id
@@ -820,12 +827,12 @@ resource "google_monitoring_alert_policy" "fastpath_answered_uncompared" {
   enabled      = each.value.on
 
   conditions {
-    display_name = "A region answered over 2000 ${each.key}s in six hours and compared none"
+    display_name = "A region answered many ${each.key}s in twelve hours and compared none"
     condition_prometheus_query_language {
       query               = <<-EOT
-        sum by (region) (label_replace(increase(logging_googleapis_com:user_${google_logging_metric.fastpath_answered[each.key].name}_sum{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 2000
+        sum by (region) (label_replace(increase(logging_googleapis_com:user_${google_logging_metric.fastpath_answered[each.key].name}_sum{monitored_resource="gce_instance"}[12h]), "region", "$1", "zone", "(.*)-[a-z]")) > ${local.fastpath_answered_least[each.key]}
         unless on (region)
-        sum by (region) (label_replace(increase(logging_googleapis_com:user_${google_logging_metric.fastpath_compared[each.key].name}{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 0
+        sum by (region) (label_replace(increase(logging_googleapis_com:user_${google_logging_metric.fastpath_compared[each.key].name}{monitored_resource="gce_instance"}[12h]), "region", "$1", "zone", "(.*)-[a-z]")) > 0
       EOT
       duration            = "0s"
       evaluation_interval = "300s"
@@ -837,7 +844,7 @@ resource "google_monitoring_alert_policy" "fastpath_answered_uncompared" {
   }
 
   documentation {
-    content   = "Over the last six hours a fast path region answered more than 2000 ${each.key}s and compared none with Python's, so a wrong one there may raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "Over the last twelve hours a fast path region answered more than ${local.fastpath_answered_least[each.key]} ${each.key}s and compared none with Python's, so a wrong one there may raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 

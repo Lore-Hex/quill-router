@@ -431,13 +431,13 @@ are no gateway's and the edge compares none of them, and a region outside
 balancer can send to both regions, so either region keeps the twelve-hour
 absence policy quiet. A second pair of policies, `TR Fast path: settles answered
 and none compared` and `TR Fast path: heartbeats answered and none compared`,
-follows the traffic per region: over the last six hours, if any region answered
-more than 2,000 of the kind (`fastpath_settle_answered` or
-`fastpath_heartbeat_answered`, extracted from `ends`) and compared none, that
-region pages. A quiet region stays under 2,000 and does not page, while a busy
-region that stops comparing pages on its own. With no traffic anywhere, or an
-edge that passes everything on to Python, nothing is answered and the
-twelve-hour absence policy still speaks.
+follows the traffic per region: a region pages when over the last twelve hours it
+answered more than 2,000 settles, or 20,000 heartbeats, and compared none of them
+(`fastpath_settle_answered` and `fastpath_heartbeat_answered`, extracted from
+`ends`). The heartbeats' number is the larger one because the hundredth is chosen
+by authorization: a stream's heartbeats are all compared or all answered. A quiet
+region stays under both and does not page, while a busy one that stops comparing
+does. With no traffic anywhere, only the twelve-hour absence policy speaks.
 
 The hourly gates, a counted day and the edge's report (`fastpathwatch edge`)
 read the lines of us-central1's nodes alone, by their zone. The hourly gate also

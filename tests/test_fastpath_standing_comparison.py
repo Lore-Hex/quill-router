@@ -222,6 +222,7 @@ def test_a_minute_in_which_one_was_answered_is_counted(kind: str, what: str) -> 
     assert "disabled" not in block
     metric = Infra().of("google_logging_metric.fastpath_answered")[kind]
     assert metric.get("name") == f"fastpath_{kind}_answered"
+    assert metric.get("project") == "quill-cloud-proxy"
     (descriptor,) = metric.blocks("metric_descriptor")
     assert descriptor.get("metric_kind") == "DELTA"
     assert descriptor.get("value_type") == "DISTRIBUTION"
@@ -240,6 +241,7 @@ def test_a_minute_in_which_one_was_answered_is_counted(kind: str, what: str) -> 
         ({"answered": 9}, "9"),
         ({"answered": 10}, "10"),
         ({"answered": 120}, "120"),
+        ({"answered": 2001}, "2001"),
         ({"passed": 42, "answered": 1}, "1"),
         ({"unanswered": 5, "answered": 9, "same": 1}, "9"),
         ({"answered": 10, "unanswered": 3}, "10"),
@@ -253,10 +255,11 @@ def test_a_minute_in_which_one_was_answered_is_counted(kind: str, what: str) -> 
         ({"owner_refused": 2, "owner_retry": 3, "retry": 4, "row_changed": 5, "asked": 6, "gap": 7}, None),
     ):
         for counts in ((0, 0), (7, 7), (12, 0), (999, 56), (1234, 88)):
-            message = _minute_exact(what, ends, counts, reasons={"answered": 77})
-            assert matches(query, journal(message)) is (expected is not None), (ends, counts)
-            found = extractor.search(message)
-            assert (found.group(1) if found else None) == expected, (ends, counts, message)
+            for reasons in ({}, {"answered": 77}):
+                message = _minute_exact(what, ends, counts, reasons=reasons)
+                assert matches(query, journal(message)) is (expected is not None), (ends, counts, reasons)
+                found = extractor.search(message)
+                assert (found.group(1) if found else None) == expected, (ends, counts, message)
 
     other = next(word for word in KINDS.values() if word != what)
     assert not matches(query, journal(_minute_exact(other, {"answered": 10}, (10, 10))))
@@ -319,57 +322,69 @@ def test_answered_without_comparison_pages_per_region_while_the_route_carries_ev
     ):
         assert literal not in raw
 
+    # A stream's heartbeats are compared all or none, so their number is ten times the settles'.
     expected_queries = {
-        "settle": (
-            'sum by (region) (label_replace(increase(logging_googleapis_com:user_fastpath_settle_answered_sum'
-            '{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 2000\n'
-            "unless on (region)\n"
-            'sum by (region) (label_replace(increase(logging_googleapis_com:user_fastpath_settle_compared'
-            '{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 0\n'
-        ),
-        "heartbeat": (
-            'sum by (region) (label_replace(increase(logging_googleapis_com:user_fastpath_heartbeat_answered_sum'
-            '{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 2000\n'
-            "unless on (region)\n"
-            'sum by (region) (label_replace(increase(logging_googleapis_com:user_fastpath_heartbeat_compared'
-            '{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 0\n'
-        ),
+        kind: (
+            f'sum by (region) (label_replace(increase(logging_googleapis_com:user_fastpath_{kind}_answered_sum'
+            f'{{monitored_resource="gce_instance"}}[12h]), "region", "$1", "zone", "(.*)-[a-z]")) > {least} '
+            "unless on (region) "
+            f'sum by (region) (label_replace(increase(logging_googleapis_com:user_fastpath_{kind}_compared'
+            '{monitored_resource="gce_instance"}[12h]), "region", "$1", "zone", "(.*)-[a-z]")) > 0'
+        )
+        for kind, least in (("settle", 2000), ("heartbeat", 20000))
     }
-
-    infra = Infra()
-    policies = infra.of("google_monitoring_alert_policy.fastpath_answered_uncompared")
-    absent_policies = infra.of("google_monitoring_alert_policy.fastpath_compared_absent")
-    assert set(policies) == {"heartbeat", "settle"}
-    for kind, expected_query in expected_queries.items():
-        policy = policies[kind]
-        assert policy.get("project") == infra.local("gcp_project_id")
-        assert policy.get("display_name") == f"TR Fast path: {kind}s answered and none compared"
-        assert policy.get("combiner") == "OR"
-        assert policy.get("severity") == "ERROR"
-        assert policy.get("enabled") is True
-        assert policy.get("notification_channels") == absent_policies[kind].get("notification_channels")
-        (strategy,) = policy.blocks("alert_strategy")
-        assert strategy.get("auto_close") == "21600s"
-        (doc,) = policy.blocks("documentation")
-        assert doc.get("mime_type") == "text/markdown"
-        assert "docs/runbooks/fastpath-alerts.md" in doc.get("content")
-        (cond,) = policy.blocks("conditions")
-        assert cond.blocks("condition_absent") == []
-        assert cond.blocks("condition_threshold") == []
-        assert cond.blocks("condition_matched_log") == []
-        (pql,) = cond.blocks("condition_prometheus_query_language")
-        assert pql.get("duration") == "0s"
-        assert pql.get("evaluation_interval") == "300s"
-        assert pql.get("query") == expected_query
+    everything = {"terminal_c1_route_enabled": True, "fastpath_edge_settle_weight": 100, "fastpath_edge_heartbeat_weight": 100}
+    for regions in (["us-central1"], ["us-central1", "us-east4"]):
+        infra = Infra(local={**everything, "fastpath_edge_regions": regions})
+        policies = infra.of("google_monitoring_alert_policy.fastpath_answered_uncompared")
+        absent_policies = infra.of("google_monitoring_alert_policy.fastpath_compared_absent")
+        assert set(policies) == {"heartbeat", "settle"}
+        for kind, expected_query in expected_queries.items():
+            policy = policies[kind]
+            assert policy.get("project") == "quill-cloud-proxy"
+            assert policy.get("display_name") == f"TR Fast path: {kind}s answered and none compared"
+            assert policy.get("combiner") == "OR"
+            assert policy.get("severity") == "ERROR"
+            assert policy.get("enabled") is True
+            assert policy.get("notification_channels") == absent_policies[kind].get("notification_channels")
+            (strategy,) = policy.blocks("alert_strategy")
+            assert strategy.get("auto_close") == "21600s"
+            (doc,) = policy.blocks("documentation")
+            assert doc.get("mime_type") == "text/markdown"
+            assert "docs/runbooks/fastpath-alerts.md" in doc.get("content")
+            (cond,) = policy.blocks("conditions")
+            for other in ("condition_absent", "condition_threshold", "condition_matched_log"):
+                assert cond.blocks(other) == []
+            (pql,) = cond.blocks("condition_prometheus_query_language")
+            assert pql.get("duration") == "0s"
+            assert pql.get("evaluation_interval") == "300s"
+            assert " ".join(pql.get("query").split()) == expected_query
+            # The mail and the condition's name say what the query asks.
+            least = {"settle": "2000", "heartbeat": "20000"}[kind]
+            assert f"more than {least} {kind}s" in doc.get("content")
+            assert "twelve hours" in doc.get("content") and "twelve hours" in cond.get("display_name")
 
     for overrides, expected_enabled in (
         ({"terminal_c1_route_enabled": False}, {"settle": False, "heartbeat": False}),
         ({"fastpath_edge_settle_weight": 50}, {"settle": False, "heartbeat": True}),
         ({"fastpath_edge_heartbeat_weight": 50}, {"settle": True, "heartbeat": False}),
-        ({"fastpath_edge_regions": ["us-central1", "us-east4"]}, {"settle": True, "heartbeat": True}),
     ):
-        alt = Infra(local=overrides).of("google_monitoring_alert_policy.fastpath_answered_uncompared")
+        alt = Infra(local={**everything, **overrides}).of("google_monitoring_alert_policy.fastpath_answered_uncompared")
         assert {kind: alt[kind].get("enabled") for kind in ("settle", "heartbeat")} == expected_enabled
+
+
+def test_the_documents_give_the_new_policies_window_and_what_a_step_of_the_weight_changes() -> None:
+    region = " ".join(_read("docs", "design", "fast-admission-regions.md").split())
+    listed = " ".join(RUNBOOK.split("\n## ")[0].split())
+    section = " ".join(RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0].split())
+    for text in (region, listed, section):
+        assert "over the last twelve hours" in text and "over the last six hours" not in text
+        assert "more than 2,000 settles, or 20,000 heartbeats" in text
+    # The route map, and both of the settle's policies.
+    deploy = " ".join(_read("docs", "runbooks", "fastpath-deploy.md").split())
+    names = "**TR Fast path: no settle compared** and **TR Fast path: settles answered and none compared**"
+    assert f"changes two more things in place: it switches the policies {names} on or off" in deploy
+    assert f"from 100 it is `3 to change`, the other two being the policies {names}, which it switches off" in deploy
 
 
 def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
