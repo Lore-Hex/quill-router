@@ -7,6 +7,7 @@ import re
 
 import pytest
 
+from tests.terraform_eval import Infra
 from tests.test_fastpath_alerts import POLICIES, _read, _resource, _tf
 from tests.test_logging_sampling import EXCLUSIONS, _filter, journal, matches, matches_either_way
 
@@ -183,6 +184,92 @@ def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> 
     assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
 
 
+def _minute_exact(
+    what: str,
+    ends: dict[str, int],
+    counts: tuple[int, int] = (7, 7),
+    reasons: dict[str, int] | None = None,
+) -> str:
+    """A node's minute line with exact ends and independent arrived/answered counts."""
+    form = LINES[f"{what}_minute"]
+    arrived, answered = counts
+    said = form.replace("ends=%s", "ends=" + json.dumps(ends, separators=(",", ":")))
+    said = said.replace("arrived=%d answered=%d", f"arrived={arrived} answered={answered}")
+    if what == "heartbeats":
+        said = said.replace("diffs=%s", "diffs={}")
+    if what == "settles":
+        said = said.replace("wires=%s", 'wires={"async_v1":7}' if arrived else "wires={}")
+    said = said.replace("reasons=%s", "reasons=" + json.dumps(reasons or {}, separators=(",", ":")))
+    assert "%" not in said
+    return LOGGED + said
+
+
+def _extractor_pattern(value_extractor: str) -> re.Pattern[str]:
+    match = re.fullmatch(r'REGEXP_EXTRACT\(jsonPayload\.MESSAGE,\s*"((?:[^"\\]|\\.)*)"\)', value_extractor)
+    assert match, value_extractor
+    pattern = json.loads(f'"{match.group(1)}"')
+    compiled = re.compile(pattern)
+    assert compiled.groups == 1, pattern
+    return compiled
+
+
+@pytest.mark.parametrize(("kind", "what"), KINDS.items())
+def test_a_minute_in_which_one_was_answered_is_counted(kind: str, what: str) -> None:
+    tf = _tf(POLICIES)
+    block = _resource(tf, "google_logging_metric", "fastpath_answered")
+    assert re.search(r"^  for_each\s+= local\.fastpath_compared$", block, re.M)
+    assert re.search(r'^  name\s+= "fastpath_\$\{each\.key\}_answered"$', block, re.M)
+    assert "disabled" not in block
+    metric = Infra().of("google_logging_metric.fastpath_answered")[kind]
+    assert metric.get("name") == f"fastpath_{kind}_answered"
+    (descriptor,) = metric.blocks("metric_descriptor")
+    assert descriptor.get("metric_kind") == "DELTA"
+    assert descriptor.get("value_type") == "DISTRIBUTION"
+    assert descriptor.get("unit") == "1"
+    (buckets,) = metric.blocks("bucket_options")
+    (exp,) = buckets.blocks("exponential_buckets")
+    assert exp.get("num_finite_buckets") > 0 and exp.get("growth_factor") > 1 and exp.get("scale") > 0
+
+    parts = _joined(block, "filter")
+    assert parts[:2] == [LOG, UNIT] and len(parts) == 3
+    query = " AND ".join(parts).replace("${each.value.line}", what)
+    extractor = _extractor_pattern(metric.get("value_extractor"))
+
+    for ends, expected in (
+        ({"answered": 1}, "1"),
+        ({"answered": 9}, "9"),
+        ({"answered": 10}, "10"),
+        ({"answered": 120}, "120"),
+        ({"passed": 42, "answered": 1}, "1"),
+        ({"unanswered": 5, "answered": 9, "same": 1}, "9"),
+        ({"answered": 10, "unanswered": 3}, "10"),
+        ({"same": 4, "answered": 120, "passed": 2}, "120"),
+        ({"passed": 42}, None),
+        ({}, None),
+        ({"answered": 0}, None),
+        ({"answered": 0, "same": 1}, None),
+        ({"unanswered": 7}, None),
+        ({"same": 1, "differs": 2}, None),
+        ({"owner_refused": 2, "owner_retry": 3, "retry": 4, "row_changed": 5, "asked": 6, "gap": 7}, None),
+    ):
+        for counts in ((0, 0), (7, 7), (12, 0), (999, 56), (1234, 88)):
+            message = _minute_exact(what, ends, counts, reasons={"answered": 77})
+            assert matches(query, journal(message)) is (expected is not None), (ends, counts)
+            found = extractor.search(message)
+            assert (found.group(1) if found else None) == expected, (ends, counts, message)
+
+    other = next(word for word in KINDS.values() if word != what)
+    assert not matches(query, journal(_minute_exact(other, {"answered": 10}, (10, 10))))
+    for prefix in (f"{what} total: metric=edge_{what} process=a last=1 at_ms=1", f"{what}: arrived=1 answered=1 ends={{}}"):
+        total_msg = f'{LOGGED}fastpath edge {prefix} totals={{"answered":10}} held_back={{}}'
+        assert not matches(query, journal(total_msg))
+        assert extractor.search(total_msg) is None
+    for before in (LOGGED + "x", "fastpath.heartbeat_differs authorization_id=a ", LOGGED + "a "):
+        assert not matches(query, journal(f'{before}fastpath edge {what}: arrived=1 answered=1 ends={{"answered":1}}'))
+    line = journal(_minute_exact(what, {"answered": 10}, (10, 10)))
+    assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
+
+
 def test_twelve_hours_with_nothing_compared_page_while_the_route_carries_everything() -> None:
     policy = _resource(_tf(POLICIES), "google_monitoring_alert_policy", "fastpath_compared_absent")
     assert re.search(r"^  for_each\s+= local\.fastpath_compared$", policy, re.M)
@@ -192,7 +279,7 @@ def test_twelve_hours_with_nothing_compared_page_while_the_route_carries_everyth
     assert re.sub(r"\s+", " ", re.sub(r"^\s+#.*\n", "", condition[1], flags=re.M)).strip() == (
         'filter = join(" AND ", [ "resource.type = \\"gce_instance\\"",'
         ' "metric.type = \\"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\\"",'
-        ' "resource.labels.zone = starts_with(\\"${one(local.fastpath_edge_regions)}-\\")", ])'
+        ' "resource.labels.zone = monitoring.regex.full_match(\\"(${join("|", local.fastpath_edge_regions)})-[a-z]\\")", ])'
         ' duration = "42600s" aggregations { alignment_period = "600s" per_series_aligner = "ALIGN_SUM"'
         ' cross_series_reducer = "REDUCE_SUM" } trigger { count = 1 }'
     )
@@ -214,13 +301,94 @@ def test_twelve_hours_with_nothing_compared_page_while_the_route_carries_everyth
         assert "about twelve hours" in " ".join(text.split()) and "about two hours" not in " ".join(text.split())
 
 
+def test_answered_without_comparison_pages_per_region_while_the_route_carries_everything() -> None:
+    tf = _tf(POLICIES)
+    raw = _resource(tf, "google_monitoring_alert_policy", "fastpath_answered_uncompared")
+    assert re.search(r"^  for_each\s+= local\.fastpath_compared$", raw, re.M)
+    assert re.search(r"^  enabled\s+= each\.value\.on$", raw, re.M)
+    assert raw.count("conditions {") == 1
+    assert "notification_channels = local.fastpath_alert_channels" in raw
+    assert 'display_name = "TR Fast path: ${each.key}s answered and none compared"' in raw
+    assert "google_logging_metric.fastpath_answered[each.key].name" in raw
+    assert "google_logging_metric.fastpath_compared[each.key].name" in raw
+    for literal in (
+        "fastpath_settle_answered",
+        "fastpath_heartbeat_answered",
+        "fastpath_settle_compared",
+        "fastpath_heartbeat_compared",
+    ):
+        assert literal not in raw
+
+    expected_queries = {
+        "settle": (
+            'sum by (region) (label_replace(increase(logging_googleapis_com:user_fastpath_settle_answered_sum'
+            '{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 2000\n'
+            "unless on (region)\n"
+            'sum by (region) (label_replace(increase(logging_googleapis_com:user_fastpath_settle_compared'
+            '{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 0\n'
+        ),
+        "heartbeat": (
+            'sum by (region) (label_replace(increase(logging_googleapis_com:user_fastpath_heartbeat_answered_sum'
+            '{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 2000\n'
+            "unless on (region)\n"
+            'sum by (region) (label_replace(increase(logging_googleapis_com:user_fastpath_heartbeat_compared'
+            '{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 0\n'
+        ),
+    }
+
+    infra = Infra()
+    policies = infra.of("google_monitoring_alert_policy.fastpath_answered_uncompared")
+    absent_policies = infra.of("google_monitoring_alert_policy.fastpath_compared_absent")
+    assert set(policies) == {"heartbeat", "settle"}
+    for kind, expected_query in expected_queries.items():
+        policy = policies[kind]
+        assert policy.get("project") == infra.local("gcp_project_id")
+        assert policy.get("display_name") == f"TR Fast path: {kind}s answered and none compared"
+        assert policy.get("combiner") == "OR"
+        assert policy.get("severity") == "ERROR"
+        assert policy.get("enabled") is True
+        assert policy.get("notification_channels") == absent_policies[kind].get("notification_channels")
+        (strategy,) = policy.blocks("alert_strategy")
+        assert strategy.get("auto_close") == "21600s"
+        (doc,) = policy.blocks("documentation")
+        assert doc.get("mime_type") == "text/markdown"
+        assert "docs/runbooks/fastpath-alerts.md" in doc.get("content")
+        (cond,) = policy.blocks("conditions")
+        assert cond.blocks("condition_absent") == []
+        assert cond.blocks("condition_threshold") == []
+        assert cond.blocks("condition_matched_log") == []
+        (pql,) = cond.blocks("condition_prometheus_query_language")
+        assert pql.get("duration") == "0s"
+        assert pql.get("evaluation_interval") == "300s"
+        assert pql.get("query") == expected_query
+
+    for overrides, expected_enabled in (
+        ({"terminal_c1_route_enabled": False}, {"settle": False, "heartbeat": False}),
+        ({"fastpath_edge_settle_weight": 50}, {"settle": False, "heartbeat": True}),
+        ({"fastpath_edge_heartbeat_weight": 50}, {"settle": True, "heartbeat": False}),
+        ({"fastpath_edge_regions": ["us-central1", "us-east4"]}, {"settle": True, "heartbeat": True}),
+    ):
+        alt = Infra(local=overrides).of("google_monitoring_alert_policy.fastpath_answered_uncompared")
+        assert {kind: alt[kind].get("enabled") for kind in ("settle", "heartbeat")} == expected_enabled
+
+
 def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
     listed = " ".join(RUNBOOK.split("\n## ")[0].split())
-    for name in ("heartbeat_differs", "no settle compared", "no heartbeat compared"):
+    for name in (
+        "heartbeat_differs",
+        "no settle compared",
+        "no heartbeat compared",
+        "settles answered and none compared",
+        "heartbeats answered and none compared",
+    ):
         assert f"**TR Fast path: {name}**" in listed, name
     for heading in ("Edge heartbeat differences (`heartbeat_differs`)", "Nothing compared"):
         assert RUNBOOK.count(f"\n## {heading}\n") == 1
     section = RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0]
+    nothing_compared = " ".join(section.split())
+    assert "**settles answered and none compared**" in nothing_compared
+    assert "**heartbeats answered and none compared**" in nothing_compared
+    assert '(resource.labels.zone:"us-central1-" OR resource.labels.zone:"us-east4-")' in nothing_compared
     now, last = re.findall(r"^gcloud logging read '([^']*)' \\\n  (--project.*) \\$", section, re.M)
     query = now[0]
     # Only those of the region whose nodes the route goes to, as the policy has it.

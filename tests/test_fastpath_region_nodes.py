@@ -358,17 +358,54 @@ def test_the_balancer_sends_to_the_pair_that_serves() -> None:
 
 
 def test_nothing_compared_is_said_of_the_nodes_that_the_balancer_sends_to() -> None:
-    policies = Infra().of("google_monitoring_alert_policy.fastpath_compared_absent")
-    assert set(policies) == {"heartbeat", "settle"}
-    for policy in policies.values():
-        (condition,) = policy.blocks("conditions")
-        (absent,) = condition.blocks("condition_absent")
-        assert absent.get("filter").split(" AND ")[2:] == ['resource.labels.zone = starts_with("us-central1-")']
-    # With nodes of two regions behind the balancer the plan stops, until it is decided what the policies are to say.
-    both = Infra(local={"fastpath_edge_regions": ["us-central1", "us-east4"]})
-    (condition,) = both.of("google_monitoring_alert_policy.fastpath_compared_absent")["settle"].blocks("conditions")
-    with pytest.raises(AssertionError, match=r"one\(\) of"):
-        condition.blocks("condition_absent")[0].get("filter")
+    single = Infra().of("google_monitoring_alert_policy.fastpath_compared_absent")
+    both = Infra(local={"fastpath_edge_regions": ["us-central1", "us-east4"]}).of(
+        "google_monitoring_alert_policy.fastpath_compared_absent"
+    )
+    cases = [
+        (
+            single,
+            "(us-central1)-[a-z]",
+            {
+                "us-central1-a": True,
+                "us-central1-f": True,
+                "us-east4-b": False,
+                "europe-west4-a": False,
+                "us-central10-a": False,
+                "us-central1-ab": False,
+                "xus-central1-a": False,
+            },
+        ),
+        (
+            both,
+            "(us-central1|us-east4)-[a-z]",
+            {
+                "us-central1-a": True,
+                "us-central1-f": True,
+                "us-east4-b": True,
+                "us-east4-c": True,
+                "europe-west4-a": False,
+                "us-central10-a": False,
+                "us-east40-b": False,
+                "us-east4-ab": False,
+            },
+        ),
+    ]
+    for policies, expected_pattern, zones in cases:
+        assert set(policies) == {"heartbeat", "settle"}
+        for policy in policies.values():
+            (condition,) = policy.blocks("conditions")
+            (absent,) = condition.blocks("condition_absent")
+            zone_clauses = absent.get("filter").split(" AND ")[2:]
+            assert zone_clauses == [f'resource.labels.zone = monitoring.regex.full_match("{expected_pattern}")']
+            match = re.fullmatch(
+                r'resource\.labels\.zone = monitoring\.regex\.full_match\("([^"]+)"\)',
+                zone_clauses[0],
+            )
+            assert match
+            pattern = match.group(1)
+            for zone, taken in zones.items():
+                assert bool(re.fullmatch(pattern, zone)) is taken, (pattern, zone)
 
 
 def _cell(tmp_path: Path, address: str = "10.150.0.7", **given: str) -> subprocess.CompletedProcess[str]:

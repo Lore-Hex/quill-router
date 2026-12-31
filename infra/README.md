@@ -254,7 +254,10 @@ was created or last changed. These policies have one:
   `google_logging_metric.fastpath_record_compare_window`;
 - `google_monitoring_alert_policy.fastpath_compared_absent`
   (`fastpath_alerts.tf`), one for settles and one for heartbeats, on the metrics
-  of `google_logging_metric.fastpath_compared`;
+  of `google_logging_metric.fastpath_compared` across every region in
+  `local.fastpath_edge_regions` (the per-region companion,
+  `fastpath_answered_uncompared`, uses a PromQL query and needs no prior point
+  to arm);
 - `google_monitoring_alert_policy.fastpath_cell_check_absent`
   (`fastpath_alerts.tf`), on the metric of
   `google_logging_metric.fastpath_cell_check_ok`.

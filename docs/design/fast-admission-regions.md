@@ -406,7 +406,7 @@ seen and cleared.
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |
 | 8 | The first node there, and then the second: in no backend, and not in Python's list. Each node runs the minute check of section 6 against its own front door and edge, and the silence alert turns on from the node map; us-east4's policy lets its edge admit. Step 9 waits until Monitoring has a point of that alert's metric from after it was switched on | 7, a pinned release whose `loadgen` takes `-check`, the two policies below, and the rule below | the cell is given up as section 7 says |
 | 9 | The load run | a week of 8 with nothing paged | stop it |
-| 10 | us-east4 in Python's list; and, once every region's routers and the settle drain have it, in the edge's backend, not preferred | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both, the backend first |
+| 10 | us-east4 in Python's list; and, once every region's routers and the settle drain have it, in the edge's backend, not preferred | 9, and the balancer's behaviour measured | out of both, the backend first |
 | 11 | The first planned day | a week of 10 | turn it round |
 
 Step 7 may come before 5 and 6 are on every node: nothing reads or writes what it
@@ -422,15 +422,22 @@ only check.
 
 **Two policies page when nothing is compared**, `TR Fast path: no settle
 compared` and `TR Fast path: no heartbeat compared`, and each sums the points of
-all nodes. Each pages only while the edge has all of its route. The check of
-section 6 gives neither a point, since its requests are no gateway's and the edge
-compares none of them. A day on which customers' requests reach the second cell
-does: a hundredth of what the edge there answers. That alone could keep both from
-saying that the first cell has stopped. So before the second cell's first node each
-counts the nodes of the region that the balancer sends to, by their zone. From
-step 10 on it can send to either. One policy for each region would then page
-where no customer is, since that hundredth can be silent for hours with nothing
-wrong. How the two follow the traffic is settled before step 10.
+the nodes in every region of `local.fastpath_edge_regions` together, by their
+zones (`monitoring.regex.full_match`). Each pages only while the edge has all of
+its route, when nothing at all is compared in any of those regions for about
+twelve hours. The check of section 6 gives neither a point, since its requests
+are no gateway's and the edge compares none of them, and a region outside
+`local.fastpath_edge_regions` cannot keep them quiet. From step 10 on the
+balancer can send to both regions, so either region keeps the twelve-hour
+absence policy quiet. A second pair of policies, `TR Fast path: settles answered
+and none compared` and `TR Fast path: heartbeats answered and none compared`,
+follows the traffic per region: over the last six hours, if any region answered
+more than 2,000 of the kind (`fastpath_settle_answered` or
+`fastpath_heartbeat_answered`, extracted from `ends`) and compared none, that
+region pages. A quiet region stays under 2,000 and does not page, while a busy
+region that stops comparing pages on its own. With no traffic anywhere, or an
+edge that passes everything on to Python, nothing is answered and the
+twelve-hour absence policy still speaks.
 
 The hourly gates, a counted day and the edge's report (`fastpathwatch edge`)
 read the lines of us-central1's nodes alone, by their zone. The hourly gate also

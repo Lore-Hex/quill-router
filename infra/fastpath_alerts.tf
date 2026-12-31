@@ -737,12 +737,11 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
       filter = join(" AND ", [
         "resource.type = \"gce_instance\"",
         "metric.type = \"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\"",
-        # The nodes that the balancer sends to, told by their zones. Another
-        # region's node compares some of a test program's requests, which could
-        # keep this quiet when these had stopped. With a second region among them
-        # one() fails the plan: how the policies follow the traffic then is not
-        # decided (docs/design/fast-admission-regions.md, section 9).
-        "resource.labels.zone = starts_with(\"${one(local.fastpath_edge_regions)}-\")",
+        # The nodes of every region that the balancer sends to, counted together
+        # by their zones, so another region's test traffic cannot keep this quiet.
+        # This watches for nothing compared in any region; fastpath_answered_uncompared
+        # below watches each region on its own while it answers traffic.
+        "resource.labels.zone = monitoring.regex.full_match(\"(${join("|", local.fastpath_edge_regions)})-[a-z]\")",
       ])
       # With the ten minutes that a point stays in the window below: twelve hours.
       duration = "42600s"
@@ -768,6 +767,77 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
 
   documentation {
     content   = "For about twelve hours Monitoring has had no point of a ${each.key} that a fast path node compared with Python's, so a wrong one may raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}
+
+# How many settles or heartbeats the edge answered itself in a node's minute,
+# taken from "answered" inside ends={...} (not the answered=N field before it).
+resource "google_logging_metric" "fastpath_answered" {
+  for_each    = local.fastpath_compared
+  project     = local.gcp_project_id
+  name        = "fastpath_${each.key}_answered"
+  description = "How many ${each.value.line} a fast path node answered itself in a minute (docs/design/fast-admission-regions.md section 9)."
+  filter = join(" AND ", [
+    "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
+    "labels.unit=\"fastpath.service\"",
+    "jsonPayload.MESSAGE=~\"^([0-9/]+ [0-9:.]+ )?fastpath edge ${each.value.line}: .* ends=[{][^}]*\\\"answered\\\":[1-9]\"",
+  ])
+  value_extractor = "REGEXP_EXTRACT(jsonPayload.MESSAGE, \" ends=[{][^}]*\\\"answered\\\":([1-9][0-9]*)\")"
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "DISTRIBUTION"
+    unit        = "1"
+  }
+
+  # DISTRIBUTION requires bucket_options; the policy below reads only _sum.
+  bucket_options {
+    exponential_buckets {
+      num_finite_buckets = 16
+      growth_factor      = 2
+      scale              = 1
+    }
+  }
+}
+
+# Per-region watch alongside fastpath_compared_absent. With no traffic in any
+# region, or an edge that passes everything on to Python, nothing is answered
+# and only fastpath_compared_absent speaks; with traffic in two regions,
+# fastpath_compared_absent is kept quiet by either and only this policy speaks.
+# One in a hundred of what the edge answers is held back and compared, chosen
+# by a hash of the authorization, so 2000 answered in a row with none compared
+# has a chance of about 0.99^2000 = 2e-9; a region that got some requests for a
+# few minutes stays under it.
+resource "google_monitoring_alert_policy" "fastpath_answered_uncompared" {
+  for_each     = local.fastpath_compared
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: ${each.key}s answered and none compared"
+  combiner     = "OR"
+  severity     = "ERROR"
+  enabled      = each.value.on
+
+  conditions {
+    display_name = "A region answered over 2000 ${each.key}s in six hours and compared none"
+    condition_prometheus_query_language {
+      query               = <<-EOT
+        sum by (region) (label_replace(increase(logging_googleapis_com:user_${google_logging_metric.fastpath_answered[each.key].name}_sum{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 2000
+        unless on (region)
+        sum by (region) (label_replace(increase(logging_googleapis_com:user_${google_logging_metric.fastpath_compared[each.key].name}{monitored_resource="gce_instance"}[6h]), "region", "$1", "zone", "(.*)-[a-z]")) > 0
+      EOT
+      duration            = "0s"
+      evaluation_interval = "300s"
+    }
+  }
+
+  alert_strategy {
+    auto_close = "21600s"
+  }
+
+  documentation {
+    content   = "Over the last six hours a fast path region answered more than 2000 ${each.key}s and compared none with Python's, so a wrong one there may raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 
