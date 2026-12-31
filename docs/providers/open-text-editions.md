@@ -20,7 +20,8 @@ Lebrel is the ordinary Open endpoint. Its hostname does not establish
 attestation, ZDR or end-to-end encryption. [Refuseless](https://refuseless.com/trust)
 lists its abliterated editions on its own fleet but may use partner capacity
 at peak load. Do not list its partner-only models. Heabsy must mark an offer
-as served by Heabsy itself. OpenUncensored must have a configured online
+as served by Heabsy itself in the EEA, UK or US. The API's `owned_by` field
+also covers resales and is not sufficient. OpenUncensored must have a configured online
 own-host offer; request only that host with no fallback, and verify model,
 host and single-attempt headers. Only Lebrel's own editions qualify, not
 its routed third-party catalog. Recheck hosting on every refresh, even for

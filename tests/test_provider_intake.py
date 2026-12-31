@@ -266,7 +266,8 @@ def test_openuncensored_only_qualifies_own_host(tmp_path, monkeypatch):
     assert provider_model_operator_held(slug, slug + "/venice--new-edition", native)
 
 
-def test_refresh_drops_rehosted_and_new_partner_models_before_any_probe(tmp_path, monkeypatch):
+@pytest.mark.parametrize("region", ["EEA", "United Kingdom", "United States"])
+def test_refresh_drops_rehosted_and_new_partner_models_before_any_probe(tmp_path, monkeypatch, region):
     from scripts.pricing.providers import _direct_openai, _open_edition
 
     slug = "heabsy"
@@ -276,7 +277,8 @@ def test_refresh_drops_rehosted_and_new_partner_models_before_any_probe(tmp_path
     monkeypatch.setenv("HEABSY_API_KEY", "fixture")
     checked = []
     monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: checked.append(kw["model"]) or True)
-    monkeypatch.setattr(_open_edition, "_stream", lambda *_: True)
+    stream_ok = True
+    monkeypatch.setattr(_open_edition, "_stream", lambda *_: stream_ok)
     adapter = _open_edition.OpenEditionCatalog(slug, "Qwen", 8192, None, tmp_path / "fixture.json")
     price_row = HEABSY[HEABSY.index('<tr><td>'):HEABSY.index('</table>')]
     partner = price_row.replace("Heabsy · EEA", "partner-hosted")
@@ -284,7 +286,8 @@ def test_refresh_drops_rehosted_and_new_partner_models_before_any_probe(tmp_path
         return HEABSY.replace(price_row, price_row.replace("new-id", launch) + current +
                               partner.replace("new-id", "gemini-4-argon"))
 
-    current = price_row
+    direct = price_row.replace("Heabsy · EEA", f"Heabsy · {region}")
+    current = direct
     monkeypatch.setattr(intake, "fetch_html", page)
     first = adapter.fetch()
     assert sorted(checked) == sorted([launch, "new-id"])
@@ -298,9 +301,24 @@ def test_refresh_drops_rehosted_and_new_partner_models_before_any_probe(tmp_path
     adapter.write_provider_manifest(second)
     saved = json.loads(adapter.manifest_path.read_text())["models"]
     assert {r["upstream_id"] for r in saved if r.get("routable", True)} == {launch}
-    current = price_row
-    adapter.fetch()
+    current = direct
+    stream_ok = False
+    adapter.write_provider_manifest(adapter.fetch())
     assert checked == ["new-id"]
+    saved = json.loads(adapter.manifest_path.read_text())["models"]
+    assert {r["upstream_id"] for r in saved if r.get("routable", True)} == {launch}
+    checked.clear()
+    stream_ok = True
+    adapter.write_provider_manifest(adapter.fetch())
+    assert checked == ["new-id"]
+    saved = json.loads(adapter.manifest_path.read_text())["models"]
+    assert {r["upstream_id"] for r in saved if r.get("routable", True)} == {launch, "new-id"}
+
+
+@pytest.mark.parametrize("host", ["Heabsy · partner-hosted", "partner-hosted · EEA", "Heabsy · Unknown"])
+def test_unreviewed_heabsy_host_is_not_direct(host):
+    html = HEABSY.replace("Heabsy · EEA", host)
+    assert intake._heabsy_table(html)["new-id"].hold == "third-party"
 
 
 def test_refuseless_promotion_uses_active_price_but_not_partner_only_offers():
