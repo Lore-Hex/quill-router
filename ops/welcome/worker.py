@@ -128,7 +128,8 @@ def send_once(db, ses, aid, step, address, msg, now, *, checkpoint=None):
     try:
         mid = deliver(ses, address, msg)
     except NotSent:
-        # Nothing to reconcile: the intent is taken back, and a later run sends the email.
+        # Nothing to reconcile: the intent is taken back. A later run sends the email if it
+        # is due then.
         with db:
             db.execute("DELETE FROM delivery WHERE aid=? AND step=?", (aid, step))
         if checkpoint:

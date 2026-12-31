@@ -393,10 +393,11 @@ def test_another_lookup_failure_is_not_asked_again(clock, name):
 
 class Wire:
     """Amazon's own client, as mailing.connect sets it up, with answers instead of a network.
-    The calls with these numbers are throttled, counted from 1."""
+    The calls with these numbers are throttled, or fail, counted from 1. The sender is seen
+    as open, or closed, whatever it was told."""
 
-    def __init__(self, throttled):
-        self.throttled, self.asked = throttled, []
+    def __init__(self, throttled, failing=(), seen_open=False):
+        self.throttled, self.failing, self.seen_open, self.asked = throttled, failing, seen_open, []
 
     def client(self, service, config=None):
         if service == "sts":
@@ -420,9 +421,12 @@ class Wire:
         if name == "PutConfigurationSetSendingOptions":
             name = {True: "open", False: "close"}[json.loads(request.body)["SendingEnabled"]]
         self.asked.append(name)
-        status, body = 200, {"SendingOptions": {"SendingEnabled": False}, "MessageId": "mid"}
+        seen = {"SendingEnabled": self.seen_open}
+        status, body = 200, {"SendingOptions": seen, "MessageId": "mid"}
         if len(self.asked) in self.throttled:
             status, body = 429, {"__type": "TooManyRequestsException"}
+        elif len(self.asked) in self.failing:
+            status, body = 500, {"__type": "InternalServiceErrorException"}
         elif self.name == "GetSuppressedDestination":
             status, body = 404, {"__type": "NotFoundException"}
         raw = SimpleNamespace(stream=lambda *_args, **_kwargs: iter([json.dumps(body).encode()]))
@@ -433,9 +437,9 @@ class Wire:
 SEND, LOOK = "SendEmail", "GetConfigurationSet"
 
 
-def sending(throttled):
+def sending(*args, **kw):
     """Amazon's own client for all that a send asks, with the lookups before it answered."""
-    wire = Wire(throttled)
+    wire = Wire(*args, **kw)
     ses = mailing.connect(wire)
     return wire, SimpleNamespace(
         exceptions=ses.exceptions,
@@ -448,6 +452,7 @@ def sending(throttled):
 
 
 def statuses(db):
+    assert not db.in_transaction  # no ledger is stored in the middle of a change (cloud.py)
     return [row[0] for row in db.execute("SELECT status FROM delivery")]
 
 
@@ -491,6 +496,28 @@ def test_only_an_email_that_is_not_out_is_taken_back(ctx, clock, throttled, aske
     assert tick(db, reader, ses, RUN, batch, T + 3 * HOUR) == int(not sent)
     assert tick(db, reader, ses, RUN, batch, T + 4 * HOUR) == 0
     assert wire.asked.count(SEND) == before + (not sent)
+
+
+@pytest.mark.parametrize("times", range(4))
+def test_a_send_that_fails_otherwise_is_neither_repeated_nor_taken_back(ctx, clock, times):
+    """Refused so often, and then a 500: SES may have accepted it."""
+    db, reader, _ses, batch = ctx
+    wire, ses = sending(range(2, 2 + times), failing=[2 + times])
+    with pytest.raises(ses.exceptions.ClientError, match="InternalServiceError"):
+        tick(db, reader, ses, RUN, batch, T + 2 * HOUR)
+    assert wire.asked == ["open"] + [SEND] * (times + 1) + ["close", LOOK]
+    assert clock.events == [1, 2, 4][:times]
+    assert statuses(db) == ["pending"]
+
+
+@pytest.mark.parametrize("throttled", [(), range(2, 6)])
+def test_a_sender_that_is_seen_open_leaves_the_email_to_a_person(ctx, throttled):
+    db, reader, _ses, batch = ctx
+    wire, ses = sending(throttled, seen_open=True)
+    with pytest.raises(RuntimeError, match="CRITICAL: check welcome sender pause"):
+        tick(db, reader, ses, RUN, batch, T + 2 * HOUR)
+    assert wire.asked[-2:] == ["close", LOOK]
+    assert statuses(db) == ["pending"]
 
 
 def test_a_sender_that_does_not_close_leaves_the_refused_email_to_a_person(ctx):

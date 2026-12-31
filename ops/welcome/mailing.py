@@ -23,10 +23,10 @@ if TEST_TO and not re.fullmatch(r"[a-z0-9][a-z0-9._+-]*@nytex\.com", TEST_TO):
 CONFIG = "trustedrouter-welcome"
 LIST = "trustedrouter-marketing"
 EXPERIMENT = "welcome-v1"
-# SES answers about one call of a kind a second and refuses what is over that. The
-# client makes one attempt for each call (connect), so a refused one has done
-# nothing, and is asked again, a send too. Any other failure may have come after
-# SES did as asked: that is never asked again.
+# SES refuses calls that come too fast. The client makes one attempt for each call
+# (connect), so a refused one has done nothing: those of a lookup and of a send are
+# asked again. Any other failure may have come after SES did as asked: that is
+# never asked again.
 RETRY_REFUSED = (1, 2, 4)
 UNSUB = "{{amazonSESUnsubscribeUrl}}"
 POSTAL = "Lore Hex Corp, 1111 Brickell Ave, FL 10, Miami, FL 33131"
@@ -39,7 +39,7 @@ FILES = {
 
 
 class NotSent(RuntimeError):
-    """SES refused the email every time it was asked: none has gone out."""
+    """SES refused to open the sender, or to take the email: none has gone out."""
 
 
 def require(ok, message):
