@@ -252,7 +252,7 @@ resource "google_compute_security_policy" "token_exchange_not_found" {
     preview     = false
     match {
       expr {
-        expression = "!has(request.headers['host']) || request.headers['host'].lower() != 'nytokenexchange.com'"
+        expression = "!has(request.headers['host']) || (request.headers['host'].lower() != 'nytokenexchange.com' && request.headers['host'].lower() != 'nytex.com')"
       }
     }
   }

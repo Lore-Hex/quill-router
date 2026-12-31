@@ -34,7 +34,6 @@ from trusted_router.catalog_data import (
     GEMMEV_1_0_MODEL_ID,
     GEV_1_0_MODEL_ID,
     LEV_1_0_MODEL_ID,
-    MEV_1_0_MODEL_ID,
     NAMED_DECISION_MODELS,
     NATIVE_DECISION_MODEL_IDS,
     OEV_1_0_MODEL_ID,
@@ -97,7 +96,6 @@ MIN_SAMPLES = 6
 # the page says "not yet measured" there instead of borrowing one.
 MEASURED_LATENCY: dict[str, dict[str, HostMedian]] = {
     TREV_1_0_MODEL_ID: {"cerebras": HostMedian(335, 8)},
-    MEV_1_0_MODEL_ID: {"inception": HostMedian(344, 7)},
     ZEV_1_0_MODEL_ID: {"fireworks": HostMedian(410, 10)},
     LEV_1_0_MODEL_ID: {"wandb": HostMedian(805, 13)},
     GEV_1_0_MODEL_ID: {"google-ai-studio": HostMedian(864, 6)},
@@ -127,7 +125,6 @@ def published_latency(model_id: str, host: str) -> Latency | None:
 DECISION_TOKENS: dict[str, tuple[int, int]] = {
     JEV_MODEL_ID: (445, 86),
     TREV_1_0_MODEL_ID: (478, 207),
-    MEV_1_0_MODEL_ID: (418, 64),
     ZEV_1_0_MODEL_ID: (418, 68),
     LEV_1_0_MODEL_ID: (440, 62),
     GEV_1_0_MODEL_ID: (429, 76),
@@ -297,12 +294,6 @@ def trev_price_comparison(cost: Decimal | None, trev_cost: Decimal | None) -> st
     return None
 
 
-def _mev(hosts: DecisionModelHosts, trev_cost: Decimal | None) -> str:
-    comparison = trev_price_comparison(hosts.cost, trev_cost)
-    speed = f"Speed at {comparison}." if comparison and "times" not in comparison else "Speed."
-    return f"{speed} Mercury 3, a diffusion model, answering without deliberating."
-
-
 def _lev(hosts: DecisionModelHosts, trev_cost: Decimal | None) -> str:
     # No speed or tail claim: on 2026-11-28 zev's tail was tighter than lev's,
     # so "the steadiest tail" stopped being true when SambaNova left the chain.
@@ -368,7 +359,6 @@ class _RowCopy:
 _ROWS: tuple[_RowCopy, ...] = (
     _RowCopy(JEV_MODEL_ID, _jev, typed_cost="$0.00002"),
     _RowCopy(TREV_1_0_MODEL_ID, _trev, names_hosts=False),
-    _RowCopy(MEV_1_0_MODEL_ID, _mev),
     _RowCopy(LEV_1_0_MODEL_ID, _lev),
     _RowCopy(ZEV_1_0_MODEL_ID, _zev),
     _RowCopy(GEV_1_0_MODEL_ID, _gev),

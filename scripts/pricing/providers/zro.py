@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -19,6 +20,7 @@ from scripts.pricing.manifest import (
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.openai_catalog import probe_openai_chat
 from trusted_router import refreshed_data
+from trusted_router.provider_manifest_policy import ZRO_ABYSS_1_PRICE_ENDS_AT
 
 SLUG = "zro"
 BASE_URL = "https://zro.moonmath.ai/v1"
@@ -26,8 +28,24 @@ URL = f"{BASE_URL}/models"
 PRICING_URL = "https://zro.moonmath.ai/docs/models"
 MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "zro.json"
 MANIFEST_STALE_FALLBACK = True
+# What Abyss 1 costs us from ZRO_ABYSS_1_PRICE_ENDS_AT. The public table may go on
+# showing the subscribers' lower price, so it can raise ours but not lower it.
+ABYSS_1_TOP_UP_PRICE = ModelPrice(900_000, 3_300_000, prompt_cached_micro_per_m=30_000)
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _abyss_1_top_up_price(listed: ModelPrice) -> ModelPrice:
+    (ours,), (public,) = ABYSS_1_TOP_UP_PRICE.tiers, listed.tiers
+    return ModelPrice(
+        max(ours.prompt_micro_per_m, public.prompt_micro_per_m),
+        max(ours.completion_micro_per_m, public.completion_micro_per_m),
+        prompt_cached_micro_per_m=max(ours.prompt_cached_micro_per_m or 0, public.prompt_cached_micro_per_m or 0),
+    )
 
 
 def canonical_model_id(native_id: str) -> str | None:
@@ -105,9 +123,14 @@ def discover(payload: object, html: str) -> tuple[dict[str, ModelPrice], dict[st
         row: dict[str, Any] = {"id": model_id, "upstream_id": native, "endpoints": ["chat/completions"]}
         if bare in price_table:
             price, context, title = price_table[bare]
-            prices[model_id] = price
             row.update(display_name=title, context_length=context, input_modalities=["text"], output_modalities=["text"],
                        supported_features=["chat", "completion", "streaming", "tools", "reasoning", "prompt_caching"])
+            if bare == "abyss1":
+                # Ends the old price on time even if a later refresh cannot read a new one.
+                old_price = _now() < ZRO_ABYSS_1_PRICE_ENDS_AT
+                row["pricing_valid_until"] = ZRO_ABYSS_1_PRICE_ENDS_AT.isoformat() if old_price else None
+                price = price if old_price else _abyss_1_top_up_price(price)
+            prices[model_id] = price
         else:
             # The API still advertises 0731 but the public docs retire it.
             reason = "provider-retired" if bare == "deepseek-v4-flash-0731" else "awaiting-price"

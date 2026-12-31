@@ -608,6 +608,20 @@ def test_subquadratic_no_store_scope_eligibility_and_savant_snap_contracts(clien
     assert '"min_privacy": "zdr"' not in doc
 
 
+def test_subquadratic_search_charge_is_read_and_any_other_new_charge_stops_the_reader() -> None:
+    # On the page since 2026-12-30. The gateway never turns on SubQ's search tool.
+    now = subquadratic.SALE_ENDS_AT - timedelta(days=1)
+    output = "Output ($0.25 / 1M tokens)"
+    assert _SUBQ_SALE_MD.count(output) == 2
+    search = f"{output}, Web search ($0.005 / query)"
+    assert subquadratic.parse_prices(_SUBQ_SALE_MD.replace(output, search), now) == subquadratic.parse_prices(
+        _SUBQ_SALE_MD, now)
+    for charge in ("Web search ($0.005 / 1M tokens)", "Web search ($0.005 / request)", "Web search (Free)",
+                   "Web search ($0.005 / query), Web search ($0.005 / query)", "Requests ($0.005 / query)"):
+        with pytest.raises(ValueError, match="pricing clause|duplicate pricing axis|unsupported Web search"):
+            subquadratic.parse_prices(_SUBQ_SALE_MD.replace(output, f"{output}, {charge}"), now)
+
+
 def test_subquadratic_sale_deadline_switch_and_spike_guard_with_fixed_clock(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

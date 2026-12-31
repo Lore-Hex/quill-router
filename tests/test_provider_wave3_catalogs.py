@@ -23,7 +23,6 @@ from scripts.pricing.providers import (
     aion_labs,
     akashml,
     arcee,
-    inception,
     io_net,
     mancer,
     nextbit,
@@ -94,7 +93,6 @@ READY = {
     "aion-labs",
     "sambanova",
     "arcee",
-    "inception",
     "io-net",
     "sakana",
 }
@@ -117,7 +115,6 @@ _FORMER_RUNTIME_ONLY_ENV = {
     "aion-labs": "AION_LABS_API_KEY",
     "sambanova": "SAMBANOVA_API_KEY",
     "arcee": "ARCEE_API_KEY",
-    "inception": "INCEPTION_API_KEY",
 }
 ROUTABLE_READY = READY | {"perplexity"}
 PENDING = {
@@ -135,7 +132,6 @@ MODULES = (
     aion_labs,
     sambanova,
     arcee,
-    inception,
     io_net,
     sakana,
 )
@@ -1708,7 +1704,6 @@ def test_direct_provider_normalization_is_the_single_audit_policy() -> None:
         },
         mancer: {"future-model": None},
         reka: {"reka-edge-2603": "reka/reka-edge-2603"},
-        inception: {"mercury-2": "inception/mercury-2"},
     }
     audit_normalizers = {
         slug: normalize for slug, _url, _env_names, normalize in _DISCOVERABLE_MANIFEST_PROVIDERS

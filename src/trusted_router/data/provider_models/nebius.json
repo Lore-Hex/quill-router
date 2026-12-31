@@ -1,8 +1,8 @@
 {
   "provider": "nebius",
   "source": "https://api.tokenfactory.nebius.com/v1/models?verbose=true",
-  "generated_at": "2026-12-29T23:46:03Z",
-  "model_count": 56,
+  "generated_at": "2026-12-30T23:46:33Z",
+  "model_count": 57,
   "models": [
     {
       "id": "meta-llama/Meta-Llama-3.1-8B-Instruct",
@@ -1516,6 +1516,35 @@
         "chat/completions"
       ],
       "status": 1
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "title": "deepseek/deepseek-v4.1-flash-1214",
+      "created": 1798486488,
+      "context_length": 1048576,
+      "max_output_tokens": 65536,
+      "limits_source": "placeholder",
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "routable": true
     }
   ]
 }

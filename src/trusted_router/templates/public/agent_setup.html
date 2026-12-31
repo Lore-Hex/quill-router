@@ -43,6 +43,7 @@
             <tr><td><a href="/docs/open-multi-agent">open-multi-agent</a></td><td><code>{{ api_base_url }}</code></td><td>Set <span class="mono">defaultProvider: 'openai'</span>, <span class="mono">defaultBaseURL</span> and <span class="mono">defaultApiKey</span> on the orchestrator.</td></tr>
             <tr><td><a href="/docs/capy">Capy</a></td><td><code>{{ api_base_url }}</code></td><td>Add a custom endpoint in Settings → Models, choose Test, then add unlisted models by ID.</td></tr>
             <tr><td><a href="/docs/paperclip">Paperclip</a></td><td><code>{{ api_base_url }}</code></td><td>Add a Responses API or Chat Completions API connection in Plugins, then pick it on the agent. See the setup guide for Claude agents.</td></tr>
+            <tr><td><a href="/docs/herdr">Herdr</a></td><td>Set by the add-on</td><td>Install the TrustedRouter add-on, add your key once, then start Claude Code, OpenCode or Codex from it.</td></tr>
             <tr><td><a href="/docs/cline">Cline</a></td><td>Built in</td><td>Choose the built-in TrustedRouter provider in settings, or run <span class="mono">cline auth -p trustedrouter</span>.</td></tr>
             <tr><td><a href="/docs/strix">Strix</a></td><td><code>{{ api_base_url }}</code></td><td>Set <span class="mono">LLM_API_BASE</span>, <span class="mono">LLM_API_KEY</span> and <span class="mono">STRIX_LLM</span>, with <span class="mono">openai/</span> before the model ID.</td></tr>
             <tr><td><a href="/docs/coder">Coder Agents</a></td><td><code>{{ api_base_url }}</code></td><td>Add an OpenAI Compatible provider in Admin settings → AI → Providers, then add models by ID.</td></tr>
@@ -63,7 +64,7 @@ export OPENAI_BASE_URL="{{ api_base_url }}"</code></pre>
       <p>Claude Code:</p>
       <pre><code>export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"
 export ANTHROPIC_AUTH_TOKEN="$TRUSTEDROUTER_API_KEY"</code></pre>
-      <p>Claude Code's default model IDs are accepted for listed models that Anthropic serves directly. For any other model, set listed IDs with the <span class="mono">anthropic/</span> prefix; the <a href="/docs/claude-code">Claude Code guide</a> has the lines to copy.</p>
+      <p>Claude Code's default model IDs are accepted for listed models that Anthropic serves directly. For any other Claude model, set listed IDs with the <span class="mono">anthropic/</span> prefix; the <a href="/docs/claude-code">Claude Code guide</a> has the lines to copy. It also covers <a href="/docs/claude-code#other-models">DeepSeek, GLM and Kimi</a>.</p>
       <p>Anthropic SDKs:</p>
       <pre><code># Anthropic SDKs use the non-/v1 base URL.
 export ANTHROPIC_API_KEY="$TRUSTEDROUTER_API_KEY"
@@ -95,7 +96,7 @@ export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"</code></pre>
     <div class="panel">
       <div class="panel-head"><h2>Model aliases</h2><span class="pill good">recommended</span></div>
       <div class="panel-body">
-        <p id="messages-model-limit">The Anthropic Messages endpoint accepts only models the catalog marks as supporting Messages: Anthropic-published models (no TrustedRouter routing aliases are currently marked); use the OpenAI-compatible endpoints for every other model.</p>
+        <p id="messages-model-limit">The Anthropic Messages endpoint is not limited to Claude. It also accepts other chat models, and we have checked it with <span class="mono">trustedrouter/zdr</span>, <span class="mono">trustedrouter/e2e</span>, <span class="mono">trustedrouter/cheap</span> and <span class="mono">trustedrouter/auto</span>. Image input and Anthropic's web search tool work there only with Claude models. To send images to another model, or to give it TrustedRouter's own <a href="/docs/web-search">web search</a>, use the OpenAI-compatible endpoints.</p>
         <ul class="plain-list">
           <li><span class="mono">trustedrouter/zdr</span>: routes only to eligible zero-data-retention providers and keeps that requirement during fallback.</li>
           <li><span class="mono">trustedrouter/e2e</span> or <span class="mono">trustedrouter/confidential</span>: verified confidential compute, provider-side E2EE, and explicit ZDR on every eligible route.</li>

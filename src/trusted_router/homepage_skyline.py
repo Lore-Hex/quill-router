@@ -31,11 +31,21 @@ logger = logging.getLogger(__name__)
 
 OTHER_LABS = "More labs"
 
+# Distinct checkpoints can share a catalog title. Give these picks separate
+# labels and use the routes listed for each selected ID.
+_VARIANT_NAMES = {
+    "benthecarman/deepseek-v4.1-flash-1214-uncensored": "DeepSeek V4.1 Flash 1214 Uncensored",
+    "lyber/deepseek-v4.1-flash-1214-abliterated": "DeepSeek V4.1 Flash 1214 Abliterated",
+    "coralbricks/qwen4-35b-a3b-abliterated": "Qwen4 35B A3B Abliterated",
+    "benthecarman/inkling-2-small-uncensored": "Inkling 2 Small Uncensored",
+}
+
 # Lab to publisher and models, most wanted first: small screens keep the first few.
-# "More labs" holds full model IDs. Leave out uncensored and role-play models.
+# Use full model IDs for picks outside the lab's publisher namespace.
 SKYLINE_MODELS: dict[str, tuple[str, str]] = {
     "DeepSeek": ("deepseek", """
         deepseek-v4.1-flash-1214 deepseek-v4.1-flash-1017 deepseek-v4-pro-0813 deepseek-v4-flash-0731
+        benthecarman/deepseek-v4.1-flash-1214-uncensored lyber/deepseek-v4.1-flash-1214-abliterated
         deepseek-v4.1-flash deepseek-v4-pro deepseek-v4-flash deepseek-v3.2 deepseek-ocr-2
         deepseek-v4-flash-0731-fast deepseek-v4-flash-vision-exp deepseek-v4.1-flash-1017-fast
         deepseek-v4.1-flash-1214-fast"""),
@@ -46,7 +56,8 @@ SKYLINE_MODELS: dict[str, tuple[str, str]] = {
     "NVIDIA": ("nvidia", """
         nemotron-3.5-lightning nemotron-3.5-super-vl nemotron-3-ultra-550b-a55b nemotron-3.5-decision-8b"""),
     "Qwen": ("qwen", """
-        qwen4-max qwen3.8-27b qwen4-35b-a3b qwen3.6-27b qwen3.6-35b-a3b qwen3.5-397b-a17b
+        qwen4-max qwen3.8-27b qwen4-35b-a3b coralbricks/qwen4-35b-a3b-abliterated
+        qwen3.6-27b qwen3.6-35b-a3b qwen3.5-397b-a17b
         qwen3-next-80b-a3b-instruct qwen3-coder-next qwen3-30b-a3b-instruct-2507 qwen3.5-27b qwen3-14b
         qwen3.5-35b-a3b qwen3.5-9b qwen3-vl-235b-a22b-instruct qwen3.5-122b-a10b qwen3.8-2.4t-a95b
         qwen3.8-max qwen3-vl-8b-instruct qwen-mt-plus qwen3.6-plus"""),
@@ -63,7 +74,8 @@ SKYLINE_MODELS: dict[str, tuple[str, str]] = {
         gemini-4-hydrogen gemini-helium gemma-3-27b-it gemma-3-12b-it gemini-2.5-pro gemini-2.5-flash
         gemini-2.5-flash-lite gemini-3.7-flash gemini-3.6-flash gemini-3.5-flash gemini-3.5-flash-lite
         gemini-3.1-pro-preview gemini-3.1-flash-lite gemini-3-flash-preview"""),
-    "Thinking Machines": ("thinkingmachines", "inkling-2-small inkling-2-mini inkling-small"),
+    "Thinking Machines": ("thinkingmachines", """
+        inkling-2-small inkling-2-mini inkling-small benthecarman/inkling-2-small-uncensored"""),
     "Moonshot": ("moonshotai", """
         kimi-k3.1-pro kimi-k3 kimi-k3-2-flash kimi-k2.6 kimi-k2.7-code kimi-k2.5 kimi-k3.1-pro-highspeed
         kimi-k2.7-code-highspeed kimi-k2.8-preview"""),
@@ -152,11 +164,12 @@ def _best_routes(model_ids: Iterable[str]) -> list[tuple[int, str, int | None]]:
 def _build(public_ids: Iterable[str]) -> list[dict[str, Any]]:
     from trusted_router.dashboard import _short_dollars
 
+    listed = set(public_ids) & MODELS.keys()
     # The catalog can list one model under several IDs. Reading them together keeps
     # a window from showing a weaker level than the model really offers.
     same_name = defaultdict(list)
-    for model_id in public_ids:
-        if model_id in MODELS and not _ALTERED_MODEL.search(model_id):
+    for model_id in listed:
+        if model_id not in _VARIANT_NAMES and not _ALTERED_MODEL.search(model_id):
             same_name[_same_name_key(MODELS[model_id].name)].append(model_id)
 
     def price(value: int | None) -> str:
@@ -165,14 +178,23 @@ def _build(public_ids: Iterable[str]) -> list[dict[str, Any]]:
     models: list[dict[str, Any]] = []
     seen: set[str] = set()
     for lab, model_id in skyline_model_ids():
-        # Group by the raw name: a cleaned one can carry a seller label.
-        key = _same_name_key(MODELS[model_id].name) if model_id in MODELS else ""
-        if model_id not in same_name.get(key, ()) or key in seen:
+        if model_id not in listed:
             continue
-        routes = _best_routes(sorted(same_name[key]))
+        name = _VARIANT_NAMES.get(model_id)
+        if name is None:
+            # Group by the raw name because a cleaned one can carry a seller label.
+            raw_name = MODELS[model_id].name
+            key = _same_name_key(raw_name)
+            route_ids = sorted(same_name.get(key, ()))
+            if model_id not in route_ids or key in seen:
+                continue
+            seen.add(key)
+            name = _display_name(clean_model_name(model_id, raw_name))
+        else:
+            route_ids = [model_id]
+        routes = _best_routes(route_ids)
         if not routes:
             continue
-        seen.add(key)
         rows = [
             {"level": level, "provider": provider, "price": price(value)}
             for level, provider, value in routes if level >= 2
@@ -181,8 +203,10 @@ def _build(public_ids: Iterable[str]) -> list[dict[str, Any]]:
             weaker = [route for route in routes if route[0] == level]
             if weaker:
                 rows.append({"level": level, "providers": len(weaker), "price": price(weaker[0][2])})
-        name = _display_name(clean_model_name(model_id, MODELS[model_id].name))
-        models.append({"name": name, "lab": lab, "level": routes[0][0], "rows": rows})
+        entry = {"name": name, "lab": lab, "level": routes[0][0], "rows": rows}
+        if model_id in _VARIANT_NAMES:
+            entry["checkpoint_publisher"] = model_id.split("/", 1)[0]
+        models.append(entry)
     return models
 
 

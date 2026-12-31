@@ -68,7 +68,7 @@ def test_its_regions_are_the_public_apps() -> None:
     assert declared == deployed.group(1).split(",")
 
 
-def test_its_policy_admits_new_yorks_host_only_and_keeps_the_public_ceiling() -> None:
+def test_its_policy_admits_both_new_york_hosts_only_and_keeps_the_public_ceiling() -> None:
     text = (INFRA / "cloud_armor.tf").read_text()
     policy = block(text, "google_compute_security_policy", "token_exchange_not_found")
     rules = re.findall(r"^  rule \{\n(.*?)^  \}", policy, re.M | re.S)
@@ -79,7 +79,8 @@ def test_its_policy_admits_new_yorks_host_only_and_keeps_the_public_ceiling() ->
     assert setting(host, "preview") == "false"
     assert setting(host, "expression") == (
         "\"!has(request.headers['host']) || "
-        "request.headers['host'].lower() != 'nytokenexchange.com'\""
+        "(request.headers['host'].lower() != 'nytokenexchange.com' && "
+        "request.headers['host'].lower() != 'nytex.com')\""
     )
     assert "adaptive_protection_config{layer_7_ddos_defense_config{enable=true}}" in compact(policy)
     ceiling = by_priority["1200"]

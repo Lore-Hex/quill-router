@@ -366,6 +366,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/open-multi-agent",
     "/docs/capy",
     "/docs/paperclip",
+    "/docs/herdr",
     "/docs/cline",
     "/docs/strix",
     "/docs/coder",
@@ -1006,20 +1007,20 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "uncensored-ai-models": PublicPage(
         template="public/seo_uncensored_ai_models.html",
         title="Uncensored & Abliterated AI Models: APIs, Prices & Privacy",
-        description="Every uncensored and abliterated AI model on one API, including DeepSeek and Abliteration. See model IDs, live prices, context length and provider privacy.",
+        description="Compare uncensored DeepSeek, Qwen and abliterated GLM models on one API. Find exact model IDs, live token prices, context limits and provider privacy tiers.",
         faq_items=(
             ("What is an uncensored AI model?", "An uncensored AI model is released with fewer content restrictions, so it answers requests that stock models decline. TrustedRouter lists each one by its exact model ID, with live prices and provider privacy."),
             ("Are uncensored and abliterated models the same?", "Uncensored is the broad name. Abliterated names one method: the weights are edited to change refusal behavior. dealignai publishes its DeepSeek release under both names."),
             ("Which uncensored model is best?", "It depends on the task. DeepSeek V4.1 Flash Uncensored is a good starting point for coding and security analysis, and Abliteration's Large models are a separate family worth comparing. One API key runs the same prompts on each."),
-            ("Does uncensored mean private or encrypted?", "Privacy is a separate choice that you control. Each model shows its privacy tier, and you can require Verified routing on any request."),
+            ("Does uncensored mean private or encrypted?", "No. Uncensored describes model behavior. Open routes do not guarantee zero data retention or confidential compute. Set a minimum privacy tier to exclude routes that do not qualify."),
         ),
     ),
     "abliterated-deepseek": PublicPage(
         template="public/seo_abliterated_deepseek.html",
         title="DeepSeek Abliterated: V4.1 Flash API, Versions & Prices",
         description=(
-            "Compare uncensored DeepSeek V4.1 Flash 1214, 1017 and undated model IDs. "
-            "Check live token prices and copy a Python or JavaScript request for Maple."
+            "Compare Open and Confidential routes for uncensored DeepSeek V4.1 Flash. "
+            "Check 1214, 1017 and undated IDs, live prices and pinned Maple API examples."
         ),
         faq_items=(
             ("Are abliterated DeepSeek and uncensored DeepSeek the same model?",
@@ -1034,7 +1035,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "No. The publisher describes a weight-level edit to refusal behavior, not a system-prompt wrapper. Evaluate the modified checkpoint separately for your own tasks; lower refusal rates do not prove better accuracy."),
             ("Which API features can I use?",
              "The current Maple integration supports text Chat Completions, streaming and non-streaming, and cached-input billing. Images, tools, structured-output schemas and BYOK are not currently advertised on this route. Check the model page for current availability and pricing."),
-            ("How do I keep the request on the Verified route?",
+            ("How do I pin Maple and require at least Confidential?",
              "Use provider.only=[\"maple\"], provider.allow_fallbacks=false and provider.min_privacy=\"confidential\". The request fails closed if no qualified route is available. Account and billing records are separate from prompt and output retention."),
         ),
     ),
@@ -1735,13 +1736,13 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("How do I point Claude Code at a gateway, proxy or router?",
              "Set ANTHROPIC_BASE_URL to https://api.trustedrouter.com and "
              "ANTHROPIC_AUTH_TOKEN to your TrustedRouter API key. Claude Code's default model IDs are accepted "
-             "for listed models that Anthropic serves directly. For any other model, set the alias variables "
+             "for listed models that Anthropic serves directly. For any other Claude model, set the alias variables "
              "(ANTHROPIC_DEFAULT_OPUS_MODEL, ANTHROPIC_DEFAULT_SONNET_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL and "
              "ANTHROPIC_DEFAULT_FABLE_MODEL) or ANTHROPIC_MODEL to listed IDs, which carry the "
              "anthropic/ prefix."),
             ("What ANTHROPIC_BASE_URL should Claude Code use?",
              "Use ANTHROPIC_BASE_URL=https://api.trustedrouter.com without /v1; the client appends /v1/messages. "
-             "Set ANTHROPIC_AUTH_TOKEN to your TrustedRouter key. To pick a model, ANTHROPIC_MODEL takes a "
+             "Set ANTHROPIC_AUTH_TOKEN to your TrustedRouter key. To pick a Claude model, ANTHROPIC_MODEL takes a "
              "listed ID with the anthropic/ prefix, or Anthropic's own ID for a listed model that Anthropic "
              "serves directly."),
             ("Can I set a Claude Code spend limit per key?",
@@ -1753,8 +1754,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "listed Claude model and the newest Opus; listed prices already include the 5.5% fee. "
              "Usage is metered against the key set in ANTHROPIC_AUTH_TOKEN."),
             ("Can Claude Code use DeepSeek, GLM or Kimi through TrustedRouter?",
-             "Claude Code runs Claude models: set ANTHROPIC_MODEL to a listed Claude ID. For DeepSeek, GLM "
-             "or Kimi in a coding agent, connect OpenCode with the same TrustedRouter key."),
+             "Yes. Set ANTHROPIC_MODEL and the alias variables to a catalog ID such as deepseek/deepseek-v4.1-flash. "
+             "Reading and editing files and running commands work. Image input and Claude Code's web search "
+             "do not, and Anthropic does not support running Claude Code on other models. OpenCode takes the same key."),
         ),
     ),
     "docs/opencode": PublicPage(
@@ -1892,6 +1894,20 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "Claude Code adds /v1/messages itself."),
         ),
     ),
+    "docs/herdr": PublicPage(
+        template="public/herdr_docs.html",
+        title="Herdr with TrustedRouter: setup and models",
+        description="Start Claude Code, OpenCode or Codex on TrustedRouter from Herdr with our add-on: setup for the desktop app and the terminal version, and models.",
+        faq_items=(
+            ("How do I use TrustedRouter in Herdr?",
+             "Install the TrustedRouter for Herdr add-on from github.com/Lore-Hex/trustedrouter-herdr, "
+             "add your TrustedRouter key once, then start Claude Code, OpenCode or Codex from it. "
+             "Each agent opens in a new tab."),
+            ("Does the add-on change my Claude Code, OpenCode or Codex settings?",
+             "No. It passes its settings only to the agent it starts. Agents you start any other way "
+             "keep using your own settings and login."),
+        ),
+    ),
     "docs/capy": PublicPage(
         template="public/capy_docs.html",
         title="Capy with TrustedRouter: setup and models",
@@ -1975,8 +1991,8 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "Set the gateway base URL to https://api.trustedrouter.com without /v1, paste a TrustedRouter key, "
              "use the bearer auth scheme with a static API key, then choose Apply Changes and Save & Restart."),
             ("Which models work in Claude Desktop through TrustedRouter?",
-             "Claude models only, such as anthropic/claude-sonnet-5.5. Claude Desktop's gateway mode speaks the "
-             "Anthropic Messages API, and its model picker lists only Claude model IDs."),
+             "Use Claude models, such as anthropic/claude-sonnet-5.5. TrustedRouter's Messages API accepts other "
+             "models, but Claude Desktop's model picker shows only IDs it recognizes as Claude."),
             ("Is this the same as the Claude Code setup?",
              "No. Claude Code in a terminal reads ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN. Claude Desktop "
              "takes the same base URL and key in its third-party inference settings."),
@@ -3238,6 +3254,7 @@ def _hero_model_name(model: Model) -> str:
 # and "never": public-page copy avoids them.
 HERO_FREE_TO_START = STARTER_CREDIT_OFFER[:1].upper() + STARTER_CREDIT_OFFER[1:]
 HERO_BRING_YOUR_OWN_KEY = "Bring your own key"
+HERO_NOT_ON_OFFER = "Not on offer today"
 _HERO_STARTER = "One key "
 
 
@@ -3559,6 +3576,10 @@ def _provider_hero(provider: Provider, credits_model_count: int) -> tuple[str, s
         reach = f"reaches all {credits_model_count} {name} models, with the privacy posture shown on every route."
     elif credits_model_count == 1:
         reach = f"reaches the {name} model, with its privacy posture shown on the route."
+    elif not provider.supports_byok:
+        return HERO_NOT_ON_OFFER, (
+            f"TrustedRouter has no {name} models on offer right now, on credits or on your own key."
+        )
     else:
         return HERO_BRING_YOUR_OWN_KEY, (
             f"Bring your own {name} key and route {name} models through TrustedRouter "
@@ -4386,6 +4407,7 @@ SETUP_GUIDE_PAGES = frozenset({
     "docs/deepseek-harness",
     "docs/freefall",
     "docs/gomodel",
+    "docs/herdr",
     "docs/open-multi-agent",
     "docs/opencode",
     "docs/opencode-deepseek",
@@ -6293,7 +6315,16 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             ),
             None,
         )
-    description = _provider_description(provider.name, pricing_example)
+    description = (
+        fit_seo_description(
+            (f"TrustedRouter has no {_snippet_name(provider.name)} models on offer right now.",),
+            " Check its routing and privacy labels.",
+            " Read its location notes and sources.",
+            " Compare other providers.",
+            fallback="TrustedRouter has no models from this provider on offer right now.",
+        )
+        if hero_label == HERO_NOT_ON_OFFER else _provider_description(provider.name, pricing_example)
+    )
     return (
         _env()
         .get_template("public/provider_detail.html")
@@ -7591,8 +7622,8 @@ def llms_txt(settings: Settings) -> str:
         f"- [Machine-readable URL list](https://{domain}/sitemap.xml)",
         "",
         "## Model API Guides",
-        f"- [Uncensored AI models](https://{domain}/uncensored-ai-models): compare checkpoints, API capabilities and provider privacy.",
-        f"- [Abliterated / uncensored DeepSeek for cyberdefense](https://{domain}/abliterated-deepseek): dealignai's modified checkpoint, Maple API instructions, SOC triage and incident-response examples.",
+        f"- [Uncensored AI models](https://{domain}/uncensored-ai-models): compare DeepSeek, Qwen and GLM editions, API IDs, prices and provider privacy.",
+        f"- [Abliterated / uncensored DeepSeek for cyberdefense](https://{domain}/abliterated-deepseek): compare Open routes with Maple, check release IDs and copy pinned API examples.",
         f"- [DeepSeek API privacy](https://{domain}/deepseek-api-privacy): provider policy and routing controls.",
         f"- [GPT-OSS 120B API](https://{domain}/gpt-oss-120b-api): current routes, pricing and integration guide.",
         f"- [Kimi API](https://{domain}/kimi-k2-api): model-family guide and current catalog evidence.",
@@ -7792,7 +7823,7 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
     return [
         "## Agent setup and gateway costs",
         f"- [Use Claude Code through TrustedRouter](https://{domain}/docs/claude-code): "
-        "ANTHROPIC_BASE_URL, Claude model prices, session costs and per-key spend limits.",
+        "ANTHROPIC_BASE_URL, Claude model prices, session costs, DeepSeek, GLM or Kimi in Claude Code, and per-key spend limits.",
         f"- [Use OpenCode with TrustedRouter](https://{domain}/docs/opencode): "
         "API key setup, model selectors, DeepSeek configuration, and OpenRouter setup comparison.",
         f"- [LLM gateway pricing](https://{domain}/llm-gateway-pricing): "
@@ -7813,6 +7844,8 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "provider openai with a baseURL, per-agent models and an egress allowlist.",
         f"- [Paperclip with TrustedRouter](https://{domain}/docs/paperclip): "
         "custom connections for Codex, Claude Code, OpenCode and Hermes agents, with the base URL for each.",
+        f"- [Herdr with TrustedRouter](https://{domain}/docs/herdr): "
+        "add-on that starts Claude Code, OpenCode or Codex on TrustedRouter, for the desktop app and the terminal version.",
         f"- [Capy with TrustedRouter](https://{domain}/docs/capy): "
         "custom endpoint setup for the hosted agent platform, adding models by ID, and privacy pools.",
         f"- [Cline with TrustedRouter](https://{domain}/docs/cline): "
@@ -10387,6 +10420,7 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
             {
                 "id": model.id,
                 "name": model_display_name(model),
+                "uncensored": bool(model_search_aliases(model.id, model.name)),
                 "media": media,
                 "sponsored": (provider_slug, model.id) in SPONSORED_PROVIDER_MODELS and all(
                     endpoint.prompt_price_microdollars_per_million_tokens == 0

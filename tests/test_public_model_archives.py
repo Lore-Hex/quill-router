@@ -92,7 +92,7 @@ def test_archive_naming_a_successor_stays_indexed_with_its_removal_date(
 ) -> None:
     from trusted_router.public_model_history import model_history
 
-    old = "inception/mercury-2.5"
+    old = "openai/o3"
     monkeypatch.delitem(MODELS, old, raising=False)
     archive = model_history(old)
     assert archive and archive.replacements

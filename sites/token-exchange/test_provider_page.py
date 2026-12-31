@@ -87,7 +87,7 @@ class ProviderPageTests(unittest.TestCase):
     def test_metadata_and_new_york_only_sitemap(self):
         url = "https://nytex.com/providers"
         self.assertIn(f'<link rel="canonical" href="{url}">', self.page)
-        self.assertIn('<meta property="og:url" content="https://nytokenexchange.com/providers">', self.page)
+        self.assertIn('<meta property="og:url" content="https://nytex.com/providers">', self.page)
         self.assertTrue((self.root / "assets" / "archivo.woff2").is_file())
         image = re.search(r'<meta property="og:image" content="https://nytokenexchange.com/assets/([^"?]+)', self.page).group(1)
         self.assertTrue((self.root / "assets" / image).is_file())

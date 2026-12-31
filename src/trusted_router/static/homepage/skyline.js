@@ -100,6 +100,7 @@ const spoken = document.createElement("p");
 spoken.className = "sky-spoken"; spoken.setAttribute("role", "status"); top.append(spoken);
 let shown = null;
 const rowText = (row) => `${LEVELS[row.level]}, ${row.provider || `${row.providers} provider${row.providers > 1 ? "s" : ""}${row.price ? " from" : ""}`}`;
+const checkpointCredit = (model) => model.checkpoint_publisher ? `Third-party checkpoint by ${model.checkpoint_publisher}. ` : "";
 const fillCard = (model) => {
   if (shown !== model) {
     shown = model; card.textContent = "";
@@ -110,7 +111,7 @@ const fillCard = (model) => {
       price.textContent = row.price; line.append(rowText(row), price); card.append(line);
     }
     const note = document.createElement("small");
-    note.textContent = (model.rows.every((row) => row.level) ? "" : "Open means the provider’s own policy applies. ") + "Price per 1M input tokens.";
+    note.textContent = checkpointCredit(model) + (model.rows.every((row) => row.level) ? "" : "Open means the provider’s own policy applies. ") + "Price per 1M input tokens.";
     card.append(note);
   }
   card.classList.add("on");
@@ -535,7 +536,11 @@ top.addEventListener("click", (event) => {
 });
 document.addEventListener("pointerdown", (event) => { pressedWith = event.pointerType; if (!top.contains(event.target)) hideCard(); });
 
-const speak = (w) => { spoken.textContent = `${w.model.name}${w.model.lab === OTHER_LABS ? "" : `, by ${w.model.lab}`}. ${w.model.rows.map((row) => `${rowText(row)}${row.price ? ` ${row.price}` : ""}`).join(". ")}.`; };
+const speak = ({ model }) => {
+  const labCredit = model.checkpoint_publisher || model.lab === OTHER_LABS ? "" : `, by ${model.lab}`;
+  const routes = model.rows.map((row) => `${rowText(row)}${row.price ? ` ${row.price}` : ""}`).join(". ");
+  spoken.textContent = `${model.name}${labCredit}. ${checkpointCredit(model)}${routes}.`;
+};
 const step = (to) => {
   const list = city.windows.filter((w) => w.model.level >= floor);
   if (!list.length) return;

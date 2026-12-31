@@ -3213,6 +3213,10 @@ def test_the_major_providers_still_serve_credits(provider: str) -> None:
 @pytest.mark.provider_health
 def test_the_combo_badges_still_follow_their_open_and_closed_components() -> None:
     for model_id in _OPEN_WEIGHT_BADGE_IDS:
+        # A host's own name for a model leaves with that host's route. Coral
+        # Bricks stopped listing Ergo on 2026-12-30.
+        if model_id.startswith("coralbricks/") and not assert_still_served(f"{model_id}@coralbricks/prepaid"):
+            continue
         assert model_open_weights(MODELS[model_id]), model_id
     for model_id in _CLOSED_WEIGHT_BADGE_IDS:
         assert not model_open_weights(MODELS[model_id]), model_id

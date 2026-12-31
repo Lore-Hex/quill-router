@@ -372,6 +372,13 @@ carries it. The dispatch therefore comes at the first refresh run that reaches
 its last step after those four hours. (From `65ceb7c`, 2026-05-13,
 until this rule, every snapshot push dispatched a rollout of its own.)
 
+The check reads GitHub's plain listing of the 300 newest deploy runs and picks
+the rows itself: filtered listings (`--branch`, `--status`, `--commit`) lagged
+or came back empty for half an hour on 2026-12-30. The step fails when that
+listing stays empty for a minute, has a row the check cannot read, or shows no
+delivered rollout. The prices already published stand, and the next refresh
+asks again.
+
 **Protective snapshots skip the four hours.** When the route history
 (`src/trusted_router/data/model_changes.jsonl`) gained, beyond the delivered
 release, a net removal of an endpoint or model (how a `routable: false` hold

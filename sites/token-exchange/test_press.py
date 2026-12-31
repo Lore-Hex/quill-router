@@ -52,7 +52,7 @@ class PressTests(unittest.TestCase):
     def test_public_page_metadata_and_alias(self):
         self.assertEqual(self.page, (self.root / "media-kit.html").read_text())
         self.assertIn('<link rel="canonical" href="https://nytex.com/media-kit">', self.page)
-        self.assertIn('<meta property="og:url" content="https://nytokenexchange.com/media-kit">', self.page)
+        self.assertIn('<meta property="og:url" content="https://nytex.com/media-kit">', self.page)
         self.assertNotIn("<form", self.page)
         self.assertNotIn("analytics.js", self.page)
         self.assertEqual(len(self.links.ids), len(set(self.links.ids)))

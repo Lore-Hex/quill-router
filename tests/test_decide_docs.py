@@ -24,7 +24,6 @@ from trusted_router.catalog_data import (
 
 JEV = "typesafe-ai/jev"
 TREV = "trustedrouter/trev-1.0"
-MEV = "trustedrouter/mev-1.0"
 LEV = "trustedrouter/lev-1.0"
 ZEV = "trustedrouter/zev-1.0"
 GEV = "trustedrouter/gev-1.0"
@@ -33,13 +32,12 @@ OEV = "trustedrouter/oev-1.0"
 GEMMEV = "trustedrouter/gemmev-1.0"
 # Each decision model on the page and the hosts it is configured to run on.
 CHAINS: dict[str, tuple[str, ...]] = {JEV: ("typesafe",), **NAMED_DECISION_MODEL_PROVIDERS}
-READING_ORDER = [JEV, TREV, MEV, LEV, ZEV, GEV, DEV, OEV, GEMMEV]
+READING_ORDER = [JEV, TREV, LEV, ZEV, GEV, DEV, OEV, GEMMEV]
 WORDS = {1: "one", 2: "two", 3: "three", 4: "four"}
 # Input and output tokens of one decision, as measured on 2026-11-28.
 TOKENS = {
     JEV: (445, 86),
     TREV: (478, 207),
-    MEV: (418, 64),
     ZEV: (418, 68),
     LEV: (440, 62),
     GEV: (429, 76),
@@ -191,12 +189,12 @@ def test_every_page_that_shows_a_decide_call_uses_the_default_path(
     # The two names below are offered here on fixture routes, whether or not
     # their hosts serve their backing models today.
     bypass_catalog_caches(monkeypatch)
-    for model_id in ("trustedrouter/mev-1.0", "trustedrouter/trev-1.0"):
+    for model_id in ("trustedrouter/oev-1.0", "trustedrouter/trev-1.0"):
         _serve_on_fixture_routes(monkeypatch, model_id)
     for path in (
         "/docs",
-        "/models/trustedrouter/mev-1.0/api",
-        "/compare/models/trustedrouter/mev-1.0/vs/trustedrouter/trev-1.0",
+        "/models/trustedrouter/oev-1.0/api",
+        "/compare/models/trustedrouter/oev-1.0/vs/trustedrouter/trev-1.0",
     ):
         page = client.get(path)
         assert page.status_code == 200, (path, page.text[:200])
@@ -337,11 +335,10 @@ def test_with_every_chain_live_each_row_shows_its_first_hosts_figure(
 ) -> None:
     page = _page(client)
     rows = _model_rows(page)
-    # Fastest first; trev and mev show the same figure and keep reading order.
+    # Fastest first.
     assert [(model_id, row[2]) for model_id, row in rows.items()] == [
         (JEV, "about 250 ms"),
         (TREV, "about 340 ms"),
-        (MEV, "about 340 ms"),
         (DEV, "about 370 ms"),
         (ZEV, "about 410 ms"),
         (GEMMEV, "about 450 ms"),
@@ -369,10 +366,8 @@ def test_with_every_chain_live_each_row_shows_its_first_hosts_figure(
         "An open Gemma model: Gemma 4 26B with 4B parameters active, answering without "
         f"deliberating. Fails over across {WORDS[len(CHAINS[GEMMEV])]} hosts."
     )
-    # Single-host names say nothing about hosts.
-    assert rows[MEV][1].endswith("Mercury 3, a diffusion model, answering without deliberating.")
     assert _intro(page).endswith(
-        "so speed comes first: four of these answer in about a third of a second. "
+        "so speed comes first: three of these answer in about a third of a second. "
         "Start with trustedrouter/trev-1.0: it is among the fastest, it reasons briefly "
         f"before it answers, and it fails over across {trev_hosts} hosts."
     )
@@ -417,7 +412,6 @@ def test_the_published_figures_are_first_hosts_over_enough_requests() -> None:
         for model_id, hosts in measured.items()
     } == {
         TREV: {"cerebras": (335, 8)},
-        MEV: {"inception": (344, 7)},
         ZEV: {"fireworks": (410, 10)},
         LEV: {"wandb": (805, 13)},
         GEV: {"google-ai-studio": (864, 6)},
@@ -553,17 +547,15 @@ def test_the_page_renders_with_no_decision_model_live(
 def test_the_third_of_a_second_count_follows_the_rows(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, every_chain_live: None
 ) -> None:
-    assert _fast_claim(_page(client)) == (4, ("four", "answer"))
-    _serve(monkeypatch, DEV, CHAINS[DEV][1:])
     assert _fast_claim(_page(client)) == (3, ("three", "answer"))
+    _serve(monkeypatch, DEV, CHAINS[DEV][1:])
+    assert _fast_claim(_page(client)) == (2, ("two", "answer"))
     _serve(monkeypatch, TREV, CHAINS[TREV][1:])
     page = _page(client)
-    assert _fast_claim(page) == (2, ("two", "answer"))
+    assert _fast_claim(page) == (1, ("one", "answers"))
     # trev is recommended as among the fastest only while it is counted here.
     assert "among the fastest" not in _intro(page)
     assert "Start with trustedrouter/trev-1.0: it reasons briefly" in _intro(page)
-    _serve(monkeypatch, MEV, ())
-    assert _fast_claim(_page(client)) == (1, ("one", "answers"))
     _serve(monkeypatch, JEV, ())
     assert _fast_claim(_page(client)) == (0, None)
 
@@ -588,14 +580,13 @@ def test_the_table_is_ordered_by_the_latency_shown(
 ) -> None:
     _serve(monkeypatch, LEV, CHAINS[LEV][1:])
     _serve(monkeypatch, ZEV, CHAINS[ZEV][1:])
-    _serve(monkeypatch, MEV, ())
     rows = _model_rows(_page(client))
 
-    # mev, lev and zev show no figure and close the table in reading order.
-    assert list(rows) == [JEV, TREV, DEV, GEMMEV, GEV, OEV, MEV, LEV, ZEV]
+    # lev and zev show no figure and close the table in reading order.
+    assert list(rows) == [JEV, TREV, DEV, GEMMEV, GEV, OEV, LEV, ZEV]
     shown = [_shown_ms(row[2]) for row in rows.values()]
     figures = [ms for ms in shown if ms is not None]
-    assert figures == sorted(figures) and shown == [*figures, None, None, None]
+    assert figures == sorted(figures) and shown == [*figures, None, None]
 
 
 def test_runs_on_lists_each_tuned_models_live_chain_in_order(
@@ -912,8 +903,8 @@ def test_price_comparisons_follow_the_costs(cost: str | None, trev_cost: str | N
 def test_the_rows_compare_with_the_trev_cost_the_table_shows(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, every_chain_live: None
 ) -> None:
-    # trev falls back to a host at a quarter of its first host's price, and
-    # mev costs more than trev there: the comparisons move with trev's cost.
+    # trev falls back to a host at a quarter of its first host's price: the
+    # comparison moves with trev's cost.
     first, fallback = CHAINS[TREV][0], CHAINS[TREV][1]
     _serve(monkeypatch, TREV, CHAINS[TREV], {first: (4_000_000, 12_000_000), fallback: (1_000_000, 3_000_000)})
     before = {hosts.model_id: hosts.cost for hosts in decision_model_page.decision_model_hosts()}
@@ -921,11 +912,9 @@ def test_the_rows_compare_with_the_trev_cost_the_table_shows(
     # first live host's cost, not the dearest one's.
     dearer = CHAINS[TREV][2]
     _serve(monkeypatch, TREV, CHAINS[TREV][1:], {fallback: (1_000_000, 3_000_000), dearer: (8_000_000, 24_000_000)})
-    _serve(monkeypatch, MEV, CHAINS[MEV], {CHAINS[MEV][0]: (9_000_000, 30_000_000)})
     rows = _model_rows(_page(client))
     costs = {hosts.model_id: hosts.cost for hosts in decision_model_page.decision_model_hosts()}
     assert costs[TREV] is not None and before[TREV] is not None and costs[TREV] < before[TREV]
-    assert costs[MEV] is not None and costs[MEV] > costs[TREV]
     fallback_cost = decision_model_page.decision_cost(
         TREV, next(
             e for e in endpoints_for_model(PRIVATE_PROXY_MODEL_TARGETS.get(TREV, TREV))
@@ -933,27 +922,20 @@ def test_the_rows_compare_with_the_trev_cost_the_table_shows(
         )
     )
     assert costs[TREV] == fallback_cost
-    # mev pricier than trev: no "speed at N times" claim.
-    assert rows[MEV][1].startswith("Speed. ")
-    for model in (ZEV, MEV):
-        words = decision_model_page.trev_price_comparison(costs[model], costs[TREV])
-        if model == ZEV:
-            assert rows[ZEV][1].endswith(f" {words[0].upper()}{words[1:]}." if words else "reasons briefly, with failover to a second host.")
-        else:
-            assert rows[MEV][1].startswith(f"Speed at {words}." if words and "times" not in words else "Speed.")
+    words = decision_model_page.trev_price_comparison(costs[ZEV], costs[TREV])
+    assert rows[ZEV][1].endswith(f" {words[0].upper()}{words[1:]}." if words else "reasons briefly, with failover to a second host.")
     # No trev host: no comparison is made.
     _serve(monkeypatch, TREV, ())
     rows = _model_rows(_page(client))
-    assert "trev" not in rows[ZEV][1] and "trev" not in rows[MEV][1]
+    assert "trev" not in rows[ZEV][1]
 
 
 
 def test_todays_catalog_words_the_comparisons_as_measured(client: TestClient) -> None:
     # On the real catalog the comparisons say what the cost column shows today
-    # (zev about four times trev, mev about a fifth), unless prices have moved.
+    # (zev about four times trev), unless prices have moved.
     rows = _model_rows(_page(client))
     costs = {hosts.model_id: hosts.cost for hosts in decision_model_page.decision_model_hosts()}
-    for model in (ZEV, MEV):
-        words = decision_model_page.trev_price_comparison(costs.get(model), costs.get(TREV))
-        if words is not None:
-            assert words in rows[model][1].lower(), model
+    words = decision_model_page.trev_price_comparison(costs.get(ZEV), costs.get(TREV))
+    if words is not None:
+        assert words in rows[ZEV][1].lower()

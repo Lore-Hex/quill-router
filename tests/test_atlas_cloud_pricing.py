@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -11,6 +12,7 @@ import pytest
 
 from scripts.check_price_spike import _load_provider_manifests
 from scripts.pricing.base import PriceTier
+from scripts.pricing.manifest import keep_routes_until_repeated_failure
 from scripts.pricing.openai_catalog import discover_openai_chat_catalog
 from scripts.pricing.providers import atlas_cloud
 from trusted_router import refreshed_data
@@ -310,6 +312,61 @@ def test_priced_1214_must_be_ready_and_pass_canary_before_launch(monkeypatch, tm
         assert model.get("routable", True) == (reason is None)
         assert model["cached_input_token_price_per_m"] == 6000
     assert checked == [row["id"], row["id"]]
+
+
+@pytest.mark.parametrize("new_format", [False, True])
+def test_qwen_35_27b_leaves_sale_after_three_refused_small_requests(monkeypatch, tmp_path, public_tariff, new_format):
+    limited, other = atlas_cloud.QWEN_35_27B, "deepseek/deepseek-v4-flash"
+    base = next(row for row in _rows() if row["id"] == "deepseek-ai/deepseek-v4-flash")
+    listed = {**(_account_row() if new_format else copy.deepcopy(base)), "id": limited}
+    feed = [*_rows(), listed]
+    manifest = tmp_path / "atlas-cloud.json"
+    manifest.write_text(json.dumps({"provider": "atlas-cloud", "models": [
+        {"id": mid, "upstream_id": native, "model_type": "chat", "endpoints": ["chat/completions"], "status": 1}
+        for mid, native in ((limited, limited), (other, base["id"]))
+    ]}))
+    monkeypatch.setenv("ATLAS_CLOUD_API_KEY", "test-key")
+    monkeypatch.setattr(atlas_cloud.httpx, "Client", _Client)
+    monkeypatch.setattr(_Response, "json", lambda self: {"data": copy.deepcopy(feed)})
+    monkeypatch.setattr(atlas_cloud, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(atlas_cloud, "_DISCOVERED_MANIFEST_ROWS", {})
+    asked = []
+
+    def refresh(answers):
+        def probe(**kwargs):
+            assert kwargs["require_message"] and kwargs["require_model_match"] and kwargs["require_usage"]
+            asked.append((kwargs["model"], kwargs["max_tokens"]))
+            return answers
+
+        monkeypatch.setattr(atlas_cloud, "probe_openai_chat", probe)
+        before = json.loads(manifest.read_text())["models"]
+        atlas_cloud.write_provider_manifest(atlas_cloud.fetch())
+        after = json.loads(manifest.read_text())
+        keep_routes_until_repeated_failure(before, after["models"])  # As the hourly refresh does.
+        manifest.write_text(json.dumps(after))
+        rows = {row["id"]: row for row in after["models"]}
+        assert rows[other].get("routable", True)
+        return rows[limited].get("routable_reason") if rows[limited].get("routable") is False else "on sale"
+
+    failed = "provider-canary-failed"
+    assert [refresh(ok) for ok in (False, False, True, False, False, False, False)] == ["on sale"] * 5 + [failed] * 2
+
+    def price():
+        (row,) = [row for row in json.loads(manifest.read_text())["models"] if row["id"] == limited]
+        return row["input_token_price_per_m"]
+
+    old = price()
+    charge, field = (listed["input_modalities"][0]["pricing"][0], "cost_usd") if new_format else (listed["pricing"], "prompt")
+    charge[field] = str(Decimal(charge[field]) * Decimal("1.5"))
+    assert refresh(False) == failed and price() == old * 3 // 2
+    assert refresh(True) == "on sale"
+    # Back from being delisted, it has to answer first.
+    feed.remove(listed)
+    assert [refresh(True), refresh(True)] == ["on sale", "delisted-upstream"]  # One miss is forgiven.
+    feed.append(listed)
+    assert refresh(False) == failed
+    assert refresh(True) == "on sale"
+    assert asked == [(limited, 128)] * 11
 
 
 def test_fetch_writes_price_tiers_and_keeps_the_headline(monkeypatch, tmp_path, public_tariff):
