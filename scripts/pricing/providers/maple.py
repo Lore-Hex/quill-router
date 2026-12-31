@@ -347,9 +347,10 @@ def fetch() -> ProviderPricingResult:
     html = fetch_html(PRICING_URL)
     priced_names = verify_pricing_page(html)
     discovered = parse_catalog(fetch_html(MODEL_DOCS_URL))
-    # Maple may drop a retired model's price before its capability row.
-    discovered = {key: row for key, row in discovered.items()
-                  if key not in _retired() or row["display_name"] in priced_names}
+    inkling = discovered.get(MAPLE_INKLING_MODEL_ID)
+    if inkling and inkling["display_name"] not in priced_names and MAPLE_INKLING_MODEL_ID in _retired():
+        # Once it is retired, Maple may drop its price before its capability row.
+        del discovered[MAPLE_INKLING_MODEL_ID]
     if any(row["model_type"] == "chat" and row["display_name"] not in priced_names
            for row in discovered.values()):
         raise RuntimeError("maple: release-pinned model price missing or duplicated")

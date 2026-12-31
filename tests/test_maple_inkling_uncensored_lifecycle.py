@@ -6,7 +6,7 @@ import pytest
 from bs4 import BeautifulSoup
 
 from scripts.pricing.providers import maple
-from tests.test_maple_pricing import _pages_of_december_26
+from tests.test_maple_pricing import _pages_of_december_26, live_maple_pages
 from trusted_router import catalog_ingest, provider_lifecycle
 from trusted_router.provider_lifecycle import provider_model_retired, provider_retirements
 
@@ -69,6 +69,35 @@ def test_the_refresh_survives_each_step_of_maples_delisting(
         assert after[MODEL]["routable_reason"] == "delisted-upstream"
         for kept in REPLACEMENTS:
             assert after[kept].get("routable") == before[kept].get("routable")
+
+
+@pytest.mark.parametrize("name,at", [
+    ("Inkling 2 Small Uncensored", CUTOFF - timedelta(microseconds=1)),
+    ("DeepSeek V4.1 Flash 1214 Uncensored", CUTOFF),
+    ("Kimi K3.1 Pro", CUTOFF),
+])
+def test_any_other_missing_price_still_stops_the_refresh(
+    monkeypatch: pytest.MonkeyPatch, name: str, at: datetime,
+) -> None:
+    pages = _pages_of_december_26()
+    pages[maple.PRICING_URL] = _without_row(pages[maple.PRICING_URL], name)
+    monkeypatch.setattr(maple, "_DISCOVERED", {})
+    monkeypatch.setattr(maple, "fetch_html", pages.__getitem__)
+    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: at)
+    with pytest.raises(RuntimeError, match="maple:"):
+        maple.fetch()
+
+
+def test_a_missing_price_of_an_earlier_retired_model_still_stops_the_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = live_maple_pages()  # Still lists Ergo.
+    pages[maple.PRICING_URL] = _without_row(pages[maple.PRICING_URL], "Amazon Ergo")
+    monkeypatch.setattr(maple, "_DISCOVERED", {})
+    monkeypatch.setattr(maple, "fetch_html", pages.__getitem__)
+    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: CUTOFF)
+    with pytest.raises(RuntimeError, match="price missing"):
+        maple.fetch()
 
 
 def _without_row(page: str, text: str) -> str:
