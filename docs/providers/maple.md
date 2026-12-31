@@ -234,6 +234,8 @@ changes. Stock 1214 and the 1017 checkpoint do not inherit this capability.
 
 ### Inkling 2 Small Uncensored tools (2026-12-12 UTC)
 
+Maple retires this model on January 2, 2027 (notice of December 30, 2026).
+
 The dedicated i02 route is distinct from stock Inkling on Tinfoil. Maple's
 [capability table](https://maple.ai/docs/proxy/models) reports tool calls on
 `inkling-2-small-uncensored`. The pinned Transport V2 helper verified automatic

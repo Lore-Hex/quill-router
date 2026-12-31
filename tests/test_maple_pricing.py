@@ -7,11 +7,16 @@ import pytest
 
 from scripts.pricing.base import ModelPrice
 from scripts.pricing.providers import maple
+from tests.lifecycle_clock import catalog_predates
 from tests.pinned_manifests import serve_committed_route
+from trusted_router.provider_lifecycle import MAPLE_INKLING_UNCENSORED_RETIREMENT_AT
 from trusted_router.provider_manifest_policy import (
     EXPIRED_PROVIDER_MANIFEST,
     provider_manifest_valid_until,
 )
+
+# Past its retirement the catalog has no route left to test.
+INKLING_SOLD = catalog_predates(MAPLE_INKLING_UNCENSORED_RETIREMENT_AT)
 
 PRICES = """<p>USD equivalent per 1 million tokens.</p><table>
 <thead><tr><th>Model</th><th>Input</th><th>Cached input</th><th>Output</th></tr></thead><tbody>
@@ -362,7 +367,7 @@ def test_inkling_tool_support_requires_positive_current_vendor_claim(monkeypatch
 
 
 @pytest.mark.parametrize("model,native", [
-    (maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_INKLING_NATIVE_ID),
+    *(((maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_INKLING_NATIVE_ID),) if INKLING_SOLD else ()),
     (maple.MAPLE_UNCENSORED_1214_MODEL_ID, maple.MAPLE_UNCENSORED_1214_NATIVE_ID),
 ])
 def test_committed_maple_workers_offer_only_qualified_tool_controls(monkeypatch, tmp_path, model, native):
@@ -516,7 +521,7 @@ def test_flash_1214_qualification_is_independent_of_retired_ergo(monkeypatch, tm
         assert rows[model]["routable_reason"] == "attested-enclave-qualification-pending"
     assert rows[maple.MODEL_ID]["upstream_id"] == maple.NATIVE_ID
     assert not rows[maple.MODEL_ID]["routable"]
-    assert rows[maple.MAPLE_INKLING_MODEL_ID]["routable"]
+    assert rows[maple.MAPLE_INKLING_MODEL_ID]["routable"] is INKLING_SOLD
     pages.update(live_maple_pages())
     maple.write_provider_manifest(maple.fetch())
     rows = {row["id"]: row for row in json.loads(path.read_text())["models"]}
@@ -748,7 +753,8 @@ def test_expanded_discovery_does_not_reuse_state_after_a_price_failure(monkeypat
 @pytest.mark.parametrize("uncached,cached,output", [(36, 0, 4), (81, 12_288, 19), (0, 1_000_000, 100_000)])
 @pytest.mark.parametrize("model,native,tariff", [
     ("amazon/ergo", "ergo", (1_055_000, 105_500, 3_165_000)),
-    (maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_INKLING_NATIVE_ID, (474_750, 52_750, 1_582_500)),
+    *(((maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_INKLING_NATIVE_ID, (474_750, 52_750, 1_582_500)),)
+      if INKLING_SOLD else ()),
     (maple.MAPLE_UNCENSORED_1214_MODEL_ID, maple.MAPLE_UNCENSORED_1214_NATIVE_ID, (316_500, 14_770, 1_688_000)),
     # $0.007/M cached input hits the $0.01/M retail floor.
     (maple.DEEPSEEK_FLASH_1214, maple.MAPLE_FLASH_1214_NATIVE_ID, (158_250, 10_000, 844_000)),
@@ -762,7 +768,7 @@ def test_published_maple_route_uses_standard_retail_markup_without_request_minim
     # The committed tariff of each published Maple route, whether or not the
     # hourly refresh holds one this hour because Maple refuses it.
     expected_models = {
-        "amazon/ergo", maple.MAPLE_INKLING_MODEL_ID,
+        "amazon/ergo", *((maple.MAPLE_INKLING_MODEL_ID,) if INKLING_SOLD else ()),
         maple.DEEPSEEK_FLASH_1214, maple.MAPLE_UNCENSORED_1214_MODEL_ID,
     }
     for published in sorted(expected_models):

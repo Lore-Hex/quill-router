@@ -248,6 +248,9 @@ SILICONFLOW_STEP_35_FLASH_RETIREMENT_AT = datetime(2026, 11, 29, 4, 24, tzinfo=U
 SILICONFLOW_FLASH_1017_RETIREMENT_AT = datetime(2026, 12, 31, tzinfo=UTC)
 # PrimaLabs' December 30 notice: Wednesday, January 6, 2027 at 10:00 AM PT.
 PRIMALABS_MIMO_V26_PRO_RETIREMENT_AT = datetime(2027, 1, 6, 18, 0, tzinfo=UTC)
+# Maple's December 30 notice says to switch "before January 2, 2027", without a
+# time. Midnight UTC is our conservative assumption.
+MAPLE_INKLING_UNCENSORED_RETIREMENT_AT = datetime(2027, 1, 2, tzinfo=UTC)
 # 2026-10-30 10:00 PDT: Crusoe redirects four serverless models to replacements.
 CRUSOE_OCTOBER_30_RETIREMENT_AT = datetime(2026, 10, 30, 17, 0, tzinfo=UTC)
 TELNYX_NOVEMBER_2_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
@@ -700,6 +703,15 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"primalabs-ai/MiMo-V2.6-Pro"}),
         effective_at=PRIMALABS_MIMO_V26_PRO_RETIREMENT_AT,
         replacement_model_ids=("deepseek/deepseek-v4.1-flash-1214",),
+    ),
+    _Retirement(
+        provider="maple",
+        model_ids=frozenset({"benthecarman/inkling-2-small-uncensored"}),
+        upstream_ids=frozenset({"inkling-2-small-uncensored"}),
+        effective_at=MAPLE_INKLING_UNCENSORED_RETIREMENT_AT,
+        replacement_model_ids=(
+            "benthecarman/deepseek-v4.1-flash-1214-uncensored", "thinkingmachines/inkling-2-small",
+        ),
     ),
     _Retirement(
         provider="streamlake",
