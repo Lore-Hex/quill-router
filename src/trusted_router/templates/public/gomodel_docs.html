@@ -4,7 +4,7 @@
 <div class="content-document" data-content-toc>
 <p><a href="https://github.com/ENTERPILOT/GoModel">GoModel</a> is an open-source AI gateway written in Go. It has a built-in TrustedRouter provider: set one environment variable and GoModel discovers TrustedRouter's models, prices and capabilities from the live catalog. Setting names follow GoModel's provider docs as of <time datetime="2026-12-03">December 3, 2026</time>.</p>
 <section class="content-section" id="why"><h2>Why put TrustedRouter behind GoModel</h2>
-<p>GoModel handles the gateway work in your own infrastructure: caching, usage tracking, budgets and routing across providers. TrustedRouter adds one upstream key for {{ public_catalog_claim() }} from 100+ providers, with a choice of which providers may see a prompt: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a>, an EU-focused pool, or the end-to-end encrypted route. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a> on our side too.</p>
+<p>GoModel handles the gateway work in your own infrastructure: caching, usage tracking, budgets and routing across providers. TrustedRouter adds one upstream key for {{ public_catalog_claim() }} from 100+ providers, with a choice of which providers may see a prompt. For private work, use <a href="/who-can-see-your-data">confidential providers</a>, which run the model on verified confidential-computing hardware. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a> on our side too.</p>
 </section>
 <section class="content-section" id="env"><h2>Set it up with an environment variable</h2>
 <ol>
@@ -35,8 +35,7 @@ gomodel</code></pre>
 <section class="content-section" id="models"><h2>Which model to choose</h2>
 <div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/auto</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>TrustedRouter picks a model and provider for each request.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to providers with zero data retention.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/e2e</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to end-to-end encrypted providers.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/confidential</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Runs only on confidential providers, which run the model on verified confidential-computing hardware. Usually costs more than the cheapest routes.</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/eu</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Prefers EU-focused and privacy-forward routes. A preference, not a data-residency guarantee; see <a href="/eu">Europe-focused routing</a>.</td></tr>
 </tbody></table></div>
 <p>The <code>trustedrouter/</code> pools choose the model as well as the provider. A specific model ID from the <a href="/models">catalog</a> stays on that model but can be served by any provider on its model page.</p>
