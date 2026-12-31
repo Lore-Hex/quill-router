@@ -433,21 +433,11 @@ class Wire:
 SEND, LOOK = "SendEmail", "GetConfigurationSet"
 
 
-@pytest.mark.parametrize(
-    ("throttled", "asked_for", "status"),
-    [
-        ((), ["open", SEND, "close", LOOK], "accepted"),
-        ((1,), ["open", "close", LOOK], "pending"),
-        ((2,), ["open", SEND, "close", LOOK], "pending"),
-        ((3,), ["open", SEND, "close"], "pending"),
-        ((4,), ["open", SEND, "close", LOOK], "pending"),
-    ],
-)
-def test_a_throttled_send_is_not_sent_again(ctx, clock, throttled, asked_for, status):
-    db, reader, _ses, batch = ctx
+def sending(throttled):
+    """Amazon's own client for all that a send asks, with the lookups before it answered."""
     wire = Wire(throttled)
     ses = mailing.connect(wire)
-    lookups = SimpleNamespace(
+    return wire, SimpleNamespace(
         exceptions=ses.exceptions,
         get_suppressed_destination=Mock(side_effect=ses.exceptions.NotFoundException({}, "x")),
         get_contact=lambda **_kw: {},
@@ -455,13 +445,71 @@ def test_a_throttled_send_is_not_sent_again(ctx, clock, throttled, asked_for, st
         get_configuration_set=ses.get_configuration_set,
         send_email=ses.send_email,
     )
-    if throttled:
-        with pytest.raises(ses.exceptions.TooManyRequestsException):
-            tick(db, reader, lookups, RUN, batch, T + 2 * HOUR)
-    else:
-        assert tick(db, reader, lookups, RUN, batch, T + 2 * HOUR) == 1
-    assert wire.asked == asked_for and not clock.events
-    assert [row[0] for row in db.execute("SELECT status FROM delivery")] == [status]
+
+
+def statuses(db):
+    return [row[0] for row in db.execute("SELECT status FROM delivery")]
+
+
+@pytest.mark.parametrize("times", [1, 2, 3])
+@pytest.mark.parametrize("which", range(4))
+def test_a_refused_call_of_a_send_is_asked_again(ctx, clock, which, times):
+    db, reader, _ses, batch = ctx
+    wire, ses = sending(range(which + 1, which + 1 + times))
+    assert tick(db, reader, ses, RUN, batch, T + 2 * HOUR) == 1
+    calls = ["open", SEND, "close", LOOK]
+    assert wire.asked == calls[:which] + [calls[which]] * times + calls[which:]
+    assert clock.events == [1, 2, 4][:times]
+    assert statuses(db) == ["accepted"]
+
+
+@pytest.mark.parametrize(
+    ("throttled", "asked_for", "sent"),
+    [
+        # Nothing is out, and the sender is closed again: the intent is taken back.
+        (range(1, 5), ["open"] * 4 + ["close", LOOK], False),
+        (range(2, 6), ["open"] + [SEND] * 4 + ["close", LOOK], False),
+        # The email is out, whatever was refused after it: that is for a person.
+        (range(3, 7), ["open", SEND] + ["close"] * 4, True),
+        (range(4, 8), ["open", SEND, "close"] + [LOOK] * 4, True),
+    ],
+)
+def test_only_an_email_that_is_not_out_is_taken_back(ctx, clock, throttled, asked_for, sent):
+    db, reader, _ses, batch = ctx
+    wire, ses = sending(throttled)
+    stored = []
+    refused = ses.exceptions.TooManyRequestsException if sent else mailing.NotSent
+    with pytest.raises(refused):
+        tick(
+            db, reader, ses, RUN, batch, T + 2 * HOUR, checkpoint=lambda d: stored.append(statuses(d))
+        )
+    assert wire.asked == asked_for and clock.events == [1, 2, 4]
+    assert stored == [["pending"]] + [[]] * (not sent)
+    assert statuses(db) == ["pending"] * sent
+    # A later run sends what was taken back, once, and never what may be out.
+    before = wire.asked.count(SEND)
+    assert tick(db, reader, ses, RUN, batch, T + 3 * HOUR) == int(not sent)
+    assert tick(db, reader, ses, RUN, batch, T + 4 * HOUR) == 0
+    assert wire.asked.count(SEND) == before + (not sent)
+
+
+def test_a_sender_that_does_not_close_leaves_the_refused_email_to_a_person(ctx):
+    db, reader, _ses, batch = ctx
+    _wire, ses = sending(range(2, 10))
+    with pytest.raises(ses.exceptions.TooManyRequestsException):
+        tick(db, reader, ses, RUN, batch, T + 2 * HOUR)
+    assert statuses(db) == ["pending"]
+
+
+def test_only_the_refused_email_is_taken_back(ctx):
+    db, reader, _ses, batch = ctx
+    aid = db.execute("SELECT aid FROM members").fetchone()[0]
+    others = [(aid, 1, T, "accepted", "mid-1", "x"), ("another", 3, T, "accepted", "mid-2", "x")]
+    db.executemany("INSERT INTO delivery VALUES (?,?,?,?,?,?)", others)
+    _wire, ses = sending(range(2, 6))
+    with pytest.raises(mailing.NotSent):
+        tick(db, reader, ses, RUN, batch, T + 6 * DAY)
+    assert [tuple(row) for row in db.execute("SELECT * FROM delivery ORDER BY step")] == others
 
 
 @pytest.mark.parametrize("name", ["GetSuppressedDestination", "GetContact"])

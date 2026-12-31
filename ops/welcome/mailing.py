@@ -23,10 +23,11 @@ if TEST_TO and not re.fullmatch(r"[a-z0-9][a-z0-9._+-]*@nytex\.com", TEST_TO):
 CONFIG = "trustedrouter-welcome"
 LIST = "trustedrouter-marketing"
 EXPERIMENT = "welcome-v1"
-# SES answers about one lookup of a subscriber a second, and a tick makes two for
-# each email. A lookup changes nothing, so one that is throttled is asked again;
-# a send never is.
-RETRY_LOOKUP = (1, 2, 4)
+# SES answers about one call of a kind a second and refuses what is over that. The
+# client makes one attempt for each call (connect), so a refused one has done
+# nothing, and is asked again, a send too. Any other failure may have come after
+# SES did as asked: that is never asked again.
+RETRY_REFUSED = (1, 2, 4)
 UNSUB = "{{amazonSESUnsubscribeUrl}}"
 POSTAL = "Lore Hex Corp, 1111 Brickell Ave, FL 10, Miami, FL 33131"
 FILES = {
@@ -35,6 +36,10 @@ FILES = {
     3: ("email-3-where-your-prompts-go.html", "Where your prompts go", 1),
     4: ("email-4-after-first-purchase.html", "Thanks for adding credit", 1),
 }
+
+
+class NotSent(RuntimeError):
+    """SES refused the email every time it was asked: none has gone out."""
 
 
 def require(ok, message):
@@ -261,23 +266,23 @@ def preflight(ses):
     ses.get_contact_list(ContactListName=LIST)
 
 
-def lookup(ses, ask, **what):
-    for backoff in RETRY_LOOKUP:
+def ask(ses, call, **what):
+    for backoff in RETRY_REFUSED:
         try:
-            return ask(**what)
+            return call(**what)
         except ses.exceptions.TooManyRequestsException:
             time.sleep(backoff)
-    return ask(**what)
+    return call(**what)
 
 
 def eligible(ses, address, *, allow_new=False):
     try:
-        lookup(ses, ses.get_suppressed_destination, EmailAddress=address)
+        ask(ses, ses.get_suppressed_destination, EmailAddress=address)
         return False
     except ses.exceptions.NotFoundException:
         pass
     try:
-        entry = lookup(ses, ses.get_contact, ContactListName=LIST, EmailAddress=address)
+        entry = ask(ses, ses.get_contact, ContactListName=LIST, EmailAddress=address)
     except ses.exceptions.NotFoundException:
         return allow_new
     return not entry.get("UnsubscribeAll") and not any(
@@ -294,13 +299,20 @@ def deliver(ses, address, message):
         "sender/list mismatch",
     )
     # The sender is normally paused. Only one worker may hold the lock.
+    switch = ses.put_configuration_set_sending_options
     try:
-        ses.put_configuration_set_sending_options(ConfigurationSetName=CONFIG, SendingEnabled=True)
-        return ses.send_email(Destination={"ToAddresses": [address]}, **message)["MessageId"]
+        try:
+            ask(ses, switch, ConfigurationSetName=CONFIG, SendingEnabled=True)
+            return ask(ses, ses.send_email, Destination={"ToAddresses": [address]}, **message)[
+                "MessageId"
+            ]
+        except ses.exceptions.TooManyRequestsException:
+            raise NotSent("SES refused the email") from None
     finally:
-        ses.put_configuration_set_sending_options(ConfigurationSetName=CONFIG, SendingEnabled=False)
+        # A refusal here says nothing of the email, which may be out: it is no NotSent.
+        ask(ses, switch, ConfigurationSetName=CONFIG, SendingEnabled=False)
         require(
-            not ses.get_configuration_set(ConfigurationSetName=CONFIG)["SendingOptions"][
+            not ask(ses, ses.get_configuration_set, ConfigurationSetName=CONFIG)["SendingOptions"][
                 "SendingEnabled"
             ],
             "CRITICAL: check welcome sender pause",

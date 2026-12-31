@@ -26,6 +26,7 @@ from mailing import (
     FILES,
     REPLY,
     TEST_TO,
+    NotSent,
     connect,
     deliver,
     eligible,
@@ -124,7 +125,15 @@ def send_once(db, ses, aid, step, address, msg, now, *, checkpoint=None):
     # Remote jobs must win the generation race and persist the intent before SES.
     if checkpoint:
         checkpoint(db)
-    mid = deliver(ses, address, msg)
+    try:
+        mid = deliver(ses, address, msg)
+    except NotSent:
+        # Nothing to reconcile: the intent is taken back, and a later run sends the email.
+        with db:
+            db.execute("DELETE FROM delivery WHERE aid=? AND step=?", (aid, step))
+        if checkpoint:
+            checkpoint(db)
+        raise
     with db:
         db.execute(
             "UPDATE delivery SET status='accepted', message_id=? WHERE aid=? AND step=?",

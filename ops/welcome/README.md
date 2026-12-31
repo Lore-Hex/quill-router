@@ -93,9 +93,13 @@ Ledger writes are spaced about a second apart and a `429` from Cloud Storage is
 retried a few times; a `429` stores nothing, and the generation check still
 guards the retry. Any other write failure stops the run as before.
 
-SES throttles its two lookups of a subscriber (the suppression list and the
-contact) at about one a second. A throttled lookup is asked again after 1, 2
-and 4 seconds, then the run stops before the send. A send is never repeated.
+SES throttles its calls, the two lookups of a subscriber (the suppression list
+and the contact) at about one a second. The client makes one attempt for each
+call, so a call refused with `TooManyRequestsException` has done nothing: it is
+asked again after 1, 2 and 4 seconds, the send too. A lookup that stays refused
+stops the run before the send. A send that stays refused has not gone out: the
+run takes its intent back and stops, and a later run sends the email. Any other
+failure of a send may have come after SES accepted it, and is never repeated.
 
 A run starts on no further member after two minutes, and the next one goes on
 from there: the task is stopped after 270 seconds, and a send must not be cut off.
@@ -109,14 +113,16 @@ next tick raises nothing.
 
 ### Reconciling a pending send
 
-Done once, on 2026-12-28, for a send of 2026-12-25 whose second ledger write
-was refused with `429`:
+Done on 2026-12-28, for a send of 2026-12-25 whose second ledger write was
+refused with `429`, and on 2026-12-31, for a send that SES itself had refused
+(since then the job takes such an intent back by itself):
 
 1. Pause the scheduler and wait for the running execution to end.
 2. Read the pending `delivery` row from a copy of `live.sqlite`.
 3. Create an SES message-insights export for the minutes around its `ts`. The
    message whose ID is not in the ledger, with the matching step's subject, is
    the pending send. No such message means SES never accepted it.
-4. If it was accepted, set that row to `accepted` with the message ID and
-   upload with `ifGenerationMatch` set to the generation you read.
+4. If it was accepted, set that row to `accepted` with the message ID. If SES
+   never accepted it, delete that row alone, and a later run sends the email.
+   Upload with `ifGenerationMatch` set to the generation you read.
 5. Resume the scheduler and check the next run's log line.
