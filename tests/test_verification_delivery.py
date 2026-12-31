@@ -10,6 +10,7 @@ email, SMS itself) is unreachable until one is.
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,6 +22,13 @@ from trusted_router.services import notify as notify_module
 from trusted_router.services.notify import send_verification_code, spoken_code
 from trusted_router.services.telephony import TelephonyResult
 from trusted_router.storage import STORE
+
+
+@pytest.fixture(autouse=True)
+def _still_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A code lives ten minutes: a runner that is held up may not end it.
+    now = phone_verification.utcnow()
+    monkeypatch.setattr(phone_verification, "utcnow", lambda: now)
 
 
 def _settings(**overrides) -> Settings:
@@ -221,7 +229,7 @@ class TestSettingsRoutes:
 
     def test_a_wrong_code_does_not_verify(self, client, user_headers, monkeypatch) -> None:
         fake = _Telephony()
-        monkeypatch.setattr(phone_verification, "new_code", lambda: "619164")
+        monkeypatch.setattr(phone_verification, "secrets", SimpleNamespace(randbelow=lambda _below: 619_164))
         monkeypatch.setattr(notify_module, "get_telephony_service", lambda s: fake)
         client.post(
             "/notify/phone/start",

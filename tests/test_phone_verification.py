@@ -8,11 +8,19 @@ assumed.
 from __future__ import annotations
 
 import datetime as dt
+from types import SimpleNamespace
 
 import pytest
 
 from trusted_router import phone_verification as pv
 from trusted_router.storage_models import User, utcnow
+
+
+@pytest.fixture(autouse=True)
+def _still_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A code lives ten minutes: a runner that is held up may not end it.
+    now = utcnow()
+    monkeypatch.setattr(pv, "utcnow", lambda: now)
 
 
 def _user() -> User:
@@ -79,12 +87,11 @@ class TestRegionalPolicy:
 
 class TestVerification:
     @pytest.fixture(autouse=True)
-    def _known_codes(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Drawn at random, a code can be the wrong one that a test sends, equal the
-        # code before it, or stand in its own salt by chance.
-        codes = iter(("619164", "274350"))
-        monkeypatch.setattr(pv, "new_code", lambda: next(codes))
-        monkeypatch.setattr(pv, "new_hash_salt", lambda: "ab" * 32)
+    def _known_draws(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # By chance a random code can be the wrong one that a test sends, or equal
+        # the code before it. Only the draw is fixed: new_code still makes the code.
+        draws = iter((619_164, 274_350))
+        monkeypatch.setattr(pv, "secrets", SimpleNamespace(randbelow=lambda _below: next(draws)))
 
     def test_a_pending_number_is_not_reachable(self) -> None:
         # Otherwise "start verification" would itself be a way to send someone
@@ -117,9 +124,10 @@ class TestVerification:
         assert user.pending_phone is None
         assert user.phone_code_hash is None
 
-    def test_the_code_is_not_stored_in_the_clear(self) -> None:
+    def test_the_code_is_not_stored_in_the_clear(self, monkeypatch) -> None:
         # A leaked database must not hand over the ability to verify someone
-        # else's phone.
+        # else's phone. A random salt can hold the six digits by chance.
+        monkeypatch.setattr(pv, "new_hash_salt", lambda: "ab" * 32)
         user = _user()
         code = pv.begin(user, "+13059511381")
 
@@ -160,7 +168,7 @@ class TestVerification:
     def test_an_expired_code_is_refused_and_cleared(self) -> None:
         user = _user()
         code = pv.begin(user, "+13059511381")
-        later = utcnow() + dt.timedelta(seconds=pv.CODE_TTL_SECONDS + 1)
+        later = pv.utcnow() + dt.timedelta(seconds=pv.CODE_TTL_SECONDS + 1)
 
         result = pv.confirm(user, code, now=later)
 
@@ -199,7 +207,7 @@ class TestResendFloor:
     def test_resend_allowed_after_the_floor(self) -> None:
         user = _user()
         pv.begin(user, "+13059511381")
-        later = utcnow() + dt.timedelta(seconds=pv.RESEND_FLOOR_SECONDS + 1)
+        later = pv.utcnow() + dt.timedelta(seconds=pv.RESEND_FLOOR_SECONDS + 1)
 
         allowed, wait = pv.can_resend(user, now=later)
 

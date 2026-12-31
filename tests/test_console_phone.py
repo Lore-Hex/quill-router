@@ -7,6 +7,8 @@ went looking for it in the console and found nothing.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -51,6 +53,13 @@ def _signed_in_client(settings: Settings) -> TestClient:
     client.cookies.set("tr_session", raw_session)
     client.follow_redirects = False
     return client
+
+
+@pytest.fixture(autouse=True)
+def _still_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A code lives ten minutes: a runner that is held up may not end it.
+    now = phone_verification.utcnow()
+    monkeypatch.setattr(phone_verification, "utcnow", lambda: now)
 
 
 @pytest.fixture
@@ -161,7 +170,7 @@ class TestVerifying:
         assert 'href="/console/account/verification?error=identity_required">identity verification</a>' in page.text
 
     def test_a_wrong_code_does_not_verify(self, client, carrier, monkeypatch) -> None:
-        monkeypatch.setattr(phone_verification, "new_code", lambda: "619164")
+        monkeypatch.setattr(phone_verification, "secrets", SimpleNamespace(randbelow=lambda _below: 619_164))
         client.post(
             "/console/settings/phone/start",
             headers={"Origin": "http://testserver"},
@@ -322,7 +331,6 @@ class TestCancellation:
         import datetime as dt
 
         from trusted_router import phone_verification as pv
-        from trusted_router.storage_models import utcnow
 
         client.post(
             "/console/settings/phone/start",
@@ -333,7 +341,7 @@ class TestCancellation:
         assert cancelled.status_code == 303
         assert _user().pending_phone is None
 
-        later = utcnow() + dt.timedelta(seconds=pv.RESEND_FLOOR_SECONDS + 1)
+        later = pv.utcnow() + dt.timedelta(seconds=pv.RESEND_FLOOR_SECONDS + 1)
         monkeypatch.setattr(pv, "utcnow", lambda: later)
         restarted = client.post(
             "/console/settings/phone/start",
@@ -439,11 +447,10 @@ def test_blocked_pending_can_cancel_or_replace_with_us_number(client, carrier) -
     import datetime as dt
 
     from trusted_router import phone_verification as pv
-    from trusted_router.storage_models import utcnow
 
     user = _user()
     # Simulate an older staged number whose identity approval no longer holds.
-    pv.begin(user, "+13059511381", now=utcnow() - dt.timedelta(minutes=2))
+    pv.begin(user, "+13059511381", now=pv.utcnow() - dt.timedelta(minutes=2))
     user.pending_phone = "+18761234567"
     # The memory backend exposes this stored record directly.
     assert _user().pending_phone == "+18761234567"
@@ -477,8 +484,6 @@ def test_console_legacy_unicode_confirm_shows_number_error(client) -> None:
 def test_round3_refused_submit_preserves_live_pending_form(client, carrier, pending) -> None:
     import datetime as dt
 
-    from trusted_router.storage_models import utcnow
-
     started = client.post(
         "/console/settings/phone/start",
         headers={"Origin": "http://testserver"},
@@ -486,7 +491,7 @@ def test_round3_refused_submit_preserves_live_pending_form(client, carrier, pend
     )
     assert "sent=voice" in started.headers["location"]
     # Past the resend floor, but well inside the ten-minute code lifetime.
-    _user().phone_code_sent_at = (utcnow() - dt.timedelta(seconds=61)).isoformat()
+    _user().phone_code_sent_at = (phone_verification.utcnow() - dt.timedelta(seconds=61)).isoformat()
     response = client.post(
         "/console/settings/phone/start",
         headers={"Origin": "http://testserver"},
@@ -573,15 +578,13 @@ def test_round3_verified_phone_ignores_refused_attempt(client) -> None:
 def test_round4_confirm_then_remove_renders_clean_state(client, carrier, page) -> None:
     import datetime as dt
 
-    from trusted_router.storage_models import utcnow
-
     started = client.post(
         "/console/settings/phone/start",
         headers={"Origin": "http://testserver"},
         data={"phone": "+14165550123", "sms_consent": "yes"},
     )
     assert "sent=voice" in started.headers["location"]
-    _user().phone_code_sent_at = (utcnow() - dt.timedelta(seconds=61)).isoformat()
+    _user().phone_code_sent_at = (phone_verification.utcnow() - dt.timedelta(seconds=61)).isoformat()
     refused = client.post(
         "/console/settings/phone/start",
         headers={"Origin": "http://testserver"},
