@@ -17,6 +17,7 @@ from scripts.pricing.base import (
     guard_manifest_prune,
     reconcile_manifest_tombstones,
 )
+from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.provider_manifest_policy import (
     UNSERVED_ROUTE_HELD_AT_FIELD,
     UNSERVED_ROUTE_HOLD_REASON,
@@ -271,6 +272,11 @@ def require_kept_tiers(before: list[Any], after: list[Any], *, by_hand: bool = F
         raise ValueError("manifest writer dropped the long-prompt price of " + ", ".join(lost))
 
 
+_PRICE_FIELDS = (
+    "input_token_price_per_m", "output_token_price_per_m", "cached_input_token_price_per_m", "price_tiers",
+)
+
+
 def write_discovered_chat_manifest(
     result: ProviderPricingResult,
     *,
@@ -347,44 +353,59 @@ def write_discovered_chat_manifest(
             elif existing is not None and existing.get("routable_reason") == CANARY_FAILED_REASON:
                 row.update(routable=False, routable_reason=CANARY_FAILED_REASON)
 
+        # A route that has retired keeps the last price it was sold at, whatever
+        # is quoted since: a request authorized before the date can still settle.
+        keeps_last_price = (
+            existing is not None
+            and existing.get("input_token_price_per_m") is not None
+            and provider_model_retired(manifest_path.stem, model_id, str(row.get("upstream_id") or model_id))
+        )
+        if existing is not None and keeps_last_price:
+            # Some adapters put a price in the discovered row itself.
+            for field in _PRICE_FIELDS:
+                row.pop(field, None)
+                if field in existing:
+                    row[field] = existing[field]
         price = result.prices.get(model_id)
         if price is not None:
             if row.get("routable_reason") == "price-unavailable":
                 row.pop("routable", None)
                 row.pop("routable_reason", None)
-            tier = price.tiers[0]
-            row["input_token_price_per_m"] = tier.prompt_micro_per_m
-            row["output_token_price_per_m"] = tier.completion_micro_per_m
-            if tier.prompt_cached_micro_per_m is None:
-                row.pop("cached_input_token_price_per_m", None)
-            else:
-                row["cached_input_token_price_per_m"] = tier.prompt_cached_micro_per_m
-            if len(price.tiers) == 1:
-                row.pop("price_tiers", None)
-            else:
-                row["price_tiers"] = [
-                    {
-                        "max_prompt_tokens": price_tier.max_prompt_tokens,
-                        "input_token_price_per_m": price_tier.prompt_micro_per_m,
-                        "output_token_price_per_m": price_tier.completion_micro_per_m,
-                        **(
-                            {
-                                "cached_input_token_price_per_m": (
-                                    price_tier.prompt_cached_micro_per_m
-                                )
-                            }
-                            if price_tier.prompt_cached_micro_per_m is not None
-                            else {}
-                        ),
-                    }
-                    for price_tier in price.tiers
-                ]
+            if not keeps_last_price:
+                tier = price.tiers[0]
+                row["input_token_price_per_m"] = tier.prompt_micro_per_m
+                row["output_token_price_per_m"] = tier.completion_micro_per_m
+                if tier.prompt_cached_micro_per_m is None:
+                    row.pop("cached_input_token_price_per_m", None)
+                else:
+                    row["cached_input_token_price_per_m"] = tier.prompt_cached_micro_per_m
+                if len(price.tiers) == 1:
+                    row.pop("price_tiers", None)
+                else:
+                    row["price_tiers"] = [
+                        {
+                            "max_prompt_tokens": price_tier.max_prompt_tokens,
+                            "input_token_price_per_m": price_tier.prompt_micro_per_m,
+                            "output_token_price_per_m": price_tier.completion_micro_per_m,
+                            **(
+                                {
+                                    "cached_input_token_price_per_m": (
+                                        price_tier.prompt_cached_micro_per_m
+                                    )
+                                }
+                                if price_tier.prompt_cached_micro_per_m is not None
+                                else {}
+                            ),
+                        }
+                        for price_tier in price.tiers
+                    ]
             updated.append(model_id)
         else:
-            row.pop("input_token_price_per_m", None)
-            row.pop("output_token_price_per_m", None)
-            row.pop("cached_input_token_price_per_m", None)
-            row.pop("price_tiers", None)
+            if not keeps_last_price:
+                row.pop("input_token_price_per_m", None)
+                row.pop("output_token_price_per_m", None)
+                row.pop("cached_input_token_price_per_m", None)
+                row.pop("price_tiers", None)
             fixed_image = (qualified_fixed_image_prices or {}).get(model_id)
             if (fixed_image and discovered.get("model_type") == "image" and discovered.get("endpoints") == ["images"]
                     and discovered.get("fixed_output_price_microdollars") == fixed_image

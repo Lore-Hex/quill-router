@@ -972,11 +972,17 @@ def test_refresh_after_the_cutover_republishes_discount_rows_at_the_approved_tar
     # 2026-11-12: the 00:37Z refresh priced s1-pro/s1-pro-2 from the new-account
     # list (38000 -> 97000, an unapproved x2.55 spike), so the gate held the
     # provider and kept the expired discount rows: four routes went dark.
-    from datetime import date
+    from datetime import UTC, date, datetime
+    from functools import partial
 
     from scripts import check_price_spike
+    from scripts.pricing import manifest
     from scripts.pricing.providers import _system1models
 
+    # That day none of these had retired; a retired one keeps its last price.
+    monkeypatch.setattr(manifest, "provider_model_retired", partial(
+        manifest.provider_model_retired, at=datetime(2026, 11, 12, 0, 37, tzinfo=UTC),
+    ))
     natives = ("s1-fast", "s1-pro", "s1-pro-2", "s1-pro-3")
     adapter = System1Catalog(tier)
     before_dir, after_dir = tmp_path / "before", tmp_path / "after"

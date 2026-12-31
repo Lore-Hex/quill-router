@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from typing import Any
 
 from trusted_router import provider_contracts, refreshed_data, tencent_media
@@ -1321,14 +1321,69 @@ def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> 
     )
 
 
+def _decision_row_as_sold(row: dict[str, Any]) -> dict[str, Any] | None:
+    """A held decision row at the prices kept for settlement, or None if it has none."""
+    old_prices = row.get("settlement_prices")
+    if (
+        row.get("routable") is not False
+        or row.get("model_type") != "decision"
+        or not isinstance(old_prices, dict)
+        or set(old_prices) != {"input_token_price_per_m", "output_token_price_per_m"}
+    ):
+        return None
+    return {
+        **row, **old_prices, "routable": True,
+        "decision_contract_hold": None, "decision_image_input_price_per_m": None,
+    }
+
+
+def _stopped_selling_before_retirement(route: tuple[str, str, str], row: dict[str, Any]) -> bool:
+    if row.get("routable") is not False:
+        return False
+    if row.get("routable_reason") == "price-unavailable":
+        # The refresh leaves a price on such a row only once its route has retired.
+        return False
+    if row.get("routable_reason") != "delisted-upstream":
+        return True
+    try:
+        gone = date.fromisoformat(str(row.get("missing_since")))
+    except ValueError:
+        return False
+    return not provider_model_retired(*route, at=datetime.combine(gone, time.max, tzinfo=UTC))
+
+
+def _as_before_retirement(
+    provider_slug: str, row: dict[str, Any], *, ended_by: datetime, held: bool | None = None,
+) -> dict[str, Any] | None:
+    """A manifest row whose route had retired by then, as it was while sold, else
+    None. Its provider delists it soon after the date, which changes no price
+    that it was sold at. A row that the parsers would raise on is left out.
+
+    held, unless None, takes only the rows that no longer sold when the date came
+    (True), or only the others (False)."""
+    model_id = row.get("id")
+    if not isinstance(model_id, str) or not isinstance(row.get("endpoints"), list) or not _numbers_are_readable(row):
+        return None
+    route = (provider_slug, model_id, str(row.get("upstream_id") or model_id))
+    if not provider_model_retired(*route, at=ended_by):
+        return None
+    if held is not None and held is not _stopped_selling_before_retirement(route, row):
+        return None
+    return _decision_row_as_sold(row) or {**row, "routable": True, "routable_reason": None}
+
+
 def _supplemental_provider_models_and_endpoints(
-    *, at: datetime | None = None, held_decisions_only: bool = False,
+    *, at: datetime | None = None, held_decisions_only: bool = False, ended_by: datetime | None = None,
+    ended_held: bool | None = None,
     delisted: dict[str, tuple[Model, ModelEndpoint]] | None = None,
     held: dict[str, tuple[Model, ModelEndpoint]] | None = None,
 ) -> tuple[
     dict[str, Model], dict[str, ModelEndpoint]
 ]:
-    """Read provider-native model manifests for providers whose live API
+    """With ended_by, only the routes that had retired by then, as they were sold
+    (ended_held: see _as_before_retirement).
+
+    Read provider-native model manifests for providers whose live API
     lists more routes than OpenRouter's endpoint feed. These manifests
     preserve exact upstream model IDs and authoritative downstream prices, so
     the control plane can authorize routes the attested gateway can actually
@@ -1474,21 +1529,16 @@ def _supplemental_provider_models_and_endpoints(
         for raw_model in raw_models:
             if not isinstance(raw_model, dict):
                 continue
+            if ended_by is not None:
+                raw_model = _as_before_retirement(provider_slug, raw_model, ended_by=ended_by, held=ended_held)
+                if raw_model is None:
+                    continue
             if held_decisions_only:
                 # Separate settlement-only inventory. A failed canary or new
                 # billing contract must not strand already-authorized calls.
-                old_prices = raw_model.get("settlement_prices")
-                if (
-                    raw_model.get("routable") is not False
-                    or raw_model.get("model_type") != "decision"
-                    or not isinstance(old_prices, dict)
-                    or set(old_prices) != {"input_token_price_per_m", "output_token_price_per_m"}
-                ):
+                raw_model = _decision_row_as_sold(raw_model)
+                if raw_model is None:
                     continue
-                raw_model = {
-                    **raw_model, **old_prices, "routable": True,
-                    "decision_contract_hold": None, "decision_image_input_price_per_m": None,
-                }
             # Use the same tariff parser on both sides of a rolling delisting.
             # Archived routes never contribute to the public models or endpoints.
             # An operator's listed hold archives the row too. The listing itself
@@ -1497,7 +1547,7 @@ def _supplemental_provider_models_and_endpoints(
             operator_listed = isinstance(raw_model.get("id"), str) and (
                 (provider_slug, raw_model["id"]) in provider_contracts.OPERATOR_HELD_PROVIDER_MODELS
             )
-            archive = operator_listed or raw_model.get("routable") is False
+            archive = ended_by is None and (operator_listed or raw_model.get("routable") is False)
             archived_routes = None
             if archive and provider_slug in GATEWAY_PREPAID_PROVIDER_SLUGS:
                 if not operator_listed and _retained_chat_tariff(raw_model):
@@ -2089,8 +2139,9 @@ def _embedding_models() -> dict[str, Model]:
     return models
 
 
-def _rerank_models() -> dict[str, Model]:
-    """Load priced rerank metadata for providers with rerank enabled."""
+def _rerank_models(*, ended_by: datetime | None = None) -> dict[str, Model]:
+    """Load priced rerank metadata for providers with rerank enabled. With
+    ended_by, only the routes that had retired by then, as they were sold."""
     models: dict[str, Model] = {}
     for path in sorted(_PROVIDER_MODELS_DIR.glob("*.json")):
         provider_slug = path.stem
@@ -2106,6 +2157,8 @@ def _rerank_models() -> dict[str, Model]:
             continue
         price_scale = _provider_manifest_price_scale(raw)
         for row in rows:
+            if ended_by is not None and isinstance(row, dict):
+                row = _as_before_retirement(provider_slug, row, ended_by=ended_by)
             if (
                 not isinstance(row, dict)
                 or row.get("routable") is False
