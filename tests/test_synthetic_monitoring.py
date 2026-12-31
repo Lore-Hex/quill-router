@@ -4315,6 +4315,44 @@ _NON_BUDGET_FAILURES = [
         "probe_config_error", "unsupported", id="http_400",
     ),
     pytest.param(
+        _json_response(408, {"error": {"type": "invalid_request_error", "code": 408, "message": "engine stream timed out"}}),
+        "provider_timeout", "error", id="provider_408",
+    ),
+    pytest.param(
+        _json_response(408, {"error": {"type": "invalid_request_error", "code": "1001", "message": "timed out"}}),
+        "provider_timeout", "error", id="provider_408_private_code",
+    ),
+    pytest.param(
+        _json_response(408, {"error": {"type": "provider_error", "source": "provider", "message": "timed out"}}),
+        "provider_timeout", "error", id="provider_408_generic",
+    ),
+    pytest.param(
+        _json_response(408, {"error": {
+            "type": "provider_error", "source": "provider", "message": "Request timed out during planned maintenance",
+        }}),
+        "provider_timeout", "error", id="provider_408_maintenance",
+    ),
+    pytest.param(
+        lambda _request: httpx.Response(200, content=(
+            b'data: {"error":{"type":"invalid_request_error","status_code":400,"code":408,"message":"bad field"}}\n\n'
+        )),
+        "probe_config_error", "unsupported", id="sse_400_private_code_408",
+    ),
+    pytest.param(
+        _json_response(400, {"error": {"type": "invalid_request_error", "code": 408, "message": "messages: field required"}}),
+        "probe_config_error", "unsupported", id="http_400_private_code_408",
+    ),
+    pytest.param(
+        lambda _request: httpx.Response(200, content=(
+            b'data: {"error":{"type":"invalid_request_error","code":408,"message":"engine stream timed out"}}\n\n'
+        )),
+        "provider_timeout", "error", id="sse_provider_408",
+    ),
+    pytest.param(
+        _json_response(408, {"error": {"type": "bad_request", "source": "router", "message": "Request body timed out"}}),
+        "probe_config_error", "unsupported", id="router_408",
+    ),
+    pytest.param(
         _json_response(
             402,
             {"error": {"message": "Insufficient balance", "type": "provider_error",
@@ -5442,7 +5480,10 @@ def test_the_dead_route_report_needs_proof_that_only_this_route_is_dead(
     ([("unsupported", "provider_auth_config", 401, 0)] * 20, ["configuration"]),
     ([("error", "provider_error", 503, hour) for hour in range(6)], ["availability"]),
     ([("unsupported", "provider_funding", 402, 0)], []),
-], ids=["recovered", "funding-burst", "configuration", "refused-key", "outage", "one-402"])
+    # A provider's own 408s: a burst may pass, hours of them are an outage.
+    ([("error", "provider_timeout", 408, 0)] * 6, []),
+    ([("error", "provider_timeout", 408, hour) for hour in range(6)], ["availability"]),
+], ids=["recovered", "funding-burst", "configuration", "refused-key", "outage", "one-402", "408-burst", "408-outage"])
 @pytest.mark.parametrize("old", [
     ("unsupported", "provider_funding", 402), ("unsupported", "probe_config_error", 400),
     ("error", "provider_error", 400), ("error", "provider_error", 503), ("success", None, None),
@@ -6678,3 +6719,18 @@ def test_daily_history_is_the_status_pages_daily_list_for_the_router_core(monkey
     days = [{"date": "2026-12-24", "uptime_percent": 99.9}]
     monkeypatch.setattr(status, "status_snapshot", lambda samples, *, rollups: {"daily": days, "monthly": []})
     assert history_payload([], "daily") == {"window": "daily", "scope": status.ROUTER_CORE_SLO_ID, "data": days}
+
+
+@pytest.mark.asyncio
+async def test_a_provider_408_is_stored_and_counted_as_its_timeout() -> None:
+    from trusted_router.provider_reliability import FailureClass, classify_provider_failure
+
+    sample = await _rotation_probe_with_handler(_json_response(
+        408, {"error": {"type": "invalid_request_error", "code": "400", "message": "timed out"}},
+    ))
+    assert (sample.error_type, sample.error_status) == ("provider_timeout", 408)
+    counted = classify_provider_failure(
+        status=sample.status, error_type=sample.error_type, error_status=sample.error_status,
+        error_message="timed out",
+    )
+    assert counted.failure_class is FailureClass.PROVIDER_TIMEOUT
