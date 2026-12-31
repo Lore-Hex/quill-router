@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +79,30 @@ def test_every_dated_retirement_keeps_its_price_for_settlement_only() -> None:
     assert len(retiring) > 20
     assert not retiring.keys() & after["sold"].keys()
     assert {key: after["kept"].get(key) for key in retiring} == retiring
+
+
+# The refresh drops a retired route from the snapshot, and no manifest has these.
+# They need an archive of their own before 2027-04-30.
+_ONLY_IN_THE_SNAPSHOT = {
+    "mistralai/mistral-large-2512@mistral/prepaid", "mistralai/mistral-large-2512@mistral/byok",
+}
+
+
+def test_no_other_dated_route_is_lost_when_the_refresh_drops_it_from_the_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    end = latest_scheduled_cutover()
+    snapshot = catalog_registry._ingested_models_and_endpoints(at=datetime.min.replace(tzinfo=UTC))[1]
+    retiring = {
+        key for key, each in snapshot.items()
+        if key in catalog.MODEL_ENDPOINTS
+        and provider_lifecycle.provider_model_retired(each.provider, each.model_id, each.upstream_id, at=end)
+    }
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
+    monkeypatch.setattr(catalog_registry, "CATALOG_RESOLVED_AT", end)
+    monkeypatch.setattr(catalog_registry, "_ingested_models_and_endpoints", lambda **_: ({}, {}))
+    catalog_registry._archive_retired_catalog_rows()
+    assert retiring - catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES.keys() <= _ONLY_IN_THE_SNAPSHOT
 
 
 def _retired_routes(directory: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
