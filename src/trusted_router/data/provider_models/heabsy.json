@@ -659,8 +659,7 @@
       "status": 1,
       "id": "heabsy/gemini-4-argon",
       "upstream_id": "gemini-4-argon",
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "context_length": 1048576,
       "supported_parameters": [
         "max_tokens"
@@ -1148,7 +1147,7 @@
       "id": "heabsy/hy4-preview",
       "upstream_id": "hy4-preview",
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "context_length": 1048576,
       "supported_parameters": [
         "max_tokens"
@@ -2117,7 +2116,7 @@
   ],
   "source": "https://api.heabsy.com/v1/models",
   "pricing_source": "https://heabsy.com/models",
-  "generated_at": "2026-12-30T23:02:36Z",
+  "generated_at": "2026-12-31T00:56:13Z",
   "price_scale": "microdollars_per_million",
   "model_count": 112
 }

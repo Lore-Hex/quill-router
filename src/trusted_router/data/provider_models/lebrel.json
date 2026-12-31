@@ -278,7 +278,7 @@
   ],
   "source": "https://attested.lebrel.ai/v1/models",
   "pricing_source": "https://lebrel.ai/pricing",
-  "generated_at": "2026-12-30T22:53:53Z",
+  "generated_at": "2026-12-31T00:55:41Z",
   "price_scale": "microdollars_per_million",
   "model_count": 11
 }
