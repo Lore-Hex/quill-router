@@ -82,7 +82,7 @@
       "id": "heabsy/claude-opus-5",
       "upstream_id": "claude-opus-5",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/claude-opus-5.5",
@@ -95,7 +95,7 @@
       "id": "heabsy/claude-opus-5.5",
       "upstream_id": "claude-opus-5.5",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/claude-sonnet-5",
@@ -108,7 +108,7 @@
       "id": "heabsy/claude-sonnet-5",
       "upstream_id": "claude-sonnet-5",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/claude-sonnet-5.5",
@@ -121,20 +121,32 @@
       "id": "heabsy/claude-sonnet-5.5",
       "upstream_id": "claude-sonnet-5.5",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "heabsy/cyberheabsy",
+      "display_name": "CyberHeabsy",
       "title": "cyberheabsy",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/cyberheabsy",
       "upstream_id": "cyberheabsy",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 4500000,
+      "cached_input_token_price_per_m": 270000
     },
     {
       "display_name": "heabsy/dealignai--qwen4-35b-a3b-abliterated",
@@ -301,7 +313,7 @@
       "id": "heabsy/deepseek-v3.2",
       "upstream_id": "deepseek-v3.2",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/deepseek-v4-flash",
@@ -314,7 +326,7 @@
       "id": "heabsy/deepseek-v4-flash",
       "upstream_id": "deepseek-v4-flash",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/deepseek-v4-pro",
@@ -327,7 +339,7 @@
       "id": "heabsy/deepseek-v4-pro",
       "upstream_id": "deepseek-v4-pro",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/deepseek-v4.1-flash",
@@ -340,7 +352,7 @@
       "id": "heabsy/deepseek-v4.1-flash",
       "upstream_id": "deepseek-v4.1-flash",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/deepseek-v4.1-flash-1017",
@@ -353,33 +365,57 @@
       "id": "heabsy/deepseek-v4.1-flash-1017",
       "upstream_id": "deepseek-v4.1-flash-1017",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "heabsy/deepseek-v4.1-flash-1017-unc",
+      "display_name": "DeepSeek V4.1 Flash 1017 Uncensored",
       "title": "deepseek-v4.1-flash-1017-unc",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/deepseek-v4.1-flash-1017-unc",
       "upstream_id": "deepseek-v4.1-flash-1017-unc",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1400000,
+      "cached_input_token_price_per_m": 40000
     },
     {
-      "display_name": "heabsy/deepseek-v4.1-flash-1017-unc-fast",
+      "display_name": "DeepSeek V4.1 Flash 1017 Uncensored Fast by Heabsy",
       "title": "deepseek-v4.1-flash-1017-unc-fast",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/deepseek-v4.1-flash-1017-unc-fast",
       "upstream_id": "deepseek-v4.1-flash-1017-unc-fast",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 1750000,
+      "cached_input_token_price_per_m": 50000
     },
     {
       "display_name": "heabsy/deepseek-v4.1-flash-1214",
@@ -392,7 +428,7 @@
       "id": "heabsy/deepseek-v4.1-flash-1214",
       "upstream_id": "deepseek-v4.1-flash-1214",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/deepseek-v4.1-flash-1214-abl",
@@ -409,17 +445,29 @@
       "unresolved_since": "2026-12-29"
     },
     {
-      "display_name": "heabsy/deepseek-v4.1-flash-1214-unc",
+      "display_name": "DeepSeek V4.1 Flash 1214 Uncensored",
       "title": "deepseek-v4.1-flash-1214-unc",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/deepseek-v4.1-flash-1214-unc",
       "upstream_id": "deepseek-v4.1-flash-1214-unc",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 990000,
+      "cached_input_token_price_per_m": 9000
     },
     {
       "display_name": "heabsy/deepseek-v4.1-flash-cloud",
@@ -432,20 +480,32 @@
       "id": "heabsy/deepseek-v4.1-flash-cloud",
       "upstream_id": "deepseek-v4.1-flash-cloud",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "heabsy/deepseek-v4.1-flash-unc",
+      "display_name": "DeepSeek V4.1 Flash Uncensored",
       "title": "deepseek-v4.1-flash-unc",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/deepseek-v4.1-flash-unc",
       "upstream_id": "deepseek-v4.1-flash-unc",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1400000,
+      "cached_input_token_price_per_m": 40000
     },
     {
       "display_name": "heabsy/gemini-4-argon",
@@ -458,7 +518,7 @@
       "id": "heabsy/gemini-4-argon",
       "upstream_id": "gemini-4-argon",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/glm-5.2",
@@ -471,7 +531,7 @@
       "id": "heabsy/glm-5.2",
       "upstream_id": "glm-5.2",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/glm-5.3",
@@ -484,7 +544,7 @@
       "id": "heabsy/glm-5.3",
       "upstream_id": "glm-5.3",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/glm-5.3-flash",
@@ -497,7 +557,7 @@
       "id": "heabsy/glm-5.3-flash",
       "upstream_id": "glm-5.3-flash",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/glm-5.3-uncensored",
@@ -510,7 +570,7 @@
       "id": "heabsy/glm-5.3-uncensored",
       "upstream_id": "glm-5.3-uncensored",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/glm-5.4-abliterated",
@@ -541,30 +601,54 @@
       "unresolved_since": "2026-12-29"
     },
     {
-      "display_name": "heabsy/glm53-flash-unc",
+      "display_name": "GLM 5.3 Flash Uncensored",
       "title": "glm53-flash-unc",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/glm53-flash-unc",
       "upstream_id": "glm53-flash-unc",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 2100000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 800100,
+      "cached_input_token_price_per_m": 64100
     },
     {
-      "display_name": "heabsy/glm53-flash-unc-fast",
+      "display_name": "GLM 5.3 Flash Uncensored Fast by Heabsy",
       "title": "glm53-flash-unc-fast",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/glm53-flash-unc-fast",
       "upstream_id": "glm53-flash-unc-fast",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 2100000,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 142900,
+      "output_token_price_per_m": 666700,
+      "cached_input_token_price_per_m": 57100
     },
     {
       "display_name": "heabsy/google--gemini-4-argon",
@@ -591,7 +675,7 @@
       "id": "heabsy/gpt-5.6-luna",
       "upstream_id": "gpt-5.6-luna",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/gpt-5.6-sol",
@@ -604,7 +688,7 @@
       "id": "heabsy/gpt-5.6-sol",
       "upstream_id": "gpt-5.6-sol",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/gpt-6-astra",
@@ -617,7 +701,7 @@
       "id": "heabsy/gpt-6-astra",
       "upstream_id": "gpt-6-astra",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/gpt-6-luna",
@@ -630,7 +714,7 @@
       "id": "heabsy/gpt-6-luna",
       "upstream_id": "gpt-6-luna",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/gpt-6-sol",
@@ -643,7 +727,7 @@
       "id": "heabsy/gpt-6-sol",
       "upstream_id": "gpt-6-sol",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/gpt-6.1-sol",
@@ -656,7 +740,7 @@
       "id": "heabsy/gpt-6.1-sol",
       "upstream_id": "gpt-6.1-sol",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/gpt-6.2-sol",
@@ -669,7 +753,7 @@
       "id": "heabsy/gpt-6.2-sol",
       "upstream_id": "gpt-6.2-sol",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/gpt-oss-120b",
@@ -682,7 +766,7 @@
       "id": "heabsy/gpt-oss-120b",
       "upstream_id": "gpt-oss-120b",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/heabsy--cyberheabsy",
@@ -765,7 +849,7 @@
       "id": "heabsy/hy4-preview",
       "upstream_id": "hy4-preview",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/kimi-k3",
@@ -778,7 +862,7 @@
       "id": "heabsy/kimi-k3",
       "upstream_id": "kimi-k3",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/kimi-k3.1-pro-abl",
@@ -791,7 +875,7 @@
       "id": "heabsy/kimi-k3.1-pro-abl",
       "upstream_id": "kimi-k3.1-pro-abl",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/kokoro-82m",
@@ -818,46 +902,82 @@
       "id": "heabsy/mimo-v2.6-pro",
       "upstream_id": "mimo-v2.6-pro",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "heabsy/mimo-v26-flash",
+      "display_name": "MiMo V2.6 Flash",
       "title": "mimo-v26-flash",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/mimo-v26-flash",
       "upstream_id": "mimo-v26-flash",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 1500000,
+      "cached_input_token_price_per_m": 200000
     },
     {
-      "display_name": "heabsy/mimo-v26-flash-abl",
+      "display_name": "MiMo V2.6 Flash Abliterated",
       "title": "mimo-v26-flash-abl",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/mimo-v26-flash-abl",
       "upstream_id": "mimo-v26-flash-abl",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 1500000,
+      "cached_input_token_price_per_m": 270000
     },
     {
-      "display_name": "heabsy/mimo-v26-flash-unc",
+      "display_name": "MiMo V2.6 Flash Uncensored",
       "title": "mimo-v26-flash-unc",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/mimo-v26-flash-unc",
       "upstream_id": "mimo-v26-flash-unc",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 462400,
+      "output_token_price_per_m": 1499900,
+      "cached_input_token_price_per_m": 147400
     },
     {
       "display_name": "heabsy/minimax--minimax-m3",
@@ -884,7 +1004,7 @@
       "id": "heabsy/minimax-m3",
       "upstream_id": "minimax-m3",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/moonshotai--kimi-k3",
@@ -1219,7 +1339,7 @@
       "id": "heabsy/qwen3.7-plus",
       "upstream_id": "qwen3.7-plus",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/qwen3.8-flash",
@@ -1232,7 +1352,7 @@
       "id": "heabsy/qwen3.8-flash",
       "upstream_id": "qwen3.8-flash",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
       "display_name": "heabsy/qwen3.8-max",
@@ -1245,59 +1365,107 @@
       "id": "heabsy/qwen3.8-max",
       "upstream_id": "qwen3.8-max",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "partner-hosted"
     },
     {
-      "display_name": "heabsy/qwen38",
+      "display_name": "Qwen3.8 27B",
       "title": "qwen38",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/qwen38",
       "upstream_id": "qwen38",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 524288,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 1050000,
+      "output_token_price_per_m": 3150000,
+      "cached_input_token_price_per_m": 80000
     },
     {
-      "display_name": "heabsy/qwen38-fable",
+      "display_name": "Qwen3.8 27B Fable",
       "title": "qwen38-fable",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/qwen38-fable",
       "upstream_id": "qwen38-fable",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 524288,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 610000,
+      "cached_input_token_price_per_m": 50000
     },
     {
-      "display_name": "heabsy/qwen38-obl",
+      "display_name": "Qwen3.8 27B Obliterated",
       "title": "qwen38-obl",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/qwen38-obl",
       "upstream_id": "qwen38-obl",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 524288,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 210000,
+      "output_token_price_per_m": 1470000,
+      "cached_input_token_price_per_m": 189000
     },
     {
-      "display_name": "heabsy/qwen38-queen",
+      "display_name": "Qwen3.8 27B Queen",
       "title": "qwen38-queen",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/qwen38-queen",
       "upstream_id": "qwen38-queen",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 524288,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 610000,
+      "cached_input_token_price_per_m": 50000
     },
     {
       "display_name": "Heabsy Qwen3.8 27B Uncensored",
@@ -1325,17 +1493,29 @@
       "cached_input_token_price_per_m": 62600
     },
     {
-      "display_name": "heabsy/qwen38-unc-fast",
+      "display_name": "Qwen3.8 27B Uncensored Fast by Heabsy",
       "title": "qwen38-unc-fast",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/qwen38-unc-fast",
       "upstream_id": "qwen38-unc-fast",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 524288,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 829900,
+      "output_token_price_per_m": 2620000,
+      "cached_input_token_price_per_m": 150000
     },
     {
       "display_name": "heabsy/qwen4-35b-a3b-abl",
@@ -1380,17 +1560,29 @@
       "unresolved_since": "2026-12-29"
     },
     {
-      "display_name": "heabsy/qwen4-35b-a3b-unc-fast",
+      "display_name": "Qwen4 35B-A3B Uncensored Fast by Heabsy",
       "title": "qwen4-35b-a3b-unc-fast",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "heabsy/qwen4-35b-a3b-unc-fast",
       "upstream_id": "qwen4-35b-a3b-unc-fast",
-      "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable": true,
+      "context_length": 1048576,
+      "supported_parameters": [
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 181000,
+      "output_token_price_per_m": 1095200,
+      "cached_input_token_price_per_m": 18100
     },
     {
       "display_name": "heabsy/tencent--hy4-preview",
@@ -1535,7 +1727,7 @@
   ],
   "source": "https://api.heabsy.com/v1/models",
   "pricing_source": "https://heabsy.com/models",
-  "generated_at": "2026-12-30T23:46:33Z",
+  "generated_at": "2026-12-31T02:46:39Z",
   "price_scale": "microdollars_per_million",
   "model_count": 112
 }

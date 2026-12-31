@@ -2225,7 +2225,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_headquarters_country=PROVIDER_JURISDICTION_SK,
         stores_content=True, provider_zero_data_retention=False,
         provider_confidential_compute=False, provider_e2ee=False,
-        provider_policy="Heabsy lists this model on its own infrastructure. No retention or confidential compute guarantee on this route.",
+        provider_policy="Heabsy lists these models on its own infrastructure. No retention or confidential compute guarantee.",
         provider_policy_url="https://heabsy.com/privacy",
     ),
     "lebrel": Provider(
@@ -2234,7 +2234,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
         stores_content=True, provider_zero_data_retention=False,
         provider_confidential_compute=False, provider_e2ee=False,
-        provider_policy="This uses Lebrel's standard API at published list rates. TrustedRouter does not verify the serving hardware or weights on this route.",
+        provider_policy="Only Lebrel's own editions are listed. TrustedRouter does not verify the serving hardware or weights on these routes.",
         provider_policy_url="https://lebrel.ai/privacy",
     ),
     "openuncensored": Provider(
@@ -2745,7 +2745,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_e2ee=True,
         provider_policy=(
             "On qualified gateways, the managed DeepSeek V4.1 Flash 1214, DeepSeek V4.1 Flash 1214 Uncensored, "
-            "and Inkling 2 Small Uncensored "
+            "and (until January 2, 2027) Inkling 2 Small Uncensored "
             "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
             "Each request verifies the Maple front's AWS Nitro attestation and accepts "
             "only a measurement Maple has signed for production or TrustedRouter has "

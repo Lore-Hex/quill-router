@@ -8,6 +8,7 @@ import pytest
 from bs4 import BeautifulSoup
 
 from trusted_router import dashboard
+from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.synthetic import long_output as bench
 from trusted_router.synthetic import long_rounds as rounds
 
@@ -35,9 +36,11 @@ def test_paid_set_and_budget():
 async def test_private_text_streams_pin_tier_and_exclude_duplicates(provider, floor, count, monkeypatch):
     from trusted_router import catalog
 
-    models = [m for p, m in bench.ROUTES if p == provider]
+    retired = {m for p, m in bench.ROUTES if p == provider and provider_model_retired(p, m)}
+    assert retired <= {"benthecarman/inkling-2-small-uncensored"}
+    models = [m for p, m in bench.ROUTES if p == provider and m not in retired]
     endpoints = [catalog.MODEL_ENDPOINTS[f"{m}@{provider}/prepaid"] for m in models]
-    assert len(models) == len({e.upstream_id for e in endpoints}) == count
+    assert len(models) == len({e.upstream_id for e in endpoints}) == count - len(retired)
     assert all("max_tokens" in e.supported_parameters for e in endpoints)
     seen = []
 

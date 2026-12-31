@@ -1,6 +1,7 @@
 """Inventory and exact upstream rates. Discovery alone never qualifies an endpoint."""
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -39,6 +40,9 @@ class Candidate:
     source: str
     rates: Rates | None = None
     hold: str = "review-required"
+    name: str = ""
+    context: int | None = None
+    output: int | None = None
 
 
 def _micro(value: object) -> int:
@@ -77,15 +81,24 @@ def _rows(payload: Any) -> list[Row]:
 def _refuseless(rows: list[Row]) -> Iterator[Candidate]:
     for row in rows:
         pricing = row.get("pricing")
+        # A promotion includes the inactive regular schedule alongside the
+        # current top-level tariff. Never substitute the regular rate.
+        if (isinstance(pricing, dict) and pricing.get("discounted") is True
+                and isinstance(pricing.get("regular"), dict)
+                and set(pricing["regular"]) == {"input_per_m", "cached_input_per_m", "output_per_m"}):
+            pricing = {k: v for k, v in pricing.items() if k not in {"regular", "discounted"}}
         if not isinstance(pricing, dict) or set(pricing) != {
             "currency", "input_per_m", "cached_input_per_m", "output_per_m",
         } or pricing["currency"] != "USD" or row.get("owned_by") != "refuseless":
             yield Candidate(row["id"], CATALOGS["refuseless"], hold="unknown-tariff")
             continue
+        try:
+            rates = _rates(pricing["input_per_m"], pricing["cached_input_per_m"], pricing["output_per_m"])
+        except ValueError:
+            yield Candidate(row["id"], CATALOGS["refuseless"], hold="invalid-rate")
+            continue
         hold = "overflow-review" if row.get("abliterated") is True else "third-party"
-        yield Candidate(row["id"], CATALOGS["refuseless"],
-                        _rates(pricing["input_per_m"], pricing["cached_input_per_m"],
-                               pricing["output_per_m"]), hold)
+        yield Candidate(row["id"], CATALOGS["refuseless"], rates, hold)
 
 
 def _heabsy_table(html: str) -> dict[str, Candidate]:
@@ -107,9 +120,14 @@ def _heabsy_table(html: str) -> dict[str, Candidate]:
         if native in result:
             raise ValueError("duplicate model rate")
         values = [cell.get_text(" ", strip=True) for cell in cells]
-        rates = _rates(*(_money(v) for v in values[4:7]))
+        try:
+            rates = _rates(*(_money(v) for v in values[4:7]))
+        except ValueError:
+            result[native] = Candidate(native, HEABSY, hold="invalid-rate")
+            continue
         hold = "review-required" if values[1] == "Heabsy · EEA" else "third-party"
-        result[native] = Candidate(native, HEABSY, rates, hold)
+        label = link.find("span")
+        result[native] = Candidate(native, HEABSY, rates, hold, name=label.get_text(strip=True) if label else "")
     return result
 
 
@@ -142,14 +160,15 @@ def _own_gpu(row: Row) -> Row | None:
 def _openuncensored(rows: list[Row]) -> Iterator[Candidate]:
     for row in rows:
         native = row["id"]
-        if not _own_gpu(row) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", native) or row.get("modality") != "text":
+        if not _own_gpu(row) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", native) or ".." in native or row.get("modality") != "text":
             yield Candidate(native, OU, hold="no-direct-chat")
             continue
         # Summary rates describe the cheapest route, not the pinned host.
         url = f"{OU}/{native}"
         detail = fetch_json(url, whole=True, follow_redirects=False)
         provider = _own_gpu(detail)
-        if detail.get("id") != native or not provider or provider.get("supports_streaming") is not True:
+        if (detail.get("id") != native or not provider or provider.get("supports_streaming") is not True
+                or any(detail.get(k) != row[k] for k in ("base_model", "context_length") if k in row)):
             yield Candidate(native, url, hold="unconfirmed-host")
             continue
         p = provider.get("pricing")
@@ -166,17 +185,53 @@ def _openuncensored(rows: list[Row]) -> Iterator[Candidate]:
         yield Candidate(native, url, rates)
 
 
+def _lebrel_cards(page: BeautifulSoup) -> dict[str, Row]:
+    # Only decode the public pricing page's serialized catalog. No script execution.
+    cards: dict[str, Row] = {}
+    for script in page.find_all("script"):
+        body = script.string or ""
+        if "initialCatalog" not in body or ".rsc.push(" not in body:
+            continue
+        payload, _ = json.JSONDecoder().raw_decode(body.split(".rsc.push(", 1)[1])
+        record = json.loads(payload.split(":", 1)[1])
+        catalog = record[3]["children"][3]["initialCatalog"]
+        if catalog["trafficOpen"] is not True:
+            raise ValueError("Lebrel traffic closed")
+        for card in [*catalog["editions"], *catalog["routes"]]:
+            if card["modelId"] in cards:
+                raise ValueError("duplicate Lebrel price")
+            cards[card["modelId"]] = card
+    return cards
+
+
+def _lebrel_flat(card: Row) -> Rates | None:
+    p = card.get("pricing") or {}
+    if (card.get("availability") != "online" or card.get("selectable") is not True
+            or p.get("currencyUnit") != "microusd" or p.get("tokenDenominator") != 1_000_000
+            or "peakSchedule" in p):
+        return None
+    fields = ("input", "cachedInput", "output")
+    values = [p.get(f + "MicrousdPerMillionTokens") for f in fields]
+    long = [p.get("long" + f[0].upper() + f[1:] + "MicrousdPerMillionTokens") for f in fields]
+    if (any(type(n) is not int for n in values + long) or values != long
+            or not 0 <= values[1] <= values[0] or min(values[0], values[2]) <= 0):
+        return None
+    return Rates(*values)
+
+
 def _lebrel(rows: list[Row]) -> Iterator[Candidate]:
     page = BeautifulSoup(fetch_html(LEBREL), "html.parser")
+    cards = _lebrel_cards(page)
     for row in rows:
         native = row["id"]
+        evidence = cards.get(native, {})
         if row.get("lebrel", {}).get("kind") != "edition" or row.get("owned_by") != "lebrel":
             yield Candidate(native, CATALOGS["lebrel"], hold="third-party")
             continue
         # The drop price depends on load; list rates are evidence, not a bill.
         card = page.find(string=native)
         tr = card.find_parent("tr") if card else None
-        if native != EDITION or not tr or "Online" not in tr.stripped_strings or "Rates per million tokens" not in page.stripped_strings:
+        if not tr or "Online" not in tr.stripped_strings or "Rates per million tokens" not in page.stripped_strings:
             yield Candidate(native, LEBREL, hold="edition-review")
             continue
         notes = []
@@ -189,7 +244,13 @@ def _lebrel(rows: list[Row]) -> Iterator[Candidate]:
         if len(prices) != 1 or "pricing" in row["lebrel"] or "pricing" in row:
             yield Candidate(native, LEBREL, hold="tariff-review")
             continue
-        yield Candidate(native, LEBREL, _rates(*prices[0]), "standard-list-only")
+        rates = _rates(*prices[0])
+        if (evidence and rates != _lebrel_flat(evidence)) or (not evidence and native != EDITION):
+            yield Candidate(native, LEBREL, hold="tariff-review")
+            continue
+        limits = evidence.get("context", {})
+        yield Candidate(native, LEBREL, rates, "standard-list-only", evidence.get("displayName", ""),
+                        context=limits.get("servedMaxTokens"), output=limits.get("servedOutputTokens"))
 
 
 ADAPTERS: dict[str, Callable[[list[Row]], Iterator[Candidate]]] = {

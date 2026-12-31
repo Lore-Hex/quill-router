@@ -162,6 +162,7 @@ def _open_editions(models: Sequence[Model]) -> list[dict[str, str]]:
         for endpoint in endpoints_for_model(model.id):
             slug = endpoint.provider
             if (slug not in OPEN_CHAT_EDITIONS or endpoint.is_byok
+                    or endpoint.upstream_id != OPEN_CHAT_EDITIONS[slug]
                     or endpoint_privacy_tier(endpoint) != PRIVACY_TIER_STANDARD):
                 continue
             provider = PROVIDERS[slug]

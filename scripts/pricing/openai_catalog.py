@@ -217,6 +217,7 @@ def probe_openai_chat(
     endpoint_path: str = "/chat/completions",
     extra_body: dict[str, Any] | None = None,
     prompt: str = "Reply PONG",
+    receipt_check: Callable[[httpx.Response, dict[str, Any]], bool] | None = None,
 ) -> bool:
     """Run a minimal paid-path canary without logging response content."""
 
@@ -258,7 +259,7 @@ def probe_openai_chat(
         raise ProviderCanaryRateLimited(code if isinstance(code, str) else None)
     if response.status_code != 200:
         return False
-    if not any((expected_content is not None, require_message, require_usage,
+    if not any((receipt_check, expected_content is not None, require_message, require_usage,
                 require_model_match, require_visible_content)):
         return True
     try:
@@ -268,6 +269,8 @@ def probe_openai_chat(
     if not isinstance(payload, dict):
         return False
     if require_model_match and payload.get("model") != model:
+        return False
+    if receipt_check is not None and not receipt_check(response, payload):
         return False
     if require_usage:
         usage = payload.get("usage")

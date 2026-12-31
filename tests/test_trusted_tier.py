@@ -8,6 +8,7 @@ from bs4 import BeautifulSoup
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from tests.lifecycle_clock import catalog_predates
 from trusted_router.catalog import (
     MODEL_ENDPOINTS,
     MODELS,
@@ -30,6 +31,7 @@ from trusted_router.provider_contracts import (
     MAPLE_UNCENSORED_1214_MODEL_ID,
     MAPLE_UNCENSORED_1214_NATIVE_ID,
 )
+from trusted_router.provider_lifecycle import MAPLE_INKLING_UNCENSORED_RETIREMENT_AT
 from trusted_router.routing import (
     chat_route_endpoint_candidates,
     provider_route_preferences,
@@ -138,7 +140,7 @@ def test_trusted_operator_still_requires_every_confidential_property(
 
 @pytest.mark.parametrize("model", [
     "deepseek/deepseek-v4.1-flash-1214", MAPLE_UNCENSORED_1214_MODEL_ID,
-    "benthecarman/inkling-2-small-uncensored",
+    *(("benthecarman/inkling-2-small-uncensored",) if catalog_predates(MAPLE_INKLING_UNCENSORED_RETIREMENT_AT) else ()),
 ])
 def test_maple_trusted_requires_exact_credits_route_and_all_three_privacy_facts(monkeypatch, model) -> None:
     from trusted_router.gateway_confidential_routes import gateway_supports_floor
