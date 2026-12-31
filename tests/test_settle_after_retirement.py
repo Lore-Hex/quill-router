@@ -102,7 +102,7 @@ def test_only_one_dated_route_is_lost_when_the_refresh_drops_it_from_the_snapsho
     catalog_registry._archive_retired_catalog_rows()
     lost = {(each.provider, each.model_id) for key, each in retiring.items()
             if key not in catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES
-            or tariffs([catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES[key]]) != tariffs([each])}
+            or tariffs([catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES[key][1]]) != tariffs([each])}
     known = ("mistral", "mistralai/mistral-large-2512")
     assert lost == ({known} if any((each.provider, each.model_id) == known for each in retiring.values()) else set())
 
