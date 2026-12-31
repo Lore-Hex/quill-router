@@ -31,6 +31,7 @@ from tests.test_settle_endpoint_missing_here import (
 from tests.test_settle_held_chat_routes import _freeze_prices
 from trusted_router import catalog, catalog_ingest, catalog_registry, provider_lifecycle
 from trusted_router.provider_lifecycle import latest_scheduled_cutover
+from trusted_router.stage_d import tariffs
 from trusted_router.storage import STORE
 
 ARGS = {"endpoint_id": LYCEUM_ENDPOINT, "model_id": LYCEUM_MODEL}
@@ -73,6 +74,47 @@ def test_every_dated_retirement_keeps_its_price_for_settlement_only() -> None:
     assert len(retiring) > 20
     assert not retiring.keys() & after["sold"].keys()
     assert {key: after["kept"].get(key) for key in retiring} == retiring
+
+
+def _retired_routes(directory: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Every route the manifests there can finish after the last retirement, with its price."""
+    end = latest_scheduled_cutover()
+    with monkeypatch.context() as patch:
+        patch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", directory)
+        endpoints = catalog_ingest._supplemental_provider_models_and_endpoints(
+            at=provider_lifecycle.DEEPSEEK_V4_PRICING_EFFECTIVE_AT - timedelta(days=365), ended_by=end,
+        )[1] | catalog_ingest._build_endpoints(catalog_ingest._rerank_models(ended_by=end))
+    return {key: tariffs([each]) for key, each in endpoints.items()}
+
+
+def test_a_delisting_after_the_date_takes_no_route_from_settlement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The refresh marks a retired row delisted within the hour, whatever kind it is."""
+    rows = [
+        LYCEUM_ROW,
+        {**LYCEUM_ROW, "id": "fixture/embed", "upstream_id": "embed", "model_type": "embedding",
+         "endpoints": ["embeddings"], "output_token_price_per_m": 0, "cached_input_token_price_per_m": None},
+        {**LYCEUM_ROW, "id": "fixture/unreadable", "upstream_id": "unreadable", "context_length": float("inf")},
+        {**LYCEUM_ROW, "id": "fixture/unpriced", "upstream_id": "unpriced", "input_token_price_per_m": None},
+    ]
+    del rows[1]["cached_input_token_price_per_m"]
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", tuple(provider_lifecycle._Retirement(
+        provider="deepinfra", model_ids=frozenset({row["id"]}), upstream_ids=frozenset(),
+        effective_at=latest_scheduled_cutover(),
+    ) for row in rows))
+    delisted = {"routable": False, "routable_reason": "delisted-upstream", "missing_since": "2026-12-18"}
+    kept = []
+    for name, change in {"listed": {}, "delisted": delisted}.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "deepinfra.json").write_text(json.dumps({"provider": "deepinfra", "models": [
+            {**row, **change} for row in (*rows, {**LYCEUM_ROW, "id": "fixture/not-retired"})
+        ]}))
+        kept.append(_retired_routes(tmp_path / name, monkeypatch))
+    assert kept[0] == kept[1]
+    assert set(kept[0]) == {
+        f"{model}@deepinfra/{usage}" for model in (LYCEUM_MODEL, "fixture/embed") for usage in ("prepaid", "byok")
+    }
 
 
 def _serve(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
@@ -174,7 +216,8 @@ def test_a_replay_never_hands_out_a_retired_route(
     if restarted:
         _restart(monkeypatch, tmp_path)
     replay = client.post("/internal/gateway/authorize", json=payload)
-    assert replay.status_code in ({400, 404, 409, 503} if restarted else {400, 409}), replay.text
+    # With no seller left, a request is refused before its stored authorization is read.
+    assert 400 <= replay.status_code < 500, replay.text
     assert LYCEUM_ENDPOINT not in replay.text
     assert _unsettled(prior)
     assert _terminal(client, prior, **ARGS, path="refund").status_code == 200
@@ -196,6 +239,13 @@ def test_a_replay_keeps_the_routes_that_have_not_retired(
     offered = gateway._authorization_endpoint_candidates(stored, [])
     assert [endpoint.id for _, endpoint in offered] == [OTHER_ENDPOINT]
     monkeypatch.setattr(stored, "candidate_endpoint_ids", [LYCEUM_ENDPOINT])
+    with pytest.raises(HTTPException) as refused:
+        gateway._authorization_endpoint_candidates(stored, offered)
+    assert refused.value.status_code == 409
+    # Nor does a retired route that no archive has let a replacement in.
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, LYCEUM_ENDPOINT)
+    for table in ("DELISTED_CHAT_SETTLEMENT_ROUTES", "HELD_CHAT_SETTLEMENT_ROUTES"):
+        monkeypatch.setattr(catalog_registry, table, {})
     with pytest.raises(HTTPException) as refused:
         gateway._authorization_endpoint_candidates(stored, offered)
     assert refused.value.status_code == 409

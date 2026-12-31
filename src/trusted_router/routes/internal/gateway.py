@@ -3905,6 +3905,8 @@ def _authorization_endpoint_candidates(
             candidates.append((replay_model, endpoint))
             continue
         if endpoint is None:
+            named = endpoint_provider_and_model(endpoint_id)
+            retired = retired or (named is not None and provider_model_retired(*named))
             continue
         # A retired id can stand for a route with an id of its own. The
         # authorization does not hold that one.

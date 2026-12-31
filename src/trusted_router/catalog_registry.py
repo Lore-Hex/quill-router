@@ -1965,15 +1965,12 @@ def _archive_retired(models: dict[str, Model], endpoints: dict[str, ModelEndpoin
 
 def _archive_retired_catalog_rows() -> None:
     """The two catalog readers leave a retired row out, so read them once more as
-    if nothing had retired. A row its provider has since delisted counts too."""
+    if nothing had retired."""
     before_any = datetime.min.replace(tzinfo=UTC)
     refused = set(_REFUSED_UNPRICED_ROWS)
-    archived: dict[str, tuple[Model, ModelEndpoint]] = {}
     _archive_retired(*_supplemental_provider_models_and_endpoints(
-        at=before_any, delisted=archived, held=archived,
+        at=before_any, ended_by=CATALOG_RESOLVED_AT,
     ))
-    for identity, (model, endpoint) in archived.items():
-        _archive_retired({model.id: model}, {identity: endpoint})
     _archive_retired(*_ingested_models_and_endpoints(at=before_any))
     # A retired row without a price is not news.
     _REFUSED_UNPRICED_ROWS.intersection_update(refused)
@@ -2254,10 +2251,10 @@ _archive_retired(MODELS, {_fortanix_public_endpoint.id: _fortanix_public_endpoin
 
 # Rerank inference uses its dedicated authorization resolver. Rerank rows skip
 # the chat build's filters, so apply the scheduled retirements here too.
-_ALL_RERANK_MODELS = _rerank_models()
-_archive_retired(_ALL_RERANK_MODELS, _build_endpoints(_ALL_RERANK_MODELS))
+_RETIRED_RERANK_MODELS = _rerank_models(ended_by=CATALOG_RESOLVED_AT)
+_archive_retired(_RETIRED_RERANK_MODELS, _build_endpoints(_RETIRED_RERANK_MODELS))
 _RERANK_MODELS = {
-    key: model for key, model in _ALL_RERANK_MODELS.items()
+    key: model for key, model in _rerank_models().items()
     if key not in MODELS
     and not provider_model_retired(model.provider, model.id, model.upstream_id, at=CATALOG_RESOLVED_AT)
 }
