@@ -73,6 +73,9 @@ _IMAGE_CANARY_MODEL_IDS = frozenset(
         "x-ai/grok-4.20-reasoning",
     }
 )
+# Claude deployments that answered about a picture sent through the gateway. The
+# canary above speaks no Anthropic Messages, so they are listed by hand.
+_IMAGE_REVIEWED_CLAUDE_IDS = frozenset({"anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6"})
 # Prevalidated deterministic 64x64 solid RGB PNGs avoid third-party URLs. Two
 # distinct assets are cryptographically selected for each admission attempt,
 # so a model cannot pass by returning one canned color without reading images.
@@ -1088,7 +1091,7 @@ def manifest_row(candidate: DeploymentCandidate, price: Any) -> dict[str, Any]:
             }
             for price_tier in price.tiers
         ]
-    if candidate.canonical_id in _IMAGE_CANARY_MODEL_IDS:
+    if candidate.canonical_id in _IMAGE_CANARY_MODEL_IDS | _IMAGE_REVIEWED_CLAUDE_IDS:
         row["input_modalities"] = ["text", "image"]
     elif candidate.canonical_id == "microsoft/phi-4-multimodal-instruct":
         row["input_modalities"] = ["text", "image", "audio"]

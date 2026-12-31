@@ -163,7 +163,8 @@
       "title": "anthropic.claude-sonnet-5",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1613,7 +1614,8 @@
       "title": "us.anthropic.claude-opus-4-8",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1697,7 +1699,8 @@
       "title": "us.anthropic.claude-sonnet-5-6",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
