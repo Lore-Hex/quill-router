@@ -5462,20 +5462,26 @@ differences:
   `TR_ASYNC_SETTLE_IMAGE_INPUT`, the one setting for all three routes. It is step
   17's to turn on, and no size of step 15 waits for it or changes it. So the
   five-service look, before the first size and after every deploy of step 15, wants
-  in its last place what it showed there before step 15's first deploy, whether that
-  is `[]`, `['false']` or `['true']`. "Then images" is no part of step 15, and "images
-  are live" no condition of its answers: while they are off, a request with an image
-  settles on the older wire.
+  in each router's last place what step 17 has it at by then: `[]` or `['false']`
+  before "Then images", `['true']` from then on, and what "To stop" has for it after
+  a stop of the images. The settle drain shows `[]` there throughout. "Then images"
+  is no part of step 15, and "images are live" no condition of its answers: while
+  they are off, a request with an image settles on the older wire.
 - **Beside step 17.** A percent of step 15 and one of step 17 may change in one
   release, or either while the other's size is under way. A difference still has one
   cause: it names its authorization, whose row says `leased_messages` or
   `leased_not_streaming`, and each step's comparisons and its hundredth are counted
-  apart. Two that change in one release have the same S and E, and the settles are
-  taken once and read twice, with `--messages` and with `--not-streaming`. Each read
-  holds every settle too, so a fault in either's blocks both. But each has its own
-  thousand and its own ten of the hundredth, and one that is short of them holds back
-  its own next size and not the other's. A fault stops the step that its row names,
-  and both when its cause is in what they share or is not known yet.
+  apart. Two that change in one release have the same S, and their first reads the
+  same E: the settles are taken once and read twice, with `--messages` and with
+  `--not-streaming`. Do both reads before either size is closed off. Each holds every
+  settle's comparison, so a difference in either's blocks both. But only the read of a
+  step finds an end of its own that is not allowed yet (an `answered` or an
+  `asked.<reason>`), and one found blocks both too. Each has its own thousand and its own ten of the hundredth, and one
+  that is short of them holds back its own next size and not the other's. It alone
+  gets a later E then, and is read again with its own flag alone. The one that was
+  closed off keeps the E that it had: by the later one it may be at its next size,
+  whose ends its earlier read would take for wrong. A fault stops the step that its
+  row names, and both when its cause is in what they share or is not known yet.
 - **Gateway tickets.** The gateway asks for tickets on `/v1/messages` with
   `X-TR-Settlement-Mode: async-v1`. That release may go out before or after the
   router and node release; while the percent is `0`, authorize answers
