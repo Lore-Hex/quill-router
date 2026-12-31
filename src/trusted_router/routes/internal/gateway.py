@@ -96,6 +96,7 @@ from trusted_router.catalog import (
 from trusted_router.catalog import (
     MONITOR_MODEL_ID as MONITOR_MODEL_ID,
 )
+from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
 from trusted_router.client_context import parse_client_context, parse_gateway_request_id
 from trusted_router.config import Settings, get_settings
 from trusted_router.credit_refusal_read import (
@@ -3906,7 +3907,12 @@ def _authorization_endpoint_candidates(
             continue
         if endpoint is None:
             named = endpoint_provider_and_model(endpoint_id)
-            retired = retired or (named is not None and provider_model_retired(*named))
+            # A listing alias's retirement can name only the ID it stands for.
+            retired = retired or (named is not None and any(
+                provider_model_retired(named[0], model_id) for model_id in (
+                    named[1], *(alias for alias, target in MODEL_LISTING_ALIASES.items() if target == named[1]),
+                )
+            ))
             continue
         # A retired id can stand for a route with an id of its own. The
         # authorization does not hold that one.

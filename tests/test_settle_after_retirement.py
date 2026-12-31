@@ -117,6 +117,41 @@ def test_a_delisting_after_the_date_takes_no_route_from_settlement(
     }
 
 
+@pytest.mark.parametrize("fails", [
+    "_supplemental_provider_models_and_endpoints", "_ingested_models_and_endpoints", "_rerank_models",
+])
+def test_a_row_that_no_reader_can_read_never_stops_a_start(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fails: str,
+) -> None:
+    def broken(**_: Any) -> Any:
+        raise ValueError("NaN")
+
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
+    monkeypatch.setattr(catalog_registry, "CATALOG_RESOLVED_AT", latest_scheduled_cutover())
+    monkeypatch.setattr(catalog_registry, fails, broken)
+    catalog_registry._archive_retired_catalog_rows()
+    assert catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES  # what the other readers found
+    assert [record.message for record in caplog.records] == ["catalog.retired_routes_not_archived"]
+
+
+def test_an_alias_of_a_retired_route_lets_no_replacement_in(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from trusted_router.routes.internal import gateway
+
+    _serve(monkeypatch, tmp_path)
+    prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
+    stored = STORE.get_gateway_authorization(prior["authorization_id"])
+    assert stored is not None
+    # Its retirement names moonshotai/Kimi-K2.6, the ID that this one lists.
+    monkeypatch.setattr(stored, "candidate_endpoint_ids", ["moonshotai/kimi-k2.6@nebius/prepaid"])
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
+    offered = [(catalog.MODELS[LYCEUM_MODEL], catalog.MODEL_ENDPOINTS[LYCEUM_ENDPOINT])]
+    with pytest.raises(HTTPException) as refused:
+        gateway._authorization_endpoint_candidates(stored, offered)
+    assert refused.value.status_code == 409
+
+
 def _serve(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
     serve_manifest_rows(monkeypatch, directory, "lyceum", [LYCEUM_ROW])
 

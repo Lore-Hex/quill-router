@@ -12,6 +12,8 @@ catalog_data / catalog_ingest / pricing leaves."""
 from __future__ import annotations
 
 import json
+import logging
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -1003,6 +1005,7 @@ MODELS: dict[str, Model] = {
 
 # Resolve every import-time lifecycle check against one instant, even when
 # construction crosses a retirement. Request-time lookups keep their live clock.
+logger = logging.getLogger(__name__)
 CATALOG_RESOLVED_AT: datetime = provider_lifecycle._utc_now()
 
 _EMBEDDING_MODELS = _embedding_models()
@@ -1963,15 +1966,27 @@ def _archive_retired(models: dict[str, Model], endpoints: dict[str, ModelEndpoin
             )
 
 
+def _retired_rerank_routes() -> tuple[dict[str, Model], dict[str, ModelEndpoint]]:
+    models = _rerank_models(ended_by=CATALOG_RESOLVED_AT)
+    return models, _build_endpoints(models)
+
+
 def _archive_retired_catalog_rows() -> None:
-    """The two catalog readers leave a retired row out, so read them once more as
-    if nothing had retired."""
+    """The catalog readers leave a retired row out, so read them once more as if
+    nothing had retired. No row that has ended is worth a process that does not
+    start: a reader that fails on one leaves its routes unarchived."""
     before_any = datetime.min.replace(tzinfo=UTC)
     refused = set(_REFUSED_UNPRICED_ROWS)
-    _archive_retired(*_supplemental_provider_models_and_endpoints(
-        at=before_any, ended_by=CATALOG_RESOLVED_AT,
-    ))
-    _archive_retired(*_ingested_models_and_endpoints(at=before_any))
+    readers: tuple[Callable[[], tuple[dict[str, Model], dict[str, ModelEndpoint]]], ...] = (
+        lambda: _supplemental_provider_models_and_endpoints(at=before_any, ended_by=CATALOG_RESOLVED_AT),
+        lambda: _ingested_models_and_endpoints(at=before_any),
+        _retired_rerank_routes,
+    )
+    for read in readers:
+        try:
+            _archive_retired(*read())
+        except Exception:
+            logger.exception("catalog.retired_routes_not_archived")
     # A retired row without a price is not news.
     _REFUSED_UNPRICED_ROWS.intersection_update(refused)
 
@@ -2251,8 +2266,6 @@ _archive_retired(MODELS, {_fortanix_public_endpoint.id: _fortanix_public_endpoin
 
 # Rerank inference uses its dedicated authorization resolver. Rerank rows skip
 # the chat build's filters, so apply the scheduled retirements here too.
-_RETIRED_RERANK_MODELS = _rerank_models(ended_by=CATALOG_RESOLVED_AT)
-_archive_retired(_RETIRED_RERANK_MODELS, _build_endpoints(_RETIRED_RERANK_MODELS))
 _RERANK_MODELS = {
     key: model for key, model in _rerank_models().items()
     if key not in MODELS
