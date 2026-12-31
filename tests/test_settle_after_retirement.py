@@ -86,6 +86,7 @@ def _retired_routes(directory: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
     end = latest_scheduled_cutover()
     with monkeypatch.context() as patch:
         patch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", directory)
+        patch.setattr(catalog_ingest, "_REFUSED_UNPRICED_ROWS", set())
         endpoints = catalog_ingest._supplemental_provider_models_and_endpoints(
             at=provider_lifecycle.DEEPSEEK_V4_PRICING_EFFECTIVE_AT - timedelta(days=365), ended_by=end,
         )[1] | catalog_ingest._build_endpoints(catalog_ingest._rerank_models(ended_by=end))
@@ -374,9 +375,11 @@ def test_a_replay_keeps_the_routes_that_have_not_retired(
     offered = gateway._authorization_endpoint_candidates(stored, [])
     assert [endpoint.id for _, endpoint in offered] == [OTHER_ENDPOINT]
     monkeypatch.setattr(stored, "candidate_endpoint_ids", [LYCEUM_ENDPOINT])
-    with pytest.raises(HTTPException) as refused:
-        gateway._authorization_endpoint_candidates(stored, offered)
-    assert refused.value.status_code == 409
+    # From another region too, where the region is not what took the route away.
+    for available in (None, lambda _endpoint: True):
+        with pytest.raises(HTTPException) as refused:
+            gateway._authorization_endpoint_candidates(stored, offered, available=available)
+        assert refused.value.status_code == 409
     # Nor does a retired route that no archive has let a replacement in.
     monkeypatch.delitem(catalog.MODEL_ENDPOINTS, LYCEUM_ENDPOINT)
     for table in ("DELISTED_CHAT_SETTLEMENT_ROUTES", "HELD_CHAT_SETTLEMENT_ROUTES"):

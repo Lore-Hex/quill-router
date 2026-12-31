@@ -3966,7 +3966,7 @@ def _authorization_endpoint_candidates(
             "retry with a new idempotency key",
             ErrorType.BAD_REQUEST,
         )
-    if not candidates and available is not None:
+    if not candidates and available is not None and not retired:
         # An item from another region gets no route in place of its own, also
         # when the catalog has dropped them all: settlement takes only routes
         # that the authorization holds. The hold stays for an attempt that may
