@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -49,6 +50,7 @@ type vectorSettle struct {
 	Charge          int64                     `json:"charge"`
 	PayloadHash     string                    `json:"payload_hash"`
 	Expires         int64                     `json:"expires"`
+	Activity        map[string]any            `json:"activity"`
 }
 
 type vectorCase struct {
@@ -142,6 +144,7 @@ func (s vectorSettle) toSettle() Settle {
 		Charge:          s.Charge,
 		PayloadHash:     s.PayloadHash,
 		Expires:         s.Expires,
+		Activity:        activityOf(s.Activity),
 	}
 }
 
@@ -176,7 +179,7 @@ func TestReadVectors(t *testing.T) {
 					t.Fatalf("expected non-nil settle, got=%+v want=%+v", got, tc.Settle)
 				}
 				want := tc.Settle.toSettle()
-				if *got != want {
+				if !reflect.DeepEqual(*got, want) {
 					t.Fatalf("settle mismatch:\ngot:  %+v\nwant: %+v", *got, want)
 				}
 				// Verify ValidateEnvelope agrees on every accepted body.
@@ -678,7 +681,7 @@ func TestReadJSONForms(t *testing.T) {
 				t.Fatalf("reason = %q, want %q", reason, tc.reason)
 			}
 			if tc.reason == ReasonNone {
-				if got == nil || *got != wantSettle {
+				if got == nil || !reflect.DeepEqual(*got, wantSettle) {
 					t.Fatalf("accepted settle differed:\ngot:  %+v\nwant: %+v", got, wantSettle)
 				}
 			} else if got != nil {
@@ -701,7 +704,7 @@ func TestReadCheckOrderAndKeyHandling(t *testing.T) {
 		baseRules.Keys[0],
 	}
 	got, reason := Read(baseBytes, withBrokenSibling, baseNow)
-	if reason != ReasonNone || got == nil || *got != base.Settle.toSettle() {
+	if reason != ReasonNone || got == nil || !reflect.DeepEqual(*got, base.Settle.toSettle()) {
 		t.Fatalf("broken sibling key broke valid settle: got=%+v reason=%q", got, reason)
 	}
 

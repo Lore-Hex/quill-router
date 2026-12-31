@@ -215,6 +215,76 @@ REQUIRED_CASES: frozenset[str] = frozenset(
         ),
     }
 )
+# What a settle says of its request: each member with what it may be and what not.
+ACTIVITY_CASES = frozenset(
+    """
+        activity_least activity_whole activity_client_words_0 activity_client_words_1
+        activity_client_words_2 activity_client_words_3 activity_client_words_4 activity_client_words_5
+        activity_client_words_6 activity_client_words_7 activity_client_words_8 activity_client_words_9
+        activity_client_words_10 activity_client_words_11 activity_client_words_12 activity_client_words_13
+        activity_client_words_14 activity_client_words_15 activity_client_words_16 activity_app_shortest
+        activity_app_longest refuse_activity_app_too_long refuse_activity_app_number activity_user_shortest
+        activity_user_longest refuse_activity_user_too_long refuse_activity_user_number
+        activity_session_id_shortest activity_session_id_longest refuse_activity_session_id_too_long
+        refuse_activity_session_id_number activity_http_referer_shortest activity_http_referer_longest
+        refuse_activity_http_referer_too_long refuse_activity_http_referer_number refuse_activity_app_empty
+        activity_finish_reason_longest refuse_activity_finish_reason_empty
+        refuse_activity_finish_reason_too_long refuse_activity_finish_reason_space
+        refuse_activity_finish_reason_not_ascii refuse_activity_finish_reason_line_end
+        refuse_activity_finish_reason_number activity_elapsed_ms_least activity_elapsed_ms_most
+        refuse_activity_elapsed_ms_zero refuse_activity_elapsed_ms_negative
+        refuse_activity_elapsed_ms_too_much refuse_activity_elapsed_ms_float refuse_activity_elapsed_ms_text
+        refuse_activity_elapsed_ms_bool activity_first_token_ms_least activity_first_token_ms_most
+        refuse_activity_first_token_ms_zero refuse_activity_first_token_ms_negative
+        refuse_activity_first_token_ms_too_much refuse_activity_first_token_ms_float
+        refuse_activity_first_token_ms_text refuse_activity_first_token_ms_bool refuse_activity_without_v
+        refuse_activity_v_null refuse_activity_without_app refuse_activity_app_null
+        refuse_activity_without_finish_reason refuse_activity_finish_reason_null
+        refuse_activity_without_elapsed_ms refuse_activity_elapsed_ms_null refuse_activity_v_two
+        refuse_activity_v_text refuse_activity_v_float refuse_activity_v_bool refuse_activity_synthetic_one
+        refuse_activity_synthetic_text refuse_activity_synthetic_null
+        refuse_activity_gateway_request_id_short refuse_activity_gateway_request_id_long
+        refuse_activity_gateway_request_id_upper refuse_activity_gateway_request_id_other
+        refuse_activity_gateway_request_id_empty refuse_activity_gateway_request_id_line_end
+        activity_app_categories_none activity_app_categories_longest refuse_activity_app_categories_three
+        refuse_activity_app_categories_too_long refuse_activity_app_categories_upper
+        refuse_activity_app_categories_empty refuse_activity_app_categories_dash
+        refuse_activity_app_categories_number refuse_activity_app_categories_text
+        refuse_activity_app_categories_null refuse_activity_app_categories_line_end
+        refuse_activity_unknown_member refuse_activity_null refuse_activity_list refuse_activity_text
+        refuse_activity_empty activity_client_empty refuse_activity_client_unknown_member
+        refuse_activity_client_v_two refuse_activity_client_list refuse_activity_client_text
+        refuse_activity_client_source_unknown refuse_activity_client_source_number
+        refuse_activity_client_sdk_unknown refuse_activity_client_sdk_number
+        refuse_activity_client_lang_unknown refuse_activity_client_lang_number
+        refuse_activity_client_os_unknown refuse_activity_client_os_number
+        refuse_activity_client_arch_unknown refuse_activity_client_arch_number
+        refuse_activity_client_prev_outcome_unknown refuse_activity_client_prev_outcome_number
+        refuse_activity_client_prev_error_class_unknown refuse_activity_client_prev_error_class_number
+        refuse_activity_client_prev_host_unknown refuse_activity_client_prev_host_number
+        activity_client_timeout_ms_least activity_client_timeout_ms_most
+        refuse_activity_client_timeout_ms_too_little refuse_activity_client_timeout_ms_too_much
+        refuse_activity_client_timeout_ms_float activity_client_attempt_least activity_client_attempt_most
+        refuse_activity_client_attempt_too_little refuse_activity_client_attempt_too_much
+        refuse_activity_client_attempt_float activity_client_prev_elapsed_ms_least
+        activity_client_prev_elapsed_ms_most refuse_activity_client_prev_elapsed_ms_too_little
+        refuse_activity_client_prev_elapsed_ms_too_much refuse_activity_client_prev_elapsed_ms_float
+        activity_client_since_first_ms_least activity_client_since_first_ms_most
+        refuse_activity_client_since_first_ms_too_little refuse_activity_client_since_first_ms_too_much
+        refuse_activity_client_since_first_ms_float activity_client_stream_yes activity_client_stream_no
+        refuse_activity_client_stream_number refuse_activity_client_stream_text
+        activity_client_failover_used_yes activity_client_failover_used_no
+        refuse_activity_client_failover_used_number refuse_activity_client_failover_used_text
+        activity_client_sdk_version_longest refuse_activity_client_sdk_version_too_long
+        refuse_activity_client_sdk_version_two_parts refuse_activity_client_sdk_version_wide_part
+        refuse_activity_client_sdk_version_number activity_client_runtime_longest
+        refuse_activity_client_runtime_wide_name refuse_activity_client_runtime_wide_version
+        refuse_activity_client_runtime_no_version refuse_activity_client_runtime_upper
+        refuse_activity_client_runtime_number refuse_activity_twice_in_body
+        refuse_activity_twice_in_activity refuse_activity_twice_in_client refuse_activity_lone_surrogate
+        refuse_activity_wrong_price
+    """.split()
+)
 
 SETTLE_FIELDS = {
     "authorization_id",
@@ -271,8 +341,8 @@ def test_async_settle_vectors_match_script() -> None:
         assert name not in by_name, f"duplicate case {name}"
         by_name[name] = case
 
-    missing = REQUIRED_CASES - set(by_name)
-    extra = set(by_name) - REQUIRED_CASES
+    missing = (REQUIRED_CASES | ACTIVITY_CASES) - set(by_name)
+    extra = set(by_name) - REQUIRED_CASES - ACTIVITY_CASES
     assert not missing, f"missing required vector cases: {sorted(missing)}"
     assert not extra, f"unlisted vector cases must be added to REQUIRED_CASES: {sorted(extra)}"
 
@@ -284,7 +354,13 @@ def test_async_settle_vectors_match_script() -> None:
         assert refused == case["refused"], name
         if refused == "":
             assert case["settle"] == settle, name
-            assert set(case["settle"]) == SETTLE_FIELDS, name
+            said = json.loads(raw).get("activity")
+            assert set(case["settle"]) == SETTLE_FIELDS | ({"activity"} if said is not None else set()), name
+            if said is not None:  # as the body says it, but for what the version and an empty list say
+                assert case["settle"]["activity"] == {
+                    member: value for member, value in said.items()
+                    if member not in {"v", "synthetic"} and value != []
+                }, name
             accepted.append(case)
         else:
             assert "settle" not in case, name

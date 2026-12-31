@@ -1,0 +1,105 @@
+# What an async settle says of its request
+
+Status: the readers are built (the router and the edge). Nobody sends it yet.
+
+## The gap
+
+An `async-v1` settle says what to charge and nothing else
+(`async-settle-outbox-v1.md`, 3.2). The older wire's settle also said which app
+sent the request, which client library, how long it took and how it ended. A row
+of `tr_generation` made from an async settle has defaults in their place:
+
+| Field | What the row says without it |
+|---|---|
+| `app`, `http_referer`, `app_categories` | the gateway's own default name, and nothing |
+| `client` (library, language, version …) | nothing |
+| `user`, `session_id` | nothing |
+| `elapsed_seconds`, `first_token_seconds` | nothing, so no speed either |
+| `finish_reason` | `stop` |
+| `gateway_request_id` | nothing (the authorization's own row has it) |
+| `synthetic` | no |
+
+The money is right. What goes wrong is all that reads these rows for something
+else: the activity page, the public list of apps, the speeds of providers.
+
+## The member
+
+The body may hold one more member, `activity`, beside its five:
+
+```json
+"activity": {
+  "v": 1,
+  "app": "Example App",
+  "finish_reason": "stop",
+  "elapsed_ms": 1840,
+  "first_token_ms": 310,
+  "synthetic": false,
+  "user": "u-1",
+  "session_id": "s-1",
+  "http_referer": "https://example.com",
+  "app_categories": ["cli-agent"],
+  "gateway_request_id": "rlog_0123456789abcdef0123456789abcdef",
+  "client": {"source": "stainless", "sdk": "openai-python", "lang": "python"}
+}
+```
+
+`v`, `app`, `finish_reason` and `elapsed_ms` are always there. The rest is left
+out when there is nothing to say. The limits are those of the older wire's
+fields, and the rules are in `services/settle_activity.py`. A time is a whole
+number of milliseconds and at most a day.
+
+These are the same facts, under the same limits, that the gateway sends with a
+settle on the older wire. No word of a prompt or an answer is among them.
+
+## What it does not do
+
+- **It prices nothing.** Neither the ticket nor `terminal`'s hash covers it, and
+  no part of the charge, the usage or the identity is read from it.
+- **It doesn't make a settle another one.** A settle that comes again is the
+  same whatever its `activity` says, and the first one's is kept: the row that
+  waits in the outbox has it, and the full record has it.
+- **A refund has none.** A body with it whose `terminal_kind` isn't `settle` is
+  taken, and it is left aside.
+
+## Who reads it
+
+The router puts it into the row that it makes for the outbox, under the older
+wire's names (`SettleActivity.settle_fields`), so both wires lead to one row by
+one way (`Generation.from_settle_body`).
+
+The edge reads it too (`fastpath/internal/asyncsettle/activity.go`) and writes
+the same full record, byte for byte: `edge_settles_v1.json` holds cases for the
+least and the most of it, and each limit. The two readers may differ in one
+direction. What Go doesn't take goes on to the router as `body`, which takes it
+or refuses it, so Go may be the stricter one. What Go takes, Python must take.
+
+Any fault in it refuses the whole settle with 400, like a fault anywhere else in
+the body. The gateway then settles on the older wire, which has all of this
+anyway.
+
+## The order
+
+A router or a node from before this refuses a body with a member that it doesn't
+know. So:
+
+1. The routers read it, in every region.
+2. The nodes read it: a release of the edge, and its pin.
+3. A setting makes the authorize answers say that `activity` may be sent, from
+   the router and from the edge alike. It is off until 1 and 2 are done, and is
+   the way back for all that follows.
+4. The gateway sends it when the answer to that request's own authorize said so.
+   It builds the settle once and sends the same bytes on every try.
+
+While 3 is on, no router and no node from before 1 and 2 may serve.
+
+A settle is counted by its kind (`settle_shapes`), which `activity` doesn't
+change.
+
+## What stays open
+
+- **The routes that failed before one answered** (`route_fallbacks`,
+  `route_failures`) aren't in it. The older wire has them. They feed a log line
+  of recovered failovers and each router process's own hint that a provider is
+  out of funds. A request that failed altogether is refunded on the older wire
+  and still says so.
+- **Rows that are written already** are not filled in.

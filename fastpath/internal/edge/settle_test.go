@@ -141,6 +141,7 @@ type settleVectorRead struct {
 	Charge          int64                     `json:"charge"`
 	PayloadHash     string                    `json:"payload_hash"`
 	Expires         int64                     `json:"expires"`
+	Activity        json.RawMessage           `json:"activity"`
 }
 
 type settleVectorExp struct {

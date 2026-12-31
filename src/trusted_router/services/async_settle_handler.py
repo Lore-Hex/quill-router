@@ -23,6 +23,7 @@ from trusted_router.provider_contracts import (
 )
 from trusted_router.services import shape_counts
 from trusted_router.services.async_settle import CACHE_SECONDS, Runtime, admission_cap
+from trusted_router.services.settle_activity import SettleActivity, parse_activity
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
 from trusted_router.storage import STORE, typed_billing_store
 from trusted_router.storage_errors import (
@@ -174,19 +175,21 @@ class Input:
     raw: billing.RawUsage
     observed: billing.Eligibility
     ticket: str
+    activity: SettleActivity | None = None
 
 
 def parse(raw: bytes) -> Input:
     try:
         obj = billing.strict_json_loads(raw)
-        if (not isinstance(obj, dict) or set(obj) != {
+        if (not isinstance(obj, dict) or set(obj) - {"activity"} != {
                 "billing_snapshot", "settlement_ticket", "raw_usage", "observed", "terminal"}
                 or not isinstance(obj["settlement_ticket"], str)):
             raise ValueError("outer shape")
         return Input(billing.parse_snapshot(json.dumps(obj["billing_snapshot"])),
                      billing.parse_envelope(json.dumps(obj["terminal"])),
                      billing.RawUsage.model_validate(obj["raw_usage"]),
-                     billing.parse_eligibility(json.dumps(obj["observed"])), obj["settlement_ticket"])
+                     billing.parse_eligibility(json.dumps(obj["observed"])), obj["settlement_ticket"],
+                     parse_activity(obj["activity"]) if "activity" in obj else None)
     except (ValueError, TypeError, OverflowError) as exc:
         raise api_error(400, "Invalid async settlement snapshot", "bad_request") from exc
 
@@ -251,6 +254,8 @@ def intent(
                   cache_creation_input_tokens=usage.cache_creation_tokens,
                   reasoning_tokens=usage.reasoning_tokens, route_type=claims.route_type,
                   streamed=claims.streamed)
+    if value.activity is not None and terminal.terminal_kind == "settle":
+        repair |= value.activity.settle_fields()
     if freeze_provider_name and terminal.terminal_kind == "settle":
         from trusted_router.services.settle_outbox_apply import settle_body_with_provider_name
 

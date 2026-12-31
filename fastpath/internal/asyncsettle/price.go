@@ -73,6 +73,7 @@ type outerBody struct {
 	rawUsage []byte
 	observed []byte
 	terminal []byte
+	activity []byte // nil: the settle says none
 }
 
 // Read checks and prices a settle's body as the router does (parse, verify, price and
@@ -103,6 +104,13 @@ func Read(body []byte, rules Rules, now int64) (*Settle, Reason) {
 	observed, err := billingv1.ParseEligibility(outer.observed)
 	if err != nil {
 		return nil, ReasonBody
+	}
+
+	var activity *Activity
+	if outer.activity != nil {
+		if activity, ok = readActivity(outer.activity); !ok {
+			return nil, ReasonBody
+		}
 	}
 
 	trusted := make([]routingsnapshot.TrustedKey, len(rules.Keys))
@@ -217,6 +225,7 @@ func Read(body []byte, rules Rules, now int64) (*Settle, Reason) {
 		Charge:          result.ChargeMicro,
 		PayloadHash:     payloadHash,
 		Expires:         claims.Exp,
+		Activity:        activity,
 	}, ReasonNone
 }
 
@@ -297,6 +306,11 @@ func parseOuter(body []byte) (outerBody, bool) {
 			}
 			seen |= bitTerminal
 			out.terminal = raw
+		case "activity":
+			if out.activity != nil || d.Decode(&raw) != nil {
+				return outerBody{}, false
+			}
+			out.activity = raw
 		default:
 			return outerBody{}, false
 		}

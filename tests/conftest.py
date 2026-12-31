@@ -477,7 +477,7 @@ def deadline_clock(monkeypatch):
 # as well: 20 s spent while the lease answers leaves the settle's records to
 # the drain, and the answer says intent_durable.
 _SETTLE_HANDLER_BUDGET_FILES = frozenset({
-    'test_async_settle_handler.py', 'test_async_settle_proof.py', 'test_async_settle_proof_faults.py',
+    'test_async_settle_handler.py', 'test_async_settle_activity.py', 'test_async_settle_proof.py', 'test_async_settle_proof_faults.py',
     'test_async_settle_tier_caps.py', 'test_settle_drain_recovery.py', 'test_missing_key_usage.py',
     'test_fastpath_edge_rows_settle.py', 'test_async_settle_decide.py',
     'test_terminal_corpus_async_v1_answers.py', 'test_terminal_corpus_async_v1_cases.py',

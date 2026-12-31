@@ -102,6 +102,7 @@ type caseSettle struct {
 	Charge          int64                     `json:"charge"`
 	PayloadHash     string                    `json:"payload_hash"`
 	Expires         int64                     `json:"expires"`
+	Activity        map[string]any            `json:"activity"`
 }
 
 type caseExpect struct {
@@ -258,6 +259,7 @@ func (v caseSettle) toSettle() Settle {
 		Charge:          v.Charge,
 		PayloadHash:     v.PayloadHash,
 		Expires:         v.Expires,
+		Activity:        activityOf(v.Activity),
 	}
 }
 
@@ -466,7 +468,7 @@ func TestComposeVectors(t *testing.T) {
 						if readReason != ReasonNone || read == nil {
 							t.Fatalf("unlisted sync case %q refused by Read: reason=%q", c.Name, readReason)
 						}
-						if *read != s {
+						if !reflect.DeepEqual(*read, s) {
 							t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
 						}
 					}
@@ -477,7 +479,7 @@ func TestComposeVectors(t *testing.T) {
 					if readReason != ReasonNone || read == nil {
 						t.Fatalf("Read refused good case: reason=%q", readReason)
 					}
-					if *read != s {
+					if !reflect.DeepEqual(*read, s) {
 						t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
 					}
 				}
@@ -724,7 +726,7 @@ func TestComposeVectors(t *testing.T) {
 					ref.Stage, readReason)
 			}
 			s := c.Settle.toSettle()
-			if *read != s {
+			if !reflect.DeepEqual(*read, s) {
 				t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
 			}
 			ask, reason := Compose(read, row, c.ProviderName)
@@ -1453,7 +1455,7 @@ func TestFullRecordSizeEstimatorVectors(t *testing.T) {
 			if reason != ReasonNone {
 				t.Fatalf("parseOpenMarkedRow failed: %q", reason)
 			}
-			ended := pyjson.ISOFormat(row.CreatedAt.UTC())
+			open, ended := endedWith(&s, row, open)
 			requestID := "req-" + uuid5Hyphenated(row.AuthorizationID)
 			benchID := "bench-" + uuid5Hex(s.GenerationID)
 			gotLen, fits := fullRecordV1EncodedLen(

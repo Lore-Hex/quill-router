@@ -295,8 +295,14 @@ The integration must populate requested facts at authorize and observed facts
 from attested adapter execution. No prompt, response text, credentials or
 arbitrary metadata enters this body or the outbox.
 
+One more member may stand beside these five since then: `activity`, which says
+which app and client sent the request, how long it took and how it ended. It
+prices nothing and neither the ticket nor the terminal's hash covers it. Its
+fields, their limits and who may send it are in `async-settle-activity.md`.
+
 Strictly decode the whole outer body (BOM-free UTF-8, no duplicate keys at any
-depth, no floats/bools/strings for integers, no unknown fields). Use #1390's
+depth, no floats/bools/strings for integers, no unknown fields but `activity`,
+which is read as strictly by its own rules). Use #1390's
 supported parsing APIs for each DTO; do not pass the outer object through an
 unsupported Pydantic JSON nesting path that bypasses `strict_json_loads`.
 Verify ticket signature/purpose/issuer/audience/expiry/authority and every
