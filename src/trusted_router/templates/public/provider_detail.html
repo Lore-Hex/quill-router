@@ -121,7 +121,7 @@
     <p><strong>Trusted only on {{ provider.trusted_local_models|join(' and ') }}.</strong> Inference runs inside the attested GCP gateway. The separate Hixtube API never receives the text.</p>
     {% else %}
     <p>These privacy labels describe {{ provider.name }}, the upstream model provider. Verified requires all three: verified provider compute, end-to-end encryption and explicit zero data retention. Account and billing metadata are outside the content-retention claim.</p>
-    {% if provider.trusted_provider %}<p><a href="/docs#trusted-tier">Trusted</a> adds TrustedRouter's assessment of the operator's physical-security posture and reliability history. Only qualifying confidential routes receive this designation.{% if provider.id == "maple" %} For Maple, only the managed DeepSeek V4.1 Flash 1214 (stock and uncensored) and Inkling 2 Small Uncensored routes qualify in supported regions. Other models and customer keys do not qualify.{% endif %}</p>{% endif %}
+    {% if provider.trusted_provider %}<p><a href="/docs#trusted-tier">Trusted</a> adds TrustedRouter's assessment of the operator's physical-security posture and reliability history. Only qualifying confidential routes receive this designation.{% if provider.id == "maple" %} For Maple, only the managed DeepSeek V4.1 Flash 1214 (stock and uncensored) and Inkling 2 Small Uncensored routes qualify in supported regions. Maple retires Inkling 2 Small Uncensored on January 2, 2027. Other models and customer keys do not qualify.{% endif %}</p>{% endif %}
     {% endif %}
     <table{% if provider.id in ('byteplus', 'digitalocean') %} data-reference-table class="{{ provider.id }}-facts"{% endif %}>
       <tbody>

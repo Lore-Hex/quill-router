@@ -77,6 +77,8 @@ def test_microsoft_decision_live_meter_and_checkpoint(monkeypatch: pytest.Monkey
 
 
 def test_price_refresh_preserves_decision_protocol(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # While it is sold: once retired, it keeps its last price.
+    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: datetime(2026, 10, 12, tzinfo=UTC))
     row = sync.manifest_row(_canary_candidate(MODEL), azure.ModelPrice(42_000, 0))
     path = tmp_path / "azure.json"
     path.write_text(json.dumps({"provider": "azure", "models": [row]}))

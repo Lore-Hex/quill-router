@@ -450,6 +450,7 @@ SUBQ_MODELS = {
     "subq-savant-1.5": "subquadratic/subq-savant-1.5",
     SUBQ_SNAP_NATIVE: SUBQ_SNAP_1_3,
 }
+# Original editions have additional regression checks. They are not a serving allowlist.
 OPEN_CHAT_EDITIONS = {
     "heabsy": "qwen38-unc",
     "lebrel": "lebrel/deepseek-v4.1-flash-uncensored",
@@ -458,9 +459,19 @@ OPEN_CHAT_EDITIONS = {
 }
 
 
-def open_edition_model(slug: str) -> str:
-    native = OPEN_CHAT_EDITIONS[slug]
-    return f"{slug}/{native.removeprefix(slug + '/')}"
+def open_edition_model(slug: str, native: str | None = None) -> str:
+    """Only direct model identities; no relay or nested publisher IDs."""
+    if slug not in OPEN_CHAT_EDITIONS:
+        return ""
+    native = OPEN_CHAT_EDITIONS[slug] if native is None else native
+    if slug == "lebrel":
+        if not native.startswith("lebrel/"):
+            return ""
+        native = native.removeprefix("lebrel/")
+    if (not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,126}", native)
+            or "--" in native or ".." in native or native.endswith("-")):
+        return ""
+    return f"{slug}/{native}"
 
 
 RIVER_MODELS = {
@@ -767,7 +778,8 @@ def provider_model_operator_held(
     if provider_slug == "general-reasoning":
         return model_id != RELIC_MODEL or native_id != RELIC_NATIVE
     if provider_slug in OPEN_CHAT_EDITIONS:
-        return model_id != open_edition_model(provider_slug) or native_id != OPEN_CHAT_EDITIONS[provider_slug]
+        expected = open_edition_model(provider_slug, native_id)
+        return not expected or model_id != expected
     if provider_slug == "river":
         return RIVER_MODELS.get(native_id) != model_id
     if provider_slug == "subquadratic":

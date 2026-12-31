@@ -369,7 +369,7 @@ def test_invalid_price_removes_old_price_but_does_not_mark_model_delisted(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     path = _manifest(monkeypatch, tmp_path)
-    native_id = "Qwen/Qwen3-32B-TEE"
+    native_id = "zai-org/GLM-5.1-TEE"  # not retired: a retired model keeps its last price
     # Keep three active rows: losing one of two would trigger the mass-prune guard.
     payload = _catalog(_row("FutureVendor/Steady-TEE"), _row(native_id))
     _serve(monkeypatch, payload)

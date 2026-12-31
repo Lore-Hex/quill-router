@@ -544,7 +544,7 @@ def test_rerank_registry_preserves_existing_models_and_attaches_expiry(monkeypat
     deadline = catalog_registry.CATALOG_RESOLVED_AT + timedelta(days=1)
     monkeypatch.setattr(catalog_ingest, "provider_manifest_deadlines", lambda: {"voyage": deadline})
     monkeypatch.setattr(catalog_ingest, "provider_manifest_model_deadlines", lambda: {})
-    monkeypatch.setattr(catalog_ingest, "_rerank_models", lambda: {
+    monkeypatch.setattr(catalog_ingest, "_rerank_models", lambda ended_by=None: {} if ended_by else {
         existing.id: replace(existing, supports_rerank=True, name="must not replace existing"),
         added.id: added,
     })

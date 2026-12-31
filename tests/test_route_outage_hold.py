@@ -118,6 +118,7 @@ def test_chutes_502_outage_with_a_serving_sibling_is_hold_evidence() -> None:
 
 
 @pytest.mark.parametrize(("error_type", "error_status"), [
+    ("provider_timeout", 408),
     ("upstream_error", 503), ("rate_limited", 429), ("ReadTimeout", None),
     ("ConnectError", None), ("provider_error", 404),
 ])

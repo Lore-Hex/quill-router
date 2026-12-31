@@ -96,6 +96,7 @@ from trusted_router.catalog import (
 from trusted_router.catalog import (
     MONITOR_MODEL_ID as MONITOR_MODEL_ID,
 )
+from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
 from trusted_router.client_context import parse_client_context, parse_gateway_request_id
 from trusted_router.config import Settings, get_settings
 from trusted_router.credit_refusal_read import (
@@ -166,6 +167,7 @@ from trusted_router.provider_contracts import (
     provider_model_has_private_price_tier_basis,
     provider_model_uses_passthrough_retail_price,
 )
+from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.provider_locations import inference_location_metadata
 from trusted_router.provider_reliability import is_provider_funding_failure
 from trusted_router.receipt_keys import (
@@ -3858,6 +3860,12 @@ def _new_gateway_authorization_id() -> str:
     return f"gwa-{uuid.uuid4().hex}"
 
 
+def _route_has_retired(provider: str, model_id: str, upstream_id: str | None = None) -> bool:
+    """Whether the route has retired, under its own ID or one that it is listed for."""
+    aliases = (alias for alias, target in MODEL_LISTING_ALIASES.items() if target == model_id)
+    return any(provider_model_retired(provider, each, upstream_id) for each in (model_id, *aliases))
+
+
 def _authorization_endpoint_candidates(
     authorization: Any,
     fallback: list[tuple[Model, ModelEndpoint]],
@@ -3879,6 +3887,7 @@ def _authorization_endpoint_candidates(
     privacy_excluded = False
     modality_excluded = False
     aligned_excluded = False
+    retired = False
     for endpoint_id in endpoint_ids:
         endpoint = (
             featherless_on_demand.frozen(authorization, endpoint_id)
@@ -3903,10 +3912,17 @@ def _authorization_endpoint_candidates(
             candidates.append((replay_model, endpoint))
             continue
         if endpoint is None:
+            named = endpoint_provider_and_model(endpoint_id)
+            retired = retired or (named is not None and _route_has_retired(*named))
             continue
         # A retired id can stand for a route with an id of its own. The
         # authorization does not hold that one.
         if available is not None and not (endpoint.id == endpoint_id and available(endpoint)):
+            continue
+        # A replay hands out routes to call. The provider no longer answers on one
+        # that has retired, though a process started before that still lists it.
+        if _route_has_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id):
+            retired = True
             continue
         # A replay never restores a route the request's privacy floor now
         # excludes.
@@ -3950,7 +3966,7 @@ def _authorization_endpoint_candidates(
             "retry with a new idempotency key",
             ErrorType.BAD_REQUEST,
         )
-    if not candidates and available is not None:
+    if not candidates and available is not None and not retired:
         # An item from another region gets no route in place of its own, also
         # when the catalog has dropped them all: settlement takes only routes
         # that the authorization holds. The hold stays for an attempt that may
@@ -3963,12 +3979,12 @@ def _authorization_endpoint_candidates(
     if not candidates:
         from trusted_router.catalog_registry import HELD_CHAT_SETTLEMENT_ROUTES
 
-        if any(endpoint_id in HELD_CHAT_SETTLEMENT_ROUTES for endpoint_id in endpoint_ids):
+        if retired or any(endpoint_id in HELD_CHAT_SETTLEMENT_ROUTES for endpoint_id in endpoint_ids):
             # Settlement and refund accept only the routes this authorization
             # holds, so a replay must not hand out a different one.
             raise api_error(
                 409,
-                "This authorization's routes are on hold; retry with a new idempotency key",
+                "This authorization's routes are on hold or retired; retry with a new idempotency key",
                 ErrorType.BAD_REQUEST,
             )
     return candidates or fallback

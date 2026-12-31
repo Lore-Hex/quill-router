@@ -128,9 +128,17 @@ def test_open_edition_is_exact_managed_gcp_text_only(slug):
     native = OPEN_CHAT_EDITIONS[slug]
     model = open_edition_model(slug)
     endpoint_id = f"{model}@{slug}/prepaid"
-    assert {k for k, ep in MODEL_ENDPOINTS.items() if ep.provider == slug} == {endpoint_id}
-    ep = MODEL_ENDPOINTS[endpoint_id]
+    assert endpoint_id in MODEL_ENDPOINTS
+    assert MODEL_ENDPOINTS[endpoint_id].upstream_id == native
     assert provider.supports_prepaid and not provider.supports_byok
+    for ep in MODEL_ENDPOINTS.values():
+        if ep.provider == slug:
+            _check_open_edition(slug, ep.model_id, ep.upstream_id)
+
+
+def _check_open_edition(slug, model, native):
+    endpoint_id = f"{model}@{slug}/prepaid"
+    ep = MODEL_ENDPOINTS[endpoint_id]
     assert ep.upstream_id == native and ep.usage_type == "Credits"
     assert ep.input_modalities == MODELS[model].output_modalities == ("text",)
     assert endpoint_privacy_tier(ep) == PRIVACY_TIER_STANDARD
@@ -171,7 +179,7 @@ def test_lebrel_incremental_usage_still_requires_exact_final_counts():
 
 
 @pytest.mark.parametrize("canary_passes", [True, False])
-def test_refresh_holds_even_priced_siblings_and_requires_a_live_check(monkeypatch, tmp_path, canary_passes):
+def test_refresh_adds_priced_siblings_only_after_live_checks(monkeypatch, tmp_path, canary_passes):
     from scripts.pricing.providers import _direct_openai, _open_edition
 
     slug = "refuseless"
@@ -192,13 +200,131 @@ def test_refresh_holds_even_priced_siblings_and_requires_a_live_check(monkeypatc
     monkeypatch.setattr(_open_edition, "_stream", meter)
     adapter = _open_edition.OpenEditionCatalog(slug, "GLM", 1048576, 131072, tmp_path / "fixture.json")
     result = adapter.fetch()
-    assert checked == [native]
-    assert set(result.prices) == {model}
+    assert sorted(checked) == sorted([native, "new-chat"])
+    assert set(result.prices) == {model, "refuseless/new-chat"}
     assert result.prices[model] == base.ModelPrice(120_000, 500_000, prompt_cached_micro_per_m=25_000)
     assert adapter.discovered_rows[model]["routable"] is canary_passes
     sibling = adapter.discovered_rows["refuseless/new-chat"]
-    assert not sibling["routable"] and sibling["routable_reason"] == "awaiting-gateway-support"
+    assert sibling["routable"] is canary_passes
     tariff["currency"] = "EUR"
     with pytest.raises(ValueError, match="rate unavailable"):
         adapter.fetch()
-    assert checked == [native]
+    assert sorted(checked) == sorted([native, "new-chat"])
+
+
+def test_lebrel_new_edition_requires_own_id_and_matching_flat_tariff(monkeypatch):
+    native = "lebrel/new-edition"
+    rates = dict(currencyUnit="microusd", tokenDenominator=1_000_000, version="router-v3")
+    for field, amount in [("input", 330_000), ("cachedInput", 10_000), ("output", 1_320_000)]:
+        rates[field + "MicrousdPerMillionTokens"] = amount
+        rates["long" + field[0].upper() + field[1:] + "MicrousdPerMillionTokens"] = amount
+    card = dict(modelId=native, displayName="Example", selectable=True, availability="online",
+                pricing=rates, context=dict(servedMaxTokens=65536, servedOutputTokens=8192))
+    item = dict(id=native, owned_by="lebrel", lebrel={"kind": "edition"})
+
+    def page(_):
+        data = {"trafficOpen": True, "routes": [], "editions": [card]}
+        tree = [None] * 3 + [{"children": [None] * 3 + [{"initialCatalog": data}]}]
+        return LEBREL.replace(intake.EDITION, native) + "<script>self.rsc.push(" + json.dumps("1:" + json.dumps(tree)) + ")</script>"
+
+    monkeypatch.setattr(intake, "fetch_html", page)
+    candidate = next(intake._lebrel([item]))
+    assert (candidate.context, candidate.output, candidate.rates) == (65536, 8192, intake.Rates(330000, 10000, 1320000))
+    rates["peakSchedule"] = {}
+    assert next(intake._lebrel([item])).rates is None
+    del rates["peakSchedule"]
+    rates["inputMicrousdPerMillionTokens"] += 1
+    assert next(intake._lebrel([item])).rates is None
+    assert not open_edition_model("lebrel", "qwen/new-edition")
+    assert provider_model_operator_held("lebrel", "lebrel/qwen--new-edition", "qwen/new-edition")
+
+
+def test_openuncensored_only_qualifies_own_host(tmp_path, monkeypatch):
+    from scripts.pricing.providers._open_edition import OpenEditionCatalog
+
+    slug, native = "openuncensored", "new-edition"
+    adapter = OpenEditionCatalog(slug, "Sample", 4096, 2048, tmp_path / "fixture.json")
+    options = adapter._canary_options(native)
+    assert options["extra_body"] == {"routing": {"only": [slug], "allow_fallbacks": False}}
+    headers = {"x-ou-provider": slug, "x-ou-model": native, "x-ou-attempts": "1"}
+    payload = {"choices": [{"finish_reason": "stop"}]}
+    check = options["receipt_check"]
+    assert check(httpx.Response(200, headers=headers), payload)
+    assert not check(httpx.Response(200, headers=headers), dict(payload, ou={"usage_estimated": True}))
+    usage = dict(prompt_tokens=6, completion_tokens=2, total_tokens=8)
+    row = dict(model=native, choices=[dict(delta={"content": "PONG"}, finish_reason="stop")], usage=usage)
+
+    def post(url, **kw):
+        assert kw["json"]["model"] == native and kw["json"]["routing"] == options["extra_body"]["routing"]
+        return httpx.Response(200, headers=headers, text="data: " + json.dumps(row) + "\n\ndata: [DONE]\n\n")
+
+    monkeypatch.setattr(httpx, "post", post)
+    assert adapter.spec.stream_check(adapter.spec.base_url, "fixture", native, 32)
+    headers["x-ou-provider"] = "venice"
+    assert not check(httpx.Response(200, headers=headers), payload)
+    assert not adapter.spec.stream_check(adapter.spec.base_url, "fixture", native, 32)
+    assert provider_model_operator_held(slug, slug + "/venice--new-edition", native)
+
+
+@pytest.mark.parametrize("region", ["EEA", "United Kingdom", "United States"])
+def test_refresh_drops_rehosted_and_new_partner_models_before_any_probe(tmp_path, monkeypatch, region):
+    from scripts.pricing.providers import _direct_openai, _open_edition
+
+    slug = "heabsy"
+    launch = OPEN_CHAT_EDITIONS[slug]
+    rows = [dict(id=mid, owned_by=slug, context_length=8192) for mid in (launch, "new-id", "gemini-4-argon")]
+    monkeypatch.setattr(_open_edition, "inventory", lambda *_: rows)
+    monkeypatch.setenv("HEABSY_API_KEY", "fixture")
+    checked = []
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: checked.append(kw["model"]) or True)
+    stream_ok = True
+    monkeypatch.setattr(_open_edition, "_stream", lambda *_: stream_ok)
+    adapter = _open_edition.OpenEditionCatalog(slug, "Qwen", 8192, None, tmp_path / "fixture.json")
+    price_row = HEABSY[HEABSY.index('<tr><td>'):HEABSY.index('</table>')]
+    partner = price_row.replace("Heabsy · EEA", "partner-hosted")
+    def page(_):
+        return HEABSY.replace(price_row, price_row.replace("new-id", launch) + current +
+                              partner.replace("new-id", "gemini-4-argon"))
+
+    direct = price_row.replace("Heabsy · EEA", f"Heabsy · {region}")
+    current = direct
+    monkeypatch.setattr(intake, "fetch_html", page)
+    first = adapter.fetch()
+    assert sorted(checked) == sorted([launch, "new-id"])
+    assert "heabsy/gemini-4-argon" not in first.prices
+    adapter.write_provider_manifest(first)
+    checked.clear()
+    current = partner
+    second = adapter.fetch()
+    assert checked == []
+    assert set(second.prices) == {"heabsy/" + launch}
+    adapter.write_provider_manifest(second)
+    saved = json.loads(adapter.manifest_path.read_text())["models"]
+    assert {r["upstream_id"] for r in saved if r.get("routable", True)} == {launch}
+    current = direct
+    stream_ok = False
+    adapter.write_provider_manifest(adapter.fetch())
+    assert checked == ["new-id"]
+    saved = json.loads(adapter.manifest_path.read_text())["models"]
+    assert {r["upstream_id"] for r in saved if r.get("routable", True)} == {launch}
+    checked.clear()
+    stream_ok = True
+    adapter.write_provider_manifest(adapter.fetch())
+    assert checked == ["new-id"]
+    saved = json.loads(adapter.manifest_path.read_text())["models"]
+    assert {r["upstream_id"] for r in saved if r.get("routable", True)} == {launch, "new-id"}
+
+
+@pytest.mark.parametrize("host", ["Heabsy · partner-hosted", "partner-hosted · EEA", "Heabsy · Unknown"])
+def test_unreviewed_heabsy_host_is_not_direct(host):
+    html = HEABSY.replace("Heabsy · EEA", host)
+    assert intake._heabsy_table(html)["new-id"].hold == "third-party"
+
+
+def test_refuseless_promotion_uses_active_price_but_not_partner_only_offers():
+    pricing = dict(input_per_m=0.3, cached_input_per_m=0.1, output_per_m=1.2)
+    row = dict(id="new", owned_by="refuseless", abliterated=True,
+               pricing=dict(pricing, currency="USD", discounted=True, regular=dict(pricing, input_per_m=2)))
+    assert next(intake._refuseless([row])).rates == intake.Rates(300000, 100000, 1200000)
+    row["abliterated"] = False
+    assert next(intake._refuseless([row])).hold == "third-party"

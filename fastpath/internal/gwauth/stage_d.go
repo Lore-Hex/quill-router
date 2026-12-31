@@ -8,8 +8,11 @@ package gwauth
 // (_gateway_stage_d_payload).
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"strings"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
@@ -147,6 +150,34 @@ func pricingSnapshot(candidates []Candidate, at int64) (string, []any, error) {
 		return "", nil, composeErr("the pricing snapshot: %v", err)
 	}
 	return text, out, nil
+}
+
+// tariffDigits is how much of a price's digest a row keeps (TARIFF_DIGITS in
+// stage_d.py).
+const tariffDigits = 12
+
+// candidateTariffs is what a row that froze no prices has in their place: a
+// fingerprint of each candidate's at the instant's unix seconds, one after the
+// other (stage_d.tariffs). A release that no longer sells one tells by it whether
+// the price that it knows is still this request's (stage_d.was_sold_at).
+func candidateTariffs(candidates []Candidate, at int64) (string, error) {
+	var out strings.Builder
+	for _, c := range candidates {
+		epoch, ok := epochAt(c.Epochs, at)
+		if !ok {
+			return "", composeErr("candidate %q has no price epoch at %d", c.EndpointID, at)
+		}
+		if epoch.Price.EndpointID != c.EndpointID {
+			return "", composeErr("candidate %q's price names %q", c.EndpointID, epoch.Price.EndpointID)
+		}
+		text, err := pyjson.Canonical(pricingCandidate(epoch.Price))
+		if err != nil {
+			return "", composeErr("candidate %q's price: %v", c.EndpointID, err)
+		}
+		sum := sha256.Sum256(text)
+		out.WriteString(hex.EncodeToString(sum[:])[:tariffDigits])
+	}
+	return out.String(), nil
 }
 
 // pricingText is the canonical text of candidates' frozen prices.

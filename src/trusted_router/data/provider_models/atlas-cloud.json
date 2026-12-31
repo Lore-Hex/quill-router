@@ -1170,7 +1170,8 @@
       "cached_input_token_price_per_m": 28000,
       "pricing_source": "https://api.atlascloud.ai/v1/models",
       "routable": false,
-      "routable_reason": "awaiting-canary"
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-12-31"
     },
     {
       "display_name": "DeepSeek V4 Pro",
@@ -3085,7 +3086,10 @@
       ],
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 2400000,
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.5 27B",
@@ -3131,7 +3135,9 @@
       "input_token_price_per_m": 270000,
       "output_token_price_per_m": 2160000,
       "pricing_source": "https://api.atlascloud.ai/v1/models",
-      "canary_failures": 2
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.5 35B A3B",
@@ -3226,7 +3232,10 @@
       "input_token_price_per_m": 550000,
       "output_token_price_per_m": 3500000,
       "cached_input_token_price_per_m": 550000,
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.5 Flash",
@@ -7448,6 +7457,6 @@
       ]
     }
   ],
-  "generated_at": "2026-12-30T23:46:33Z",
+  "generated_at": "2026-12-31T06:52:23Z",
   "model_count": 219
 }
