@@ -29,9 +29,9 @@ strix --target ./my-app</code></pre>
 <p>Strix says OpenAI, Anthropic and Gemini frontier models need access through each lab's security program for this work. Using them through TrustedRouter doesn't change that.</p>
 </section>
 <section class="content-section" id="privacy"><h2>Choose providers by price and privacy</h2>
-<p>Several providers serve each open-weight model, at different prices. This variable uses only confidential providers, which run the model on verified hardware, and tries the cheapest of them first. Strix sends it with every model request.</p>
+<p>Several providers serve each open-weight model, at different prices. This variable uses only confidential providers, which run the model on verified confidential-computing hardware, and tries the cheapest of them first. Strix sends it with every model request.</p>
 <pre><code>export LLM_EXTRA_BODY='{"provider": {"sort": "price", "min_privacy": "confidential"}}'</code></pre>
-<p>All three models above have confidential providers. If a model has none, the request fails before any provider sees it. Confidential providers can cost several times more than the cheapest ones. For the lowest price instead, remove <code>min_privacy</code> and keep <code>sort</code>.</p>
+<p>The three models above had confidential providers on December 31, 2026. If a model has none, the request fails before any provider sees it. Confidential providers can cost several times more than the cheapest ones. For the lowest price, remove <code>min_privacy</code> and keep <code>sort</code>, but only for code you don't need to keep private: providers that store prompts can then answer. <a href="/who-can-see-your-data">Who can see your data</a> explains the levels.</p>
 </section>
 <section class="content-section" id="budget"><h2>Cap the cost of a scan</h2>
 <p>Set a daily <a href="/docs/spend-controls">spend limit</a> on the key before you scan. Our test, a quick scan of one small file on DeepSeek V4.1 Flash, sent close to a million input tokens and cost $0.49 without sorting providers by price.</p>
