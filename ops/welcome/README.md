@@ -94,8 +94,14 @@ retried a few times; a `429` stores nothing, and the generation check still
 guards the retry. Any other write failure stops the run as before.
 
 SES throttles its two lookups of a subscriber (the suppression list and the
-contact) at about one a second. A throttled lookup is asked again after 1, 2
-and 4 seconds, then the run stops before the send. A send is never repeated.
+contact) at about one a second, and at times the calls of a send. The client
+makes one attempt for each call, so one that is refused with
+`TooManyRequestsException` has done nothing: a lookup, and each call of a send,
+is asked again after 1, 2 and 4 seconds. A lookup that stays refused stops the
+run before the send. If SES keeps refusing to open the sender or to take the
+email, nothing has gone out: the run takes the intent back and stops, and a
+later run sends the email if it is still due. Any other failure of a send may
+have come after SES accepted it. It is never repeated, and stays pending.
 
 A run starts on no further member after two minutes, and the next one goes on
 from there: the task is stopped after 270 seconds, and a send must not be cut off.
@@ -109,14 +115,26 @@ next tick raises nothing.
 
 ### Reconciling a pending send
 
-Done once, on 2026-12-28, for a send of 2026-12-25 whose second ledger write
-was refused with `429`:
+Done on 2026-12-28, for a send of 2026-12-25 whose second ledger write was
+refused with `429`, and on 2026-12-31, for a send that SES itself had refused
+(since then the job takes such an intent back by itself):
 
-1. Pause the scheduler and wait for the running execution to end.
-2. Read the pending `delivery` row from a copy of `live.sqlite`.
-3. Create an SES message-insights export for the minutes around its `ts`. The
-   message whose ID is not in the ledger, with the matching step's subject, is
-   the pending send. No such message means SES never accepted it.
-4. If it was accepted, set that row to `accepted` with the message ID and
-   upload with `ifGenerationMatch` set to the generation you read.
+1. Pause the scheduler and wait for the running execution to end. See that the
+   sender is closed: `aws sesv2 get-configuration-set --configuration-set-name
+   trustedrouter-welcome --query SendingOptions` has `SendingEnabled` false. If
+   not, close it (`aws sesv2 put-configuration-set-sending-options
+   --configuration-set-name trustedrouter-welcome --no-sending-enabled`) and look
+   again. No run starts while it is open.
+2. Read the pending `delivery` row from a copy of `live.sqlite`, and the log line
+   of the run that stopped with it.
+3. Create an SES message-insights export from the row's `ts` (when that run
+   began) to when it ended. The message whose ID is not in the ledger, with the
+   matching step's subject, is the pending send: SES accepted it. An export
+   without it proves nothing by itself, since SES lists a message late.
+4. If it was accepted, set that row to `accepted` with the message ID. Delete the
+   row, and it alone, only if the log line shows that SES refused the send itself
+   (`TooManyRequestsException`, with `deliver` at the line of `send_email`) and
+   the export does not have it either. In every other case leave it, and look
+   again an hour later. Upload with `ifGenerationMatch` set to the generation you
+   read.
 5. Resume the scheduler and check the next run's log line.
