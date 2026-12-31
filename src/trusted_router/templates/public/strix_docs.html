@@ -29,9 +29,9 @@ strix --target ./my-app</code></pre>
 <p>Strix says OpenAI, Anthropic and Gemini frontier models need access through each lab's security program for this work. Using them through TrustedRouter doesn't change that.</p>
 </section>
 <section class="content-section" id="privacy"><h2>Choose providers by price and privacy</h2>
-<p>Several providers serve each open-weight model, at different prices. This variable tries the cheapest first. Strix sends it with every model request.</p>
+<p>Several providers serve each open-weight model, at different prices. This variable tries the cheapest first, so any provider can answer, including ones that store prompts. Strix sends it with every model request.</p>
 <pre><code>export LLM_EXTRA_BODY='{"provider": {"sort": "price"}}'</code></pre>
-<p>Any provider can then answer, including ones that store prompts. For private code, use this value instead. It allows only confidential providers, which run the model on verified confidential-computing hardware:</p>
+<p>For private code, use this value instead. It allows only confidential providers, which run the model on verified confidential-computing hardware:</p>
 <pre><code>export LLM_EXTRA_BODY='{"provider": {"sort": "price", "min_privacy": "confidential"}}'</code></pre>
 <p>Confidential providers can cost several times more, so check the model's page in the <a href="/models">catalog</a> before a long scan. The three models above had confidential providers on December 31, 2026. If a model has none, the request fails before any provider sees it. <a href="/who-can-see-your-data">Who can see your data</a> explains the levels.</p>
 </section>
