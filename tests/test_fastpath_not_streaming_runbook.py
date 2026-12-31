@@ -462,32 +462,41 @@ def test_the_windows_of_a_quarter_are_read_by_the_commands_with_what_is_written(
 
 @pytest.mark.parametrize("step", [15, 17])
 def test_a_quarter_with_few_tickets_is_read_by_the_commands_with_what_is_written(tmp_path: Path, step: int) -> None:
-    """With the flag that the text adds to 2's command, a quarter counts without its thousand,
-    and not without the ten of its hundredth, which 4's command asks for as it is written."""
+    """With what its row says a quarter counts without its thousand, and not without the ten of
+    its hundredth. All after it has a row of its own, by which it is any size."""
+    flags, rows = _flags_of(step), _table(FEW_TICKETS)
+    assert list(rows) == ["quarter with few tickets", "all after it"]
     text = SECTION.split(FEW_TICKETS, 1)[1].split("\n**", 1)[0]
-    [added] = set(re.findall(r"`(--[a-z-]+)`", text))
-    assert re.findall(r"\(`(\d+)`\)", text)[0] == "100"
-    flags = _flags_of(step)
+    assert re.findall(r"\(`(\d+)`\)", text) == ["100"]
+    every = [str(n) for n in range(1, len(_items("**A size is closed off**")) + 1)]
+    assert [re.findall(r"\d+", row["Items"]) for row in rows.values()] == [every, every]
     read, hundredth = ([flag if word == "--not-streaming" else word for word in _apart(_read_of(*names))]
                        for flag, names in ((flags["comparison_day.py"], ("--not-streaming", "compared")), (flags["close_off.py"], ("held-back",))))
     start, end = _window_of(read)
     member = "messages" if step == 15 else "not_streaming"
 
-    def size(compared: int, **others: int) -> tuple[int, dict[str, Any]]:
-        _a_window(tmp_path, read, each={"same": compared // 2}, streams={"answered": 9000, "same": 300, **others}, held=0)
+    def codes(window: str, compared: int, held: int, **streams: int) -> tuple[int, int, dict[str, Any]]:
+        row = rows[window]
+        of_2, of_4 = (_apart(shlex.split(row[f"{n}'s command also takes"].strip("`"))) for n in (2, 4))
+        assert row["4's `--short`"] == "`python_short`" and "--short" not in of_4 and "--need" not in hundredth
+        _a_window(tmp_path, read, each={"same": compared // 2}, streams={"answered": 9000, "same": 300, **streams}, held=0)
         lines = (tmp_path / "settles.log").read_text(encoding="utf-8")
         (tmp_path / "settles.log").write_text(lines.replace(" not_streaming=", f" {member}="), encoding="utf-8")
-        done = _run_in(tmp_path, [*read, added])
-        return done.returncode, json.loads(done.stdout)
-
-    for compared, held, ten in ((8, 10, 0), (0, 10, 0), (8, 9, 1)):
         _routers_said(tmp_path, start + 5 * MINUTE, end, **{f"step_{step}": held})
-        code, found = size(compared)
-        assert (code, found["served"], found["not_quiet"]) == (0, compared, []), found
-        assert (_run_in(tmp_path, read).returncode, _run_in(tmp_path, hundredth).returncode) == (1, ten)
+        size, ten = _run_in(tmp_path, [*read, *of_2]), _run_in(tmp_path, [*_with(hundredth, short="2"), *of_4])
+        return size.returncode, ten.returncode, json.loads(size.stdout)
+
+    quarter, every_one = rows
+    # Of twelve of the hundredth two may be of those that Python sent short.
+    for window, compared, held, expected in (
+        (quarter, 8, 12, (0, 0)), (quarter, 0, 12, (0, 0)), (quarter, 8, 11, (0, 1)),
+        (every_one, 8, 12, (1, 0)), (every_one, 998, 12, (1, 0)), (every_one, 1000, 12, (0, 0)), (every_one, 1000, 11, (0, 1)),
+    ):
+        *got, found = codes(window, compared, held)
+        assert (tuple(got), found["served"]) == (expected, compared), found
     # A settle that ended otherwise is named by what the text says of it, and nothing else is wrong with the window.
-    code, found = size(8, **{"passed.price": 1})
-    assert (code, found["whole"], found["wrong"], found["not_quiet"]) == (1, True, {}, ["passed.price"]), found
+    size, _, found = codes(quarter, 8, 12, **{"passed.price": 1})
+    assert (size, found["whole"], found["wrong"], found["not_quiet"]) == (1, True, {}, ["passed.price"]), found
     assert "`not_quiet`" in text
 
 
@@ -514,6 +523,30 @@ def test_a_quarter_takes_a_quiet_tenths_place_and_leaves_no_record_out(monkeypat
 NONE_TIMED = "nothing to take a hundredth of"
 
 
+def _records_command(start: str, through: str, end: str) -> list[str]:
+    """The command of "Closing off a day, or a size" that reads a window's records, as 3 has it for a size."""
+    closing = RUNBOOK.split("\n### Closing off a day, or a size\n", 1)[1].split("\n### ", 1)[0]
+    # The reader is the last command of its block, which tests/test_fastpath_close_off.py holds as the shell reads it.
+    [block] = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", closing, flags=re.M | re.S) if "--day-end" in block]
+    command = shlex.split(block.replace("\\\n", " ").rsplit("&&", 1)[1])
+    # The two of the reader's flags that 3 names; its third is of the reader of 2.
+    [instead] = set(re.findall(r"`(--[a-z-]+)`", _items("**A size is closed off**")[3 - 1])) - {"--day-end", "--tenth"}
+    words = [instead if word == "--day-end" else word for word in _apart(command)]
+    return _with(words, **{"from": start, "through": through, instead.removeprefix("--"): end})
+
+
+@pytest.mark.parametrize("window", ["quarter with few tickets", "all after it"])
+def test_the_records_of_a_quarter_with_few_tickets_are_asked_for_as_a_sizes(tmp_path: Path, window: str) -> None:
+    """Its requests have no ticket and records all the same, so none that was timed is a fault here too."""
+    words = [*_records_command(_z(_at(0)), _z(_at(275)), _z(_at(240))), *shlex.split(_table(FEW_TICKETS)[window]["3's `windows` also takes"].strip("`"))]
+    for settles, faults in (({}, set()), ({"settles": 0}, {NONE_TIMED}), ({"record_missing": 1, "untimed": 1}, {"record_missing=1", "untimed=1", "explain has 1"})):
+        said = [_window(minutes, **settles) if settles.get("settles") == 0 or not minutes else _window(minutes) for minutes in range(0, 290, 10)]
+        (tmp_path / "windows.txt").write_text("\n".join(said) + "\n", encoding="utf-8")
+        done = _run_in(tmp_path, words)
+        found: dict[str, Any] = json.loads(done.stdout)
+        assert {fault.split(":", 1)[0] for fault in found["faults"]} == faults and done.returncode == bool(faults), found
+
+
 @pytest.mark.parametrize(("between", "faults"), [
     ({"settles": 20}, set()),
     # No full record was timed: none at all, or the load generator's short ones alone. Only a size is asked for one.
@@ -528,12 +561,6 @@ def test_the_records_of_each_window_of_a_quarter_are_closed_off_by_its_row(
     tmp_path: Path, between: dict[str, Any], faults: set[str],
 ) -> None:
     """By the command of "Closing off a day, or a size", with the flag that 3 has in place of its `--day-end`."""
-    closing = RUNBOOK.split("\n### Closing off a day, or a size\n", 1)[1].split("\n### ", 1)[0]
-    # The reader is the last command of its block, which tests/test_fastpath_close_off.py holds as the shell reads it.
-    [block] = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", closing, flags=re.M | re.S) if "--day-end" in block]
-    command = shlex.split(block.replace("\\\n", " ").rsplit("&&", 1)[1])
-    # The two of the reader's flags that 3 names; its third is of the reader of 2.
-    [instead] = set(re.findall(r"`(--[a-z-]+)`", _items("**A size is closed off**")[3 - 1])) - {"--day-end", "--tenth"}
     # Twelve hours of the tenth, the hour until the quarter's deploy was over, and four of the quarter.
     at = {"the tenth's S": 0, "the tenth's E": 720, "the quarter's S": 780, "the quarter's E": 1020}
 
@@ -543,8 +570,7 @@ def test_the_records_of_each_window_of_a_quarter_are_closed_off_by_its_row(
         )]) + "\n", encoding="utf-8")
         row = _table(QUIET)[window]
         start, end = (_z(_at(at[row[name]])) for name in ("S", "E"))
-        words = [instead if word == "--day-end" else word for word in _apart(command)]
-        words = _with(words, **{"from": start, "through": _z(_at(at[row["E"]] + 35)), instead.removeprefix("--"): end})
+        words = _records_command(start, _z(_at(at[row["E"]] + 35)), end)
         done = _run_in(tmp_path, [*words, *shlex.split(row["3's `windows` also takes"].strip("`"))])
         found: dict[str, Any] = json.loads(done.stdout)
         assert (found["size_from"], found["size_end"], done.returncode) == (start, end, bool(found["faults"])), done

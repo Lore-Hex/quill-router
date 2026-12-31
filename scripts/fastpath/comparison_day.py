@@ -149,12 +149,13 @@ What is checked:
   ended by force, explained or not, since what it had of the step's is not known. No
   least number is asked, and all else is as of any size.
 - With --size --few-tickets, beside --not-streaming compared or --messages compared:
-  a size whose requests mostly have no ticket, so that the edge compares few of their
-  settles however long it runs (design section 8.1). The new path need not have served
-  any. In return the ends of all settles are held as with --quiet-tenth ("not_quiet",
-  and no process ended by force), since few compared is also what a broken comparison
-  looks like. All else is as of any size, and close_off.py held-back still asks for
-  the hundredth's ten.
+  a quarter whose requests mostly have no ticket, so that the edge compares few of their
+  settles however long it runs, once the owner lets all follow it (design section 8.1);
+  never all itself. The new path need not have served any. In return the edge compared
+  one or more of all settles ("compared"), and their ends are held as with --quiet-tenth
+  ("not_quiet", and no process ended by force, explained or not), since few compared is
+  also what a broken comparison looks like. All else is as of any size, and
+  close_off.py held-back still asks for the hundredth's ten.
 - With --not-streaming WHAT, for --of settle --size alone, it is a size of step 17
   (docs/design/fast-admission-not-streaming.md), and its numbers are of the settles
   of requests that do not stream, which the edge's line has apart in
@@ -1568,6 +1569,9 @@ def day(
         if quiet_tenth or few_tickets:
             not_quiet = sorted(word for word in ends if not {word, word.split(".")[0]} & QUIET_TENTH_ENDS)
             quiet = not not_quiet and not forced
+            if few_tickets:
+                # The step's own may be none. That nothing at all was compared is a comparison that is off.
+                quiet = quiet and compared > 0
             result.update({"few_tickets": few_tickets, "not_quiet": not_quiet})
         if quiet_tenth:
             # Of the step's own ends those of its hundredth are there twice.

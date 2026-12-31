@@ -5260,14 +5260,20 @@ images", below, so its settle is marked and the edge compares nothing. A quarter
 mostly such requests stays short of its thousand however long it runs. The nodes count
 them as `unasked.false_only.input_modalities` in `tickets`
 (`docs/runbooks/fastpath-terminal-counts.md`), those of every workspace together. When the
-owner says so (section 8.1 too), all (`100`) comes next without the thousand. The quarter
-is closed off by every one of the numbered items of "A size is closed off", below, with
-`--few-tickets` added to 2's command and nothing added to the others. 2 then asks for no
-thousand. It holds everything else that it holds of a size, and also that no settle ended
-in any way but the usual few (`not_quiet` names one that did) and that no process was ended
-by force. The ten that 4 asks for are counted with a ticket or without, and show that the
-step had about a thousand requests. All (`100`) is not closed off with this flag: it needs
-its thousand before "Then images" and "Then the answers".
+owner says so (section 8.1 too), all (`100`) comes next without the thousand. Both sizes
+are closed off by the numbered items of "A size is closed off", below, and by this:
+
+| Window | Items | 2's command also takes | 3's `windows` also takes | 4's command also takes | 4's `--short` |
+|---|---|---|---|---|---|
+| quarter with few tickets | 1, 2, 3, 4, 5 | `--few-tickets` | | | `python_short` |
+| all after it | 1, 2, 3, 4, 5 | | | | `python_short` |
+
+For the quarter 2 then asks for no thousand of the step's. It holds everything else that it
+holds of a size, and also that the edge compared some settle, a stream's or another's, that
+none ended in any way but the usual few (`not_quiet` names one that did), and that no
+process was ended by force. The ten that 4 asks for are counted with a ticket or without,
+and show that the step had about a thousand requests. All needs its own thousand, before
+"Then images" and before "Then the answers".
 
 **A size is closed off** a quarter of an hour or more after E:
 
@@ -5476,8 +5482,10 @@ differences:
   `--not-streaming`. Do both reads before either size is closed off. Each holds every
   settle's comparison, so a difference in either's blocks both. But only the read of a
   step finds an end of its own that is not allowed yet (an `answered` or an
-  `asked.<reason>`), and one found blocks both too. Each has its own thousand and its own ten of the hundredth, and one
-  that is short of them holds back its own next size and not the other's. It alone
+  `asked.<reason>`), and one found blocks both too. Each has numbers of its own: a
+  thousand, which "A quarter with few tickets" is not asked for, and ten of the
+  hundredth. One that is short of what its size is asked for holds back its own next
+  size and not the other's. It alone
   gets a later E then, and is read again with its own flag alone. The one that was
   closed off keeps the E that it had: by the later one it may be at its next size,
   whose ends its earlier read would take for wrong. A fault stops the step that its
