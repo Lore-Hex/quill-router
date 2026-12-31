@@ -5256,7 +5256,7 @@ this says whether every request that should be is. That is as with any first siz
 that does not get its thousand is not closed off, but for this:
 
 **A quarter with few tickets.** A request with an image gets no ticket before "Then
-images", below, so its settle is marked and the edge compares nothing. A quarter that has
+images", below, so the edge compares nothing of its settle, marked or not. A quarter that has
 mostly such requests stays short of its thousand however long it runs. The nodes count
 them as `unasked.false_only.input_modalities` in `tickets`
 (`docs/runbooks/fastpath-terminal-counts.md`), those of every workspace together. When the

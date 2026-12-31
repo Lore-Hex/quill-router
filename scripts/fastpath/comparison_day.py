@@ -1602,7 +1602,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--size", action="store_true")
     parser.add_argument("--tenth", action="store_true")
     parser.add_argument("--quiet-tenth", action="store_true")
-    parser.add_argument("--few-tickets", action="store_true")
+    parser.add_argument(
+        "--few-tickets", action="store_true",
+        help="for a quarter alone, and only once the owner lets all follow it without its thousand; never for all itself")
     parser.add_argument("--not-streaming", choices=sorted(NOT_STREAMING))
     parser.add_argument("--messages", choices=sorted(NOT_STREAMING))
     parser.add_argument("--no-least", action="store_true")

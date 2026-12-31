@@ -4626,7 +4626,7 @@ def test_a_size_with_few_tickets_is_asked_for_no_thousand(step: int, compared: i
 
 @pytest.mark.parametrize("step", [15, 17])
 def test_few_tickets_does_not_excuse_a_window_in_which_nothing_was_compared(step: int) -> None:
-    """The step's own may be none. One of a stream's shows that the edge compares at all."""
+    """The step's own may be none, and one of a stream's shows that the edge compares at all. So does one of its own."""
     flag = {"messages" if step == 15 else "not_streaming": "compared"}
     for streams, counts in ((0, False), (1, True)):
         lines = _settle_size(answered=9000, held=streams, others=0)
@@ -4634,6 +4634,19 @@ def test_few_tickets_does_not_excuse_a_window_in_which_nothing_was_compared(step
                           few_tickets=True, passes=_passes_for(lines, "settle"), **flag)
         assert found["whole"] and not found["wrong"] and found["not_quiet"] == [], found
         assert (found["compared"], found["served"], found["counts"]) == (streams, 0, counts), found
+    own = "messages" if step == 15 else "not_streaming"
+    lines = [_line(at, of="settle", held_back={}, answered=9000, same=n, **{own: {"same": n}})
+             for at in (START - 11 * MINUTE, *range(START - MINUTE, SETTLE_SIZE_END + 11 * MINUTE, MINUTE))
+             for n in (1 if at <= START + MINUTE else 2,)]
+    found = _read_few(step, lines)
+    assert (found["compared"], found["served"], found["counts"]) == (1, 1, True), found
+
+
+def test_the_command_says_that_few_tickets_is_for_a_quarter_alone(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as shown:
+        comparison_day.main(["--help"])
+    told = " ".join(capsys.readouterr().out.split()).split("--few-tickets ", 1)[1].split(" --", 1)[0]
+    assert shown.value.code == 0 and "for a quarter alone" in told and "the owner" in told and "never for all" in told, told
 
 
 @pytest.mark.parametrize("step", [15, 17])
