@@ -20,6 +20,8 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from scripts.pricing.base import ModelPrice, ProviderPricingResult
+from scripts.pricing.manifest import write_discovered_chat_manifest
 from tests.pinned_manifests import serve_manifest_rows
 from tests.test_settle_endpoint_missing_here import (
     LYCEUM_ENDPOINT,
@@ -121,6 +123,31 @@ def test_a_delisting_after_the_date_takes_no_route_from_settlement(
     }
 
 
+@pytest.mark.parametrize("retired", [False, True])
+def test_a_refresh_erases_no_price_of_a_retired_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, retired: bool,
+) -> None:
+    """Its provider may still list it, though we no longer read a price for it."""
+    if retired:
+        _retire(monkeypatch)
+    path = tmp_path / "lyceum.json"
+    # Enough others that the guard against mass removals lets one go.
+    others = [{**LYCEUM_ROW, "id": f"fixture/{n}", "upstream_id": str(n)} for n in range(20)]
+    path.write_text(json.dumps({"provider": "lyceum", "models": [LYCEUM_ROW, *others]}))
+    price = ModelPrice(prompt_micro_per_m=5, completion_micro_per_m=6)
+    for _ in range(2):  # hourly
+        write_discovered_chat_manifest(
+            ProviderPricingResult(slug="lyceum", source="api", prices={row["id"]: price for row in others}),
+            manifest_path=path, source_url="https://example.test",
+            discovered_rows={row["id"]: {"id": row["id"], "upstream_id": row["upstream_id"]}
+                             for row in (LYCEUM_ROW, *others)},
+        )
+    row = next(each for each in json.loads(path.read_text())["models"] if each["id"] == LYCEUM_MODEL)
+    assert (row["routable"], row["routable_reason"]) == (False, "price-unavailable")
+    fields = ("input_token_price_per_m", "output_token_price_per_m", "cached_input_token_price_per_m")
+    assert [row.get(key) for key in fields] == [LYCEUM_ROW.get(key) if retired else None for key in fields]
+
+
 def test_a_decision_route_keeps_the_price_its_hold_preserved(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
@@ -147,6 +174,7 @@ def test_a_decision_route_keeps_the_price_its_hold_preserved(
     ({}, 1), ({"routable": False, "routable_reason": "delisted-upstream"}, 1),
     ({"routable": False, "routable_reason": "delisted-upstream", "missing_since": "2100-01-01"}, 1),
     ({"routable": False, "routable_reason": "delisted-upstream", "missing_since": "2020-01-01"}, 2),
+    ({"routable": False, "routable_reason": "price-unavailable"}, 1),
     ({"routable": False, "routable_reason": "provider-canary-failed"}, 2),
 ])
 def test_the_price_kept_is_of_the_source_that_sold_the_route(

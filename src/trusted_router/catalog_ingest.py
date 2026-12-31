@@ -1340,6 +1340,9 @@ def _decision_row_as_sold(row: dict[str, Any]) -> dict[str, Any] | None:
 def _stopped_selling_before_retirement(route: tuple[str, str, str], row: dict[str, Any]) -> bool:
     if row.get("routable") is not False:
         return False
+    if row.get("routable_reason") == "price-unavailable":
+        # The refresh leaves a price on such a row only once its route has retired.
+        return False
     if row.get("routable_reason") != "delisted-upstream":
         return True
     try:

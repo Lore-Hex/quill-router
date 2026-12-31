@@ -17,6 +17,7 @@ from scripts.pricing.base import (
     guard_manifest_prune,
     reconcile_manifest_tombstones,
 )
+from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.provider_manifest_policy import (
     UNSERVED_ROUTE_HELD_AT_FIELD,
     UNSERVED_ROUTE_HOLD_REASON,
@@ -381,10 +382,13 @@ def write_discovered_chat_manifest(
                 ]
             updated.append(model_id)
         else:
-            row.pop("input_token_price_per_m", None)
-            row.pop("output_token_price_per_m", None)
-            row.pop("cached_input_token_price_per_m", None)
-            row.pop("price_tiers", None)
+            # A route that has retired keeps the last price it was sold at: a
+            # request authorized before the date can still settle.
+            if not provider_model_retired(manifest_path.stem, model_id, str(row.get("upstream_id") or model_id)):
+                row.pop("input_token_price_per_m", None)
+                row.pop("output_token_price_per_m", None)
+                row.pop("cached_input_token_price_per_m", None)
+                row.pop("price_tiers", None)
             fixed_image = (qualified_fixed_image_prices or {}).get(model_id)
             if (fixed_image and discovered.get("model_type") == "image" and discovered.get("endpoints") == ["images"]
                     and discovered.get("fixed_output_price_microdollars") == fixed_image
