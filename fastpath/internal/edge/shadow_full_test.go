@@ -823,6 +823,17 @@ func warmRows(t *testing.T, c authorizeCase) store.AuthorizationForCompare {
 	for i, id := range a.Candidates {
 		ids[i] = id
 	}
+	// Each keeps its own price's fingerprint in the new order.
+	cold, tariffs := memberOf(payload, "candidate_endpoint_ids").([]any), memberOf(payload, "candidate_tariffs").(string)
+	digits, warm := len(tariffs)/len(cold), ""
+	for _, id := range ids {
+		at := slices.Index(cold, id)
+		warm += tariffs[at*digits : (at+1)*digits]
+	}
+	if warm == tariffs {
+		t.Fatal("the warm order moves no price")
+	}
+	payload = setMember(payload, "candidate_tariffs", warm)
 	payload = setMember(setMember(setMember(payload, "candidate_endpoint_ids", ids), "endpoint_id", a.Candidates[0]),
 		"provider", first)
 	raw, err := pyjson.Dumps(payload, pyjson.Options{})

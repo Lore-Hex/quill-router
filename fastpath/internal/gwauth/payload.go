@@ -16,7 +16,7 @@ import (
 // dict with an empty default factory (tags when the merged map is empty);
 // a field with any other default is always written. The order here is
 // immaterial: Canonical sorts.
-func payloadMembers(in ComposeInput, tags []ComposeTag, stageDReason, pricingSnapshot string) pyjson.Object {
+func payloadMembers(in ComposeInput, tags []ComposeTag, stageDReason, pricingSnapshot, tariffs string) pyjson.Object {
 	first := in.Candidates[0]
 	models := make([]string, len(in.Candidates))
 	endpoints := make([]string, len(in.Candidates))
@@ -72,6 +72,8 @@ func payloadMembers(in ComposeInput, tags []ComposeTag, stageDReason, pricingSna
 			pyjson.Member{Key: "pricing_snapshot", Value: pricingSnapshot},
 			pyjson.Member{Key: "heartbeat_seq", Value: int64(0)},
 		)
+	} else {
+		p = append(p, pyjson.Member{Key: "candidate_tariffs", Value: tariffs})
 	}
 	return p
 }

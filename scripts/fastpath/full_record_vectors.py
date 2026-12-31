@@ -59,7 +59,7 @@ from trusted_router.services.async_settle import (  # noqa: E402
     Runtime,
     snapshot_projection,
 )
-from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document  # noqa: E402
+from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document, tariffs  # noqa: E402
 from trusted_router.storage_gcp_settle_outbox import ENQ_INSERTED  # noqa: E402
 from trusted_router.storage_models import (  # noqa: E402
     GatewayAuthorization,
@@ -414,6 +414,7 @@ def _auth_input(auth: GatewayAuthorization) -> dict[str, Any]:
         "stage_d_prompt_tokens": auth.stage_d_prompt_tokens,
         "stage_d_max_output_tokens": auth.stage_d_max_output_tokens,
         "pricing_snapshot": auth.pricing_snapshot,
+        **({"candidate_tariffs": auth.candidate_tariffs} if auth.candidate_tariffs else {}),
     }
 
 
@@ -779,7 +780,8 @@ def cases() -> list[dict[str, Any]]:
 
     cached_case, _ = _older_case(
         "cached_and_reasoning_tokens",
-        _authorization("gwa-vec-cached"),
+        # As a lease admits one whose prices it does not freeze.
+        _authorization("gwa-vec-cached", candidate_tariffs=tariffs([ENDPOINT_CREDITS])),
         {
             "actual_input_tokens": 100,
             "actual_output_tokens": 60,

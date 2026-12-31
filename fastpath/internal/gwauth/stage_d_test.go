@@ -168,6 +168,40 @@ func TestThePricingSnapshotIsPythons(t *testing.T) {
 	}
 }
 
+// A row that froze no prices tells them by stage_d.tariffs' digits, worked out by
+// it for these prices: each candidate's in its order, at the epoch the instant
+// falls in. The prices themselves are held to Python's by the shared cases.
+func TestTheTariffsArePythons(t *testing.T) {
+	const a199, b199, a200 = "c80c0932a3cf", "b0777239f14c", "966e8f3f3407"
+	later := goodPrice()
+	later.EndpointID, later.Rates.OutputMicroPerMillion = "m/a@p/prepaid", 40
+	a, b := priced("m/a@p/prepaid", 100, goodPrice()), priced("m/b@q/prepaid", 0, goodPrice())
+	a.Epochs = append(a.Epochs, routingsnapshot.Epoch{StartsAt: 200, Price: later})
+	for _, c := range []struct {
+		name       string
+		candidates []Candidate
+		at         int64
+		want       string
+	}{
+		{"two", []Candidate{a, b}, 199, a199 + b199},
+		{"the other way round", []Candidate{b, a}, 199, b199 + a199},
+		{"from the next epoch's first second", []Candidate{a, b}, 200, a200 + b199},
+	} {
+		if got, err := candidateTariffs(c.candidates, c.at); err != nil || got != c.want {
+			t.Errorf("%s: %q %v, want %q", c.name, got, err, c.want)
+		}
+	}
+	other := priced("m/b@q/prepaid", 0, goodPrice())
+	other.Epochs[0].Price.EndpointID = "m/z@q/prepaid"
+	for name, bad := range map[string][]Candidate{
+		"no epoch yet": {b, priced("m/a@p/prepaid", 1_000, goodPrice())}, "another endpoint's price": {a, other},
+	} {
+		if got, err := candidateTariffs(bad, 199); err == nil {
+			t.Errorf("%s: %q and no error", name, got)
+		}
+	}
+}
+
 // A snapshot has prices only as a stream is admitted with them: what
 // billing_pricing_snapshot refuses has none, so Python's settle would go by the
 // catalog, and neither has what no admission writes.

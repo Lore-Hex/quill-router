@@ -18,10 +18,13 @@ from fastapi import HTTPException, Request
 
 from tests.fakes.spanner import make_fake_store
 from tests.test_fastpath_frontdoor import _Door, _transport
+from trusted_router import catalog_registry
+from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, effective_endpoint
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayAuthorizeRequest, GatewaySettleRequest
 from trusted_router.services import fastpath_frontdoor as fd
+from trusted_router.stage_d import tariffs
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
 from trusted_router.storage_models import CreditAccount, SettleOutboxRow, Workspace
@@ -1436,6 +1439,44 @@ def _seed_with_lease() -> tuple[Any, Any, Any]:
     return store, database, key
 
 
+@pytest.mark.parametrize("route_type", ["chat.completions", "messages", "embeddings", "decide"])
+@pytest.mark.parametrize("repriced", [False, True])
+def test_a_leased_request_that_froze_no_prices_settles_on_a_route_withdrawn_since(
+    door: _Door, monkeypatch: pytest.MonkeyPatch, route_type: str, repriced: bool,
+) -> None:
+    """A release that no longer sells the route settles what a lease admitted on it,
+    at the price that the request was sold at. At another it leaves it to be tried again."""
+    store, database, key = _seed()
+    before, prior = (
+        gateway._authorize_gateway_sync(_request(), _body(key.hash, route_type=route_type), _pilot())["data"] for _ in range(2))
+    gateway._settle_gateway_authorization(_settle_body(before), success=True, settings=_pilot())
+    path, sent = door.seen[-1]
+    assert path == "/v1/settle" and sent["Charge"] > 0
+    row = store.get_gateway_authorization(prior["authorization_id"])
+    assert row is not None and row.fastpath_envelope == "sealed-pilot" and row.pricing_snapshot is None and row.lease_mark is None
+
+    route = MODEL_ENDPOINTS[prior["endpoint_id"]]
+    known = dataclasses.replace(
+        route, completion_price_microdollars_per_million_tokens=route.completion_price_microdollars_per_million_tokens + 1,
+    ) if repriced else route
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {route.id: (MODELS[route.model_id], known)})
+    monkeypatch.delitem(MODEL_ENDPOINTS, route.id)
+    asked, usage = len(door.seen), dict(database.typed[KEY_LIMIT_TABLE][(key.hash, 0)])
+    settle = _settle_body(prior)
+    if repriced:
+        with pytest.raises(HTTPException) as refused:
+            gateway._settle_gateway_authorization(settle, success=True, settings=_pilot())
+        assert refused.value.status_code == 503 and len(door.seen) == asked
+        assert not store.get_gateway_authorization(prior["authorization_id"]).settled
+        assert database.typed[KEY_LIMIT_TABLE][(key.hash, 0)] == usage
+        return
+    gateway._settle_gateway_authorization(settle, success=True, settings=_pilot())
+    assert door.seen[asked][0] == "/v1/settle" and door.seen[asked][1]["Charge"] == sent["Charge"]
+    settled = store.get_gateway_authorization(prior["authorization_id"])
+    assert settled.settled and settled.finalized_cost_microdollars == sent["Charge"]
+    assert database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["usage"] == usage["usage"] + sent["Charge"]
+
+
 @pytest.mark.parametrize("route_type", ["chat.completions", "responses"])
 def test_not_streaming_freezes_prices_on_leased_row_without_changing_answer(
     door: _Door, monkeypatch: pytest.MonkeyPatch, route_type: str,
@@ -1454,9 +1495,10 @@ def test_not_streaming_freezes_prices_on_leased_row_without_changing_answer(
     baseline_row = store.get_gateway_authorization(baseline["authorization_id"])
     assert baseline_row is not None
     assert baseline_row.pricing_snapshot is None
-    # Admitted by a lease: its row has nothing that a node's own would not have.
+    # What it did not freeze is told by a fingerprint, as a node's own row tells it.
     assert baseline_row.fastpath_envelope == "sealed-pilot"
-    assert baseline_row.candidate_tariffs is None
+    assert baseline_row.candidate_tariffs == tariffs(
+        effective_endpoint(MODEL_ENDPOINTS[each], at=baseline_row.created_at) for each in baseline_row.candidate_endpoint_ids)
     assert baseline_row.heartbeat_seq is None
     assert baseline_row.stage_d_reason == "not_streaming"
     assert baseline_row.lease_mark is None
