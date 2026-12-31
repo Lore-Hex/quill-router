@@ -84,7 +84,11 @@ def test_every_dated_retirement_keeps_its_price_for_settlement_only() -> None:
 def test_only_one_dated_route_is_lost_when_the_refresh_drops_it_from_the_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No manifest has that one. It needs an archive of its own before its date."""
+    """No manifest has that one. It needs an archive of its own before its date.
+
+    Not live_catalog: those tests also gate the hourly price refresh, and one
+    held row must not stop every price for the sake of a date still to come.
+    """
     end = latest_scheduled_cutover()
     snapshot = catalog_registry._ingested_models_and_endpoints(at=datetime.min.replace(tzinfo=UTC))[0]
     retiring = {
@@ -97,7 +101,8 @@ def test_only_one_dated_route_is_lost_when_the_refresh_drops_it_from_the_snapsho
     monkeypatch.setattr(catalog_registry, "_ingested_models_and_endpoints", lambda **_: ({}, {}))
     catalog_registry._archive_retired_catalog_rows()
     lost = {(each.provider, each.model_id) for key, each in retiring.items()
-            if key not in catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES}
+            if key not in catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES
+            or tariffs([catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES[key]]) != tariffs([each])}
     known = ("mistral", "mistralai/mistral-large-2512")
     assert lost == ({known} if any((each.provider, each.model_id) == known for each in retiring.values()) else set())
 
@@ -163,7 +168,9 @@ def test_a_refresh_changes_no_price_of_a_retired_route(
             ProviderPricingResult(slug="lyceum", source="api", prices={
                 row["id"]: price for row in (others + [LYCEUM_ROW] if quoted else others)}),
             manifest_path=path, source_url="https://example.test",
+            # Some providers' rows carry a price of their own.
             discovered_rows={row["id"]: {"id": row["id"], "upstream_id": row["upstream_id"]}
+                             | ({"input_token_price_per_m": 7} if quoted else {})
                              for row in (LYCEUM_ROW, *others)},
         )
     row = next(each for each in json.loads(path.read_text())["models"] if each["id"] == LYCEUM_MODEL)

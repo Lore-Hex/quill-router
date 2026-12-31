@@ -272,6 +272,11 @@ def require_kept_tiers(before: list[Any], after: list[Any], *, by_hand: bool = F
         raise ValueError("manifest writer dropped the long-prompt price of " + ", ".join(lost))
 
 
+_PRICE_FIELDS = (
+    "input_token_price_per_m", "output_token_price_per_m", "cached_input_token_price_per_m", "price_tiers",
+)
+
+
 def write_discovered_chat_manifest(
     result: ProviderPricingResult,
     *,
@@ -355,6 +360,12 @@ def write_discovered_chat_manifest(
             and existing.get("input_token_price_per_m") is not None
             and provider_model_retired(manifest_path.stem, model_id, str(row.get("upstream_id") or model_id))
         )
+        if existing is not None and keeps_last_price:
+            # Some adapters put a price in the discovered row itself.
+            for field in _PRICE_FIELDS:
+                row.pop(field, None)
+                if field in existing:
+                    row[field] = existing[field]
         price = result.prices.get(model_id)
         if price is not None:
             if row.get("routable_reason") == "price-unavailable":
