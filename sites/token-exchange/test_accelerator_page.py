@@ -68,7 +68,7 @@ class AcceleratorPageTests(unittest.TestCase):
         self.assertIn('data-nyte-page="accelerator"', self.page)
         self.assertIn('<title>Neocloud accelerator | NY Token Exchange</title>', self.page)
         self.assertIn(f'<link rel="canonical" href="https://nytex.com{ROUTE}">', self.page)
-        self.assertIn(f'<meta property="og:url" content="https://nytokenexchange.com{ROUTE}">', self.page)
+        self.assertIn(f'<meta property="og:url" content="https://nytex.com{ROUTE}">', self.page)
         self.assertIn('/assets/nyte-v2/styles.css?', self.page)
         self.assertIn('/assets/nyte-v2/sell-v3.css?', self.page)
         self.assertTrue((self.root / 'assets/nyte-v2/sell-v3.css').is_file())

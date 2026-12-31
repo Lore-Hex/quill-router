@@ -166,7 +166,7 @@ for (unit of ['blocks', 'throughput']) {
         fallback = self.page.split('<div class="buy-fallback">', 1)[1].split('</div>', 1)[0]
         self.assertIn('Prefer to book directly? <a data-cta="buy_calendly" id="buy-calendly-link"', fallback)
         self.assertIn('aria-label="Open Calendly (opens in a new tab)">Open Calendly</a>', fallback)
-        self.assertIn('Already reserved? <a data-cta="buy_manage" href="/manage-reservation">Manage it</a>', fallback)
+        self.assertIn('Already reserved? <a data-cta="buy_manage" href="https://nytokenexchange.com/manage-reservation">Manage it</a>', fallback)
         self.assertNotIn('→', fallback)
         script = (HERE / 'nyte-v2/buy.js').read_text()
         self.assertNotIn('Storage', script)

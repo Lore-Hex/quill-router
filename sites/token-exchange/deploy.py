@@ -49,8 +49,8 @@ def brochure_gaps() -> list[str]:
     The app allowlists src/trusted_router/data/token_exchange_origins.json; a page published
     before the app deploy that lists its domain shows a form that cannot download."""
     gaps = []
-    for market in load_markets():
-        origin = f"https://{market['domain']}"
+    for domain in sorted({d for m in load_markets() for d in (m["domain"], m.get("canonical_domain", m["domain"]))}):
+        origin = f"https://{domain}"
         request = urllib.request.Request(  # noqa: S310 - fixed https endpoint
             BROCHURE_ENDPOINT,
             method="OPTIONS",
@@ -63,7 +63,7 @@ def brochure_gaps() -> list[str]:
         except (OSError, http.client.HTTPException):  # refusals, timeouts and dropped connections
             allowed = False
         if not allowed:
-            gaps.append(market["domain"])
+            gaps.append(domain)
     return gaps
 
 
