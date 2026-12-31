@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import http.client
 import importlib.util
 import io
@@ -136,8 +137,12 @@ def test_each_kind_is_what_it_is_called() -> None:
     assert bake.body("chat", "a/b", "cut_off", True, 0)["max_tokens"] == bake.body("responses", "a/b", "cut_off", True, 0)["max_output_tokens"] == 24
     assert ask("cut_off")["max_tokens"] == 24 and "page" in ask("cut_off")["messages"][0]["content"]
     assert {ask(shape)["max_tokens"] for shape in bake.SHAPES if shape != "cut_off"} == {400}
-    assert ask("tool")["tools"] and len(ask("tool")["messages"]) == 1
+    assert "weather" in ask("tool")["messages"][0]["content"] and len(ask("tool")["messages"]) == 1
+    for route, tool in (("chat", ("function", "parameters")), ("responses", ("strict", "parameters")), ("messages", ("name", "input_schema"))):
+        [given] = bake.body(route, "a/b", "tool", False, 0)["tools"]
+        assert tool[0] in given and tool[1] in given.get("function", given)
     assert [message["role"] for message in ask("turns")["messages"]] == ["user", "assistant", "user"]
+    assert [message["role"] for message in bake.body("chat", "a/b", "turns", False, 0)["messages"]] == ["system", "user", "assistant", "user"]
 
 
 @pytest.mark.parametrize("route", ["chat", "responses", "messages"])
@@ -151,11 +156,11 @@ def test_a_stream_is_asked_for_or_not(route: str) -> None:
 def test_every_kind_has_its_turn() -> None:
     of = bake.kinds(["chat", "responses", "messages"], [model("a/b"), model("c/d", ("text",))])
     assert {(route, name) for route, name, _, _ in of} == set(itertools.product(("chat", "responses", "messages"), ("a/b", "c/d")))
-    turns = list(itertools.islice(bake.in_turn(of, 3), 2 * len(of)))
-    first, second = turns[: len(of)], turns[len(of):]
-    assert Counter(first) == Counter(second) == dict.fromkeys(of, 1) and first != second
-    assert turns == list(itertools.islice(bake.in_turn(of, 3), 2 * len(of)))
-    assert turns != list(itertools.islice(bake.in_turn(of, 4), 2 * len(of)))
+    turns = list(itertools.islice(bake.in_turn(of, 3), 3 * len(of)))
+    rounds = [turns[n * len(of): (n + 1) * len(of)] for n in range(3)]
+    assert all(Counter(one) == dict.fromkeys(of, 1) for one in rounds) and all(a != b for a, b in itertools.combinations(rounds, 2))
+    assert turns == list(itertools.islice(bake.in_turn(of, 3), 3 * len(of)))
+    assert turns != list(itertools.islice(bake.in_turn(of, 4), 3 * len(of)))
 
 
 COST = {"total_cost_microdollars": 12}
@@ -264,26 +269,27 @@ def test_an_error_by_its_name_alone_is_one(route: str) -> None:
     events = ENDS[route].split("\n\n")[:-1]
     for data in ('{"message": "failed"}', '{"type": "ping"}', "failed", "[DONE]"):
         for at in range(len(events) + 1):
-            for error in (f"event: error\ndata: {data}", f"data: {data}\nevent:error"):
+            for error in (f"event: error\ndata: {data}", f"data: {data}\nevent:error", "event: error", "event: error\ndata", "event: response.failed\ndata: {}"):
                 text = "\n\n".join([*events[:at], error, *events[at:], ""])
                 assert bake.read(route, True, 200, text) == bake.Reply(200, False, 12), text
                 assert bake.read(route, True, 200, text.replace("\n", "\r\n")) == bake.Reply(200, False, 12), text
-    # A name belongs to one event, and one that has no data is none.
-    for harmless in ("event: error\n\n", "event: ping\ndata: {}\n\n", "event: errors\ndata: {}\n\n"):
+    # A name belongs to one event, and one of another name without data is none.
+    for harmless in ("event: ping\n\n", "event: ping\ndata: {}\n\n", "event: errors\ndata: {}\n\n"):
         assert bake.read(route, True, 200, harmless + ENDS[route]) == bake.Reply(200, True, 12)
 
 
 @pytest.mark.parametrize("route", ["chat", "responses", "messages"])
 def test_what_cannot_be_read_in_the_middle_is_no_answer(route: str) -> None:
     events = ENDS[route].split("\n\n")[:-1]
-    for data in ("{", "[]", "7", "null", "upstream failed", "[DONE]"):
+    for data in ("{", "[]", "7", "null", "upstream failed", "[DONE]", None):
         for at in range(len(events)):
-            text = "\n\n".join([*events[:at], f"data: {data}", *events[at:], ""])
+            text = "\n\n".join([*events[:at], "data" if data is None else f"data: {data}", *events[at:], ""])
             assert bake.read(route, True, 200, text) == bake.Reply(200, False, 12), text
     # An event may be written on more than one line.
     two = ENDS[route].replace('": ', '":\ndata: ', 1)
     assert two.count("data: ") == ENDS[route].count("data: ") + 1
-    assert bake.read(route, True, 200, two) == bake.Reply(200, True, 12)
+    for text in (two, two.replace("\n", "\r\n")):
+        assert bake.read(route, True, 200, text) == bake.Reply(200, True, 12)
 
 
 def test_a_line_ends_where_a_stream_has_it() -> None:
@@ -498,14 +504,21 @@ def chunks(*of: bytes) -> list[bytes]:
     return [answer(b"", 200, "Transfer-Encoding: chunked", length=False), *(b"%x\r\n%s\r\n" % (len(part), part) for part in of), b"0\r\n", b"\r\n"]
 
 
-class Wire(io.RawIOBase):
-    """In the place of a connection's socket: one that goes nowhere. To try one of
-    its addresses, TLS, to send and each time that something is read take `takes`
-    seconds. The first of the addresses refuse. The alarm goes off once its time
-    has come, whatever is going on, as the system's does."""
+def slowly(seconds: float, parts: list[bytes]) -> list[Any]:
+    """Each of them after so many seconds."""
+    return [piece for part in parts for piece in (seconds, part)]
 
-    def __init__(self, *parts: Any, takes: float = 0.0, addresses: int = 1, refuse: int = 0) -> None:
-        self.parts, self.takes, self.now = list(parts), takes, 50.0
+
+class Wire(io.RawIOBase):
+    """In the place of a connection's socket: one that goes nowhere. `takes` says how
+    many seconds it takes to try one of its addresses ("connect"), for TLS ("tls")
+    and to send the request ("send"), in however many pieces that goes. A number
+    among the parts of the reply is the time until the next one comes. The first of
+    the addresses refuse. The alarm goes off once its time has come, whatever is
+    going on, as the system's does, and `at` is where that was."""
+
+    def __init__(self, *parts: Any, addresses: int = 1, refuse: int = 0, **takes: float) -> None:
+        self.parts, self.takes, self.now, self.at = list(parts), takes, 50.0, ""
         self.addresses, self.refuse = [(f"192.0.2.{n + 1}", 443) for n in range(addresses)], refuse
         self.due: float | None = None
         self.alarms: list[float] = []
@@ -519,25 +532,25 @@ class Wire(io.RawIOBase):
         self.alarms.append(seconds)
         self.due = self.now + seconds if seconds else None
 
-    def step(self) -> None:
-        self.now += self.takes
+    def step(self, at: str, seconds: float) -> None:
+        self.now += seconds
         if self.due is not None and self.now >= self.due:
-            self.now, self.due = self.due, None
+            self.now, self.due, self.at = self.due, None, at
             signal.raise_signal(signal.SIGALRM)
             raise AssertionError("the alarm ended nothing")
 
     def connect(self, address: Any) -> None:
         self.opened.append(address)
-        self.step()
+        self.step("connect", self.takes.get("connect", 0.0))
         if len(self.opened) <= self.refuse:
             raise ConnectionRefusedError(KEY)
 
     def tls(self, name: str) -> None:
         self.names.append(name)
-        self.step()
+        self.step("tls", self.takes.get("tls", 0.0))
 
     def sendall(self, data: bytes) -> None:
-        self.step()
+        self.step("send", 0.0 if self.sent else self.takes.get("send", 0.0))
         self.sent += data
 
     def makefile(self, mode: str) -> io.BufferedReader:
@@ -548,7 +561,8 @@ class Wire(io.RawIOBase):
         return True
 
     def readinto(self, buffer: Any) -> int:
-        self.step()
+        while self.parts and isinstance(self.parts[0], float):
+            self.step("read", self.parts.pop(0))
         part = self.parts.pop(0) if self.parts else b""
         if isinstance(part, Exception):
             raise part
@@ -621,7 +635,7 @@ def send(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) ->
     def over(wire: Wire, route: str = "messages", stream: bool = False, body: Any = REQUEST) -> Any:
         lay(monkeypatch, lambda: wire)
         monkeypatch.setattr(signal, "setitimer", wire.setitimer)
-        reply = bake.sender(KEY)(route, stream, body)
+        reply = bake.sender(KEY)(route, stream, copy.deepcopy(body))
         assert wire.alarms == [120, 0] and wire.left >= (wire.sent != b"")
         return reply
 
@@ -661,8 +675,8 @@ def test_every_kind_is_sent_as_it_was_made(send: Callable[..., Any], route: str,
 @pytest.mark.parametrize("route", ["chat", "responses", "messages"])
 def test_a_stream_is_read_to_its_end(send: Callable[..., Any], route: str) -> None:
     raw = ENDS[route].encode()
-    wire = Wire(*chunks(b": still here\n\n", raw[:33], raw[33:]), takes=10.0)
-    assert send(wire, route, stream=True) == bake.Reply(200, True, 12) and wire.now < 50 + 120
+    wire = Wire(*slowly(10.0, chunks(b": still here\n\n", raw[:33], raw[33:])))
+    assert send(wire, route, stream=True) == bake.Reply(200, True, 12) and wire.now == 50 + 60
     # Without its last piece it is none, and one that ends with its connection is read the same way.
     assert not send(Wire(*chunks(raw[:33])), route, stream=True).whole
     assert send(Wire(answer(raw, 200, "Connection: close", length=False)), route, stream=True) == bake.Reply(200, True, 12)
@@ -703,33 +717,42 @@ def test_a_connection_that_cannot_be_made_is_no_reply(send: Callable[..., Any], 
 SAID = stream(DELTA, done=False).encode()
 
 
-@pytest.mark.parametrize(("takes", "parts", "reply", "unread"), [
-    (121.0, [answer()], (0, None), 1),  # to connect
-    (61.0, [answer()], (0, None), 1),  # TLS
-    (41.0, [answer()], (0, None), 1),  # to send
-    # The parts of the reply's head, of a chunk's size, and of what follows the last
-    # chunk: one call of http.client reads them all.
-    (17.0, [b"HTTP/1.1 200 So\r\n", b"X-One: 1\r\n", b"X-Two: 2\r\n", b"X-Three: 3\r\n", b"X-Four: 4\r\n"], (0, None), 2),
-    (14.0, [*chunks()[:1], b"5", b"0", b"0", b"\r\n"], (200, None), 1),
-    (12.0, [*chunks(SAID)[:3], b"X-One: 1\r\n", b"X-Two: 2\r\n", b"X-Three: 3\r\n", b"X-Four: 4\r\n"], (200, 12), 2),
-    (1.0, [*chunks(SAID)[:2], *chunks(*[b": still here\n\n"] * 500)[1:]], (200, 12), 389),
+@pytest.mark.parametrize(("takes", "parts", "reply", "at"), [
+    ({"connect": 121.0}, [answer()], (0, None), "connect"),
+    ({"connect": 60.0, "tls": 60.0}, [answer()], (0, None), "tls"),
+    ({"connect": 40.0, "tls": 40.0, "send": 40.0}, [answer()], (0, None), "send"),
+    ({"connect": 30.0, "tls": 30.0, "send": 30.0}, [30.0, answer()], (0, None), "read"),
+    # In the reply's head, in a chunk's size, in a chunk and in what follows the last
+    # one: what each call of http.client reads to its end.
+    ({}, [b"HTTP/1.1 200 So\r\nX-One: 1\r\n", 120.0], (0, None), "read"),
+    ({}, [*chunks()[:1], b"50", 120.0], (200, None), "read"),
+    ({}, [*chunks(SAID)[:2], b"50\r\n: still", 120.0], (200, 12), "read"),
+    ({}, [*chunks(SAID)[:3], b"X-One: 1\r\n", 120.0], (200, 12), "read"),
 ])
 def test_an_alarm_ends_a_request_wherever_it_is(
-    send: Callable[..., Any], takes: float, parts: list[bytes], reply: tuple[int, int | None], unread: int
+    send: Callable[..., Any], takes: dict[str, float], parts: list[Any], reply: tuple[int, int | None], at: str
 ) -> None:
-    wire = Wire(*parts, takes=takes)
+    wire = Wire(*parts, b"more", **takes)
     assert send(wire, stream=True) == bake.Reply(reply[0], False, reply[1])
-    assert wire.now == 50 + 120 and len(wire.parts) == unread
+    assert wire.now == 50 + 120 and wire.at == at
+    assert wire.parts == ([*parts, b"more"] if at != "read" else [answer(), b"more"] if takes else [b"more"])
+
+
+def test_an_alarm_ends_a_reply_that_goes_on_and_on(send: Callable[..., Any]) -> None:
+    """Each piece comes in good time, and the answer never ends."""
+    wire = Wire(*chunks(SAID)[:2], *slowly(1.0, chunks(*[b": still here\n\n"] * 500)[1:]))
+    assert send(wire, stream=True) == bake.Reply(200, False, 12)
+    assert (wire.now, wire.at) == (50 + 120, "read") and wire.parts
 
 
 def test_an_alarm_leads_to_no_other_address(send: Callable[..., Any]) -> None:
     """As an address that fails does: what connects takes an OSError for that."""
-    late = Wire(answer(), takes=121.0, addresses=2)
+    late = Wire(answer(), connect=121.0, addresses=2)
     assert send(late) == bake.Reply(0, False, None)
     assert late.opened == late.addresses[:1] and late.sent == b"" and late.now == 50 + 120
-    next_one = Wire(answer(), takes=39.0, addresses=3, refuse=1)
+    next_one = Wire(answer(), connect=60.0, addresses=3, refuse=1)
     assert send(next_one) == bake.Reply(0, False, None) and next_one.opened == next_one.addresses[:2] and next_one.now == 50 + 120
-    fine = Wire(answer(), takes=10.0, addresses=3, refuse=2)
+    fine = Wire(answer(), connect=10.0, tls=10.0, send=10.0, addresses=3, refuse=2)
     assert send(fine) == bake.Reply(200, True, 12) and fine.opened == fine.addresses
 
 
@@ -885,5 +908,5 @@ def test_the_catalog_is_asked_without_the_key(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(bake.urllib.request, "urlopen", urlopen)
     assert bake.catalog() == {"a/b": {"id": "a/b"}}
     [request] = asked
-    assert request.full_url == "https://trustedrouter.com/v1/models?view=compact" and not {"authorization", "x-api-key"} & {name.lower() for name, _ in request.header_items()}
+    assert request.full_url == "https://trustedrouter.com/v1/models?view=compact" and dict(request.header_items()) == {"User-agent": "trustedrouter-bake-traffic"}
     assert KEY not in repr(request.header_items())

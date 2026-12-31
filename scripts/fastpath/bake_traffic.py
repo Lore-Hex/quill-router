@@ -207,12 +207,15 @@ def _charge(event: Any) -> int | None:
     return None
 
 
+FAILED = ("error", "response.failed")  # an event of either name ends an answer badly
+
+
 def _end(route: str, event: dict[str, Any], stream: bool) -> bool | None:
     """Whether an event, or a whole reply, ends an answer as it should. None: it
     says nothing of an end."""
     response, choices = event.get("response") or {}, event.get("choices") or []
     # tr_finish_reason: the gateway ended it, and not the model.
-    if event.get("type") in ("error", "response.failed") or any(
+    if event.get("type") in FAILED or any(
             part.get("error") is not None or part.get("tr_finish_reason") is not None for part in (event, response, *choices)):
         return False
     if route == "responses":
@@ -234,10 +237,10 @@ def _parts(text: str) -> list[tuple[str, str]]:
     for line in [*re.split(r"\r\n|\r|\n", text), ""]:
         if line.startswith("event:"):
             name = line[6:].strip()
-        elif line.startswith("data:"):
+        elif line == "data" or line.startswith("data:"):
             data.append(line[5:].strip())
         elif not line:
-            if data:
+            if data or name in FAILED:
                 parts.append((name, "\n".join(data)))
             name, data = "", []
     return parts
@@ -267,7 +270,7 @@ def read(route: str, stream: bool, status: int, text: str) -> Reply:
         ends = [end for event in events if (end := _end(route, event, stream)) is not None]
         # An error can be one by its name alone, and what can't be read may be one
         # too. Only the last may be anything: [DONE], or cut off.
-        ends += [False for name, _ in parts if name == "error"] + [False for event in read_as[:-1] if event is None]
+        ends += [False for name, _ in parts if name in FAILED] + [False for event in read_as[:-1] if event is None]
         closed = {"chat": not stream or bool(parts) and parts[-1][1] == "[DONE]", "responses": True,
                   "messages": any(event.get("type") == ("message_stop" if stream else "message") for event in events)}
         return Reply(status, bool(ends) and all(ends) and closed[route], charges[-1] if charges else None)
