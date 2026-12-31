@@ -7,11 +7,10 @@ went looking for it in the console and found nothing.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.phone_draws import fix_draws
 from trusted_router import phone_verification
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -170,7 +169,7 @@ class TestVerifying:
         assert 'href="/console/account/verification?error=identity_required">identity verification</a>' in page.text
 
     def test_a_wrong_code_does_not_verify(self, client, carrier, monkeypatch) -> None:
-        monkeypatch.setattr(phone_verification, "secrets", SimpleNamespace(randbelow=lambda _below: 619_164))
+        fix_draws(monkeypatch, 19_164)
         client.post(
             "/console/settings/phone/start",
             headers={"Origin": "http://testserver"},

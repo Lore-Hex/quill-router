@@ -10,11 +10,11 @@ email, SMS itself) is unreachable until one is.
 from __future__ import annotations
 
 import logging
-from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.phone_draws import fix_draws
 from trusted_router import phone_verification
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -229,7 +229,7 @@ class TestSettingsRoutes:
 
     def test_a_wrong_code_does_not_verify(self, client, user_headers, monkeypatch) -> None:
         fake = _Telephony()
-        monkeypatch.setattr(phone_verification, "secrets", SimpleNamespace(randbelow=lambda _below: 619_164))
+        fix_draws(monkeypatch, 19_164)
         monkeypatch.setattr(notify_module, "get_telephony_service", lambda s: fake)
         client.post(
             "/notify/phone/start",

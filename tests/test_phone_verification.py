@@ -8,10 +8,10 @@ assumed.
 from __future__ import annotations
 
 import datetime as dt
-from types import SimpleNamespace
 
 import pytest
 
+from tests.phone_draws import fix_draws
 from trusted_router import phone_verification as pv
 from trusted_router.storage_models import User, utcnow
 
@@ -88,10 +88,7 @@ class TestRegionalPolicy:
 class TestVerification:
     @pytest.fixture(autouse=True)
     def _known_draws(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # By chance a random code can be the wrong one that a test sends, or equal
-        # the code before it. Only the draw is fixed: new_code still makes the code.
-        draws = iter((619_164, 274_350))
-        monkeypatch.setattr(pv, "secrets", SimpleNamespace(randbelow=lambda _below: next(draws)))
+        fix_draws(monkeypatch, 19_164, 274_350)
 
     def test_a_pending_number_is_not_reachable(self) -> None:
         # Otherwise "start verification" would itself be a way to send someone
@@ -131,7 +128,7 @@ class TestVerification:
         user = _user()
         code = pv.begin(user, "+13059511381")
 
-        assert code == "619164"
+        assert code == "019164"
         assert user.phone_code_hash and code not in user.phone_code_hash
         assert user.phone_code_salt and code not in user.phone_code_salt
 
