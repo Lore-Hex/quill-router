@@ -73,10 +73,10 @@
   },
   "atlas-cloud": {
     "card_version": 2,
-    "model_count": 31,
+    "model_count": 29,
     "name": "Atlas Cloud",
     "privacy": "Policy documented",
-    "route_count": 31,
+    "route_count": 29,
     "route_mode": "Prepaid",
     "slug": "atlas-cloud"
   },
@@ -406,10 +406,10 @@
   },
   "heabsy": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 17,
     "name": "Heabsy",
     "privacy": "Policy documented",
-    "route_count": 1,
+    "route_count": 17,
     "route_mode": "Prepaid",
     "slug": "heabsy"
   },
@@ -667,10 +667,10 @@
   },
   "nebius": {
     "card_version": 2,
-    "model_count": 19,
+    "model_count": 20,
     "name": "Nebius Token Factory",
     "privacy": "Zero retention",
-    "route_count": 36,
+    "route_count": 38,
     "route_mode": "Prepaid + BYOK",
     "slug": "nebius"
   },
@@ -748,10 +748,10 @@
   },
   "openuncensored": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 23,
     "name": "OpenUncensored",
     "privacy": "Policy documented",
-    "route_count": 1,
+    "route_count": 23,
     "route_mode": "Prepaid",
     "slug": "openuncensored"
   },
@@ -865,10 +865,10 @@
   },
   "refuseless": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 7,
     "name": "Refuseless",
     "privacy": "Policy documented",
-    "route_count": 1,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "refuseless"
   },
