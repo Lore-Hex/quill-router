@@ -2998,6 +2998,37 @@ to 4 are read from that.
    log lines were dropped, fix the cause if needed, and start a new window with
    S after the gap and a later E, reading all of the size's gates again.
 
+### Traffic of our own
+
+A size counts what customers happen to send, and a step that few of them use can
+wait a day for its thousand. `scripts/fastpath/bake_traffic.py` sends small
+requests of ours through the public gateway, so that it need not:
+
+```bash
+python3 scripts/fastpath/bake_traffic.py --key-file "$KEY_FILE" --routes messages \
+  --models openai/gpt-oss-20b,z-ai/glm-5.3-flash,qwen/qwen3.7-flash \
+  --hours 4 --every 5 --most-dollars 2
+```
+
+`KEY_FILE` holds a key of our own workspace that the fast path has
+(`fastpathctl status WORKSPACE`) and whose requests get a ticket. Do not make a
+key for it, and do not use the load test's workspace, which must have none, nor
+the workspaces of the probes, which the fast path leaves out. The script says
+every hundred requests how many were answered and what they cost, and stops at
+the time or at the money.
+
+- *It adds to a size and replaces nothing of it.* E, the thousand, the
+  hundredth's ten and the closing off stay as they are, and E is written down
+  before anything is read. The requests are few kinds from one workspace, so a
+  size that they filled says less of what customers send than one of
+  customers', and the thousand is not the reason to widen a step by itself:
+  look at the kinds too.
+- *Its kinds of settle come first.* It can make kinds that no customer has
+  sent. Run it for twenty minutes with every route that the step covers, read the
+  kinds as for any size, and give each new one its case before S.
+- *A picture on a Claude-style request* needs a gateway that passes it on.
+  Until every gateway in use does, add `--without picture,picture_result`.
+
 ### Closing off a day, or a size
 
 A window holds the packs whose work was done in it. A settle that the auditor
