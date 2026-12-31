@@ -84,8 +84,9 @@ TR_FASTPATH_HEARTBEAT_MARK_PERCENT="100"
 # services/fastpath_marks.py). Requires TR_FASTPATH_SETTLE_MARK_PERCENT="100".
 # Rendered by rollout.sh and copied by the settle-drain worker. Every workspace,
 # the last size of the marks: of its requests that would be marked otherwise, one
-# in a hundred has its prices frozen and no mark. The edge still leaves these
-# settles to Python and compares each marked one's that comes as async-v1.
+# in a hundred has its prices frozen and no mark. The edge answers each marked
+# one's settle that comes as async-v1 (TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING in
+# rollout.sh), and leaves a hundredth of them to Python and compares it.
 # docs/runbooks/fastpath-deploy.md, "Requests that do not stream", has the steps
 # and the floors below which no release goes back from here on. 0 here stops new
 # freezing and marks, and existing marked rows keep theirs until settled.

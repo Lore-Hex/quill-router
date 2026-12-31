@@ -530,8 +530,10 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     # Step 14: and their second-marked heartbeats, but for a hundredth of the streams.
     assert deployed["TR_FASTPATH_EDGE_HEARTBEAT_PERCENT"] == "100"
     assert settings.fastpath_edge_settle_percent == 100
-    assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
-    assert not settings.fastpath_edge_settle_not_streaming
+    # Step 17: and the marked settles of requests that do not stream, but for a
+    # hundredth of its own. Step 15's stay Python's.
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "true"
+    assert settings.fastpath_edge_settle_not_streaming
     assert deployed["TR_FASTPATH_EDGE_SETTLE_MESSAGES"] == "false"
     assert not settings.fastpath_edge_settle_messages
 
