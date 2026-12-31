@@ -71,9 +71,27 @@ def test_a_reader_goes_by_the_name_of_its_module(tmp_path: Path) -> None:
     assert _refreshes(tmp_path, [NEW] * 4, slug="io_net") == [False, False, False, True]
 
 
-@pytest.mark.parametrize("between", [None, NEW * 2, NEW * Decimal("1.01"), OLD * 2])
-def test_an_hour_without_exactly_this_price_starts_the_wait_again(tmp_path: Path, between: Decimal | None) -> None:
-    assert _refreshes(tmp_path, [NEW, NEW, NEW, between, NEW, NEW, NEW, NEW]) == [False] * 7 + [True]
+def test_a_price_that_moves_every_few_hours_is_confirmed_at_its_latest(tmp_path: Path) -> None:
+    # What Morph charged for one model in the night to 2026-12-30, up from 1E-7.
+    night = [Decimal(price) for price in ("2.9E-7", "2.9E-7", "2.73E-7", "2.58E-7", "2.58E-7", "2.43E-7")]
+    assert _refreshes(tmp_path, night) == [False, False, False, True, True, True]
+
+
+@pytest.mark.parametrize(("between", "agrees"), [
+    (None, False), (NEW * 2, False), (NEW * Decimal("1.99"), True), (OLD * 2, True), (NEW / 2, False),
+])
+def test_an_hour_without_a_price_near_the_others_starts_the_wait_again(
+    tmp_path: Path, between: Decimal | None, agrees: bool,
+) -> None:
+    # One that agrees is the fourth reading itself, and is published.
+    published = [False] * 3 + [True] * 5 if agrees else [False] * 7 + [True]
+    assert _refreshes(tmp_path, [NEW, NEW, NEW, between, NEW, NEW, NEW, NEW]) == published
+
+
+def test_a_price_cannot_climb_past_the_limit_in_small_steps(tmp_path: Path) -> None:
+    # Each step is below 2x, but the third price is not below 2x of the first.
+    steps = [NEW, NEW * Decimal("1.5"), NEW * Decimal("2.2")]
+    assert _refreshes(tmp_path, [*steps, *steps[-1:] * 3]) == [False] * 5 + [True]
 
 
 def test_a_refresh_that_failed_or_never_ran_starts_the_wait_again(tmp_path: Path) -> None:
@@ -111,15 +129,51 @@ def test_time_confirms_no_price_that_a_page_or_our_own_code_states(tmp_path: Pat
     assert _refreshes(tmp_path, [NEW], hours=[8]) == [False]
 
 
+def _state(lowest: str = str(NEW), highest: str = str(NEW), *, since: str = "2026-12-29T09:00:00+00:00",
+           last: str = "2026-12-29T11:40:00+00:00") -> str:
+    return json.dumps([[ROUTE, "prompt", str(OLD), lowest, highest, since, last]])
+
+
+@pytest.mark.parametrize("lowest", [NEW, OLD * 2])
+def test_a_state_like_the_unreadable_ones_below_confirms(tmp_path: Path, lowest: Decimal) -> None:
+    (tmp_path / "pending.json").write_text(_state(str(lowest)))
+    assert _refreshes(tmp_path, [NEW]) == [True]
+
+
 @pytest.mark.parametrize("text", [
-    "", "{", "[1]", "null", '[["x"]]', json.dumps([[ROUTE, "prompt", str(OLD), "NaN", "2026-12-29T09:00:00+00:00"] * 2]),
-    json.dumps([[ROUTE, "prompt", str(OLD), number, "2026-12-29T09:00:00+00:00", "2026-12-29T11:40:00+00:00"]
-                for number in ("NaN", "sNaN")]),
-    json.dumps([[ROUTE, "prompt", str(OLD), str(NEW), "2026-12-29T09:00:00+00:00", "2026-12-30T09:00:00+00:00"]]),
+    "", "{", "[1]", "null", '[["x"]]', _state("NaN"), _state("sNaN", "sNaN"), _state(highest="NaN"), _state("x"),
+    _state("0"), _state("-1"), _state(str(NEW * 2)), _state(last="2026-12-30T09:00:00+00:00"), _state(last="x"),
+    # Prices that were no rise of 2x, though near this one, and a start after the end.
+    _state("5E-8", "5E-8"), _state("6.1E-8"), _state(since="2026-12-29T12:00:00+00:00"),
+    # Of the first version, which wanted one exact price.
+    json.dumps([[ROUTE, "prompt", str(OLD), str(NEW), "2026-12-29T09:00:00+00:00", "2026-12-29T11:40:00+00:00"]]),
 ])
 def test_an_unreadable_or_impossible_state_starts_the_wait_again(tmp_path: Path, text: str) -> None:
     (tmp_path / "pending.json").write_text(text)
     assert _refreshes(tmp_path, [NEW] * 4) == [False, False, False, True]
+
+
+@pytest.mark.parametrize(("route", "old", "stored", "read", "confirmed"), [
+    (ROUTE, OLD, OLD * 99, OLD * 98, True),
+    (ROUTE, OLD, OLD * 100, OLD * 99, False),  # Only a person approves 100x.
+    # Up from nothing: 2x of the least charge for cached input, 1E-8.
+    (CACHED, Decimal(0), Decimal("2.2E-8"), Decimal("2.5E-8"), True),
+    (CACHED, Decimal(0), Decimal("1.5E-8"), Decimal("2.5E-8"), False),
+])
+def test_a_stored_price_counts_only_if_the_gate_lets_such_a_rise_wait(
+    tmp_path: Path, route: str, old: Decimal, stored: Decimal, read: Decimal, confirmed: bool,
+) -> None:
+    # What the gate itself says of the two prices.
+    before = {**_prices("0.0000005"), route: {"prompt": str(old), "completion": "0"}}
+    for price, waits in ((stored, confirmed), (read, True)):
+        now = {**before, route: {"prompt": str(price), "completion": "0"}}
+        assert _rises_of(before, now) == ([(route, "prompt", old, price)] if waits else [])
+    (tmp_path / "pending.json").write_text(json.dumps([[
+        route, "prompt", str(old), str(stored), str(stored), "2026-12-29T09:00:00+00:00", "2026-12-29T11:40:00+00:00"]]))
+    price = (ModelPrice(77_000, 300_000, prompt_cached_micro_per_m=_micro(read)) if route == CACHED
+             else ModelPrice(_micro(read), 300_000))
+    waiting = PriceRises([], tmp_path, START).waits("together", _read(price), _spike(read, route=route, old=old))
+    assert (waiting is None) == confirmed
 
 
 # --- OpenRouter can only stop a rise ------------------------------------------
@@ -209,6 +263,9 @@ def test_a_kept_a_missing_and_a_tiered_price_were_not_just_read(tmp_path: Path) 
     flat = ModelPrice(77_000, 1)
     assert _waits_for_a_person(tmp_path, _read(flat, price_holds={MODEL: "kept"}), _spike())
     assert not _waits_for_a_person(tmp_path, _read(flat, price_holds={"z-ai/glm-5.2": "kept"}), _spike())
+    # Read from a page this time, by a reader that reads the other models from the API.
+    assert _waits_for_a_person(tmp_path, _read(flat, page_priced=frozenset({MODEL})), _spike())
+    assert not _waits_for_a_person(tmp_path, _read(flat, page_priced=frozenset({"z-ai/glm-5.2"})), _spike())
     assert _waits_for_a_person(tmp_path, _read(flat), _spike(Decimal("7.7E-8"), route=CACHED))
     tiers = ModelPrice(tiers=[PriceTier(200_000, 77_000, 1), PriceTier(None, 154_000, 2)])
     assert _waits_for_a_person(tmp_path, _read(tiers), _spike())
@@ -227,7 +284,7 @@ def test_every_rise_of_a_route_has_to_be_confirmed_and_other_failures_never_are(
     assert rises.waits("together", read, unknown) is unknown
 
 
-def test_every_price_feed_is_a_reader_that_reads_no_page() -> None:
+def test_every_price_feed_is_a_reader_that_reads_no_page_or_names_what_it_read_there() -> None:
     providers = Path(refresh.__file__).parent / "providers"
     assert PRICE_FEEDS <= set(refresh.PROVIDER_SLUGS)
     for slug in PRICE_FEEDS:
@@ -236,6 +293,8 @@ def test_every_price_feed_is_a_reader_that_reads_no_page() -> None:
         modules = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
         assert not names & {"fetch_html", "BeautifulSoup", "fetch_with_self_heal"}, slug
         assert not any((module or "").startswith("scripts.pricing.parsers") for module in modules), slug
+        named = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)}
+        assert "fetch_provider" not in names or "page_priced" in named, slug
 
 
 # --- The gate ------------------------------------------------------------------
@@ -422,6 +481,17 @@ def test_a_held_provider_publishes_its_whole_list_once_the_rise_has_lasted(
     assert together.passes_without_confirmation
 
 
+def test_a_moving_price_publishes_what_the_last_refresh_read(
+    together: SimpleNamespace, capsys: pytest.CaptureFixture[str],
+) -> None:
+    for flash in (77_000, 80_000, 74_000):
+        assert together.refreshed(flash, 1_100_000)[MODEL] == "0.000000031"
+    assert "said so since 2026-12-29T12:40Z, from 7.4E-8 to 8E-8" in capsys.readouterr().out
+    prices = together.refreshed(79_000, 1_100_000)
+    assert (prices[MODEL], prices["z-ai/glm-5.2"]) == ("0.000000079", "0.0000011")
+    assert not together.passes_without_confirmation
+
+
 def test_a_price_that_openrouter_contradicts_stays_held(
     together: SimpleNamespace, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -437,8 +507,9 @@ def test_a_price_that_openrouter_contradicts_stays_held(
 def test_one_confirmed_rise_does_not_publish_a_list_with_another(
     together: SimpleNamespace, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    for hour in range(4):
-        prices = together.refreshed(77_000, 3_000_000 + hour)
+    # The other one is new in the fourth hour.
+    for glm in (1_100_000, 1_100_000, 1_100_000, 3_000_000):
+        prices = together.refreshed(77_000, glm)
     assert (prices[MODEL], prices["z-ai/glm-5.2"]) == ("0.000000031", "0.000001")
     out = capsys.readouterr().out
     assert "Price rises confirmed" not in out and refresh.HELD_FOR_REVIEW_HEADING in out

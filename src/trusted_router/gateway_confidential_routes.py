@@ -1,6 +1,6 @@
 """Control-plane admission ceiling, not a grant of Confidential status.
 
-Mirror of quill-cloud-proxy#1420 enclave-go/internal/trustedrouter/
+Mirror of quill-cloud-proxy#1448 enclave-go/internal/trustedrouter/
 confidential_routes.go and confidential_ai_multi.go. Expand only after the reviewed gateway route is serving;
 discovery and provider-wide privacy flags cannot authorize a new identity.
 The enclave still checks the entire authorization and each actual dispatch.
@@ -97,6 +97,7 @@ _GATEWAY_ROUTES: dict[tuple[str, str, str], bool] = {
     ("chutes", "thinkingmachines/inkling-2-mini", "thinkingmachines/Inkling-2-Mini-TEE"): True,
     ("chutes", "z-ai/glm-5.1", "zai-org/GLM-5.1-TEE"): True,
     ("chutes", "z-ai/glm-5.2", "zai-org/GLM-5.2-TEE"): True,
+    ("chutes", "z-ai/glm-5.4", "zai-org/GLM-5.4-TEE"): True,
     ("maple", "amazon/ergo", "ergo"): False,
     ("maple", "benthecarman/deepseek-v4.1-flash-1214-uncensored", "deepseek-v4-1-flash-1214-uncensored"): False,
     ("maple", "benthecarman/inkling-2-small-uncensored", "inkling-2-small-uncensored"): False,

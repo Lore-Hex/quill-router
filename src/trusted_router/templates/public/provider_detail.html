@@ -54,8 +54,11 @@
       <span class="eyebrow">Provider models</span>
       <h2>Models served by {{ provider.name }}.</h2>
     </div>
+    {% set variants = served_models|selectattr('uncensored')|list %}
     {% if provider.id == 'byteplus' %}
     <p>For a text job with 2 million uncached input tokens and 500,000 output tokens, double the input rate and add half the output rate. For a batch of 100 images, multiply the per-image rate by 100. Open a model to check its API ID and other providers.</p>
+    {% elif variants %}
+    <p>Compare <a href="/uncensored-ai-models">uncensored and abliterated models</a> by price and privacy.{% if 'deepseek' in variants|map(attribute='id')|join(' ')|lower %} See <a href="/abliterated-deepseek">uncensored DeepSeek editions</a> for exact IDs and routing examples.{% endif %}</p>
     {% else %}
     <p>Each row links to pricing, provider, benchmark, and API pages for the model.</p>
     {% endif %}

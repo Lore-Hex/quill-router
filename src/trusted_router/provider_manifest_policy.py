@@ -37,7 +37,6 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "akashml",
         "arcee",
         "perceptron-inc",
-        "inception",
         "mancer",
         "maple",
         "nextbit",
@@ -71,6 +70,10 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "doubleword",
         "hetzner",
         "lithosai",
+        "heabsy",
+        "lebrel",
+        "openuncensored",
+        "refuseless",
         "river",
         "subquadratic",
         "coralbricks",
@@ -107,12 +110,15 @@ EXPIRED_PROVIDER_MANIFEST = datetime.min.replace(tzinfo=UTC)
 # https://subq.ai/pricing on 2026-12-28. Its first end was 2026-12-27 23:59 PST,
 # which docs.subq.ai still showed after SubQ had extended the sale.
 SUBQ_SALE_ENDS_AT = datetime(2027, 1, 4, 1, 0, tzinfo=UTC)
+# Zro's notice of 2026-12-30: from this time Abyss 1 costs three times as much on
+# an account that pays by top-up and has no subscription, as ours does.
+ZRO_ABYSS_1_PRICE_ENDS_AT = datetime(2027, 1, 1, tzinfo=UTC)
 # These sales end by themselves: the provider's reader has this end and the
 # price that follows, and the price change has its approval. Every other end
 # date, a later one of the same provider too, needs a person first (a review
 # date of ours, a promotion whose next price is not approved), so it is
 # reported ahead of time.
-SELF_RENEWING_SALE_ENDS = {"subquadratic": SUBQ_SALE_ENDS_AT}
+SELF_RENEWING_SALE_ENDS = {"subquadratic": SUBQ_SALE_ENDS_AT, "zro": ZRO_ABYSS_1_PRICE_ENDS_AT}
 _SUBQ_SAVANT_IDS = frozenset({
     "subquadratic/subq-savant-1.4",
     "subquadratic/subq-savant-1.5",

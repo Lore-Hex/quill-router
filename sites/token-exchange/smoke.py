@@ -40,22 +40,23 @@ def smoke(staged: bool) -> None:
             ("/sitemap.xml", f"https://{canonical}/".encode()),
             (f"/assets/og-{market['slug']}.png", b"\x89PNG"),
         ):
-            status, _, body = get(host, path, staged)
-            if status != 200 or expected not in body:
-                raise AssertionError(f"{host}{path}: unexpected status/content {status}")
+            for serving in {host, canonical}:
+                status, _, body = get(serving, path, staged)
+                if status != 200 or expected not in body:
+                    raise AssertionError(f"{serving}{path}: unexpected status/content {status}")
         for alias in [
             *([host] if forward else []),
             "www." + host,
-            *market["aliases"],
+            *[name for name in market["aliases"] if name != canonical],
             *["www." + name for name in market["aliases"]],
         ]:
             status, headers, _ = get(alias, "/?utm_source=smoke", staged)
             location = next((v for k, v in headers.items() if k.lower() == "location"), "")
             target = urlparse(location)
             if (
-                status != (302 if alias.removeprefix("www.") in market.get("temporary_aliases", []) else 301)
+                status != 301
                 or target.scheme != "https"
-                or target.hostname != (forward or host)
+                or target.hostname != (forward or canonical)
                 or target.port not in (None, 443)
                 or target.path != "/"
                 or parse_qs(target.query) != {"utm_source": ["smoke"]}

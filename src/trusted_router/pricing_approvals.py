@@ -102,6 +102,15 @@ _SUBQ_TRANSITIONS = {
     ),
 }
 
+# Zro's December 30, 2026 notice: Abyss 1 costs three times as much from
+# 2027-01-01 00:00 UTC on an account without a subscription, as ours is.
+_ZRO_ABYSS_1_EFFECTIVE_ON = date(2027, 1, 1)
+_ZRO_ABYSS_1_ROUTE = "zro/abyss1 [zro:zro:abyss1]"
+_ZRO_ABYSS_1_TRANSITIONS = {
+    _ZRO_ABYSS_1_ROUTE: ((300_000, 1_100_000), (900_000, 3_300_000)),
+    _ZRO_ABYSS_1_ROUTE + " cached-input": ((10_000, 0), (30_000, 0)),
+}
+
 
 def approved_dated_price_transition(
     route: str,
@@ -134,4 +143,7 @@ def approved_dated_price_transition(
     ) or (
         today >= _SUBQ_SALE_END_EFFECTIVE_ON
         and (before, after) == _SUBQ_TRANSITIONS.get(route)
+    ) or (
+        today >= _ZRO_ABYSS_1_EFFECTIVE_ON
+        and (before, after) == _ZRO_ABYSS_1_TRANSITIONS.get(route)
     )

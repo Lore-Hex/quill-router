@@ -266,7 +266,7 @@ def test_the_sizes_are_as_the_design_and_the_settles_section_have_them() -> None
         assert bold in SETTLES
     design = " ".join((ROOT / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8").split())
     assert "Steps 8, 11, 12, 14 and 17 each have two sizes, a tenth and then all, with a half between them when" in design
-    assert "reads a gate, and a size of step 11, 12, 14 or 17, over four hours or more" in design
+    assert "reads a gate, and a size of step 11, 12, 14, 15 or 17, over four hours or more" in design
     assert '"Marking heartbeats" and "Answering heartbeats").' in design
 
 

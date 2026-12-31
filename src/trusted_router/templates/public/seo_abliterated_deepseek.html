@@ -1,8 +1,7 @@
 {% extends "public/_base.html" %}
-{% block head_extra %}<link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
+{% block head_extra %}<link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}"><link rel="stylesheet" href="/static/signup-bar.css?v={{ static_version|default('local') }}">{% endblock %}
 {% set show_provider_names = true %}
 {% block catalog_evidence_slot %}{% endblock %}
-{% block hero_signup %}{% include "public/_hero_signup.html" %}{% endblock %}
 {% block body %}
 <section class="marketing-split" aria-label="Abliterated DeepSeek API">
   <div class="marketing-copy">
@@ -10,18 +9,13 @@
     <p>Abliterated DeepSeek is a version of DeepSeek whose weights have been modified to change when it refuses a request. For the V4.1 Flash 1017 release, dealignai uses both <strong>abliterated</strong> and <strong>uncensored</strong> for the same checkpoint. Other publishers can use those words for different weights.</p>
     <p><a class="btn primary" href="#seo-evidence-heading">Compare live token prices</a> <a class="btn" href="#sdk-examples">Python and JavaScript examples</a></p>
   </div>
-  <div class="panel">
-    <div class="panel-head"><h2>Which API ID should I use?</h2></div>
-    <div class="panel-body">
-      <p>For a first request, choose the provider and release together. The undated ID does not guarantee the newest checkpoint. Save the exact ID with your results.</p>
-      <p><strong>Using Maple?</strong> Start with <a href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored">the 1214 uncensored listing</a>. The <a href="#maple-api">Maple request</a> requires confidential compute and disables fallback.</p>
-      <p><strong>Reproducing a run?</strong> Match the full ID in your logs, including the publisher. Compare the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored#first-request">dated 1017</a> and <a href="/models/deepseek/deepseek-v4-1-flash-uncensored#first-request">undated Flash</a> listings.</p>
-    </div>
-  </div>
+  {% include "public/_open_editions.html" %}
 </section>
 <section class="panel" aria-labelledby="flash-check">
   <div class="panel-head"><h2 id="flash-check">Check your first DeepSeek response</h2></div>
   <div class="panel-body">
+    <p><strong>Need Confidential?</strong> Choose <a href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored">Flash 1214 Uncensored on Maple</a>. The <a href="#maple-api">Maple request</a> requires confidential compute and disables fallback. An Open edition with the same release date does not qualify.</p>
+    <p><strong>Reproducing a run?</strong> Match the publisher and full ID. Compare the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored#first-request">dated 1017</a> and <a href="/models/deepseek/deepseek-v4-1-flash-uncensored#first-request">undated Flash</a> listings. An undated ID does not guarantee the newest checkpoint.</p>
     <p>Run the <a href="#sdk-examples">SDK example</a> with a short test such as “Extract the date from: Delivery is scheduled for 18 March.” Check the returned model ID and the provider on your receipt before comparing speed or cost. If a request stops, check the model’s availability under your privacy settings.</p>
     <p>Use <a href="/ultra-low-latency-llm-api">first-token latency</a> to judge chat responsiveness. For long reports, check <a href="/leaderboard/ultrafast?metric=answer">Ultrafast visible answer speed</a> and compare the same output length.</p>
   </div>
@@ -53,7 +47,7 @@
 <section class="panel" id="sdk-examples" aria-labelledby="sdk-examples-heading">
   <div class="panel-head"><h2 id="sdk-examples-heading">Uncensored DeepSeek API in Python and JavaScript</h2></div>
   <div class="panel-body">
-    <p>The same request with the OpenAI Python SDK or Node.js <code>fetch</code>. Both pin Maple, require Verified and turn off fallback to other providers. Keep the API key on your server.</p>
+    <p>The same request with the OpenAI Python SDK or Node.js <code>fetch</code>. Both pin Maple, require at least Confidential and turn off fallback to other providers. Keep the API key on your server.</p>
     <div class="md-code" data-md-code data-md-first="python">
       <div class="md-code-head tr-code-head">
         <div class="md-tabs" role="tablist" aria-label="Language">
@@ -108,7 +102,7 @@ console.log(result.choices[0].message.content);</code></pre></div>
       </div>
       <span class="md-copy-status tr-code-status" data-md-copy-status role="status" aria-live="polite" aria-atomic="true"></span>
     </div>
-    <p>With these settings your prompt runs only on Maple's Verified route. Current prices and availability are on the <a href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored">live model page</a>.</p>
+    <p>With these settings your prompt runs only on Maple. To restrict requests to the Trusted tier, set <code>min_privacy</code> to <code>"trusted"</code>. Current prices and availability are on the <a href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored">live model page</a>.</p>
   </div>
 </section>
 <section class="panel" aria-label="Abliterated DeepSeek for cyberdefense">
@@ -143,8 +137,12 @@ console.log(result.choices[0].message.content);</code></pre></div>
 </section>
 <section class="marketing-grid three" aria-label="Evaluate and explore">
   <div class="marketing-card"><span class="card-label">Evaluate</span><h3>Test the difference on your work</h3><p>Run the same lawful writing, coding and research tasks against this checkpoint and stock DeepSeek. Score useful answers, factual errors and refusals separately. <a href="/docs/evals">Build an evaluation</a>.</p></div>
-  <div class="marketing-card"><span class="card-label">Verify</span><h3>Keep privacy explicit</h3><p>Read the <a href="/providers/maple">Maple route evidence</a> and <a href="/deepseek-api-privacy">DeepSeek privacy guide</a>. A modified model is not itself a privacy guarantee. Verified applies to the qualified managed route.</p></div>
+  <div class="marketing-card"><span class="card-label">Verify</span><h3>Keep privacy explicit</h3><p>Read the <a href="/providers/maple">Maple route evidence</a> and <a href="/deepseek-api-privacy">DeepSeek privacy guide</a>. A modified model is not itself a privacy guarantee. Check the privacy tier of the specific route you select.</p></div>
   <div class="marketing-card"><span class="card-label">Explore</span><h3>More than one flavor of open AI</h3><p>Browse <a href="/providers/abliteration">Abliteration's separate model family</a>, <a href="/providers/abliterate">Abliterate's routes</a>, or <a href="/us-ai-models">open weights from US labs</a>. Similar names do not mean the same publisher, base model or privacy policy.</p></div>
 </section>
 {% endblock %}
-{% block body_scripts %}<script defer src="/static/quickstart.js?v={{ static_version|default('local') }}"></script>{% endblock %}
+{% block signup_bar %}
+{% from "public/_signup_bar.html" import signup_bar %}
+{% call signup_bar("Abliterated DeepSeek", ".marketing-split", ".compare-band, .site-footer") %}<span>V4.1 Flash versions<span class="md-bar-wide"> with one API key</span></span>{% endcall %}
+{% endblock %}
+{% block body_scripts %}<script defer src="/static/quickstart.js?v={{ static_version|default('local') }}"></script><script defer src="/static/signup-bar.js?v={{ static_version|default('local') }}"></script>{% endblock %}

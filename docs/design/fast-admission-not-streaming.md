@@ -97,7 +97,7 @@ the policy.
 | Setting | What it does |
 |---|---|
 | `TR_FASTPATH_NOT_STREAMING_PERCENT` | the workspaces, by their share at step 17, whose leased requests that do not stream freeze their prices and are marked, all but a hundredth of them |
-| `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` | the edge answers their settles where step 11's settings have it answer; without it the edge prices every one beside Python and compares |
+| `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` | the edge answers their settles where step 11's settings have it answer; without it the edge prices each marked one with a ticket beside Python and compares |
 | `TR_ASYNC_SETTLE_IMAGE_INPUT` | a request with an image can get a ticket |
 
 There is no setting for frozen prices without marks. The auditor compares each
@@ -126,7 +126,8 @@ goes on before every node and every router runs a release with both changes. The
 each in production before the next, and none before step 11 answers for all:
 
 1. a tenth and then all of the percent, with a half between them when the tenth has
-   too few, the edge comparing every settle of a marked one that has a ticket;
+   too few, or a quarter in the tenth's place when it gets next to none (terminals,
+   8.1), the edge comparing every settle of a marked one that has a ticket;
 2. images get tickets, and the edge answers a marked stream's with one from then on,
    since step 11 does. Not before 1 is at all: a settle with a ticket that is not
    marked costs Python more commits than one on the older wire, and a marked one

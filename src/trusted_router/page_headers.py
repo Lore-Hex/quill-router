@@ -116,7 +116,7 @@ _ICON_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 # Shorter header sentences for phones, by page path. A page with no entry
 # shows its full description on every screen size.
 SHORT_LINES: dict[str, str] = {
-    "docs/claude-code": "One key, Claude models, and per-key spend caps.",
+    "docs/claude-code": "One key, Claude or other models, and per-key spend caps.",
     "docs/opencode": "Connect a key, choose a model, and check the bill.",
     "llm-gateway-pricing": "Compare fees and reproduce a monthly bill.",
     "docs/opencode-deepseek": "Three routes, with keys and model selectors.",
@@ -127,6 +127,7 @@ SHORT_LINES: dict[str, str] = {
     "docs/freefall": "Choose who sees your screen, with one config file.",
     "docs/open-multi-agent": "One endpoint for the team, a model per agent.",
     "docs/paperclip": "One key for your agents, one connection per API format.",
+    "docs/herdr": "Install the add-on, paste a key, then start an agent.",
     "docs/capy": "One custom endpoint, then add any model by ID.",
     "docs/cline": "Built in: paste a key, then pick a model.",
     "docs/strix": "Three environment variables, then start a scan.",

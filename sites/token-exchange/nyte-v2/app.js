@@ -26,6 +26,16 @@ const active=document.body.dataset.nytePage==='home' ? '/' : location.pathname.r
 nav.querySelectorAll('a').forEach(a=>{if(a.getAttribute('href')===active){a.setAttribute('aria-current','page');a.classList.add('on');a.closest('.nav-group')?.querySelector('button').classList.add('on');}});
 // Footer columns mark the current page too; sell pages are listed only there.
 document.querySelectorAll('.footer-links a').forEach(a=>{if(a.getAttribute('href')===active)a.setAttribute('aria-current','page');});
+// Both NYTE hosts share this shell. Keep dialogs, in-page anchors and asset downloads local.
+if(location.hostname==='nytokenexchange.com'){
+ document.querySelectorAll('a[href^="/"]').forEach(link=>{
+  const url=new URL(link.href);
+  if(url.origin!==location.origin||url.pathname.startsWith('/assets/')||url.pathname==='/manage-reservation')return;
+  if(url.hash&&(url.pathname===location.pathname||url.hash==='#deck'))return;
+  url.hostname='nytex.com';
+  link.href=url.href;
+ });
+}
 // Products menu: copy the agent setup prompt. Mirrors the quick start on /confidential#start.
 const AGENT_PROMPT='Add the TrustedRouter confidential API, offered on the New York Token Exchange, to this project. Use the OpenAI SDK with base_url https://api.confidential.trustedrouter.com/v1 and model trustedrouter/auto. Read the key from the TR_API_KEY environment variable; if it is missing, ask me to create one at https://trustedrouter.com/console/api-keys. Require confidential routing on every request with extra_body={"provider": {"min_privacy": "confidential"}}. Setup guide: https://trustedrouter.com/docs/agent-setup. Then send one test request and show me the reply.';
 nav.querySelectorAll('.nav-prompt').forEach(button=>button.addEventListener('click',async()=>{

@@ -66,6 +66,10 @@ def _as_listed(
     return raw
 
 _NEW_AUTOMATIC_FEED_MODELS = {
+    "heabsy/qwen38-unc",
+    "lebrel/deepseek-v4.1-flash-uncensored",
+    "openuncensored/deepseek-v4.1-flash-1214-uncensored",
+    "refuseless/glm-5.3-flash-abliterated",
     "meta/muse-spark-1.3",
     "abliteration/abliterated-model",
     "abliterate/abliterate-0.3-fast",
@@ -103,6 +107,18 @@ _NEW_AUTOMATIC_FEED_ROWS = _NEW_AUTOMATIC_FEED_MODELS | _NEW_AUTOMATIC_FEED_ALIA
 
 
 def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict:
+    if url == "https://api.heabsy.com/v1/models":
+        assert _env_names == ("HEABSY_API_KEY",)
+        return {"data": [{"id": "qwen38-unc"}]}
+    if url == "https://attested.lebrel.ai/v1/models":
+        assert _env_names == ("LEBREL_API_KEY",)
+        return {"data": [{"id": "lebrel/deepseek-v4.1-flash-uncensored"}]}
+    if url == "https://api.openuncensored.com/v1/models":
+        assert _env_names == ("OPENUNCENSORED_API_KEY",)
+        return {"data": [{"id": "deepseek-v4.1-flash-1214-uncensored"}]}
+    if url == "https://api.refuseless.com/v1/models":
+        assert _env_names == ("REFUSELESS_API_KEY",)
+        return {"data": [{"id": "glm-5.3-flash-abliterated"}]}
     extra_feeds = {
         "https://api.atlascloud.ai/v1/models": "anthropic/claude-haiku-4.5-20251001",
         "https://llm.chutes.ai/v1/models": "deepseek-ai/DeepSeek-V3.2-TEE",
@@ -737,6 +753,8 @@ def test_every_manifest_fallback_provider_is_age_gated() -> None:
         module = importlib.import_module(f"scripts.pricing.providers.{path.stem}")
         if bool(getattr(module, "MANIFEST_STALE_FALLBACK", False)):
             expected.add(module.SLUG)
+    # Shut down in December 2026: nothing reads its prices, so none can expire.
+    expected.remove("inception")
 
     assert check_price_coverage._OPTIONAL_STALE_MANIFEST_PROVIDER_SLUGS == expected
     assert check_price_coverage.EXPIRING_PROVIDER_MANIFEST_SLUGS == expected
@@ -744,7 +762,7 @@ def test_every_manifest_fallback_provider_is_age_gated() -> None:
 
 _FORMER_RUNTIME_ONLY_SLUGS = frozenset(
     {
-        "aion-labs", "akashml", "arcee", "inception", "mancer", "nextbit",
+        "aion-labs", "akashml", "arcee", "mancer", "nextbit",
         "reka", "sail-research", "sambanova", "upstage",
     }
 )
@@ -1091,7 +1109,6 @@ def test_direct_provider_discovery_configuration_comes_from_each_catalog() -> No
         check_price_coverage.aion_labs,
         check_price_coverage.sambanova,
         check_price_coverage.arcee,
-        check_price_coverage.inception,
     )
     configured = {
         slug: (url, env_names, normalize)

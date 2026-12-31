@@ -410,6 +410,7 @@ class PublicationRepo:
         failed_jobs: list[str] | None = None,
         base_retry: dict[str, object] | None = None,
         main_ci_fault: str | None = None,
+        listing_moves_main: bool = False,
         poll_move: tuple[int, str] | None = None,
         reproduce: str | None = None,
         reproduce_seconds: int = 0,
@@ -561,6 +562,9 @@ class PublicationRepo:
             scenario["base_retry"] = base_retry
         if main_ci_fault is not None:
             scenario["main_ci_fault"] = main_ci_fault
+        if listing_moves_main:
+            assert advance_main is not None, "listing_moves_main uses advance_main's peer clone and path"
+            scenario["listing_moves_main"] = True
         if poll_move is not None:
             assert advance_main is not None, "poll_move uses advance_main's peer clone"
             scenario["poll_move"] = {"poll": poll_move[0], "path": poll_move[1]}
@@ -1022,10 +1026,13 @@ def failed_parent(repo: PublicationRepo) -> dict[str, object]:
                 conclusion="failure", attempt=1)
 
 
-def test_base_ci_retries_parent_before_snapshot(publication_repo: PublicationRepo) -> None:
+# "cancelled" is also what GitHub calls a run whose one stuck job hit its time
+# limit (main's run 52671973596, 2026-12-30).
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+def test_base_ci_retries_parent_before_snapshot(publication_repo: PublicationRepo, conclusion: str) -> None:
     states = flaky_then_green()
     result = publication_repo.run(run_states=states, failed_jobs=["base-ci", "CI"],
-                                  main_ci=[failed_parent(publication_repo)])
+                                  main_ci=[failed_parent(publication_repo) | {"conclusion": conclusion}])
     assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
     assert_ci_completed_before_publication(publication_repo, states)
     assert reruns(publication_repo) == [
@@ -1036,7 +1043,8 @@ def test_base_ci_retries_parent_before_snapshot(publication_repo: PublicationRep
 
 @pytest.mark.parametrize("change", [
     {"attempt": 2}, {"event": "workflow_dispatch"}, {"event": "pull_request"},
-    {"headSha": "f"*40}, {"conclusion": "cancelled"},
+    {"headSha": "f"*40}, {"conclusion": "action_required"},
+    {"conclusion": "cancelled", "attempt": 2}, {"conclusion": "cancelled", "event": "workflow_dispatch"},
 ])
 def test_base_ci_never_reruns_an_ineligible_parent(
     publication_repo: PublicationRepo, change: dict[str, object],
@@ -1078,6 +1086,30 @@ def test_base_ci_superseded_parent_rechecks_inputs(publication_repo: Publication
                                   advance_main={"dispatches": 1, "path": PARSER})
     assert_snapshot_withheld(publication_repo, result)
     assert "main gained changes to refresh inputs" in result.stdout
+    assert not reruns(publication_repo)
+
+
+def test_a_parent_that_main_leaves_while_github_answers_is_not_rerun(publication_repo: PublicationRepo) -> None:
+    result = publication_repo.run(run_states=flaky_then_green(), failed_jobs=["base-ci", "CI"],
+                                  main_ci=[failed_parent(publication_repo) | {"conclusion": "cancelled"}],
+                                  advance_main={"dispatches": 0, "path": PARSER}, listing_moves_main=True)
+    assert_snapshot_withheld(publication_repo, result)
+    assert "before its CI could be retried" in result.stdout
+    # The next round starts with the new main, as for any other merge.
+    assert "main gained changes to refresh inputs" in result.stdout
+    assert not reruns(publication_repo)
+
+
+def test_a_parent_is_not_rerun_when_main_cannot_be_read_again(publication_repo: PublicationRepo) -> None:
+    # Main moves during the listing, and all three tries to read it then fail.
+    publication_repo.env["FAIL_FETCHES"] = "3 4 5"
+    result = publication_repo.run(run_states=flaky_then_green(), failed_jobs=["base-ci", "CI"],
+                                  main_ci=[failed_parent(publication_repo)],
+                                  advance_main={"dispatches": 0, "path": PARSER}, listing_moves_main=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Cannot safely retry main CI" in result.stdout
+    assert len(publication_repo.dispatched_shas) == 1
+    assert publication_repo.main == (publication_repo.root / "main-moved").read_text().strip()
     assert not reruns(publication_repo)
 
 

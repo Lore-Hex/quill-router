@@ -295,6 +295,27 @@ def test_beta_header_note(client: TestClient) -> None:
         assert balance.open == [], path
 
 
+def test_other_models_section(client: TestClient) -> None:
+    soup = page(client)
+    assert soup.select_one('#setup ~ #other-models') and soup.select_one('a[href="#other-models"]')
+    section = soup.select_one("#other-models")
+    block = section.select_one('pre[data-example="other-models"]').get_text()
+    for variable in ("ANTHROPIC_MODEL", *(name for _, name in guides.CLAUDE_CODE_ALIAS_VARIABLES)):
+        assert f"export {variable}=" in block
+    listed = {model["id"] for model in client.get("/v1/models").json()["data"]}
+    model_id, = re.findall(r'"([a-z-]+/[^"]+)"', block)
+    assert model_id in listed and not model_id.startswith("anthropic/")
+    text = section.get_text(" ", strip=True)
+    assert "does not support running Claude Code on models other than Claude" in text
+    for label in ("Images", "Web search", "Cost display", "Context window", "Small spend limits"):
+        assert label in text
+    whole = soup.get_text(" ", strip=True)
+    assert "Claude models only" not in whole and "serves Claude models only" not in whole
+    balance = _TagBalance()
+    balance.feed(client.get(PATH).text)
+    assert balance.open == []
+
+
 def test_copy_and_links(client: TestClient) -> None:
     soup = page(client)
     text = soup.get_text(" ", strip=True).lower()
@@ -307,7 +328,8 @@ def test_copy_and_links(client: TestClient) -> None:
     for link in ("/docs/opencode", "/docs/spend-controls", "/docs/prompt-caching", "/who-can-see-your-data"):
         assert soup.select_one(f'.content-document a[href="{link}"]')
     assert [h.get_text() for h in soup.select(".content-document h2")] == [
-        "Set it up", "Which Claude models", "What a session costs", "Limits", "Troubleshooting",
+        "Set it up", "Which Claude models", "Use DeepSeek, GLM or Kimi in Claude Code", "What a session costs",
+        "Limits", "Troubleshooting",
     ]
     limits = soup.select_one("#limits").get_text(" ", strip=True)
     assert "web search works too, with models that Anthropic or Azure serves, and costs $0.01055 per successful search" in limits

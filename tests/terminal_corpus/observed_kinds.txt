@@ -1,5 +1,6 @@
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=lm000 usage=llm000 charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=lm001 usage=llm001 charge=m observed=tpppfn0000ffffffffffff
+wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=lm00m usage=llm00m charge=l observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=lm00m usage=llm00m charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=lm00s usage=llm00s charge=l observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=lm00s usage=llm00s charge=m observed=tpppfn0000ffffffffffff
@@ -54,6 +55,7 @@ wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mm00m usage=mmm00m charge=m observed=tpppfp0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mm00m usage=mmm00m charge=s observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mm00m usage=mmm00m charge=s observed=tpppfp0000ffffffffffff
+wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mm00s usage=mmm00s charge=l observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mm00s usage=mmm00s charge=l observed=tpppfp0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mm00s usage=mmm00s charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mm00s usage=mmm00s charge=m observed=tpppfp0000ffffffffffff
@@ -92,6 +94,7 @@ wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mms0m usage=mmms0m charge=s observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mms0m usage=smms0m charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mms0m usage=smms0m charge=m observed=tpppfp0000ffffffffffff
+wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mms0m usage=smms0m charge=s observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mms0s usage=mmms0s charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mms0s usage=mmms0s charge=m observed=tpppfp0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=mms0s usage=mmms0s charge=s observed=tpppfn0000ffffffffffff
@@ -315,6 +318,7 @@ wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=t raw=lss00 usage=llss00 charge=l observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=t raw=lss00 usage=llss00 charge=m observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=t raw=lss00 usage=mlss00 charge=m observed=tppptn0000ffffffffffff
+wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=t raw=lss01 usage=llss01 charge=m observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=t raw=lss0s usage=llss0s charge=l observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=t raw=lss0s usage=llss0s charge=m observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=t raw=lss0s usage=mlss0s charge=m observed=tppptn0000ffffffffffff
@@ -726,6 +730,7 @@ wire=async-v1 kind=settle mode=async candidates=s route=chat.completions stream=
 wire=async-v1 kind=settle mode=async candidates=s route=chat.completions stream=t raw=mm000 usage=mmm000 charge=l observed=tppptp0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=s route=chat.completions stream=t raw=mm000 usage=mmm000 charge=m observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=s route=chat.completions stream=t raw=mm000 usage=mmm000 charge=m observed=tppptp0000ffffffffffff
+wire=async-v1 kind=settle mode=async candidates=s route=chat.completions stream=t raw=mm000 usage=mmm000 charge=s observed=tppptp0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=s route=chat.completions stream=t raw=mm001 usage=mmm001 charge=m observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=s route=chat.completions stream=t raw=mm00m usage=mmm00m charge=m observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=s route=chat.completions stream=t raw=mm00m usage=mmm00m charge=m observed=tppptp0000ffffffffffff
@@ -958,6 +963,7 @@ wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f raw=mm00m usage=mmm00m charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f raw=mm00m usage=mmm00m charge=m observed=tpppfp0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f raw=mm00m usage=mmm00m charge=s observed=tpppfn0000ffffffffffff
+wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f raw=mm00s usage=mmm00s charge=l observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f raw=mm00s usage=mmm00s charge=l observed=tpppfp0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f raw=mm00s usage=mmm00s charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f raw=mm00s usage=mmm00s charge=m observed=tpppfp0000ffffffffffff
@@ -1735,6 +1741,7 @@ wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm--
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm------mpppptfp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm------mpppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm------mpppptfpp--p-p-p---p---ppp------ extra=0
+wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm------s-pppffp---p-p-p-------p-p------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm------s-pppffp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm------s-pppffp---p-p-p-----p-ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=mm------s-pppffp---p-p-p-p-----ppp------ extra=0
@@ -2175,6 +2182,7 @@ wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.final fields=ms--s---s-pppffp---p-p-p---p---ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.final fields=ss--------pppffp---p-p-p---p---p-p------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.final fields=ss-------ppppffp---p-p-p---p---p-p------ extra=0
+wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.final fields=ss-------ppppffp---p-p-p---p---ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.final fields=ss------s-pppffp---p-p-p---p---ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.planner fields=ms-------ppppffp---p-p-p---p---p-pm----- extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.planner fields=ms-------ppppffp---p-p-p---p---pppm----- extra=0
@@ -2186,6 +2194,7 @@ wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.planner fields=ss--------pppffp---p-p-p---p---ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.planner fields=ss--------pppffp---p-p-p---p---pppm----- extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.planner fields=ss-------ppppffp---p-p-p---p---p-pm----- extra=0
+wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.planner fields=ss-------ppppffp---p-p-p---p---ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.planner fields=ss-------ppppffp---p-p-p---p---pppm----- extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.planner fields=ss------s-pppffp---p-p-p---p---ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions.web_search.planner fields=ss------s-pppffp---p-p-p---p---pppm----- extra=0
@@ -2618,15 +2627,18 @@ wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ls--
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ls--m---s-ppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ls--m---s-ppptfpp--p-p-p-p-----ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ls--s---s-ppptfpp--p-p-p-------ppp------ extra=0
+wire=older kind=settle again=0 endpoint=other route=chat.completions fields=m0--------pppttpp--p-p-p-p-----ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--------pppffp---p-p-p-------ppp------ extra=1
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--------ppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm------m-pppffp---p-p-p-------ppp------ extra=1
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm------m-ppptfpp--p-p-p-------p-p------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm------m-ppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm------m-ppptfpp--p-p-p-p-----ppp------ extra=0
+wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm------m-pppttpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm------mpppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm------s-pppffp---p-p-p-------ppp------ extra=1
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm------s-ppptfpp--p-p-p-------ppp------ extra=0
+wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm------s-ppptfpp--p-p-p-p-----ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--m-----ppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--m-----ppptfpp--p-p-p-p-----ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--m-----ppptfpp--p-p-p-p-----ppp------ extra=1
@@ -2644,6 +2656,7 @@ wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s-----ppptfpp--p-p-p-p-----ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s----pppptfpp--p-p-p-p-----ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s----pppptfpp--p-p-p-p-----ppp------ extra=1
+wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s---m-pppffp---p-p-p-------ppp------ extra=1
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s---m-ppptfpp--p-p-p-p-----ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s---m-ppptfpp--p-p-p-p-----ppp------ extra=1
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s---s-ppptfpp--p-p-p-p-----ppp------ extra=0
@@ -2686,6 +2699,7 @@ wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ms--
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ms--s----pppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ms--s----pppptfpp--p-p-p-p-----ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ms--s----pppptfpp--p-p-p-p-----ppp------ extra=1
+wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ms--s---s-pppffp---p-p-p-------ppp------ extra=1
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ms--s---s-ppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ms--s---s-ppptfpp--p-p-p-------ppp------ extra=1
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ms--s---s-ppptfpp--p-p-p-p-----ppp------ extra=0
@@ -2822,6 +2836,7 @@ wire=older kind=settle again=1 endpoint=first route=videos fields=00--------pppf
 wire=older kind=settle again=1 endpoint=first route=videos fields=00--------pppffp---p-p-p-------ppplpsppt extra=0
 wire=older kind=settle again=1 endpoint=first route=videos fields=0l--------pppffp---p-p-p-------p---psppf extra=0
 wire=older kind=settle again=1 endpoint=first route=videos fields=0l--------pppffp---p-p-p-------ppp-psppf extra=0
+wire=older kind=settle again=1 endpoint=first route=videos fields=0m--------pppffp---p-p-p-------p---p1ppf extra=0
 wire=older kind=settle again=1 endpoint=first route=videos fields=0m--------pppffp---p-p-p-------p---psppf extra=0
 wire=older kind=settle again=1 endpoint=first route=videos fields=0m--------pppffp---p-p-p-------ppp-psppt extra=0
 wire=older kind=settle again=1 endpoint=other route=messages fields=ls--l---s-ppptfpp--p-p-p-------ppp------ extra=1

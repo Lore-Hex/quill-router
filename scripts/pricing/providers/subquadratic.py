@@ -96,9 +96,13 @@ _SAVANT_DISPLAY_NAMES = {
     "subq-savant-1.5": "SubQ Savant 1.5",
 }
 _PRICE_CLAUSE_RE = re.compile(
-    r"^(Text input|Image input|Cached input|Output)\s*\(([^()]+)\)$"
+    r"^(Text input|Image input|Cached input|Output|Web search)\s*\(([^()]+)\)$"
 )
 _RATE_VALUE_RE = re.compile(r"^\$([0-9]{1,5}(?:\.[0-9]{1,6})?)\s*/\s*1M tokens$")
+# SubQ charges for a search only when a request turns on its own search tool, on
+# the Responses API. The gateway sends it Chat Completions with function tools
+# only (validateFunctionToolsOnly), so this charge is read and not used.
+_SEARCH_VALUE_RE = re.compile(r"^\$[0-9]{1,5}(?:\.[0-9]{1,6})?\s*/\s*query$")
 
 
 def is_ignored_native(native_id: str) -> bool:
@@ -115,6 +119,8 @@ def _parse_pricing_clauses(line: str, native: str) -> dict[str, str]:
         axis, value = match.group(1), match.group(2).strip()
         if axis in clauses:
             raise ValueError(f"subquadratic: duplicate pricing axis {axis!r} for {native}")
+        if axis == "Web search" and _SEARCH_VALUE_RE.fullmatch(value) is None:
+            raise ValueError(f"subquadratic: unsupported {axis} unit/rate for {native}: {value!r}")
         clauses[axis] = value
     return clauses
 

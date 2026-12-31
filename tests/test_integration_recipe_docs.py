@@ -19,6 +19,7 @@ CHECKED_ON = {
     "/docs/open-multi-agent": "2026-12-16",
     "/docs/capy": "2026-12-19",
     "/docs/paperclip": "2026-12-29",
+    "/docs/herdr": "2026-12-29",
     "/docs/claude-desktop": "2026-12-20",
     "/docs/cline": "2026-12-29",
     "/docs/strix": "2026-12-29",

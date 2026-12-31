@@ -1068,8 +1068,8 @@
   color: var(--nyte-ink);
 }
 
-/* The model page's signup bar is Ink too: the same Lime button as the hero,
-   beside the header's Orange Sign up. */
+/* The signup bar is Ink too: the same Lime button as a hero, beside the
+   header's Orange Sign up. */
 :root[data-brand="nyte"] .md-bar .btn.primary {
   border-color: var(--nyte-lime);
   background: var(--nyte-lime);
@@ -2149,8 +2149,7 @@
 }
 
 /* Guide pages (templates/public/seo_*.html, except /openrouter-alternative):
-   the comparison pages' shorter header with no buttons (the two
-   uncensored-model guides have one), the first block
+   the comparison pages' shorter header with no buttons, the first block
    unboxed, every body button as a plain link, and one sign-up in the closing
    band (_compare_kit.closing_band, styled by compare.css). */
 :root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
@@ -2324,6 +2323,25 @@
 
 :root main.guide-page .link-list li:last-child {
   padding-bottom: 0;
+}
+
+:root main.guide-page #open-editions .provider-identity {
+  display: inline-flex;
+  vertical-align: middle;
+}
+
+:root main.guide-page #open-editions .provider-identity-copy {
+  margin: 0;
+  font-size: 15px;
+  color: inherit;
+}
+
+:root main.guide-page #open-editions .provider-logo {
+  background: #fff;
+}
+
+:root main.guide-page #open-editions .link-list + p {
+  margin-top: 20px;
 }
 
 /* Plain bullet lists in panels sit on the copy's left edge. */
@@ -2508,6 +2526,12 @@
   line-height: 1.2;
   text-transform: uppercase;
   white-space: nowrap;
+}
+
+:root main .seo-evidence-stacked .seo-chip-trusted {
+  border-color: var(--nyte-ink);
+  background: var(--nyte-ink);
+  color: var(--nyte-cream);
 }
 
 :root main .seo-evidence-stacked .seo-chip-confidential {
@@ -3058,15 +3082,14 @@
   margin-top: 10px;
 }
 
-/* Two kinds of page header have a button: the provider marketplace, with the
-   provider sign-in line under it, and the uncensored-model guides
-   (_hero_signup.html). On phones the button fills the column. */
-:root[data-brand="nyte"] main > .public-hero.page-header :is(.provider-hero-actions, .page-header-signup) {
+/* The provider marketplace's header has a button, with the provider sign-in
+   line under it. On phones the button fills the column. */
+:root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions {
   margin: 20px 0 0;
 }
 
 @media (max-width: 680px) {
-  :root[data-brand="nyte"] main > .public-hero.page-header :is(.provider-hero-actions, .page-header-signup) .btn {
+  :root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions .btn {
     box-sizing: border-box;
     justify-content: center;
     width: 100%;

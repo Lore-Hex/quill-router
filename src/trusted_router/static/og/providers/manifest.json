@@ -181,10 +181,10 @@
   },
   "coralbricks": {
     "card_version": 2,
-    "model_count": 16,
+    "model_count": 14,
     "name": "CoralBricks",
     "privacy": "TR-funded ZDR",
-    "route_count": 16,
+    "route_count": 14,
     "route_mode": "Prepaid",
     "slug": "coralbricks"
   },
@@ -298,19 +298,19 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 233,
+    "model_count": 232,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 233,
+    "route_count": 232,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 58,
+    "model_count": 59,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 113,
+    "route_count": 115,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
@@ -403,6 +403,15 @@
     "route_count": 15,
     "route_mode": "Prepaid + BYOK",
     "slug": "grok"
+  },
+  "heabsy": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Heabsy",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "heabsy"
   },
   "hetzner": {
     "card_version": 2,
@@ -503,6 +512,15 @@
     "route_mode": "Prepaid",
     "slug": "krea"
   },
+  "lebrel": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Lebrel",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "lebrel"
+  },
   "lightning": {
     "card_version": 2,
     "model_count": 0,
@@ -568,10 +586,10 @@
   },
   "mancer": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 7,
     "name": "Mancer",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "mancer"
   },
@@ -649,10 +667,10 @@
   },
   "nebius": {
     "card_version": 2,
-    "model_count": 18,
+    "model_count": 19,
     "name": "Nebius Token Factory",
     "privacy": "Zero retention",
-    "route_count": 34,
+    "route_count": 36,
     "route_mode": "Prepaid + BYOK",
     "slug": "nebius"
   },
@@ -712,10 +730,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -727,6 +745,15 @@
     "route_count": 88,
     "route_mode": "Prepaid + BYOK",
     "slug": "openai"
+  },
+  "openuncensored": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "OpenUncensored",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "openuncensored"
   },
   "ovhcloud": {
     "card_version": 2,
@@ -757,10 +784,10 @@
   },
   "pearl": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 8,
     "name": "Pearl Research Labs",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "pearl"
   },
@@ -811,10 +838,10 @@
   },
   "primalabs": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 7,
     "name": "PrimaLabs",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "primalabs"
   },
@@ -835,6 +862,15 @@
     "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "recraft"
+  },
+  "refuseless": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Refuseless",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "refuseless"
   },
   "regolo": {
     "card_version": 2,

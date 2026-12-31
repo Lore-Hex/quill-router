@@ -280,6 +280,8 @@ class ProviderPricingResult:
     # region or model), not a slow moment. One such test takes a live route off
     # sale; any other failure needs manifest.CANARY_FAILURES_BEFORE_HOLD in a row.
     broken_promises: frozenset[str] = frozenset()
+    # Models whose price a reader of a price API took from a web page this time.
+    page_priced: frozenset[str] = frozenset()
 
 
 def read_stale_provider_manifest(

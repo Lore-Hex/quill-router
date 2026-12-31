@@ -105,6 +105,7 @@ SECRET_RE = re.compile(
 # tests pin it to src/trusted_router/data/token_exchange_markets.json and sites/token-exchange/markets.json.
 EXCHANGE_MARKETS_BY_DOMAIN = {
     "thetokenexchange.com": "global", "nytokenexchange.com": "new-york",
+    "nytex.com": "new-york",
     "chicagotokenexchange.com": "chicago", "sftokenexchange.com": "san-francisco",
     "texastokenexchange.com": "texas", "usatokenexchange.com": "united-states",
     "eutokenexchange.com": "europe", "londontoken.exchange": "london",

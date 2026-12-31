@@ -498,7 +498,7 @@ def _check_deployed_marks_and_step_sizes(
         assert sized.fastpath_edge_settle_percent == percent and not sized.fastpath_edge_settle_workspace_ids
     # Step 17's sizes and answers: set step 8 and step 11 at 100 and step 17 explicitly.
     step_17_base = step_11_base | {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "100"}
-    for percent in (0, 10, 50, 100):
+    for percent in (0, 10, 25, 50, 100):
         ns_sized = _start_with(monkeypatch, step_17_base | {"TR_FASTPATH_NOT_STREAMING_PERCENT": str(percent)})
         assert ns_sized.fastpath_not_streaming_percent == percent and not ns_sized.fastpath_edge_settle_not_streaming
     ns_answering = _start_with(
@@ -507,7 +507,7 @@ def _check_deployed_marks_and_step_sizes(
     )
     assert ns_answering.fastpath_not_streaming_percent == 100 and ns_answering.fastpath_edge_settle_not_streaming
     # Step 15's sizes and answers: set step 8 and step 11 at 100 and step 15 explicitly.
-    for percent in (0, 10, 50, 100):
+    for percent in (0, 10, 25, 50, 100):
         msg_sized = _start_with(monkeypatch, step_17_base | {"TR_FASTPATH_MESSAGES_PERCENT": str(percent)})
         assert msg_sized.fastpath_messages_percent == percent and not msg_sized.fastpath_edge_settle_messages
     msg_answering = _start_with(
@@ -727,6 +727,7 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
         pytest.param("100", "100", "10", ("50", "false"), ("0", "false"), id="step17-50"),
         pytest.param("100", "100", "100", ("100", "false"), ("0", "false"), id="step17-100-off"),
         pytest.param("100", "100", "100", ("100", "true"), ("0", "false"), id="step17-100-on"),
+        pytest.param("100", "100", "100", ("25", "false"), ("25", "false"), id="step15-and-17-25"),
         # Neither of the two steps waits for the other.
         pytest.param("100", "100", "100", ("0", "false"), ("10", "false"), id="step15-10"),
         pytest.param("100", "100", "100", ("10", "false"), ("50", "false"), id="step15-50"),

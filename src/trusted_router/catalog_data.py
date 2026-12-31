@@ -145,11 +145,17 @@ PROVIDER_JURISDICTION_SE = "SE"
 
 PROVIDER_JURISDICTION_SG = "SG"
 
+PROVIDER_JURISDICTION_SK = "SK"
+
 # Providers whose operating entity TrustedRouter checked and could not pin down.
 # The value records what was read and why it was not enough, so the next audit
 # starts where this one stopped instead of repeating it. Keys must be provider
 # slugs whose provider_headquarters_country is None.
 PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
+    "openuncensored": (
+        "Checked openuncensored.com/terms and /privacy on 2026-12-29. The terms specify "
+        "governing law, not the legal home of the operator. Excluded from country filters."
+    ),
     "general-reasoning": (
         "Checked platform.gr.inc and www.gr.inc/releases/relic on 2026-12-17. Both name General Reasoning "
         "but neither identifies the API operator's legal headquarters. Excluded from country filters."
@@ -1995,13 +2001,13 @@ PROVIDERS: dict[str, Provider] = {
     "inception": Provider(
         slug="inception",
         name="Inception Labs",
-        supports_prepaid=True,
+        supports_prepaid=False,
         supports_byok=False,
         provider_policy=(
-            "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Inception account. This route is Open."
+            "Inception shut down its Mercury API after December 28, 2026, so no "
+            "prepaid or BYOK route is enabled here."
         ),
-        provider_policy_url="https://docs.inceptionlabs.ai/",
+        provider_policy_url="https://docs.inceptionlabs.ai/support/wind-down.md",
     ),
     "sakana": Provider(
         slug="sakana",
@@ -2212,6 +2218,40 @@ PROVIDERS: dict[str, Provider] = {
             "No verified retention, residency or confidential compute claim."
         ),
         provider_policy_url="https://docs.lithosai.com/",
+    ),
+    "heabsy": Provider(
+        slug="heabsy", name="Heabsy", supports_prepaid=True, supports_byok=False,
+        # FEYA, s.r.o., Bratislava, Slovakia: https://heabsy.com/terms
+        provider_headquarters_country=PROVIDER_JURISDICTION_SK,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Heabsy lists this model on its own infrastructure. No retention or confidential compute guarantee on this route.",
+        provider_policy_url="https://heabsy.com/privacy",
+    ),
+    "lebrel": Provider(
+        slug="lebrel", name="Lebrel", supports_prepaid=True, supports_byok=False,
+        # Lebrel AI, Delaware LLC: https://lebrel.ai/terms
+        provider_headquarters_country=PROVIDER_JURISDICTION_US,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="This uses Lebrel's standard API at published list rates. TrustedRouter does not verify the serving hardware or weights on this route.",
+        provider_policy_url="https://lebrel.ai/privacy",
+    ),
+    "openuncensored": Provider(
+        slug="openuncensored", name="OpenUncensored", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Pinned to OpenUncensored's own servers. No retention or confidential compute guarantee on this route.",
+        provider_policy_url="https://openuncensored.com/privacy",
+    ),
+    "refuseless": Provider(
+        slug="refuseless", name="Refuseless", supports_prepaid=True, supports_byok=False,
+        # DPLS Systems LLC, Wyoming: https://refuseless.com/terms
+        provider_headquarters_country=PROVIDER_JURISDICTION_US,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Refuseless can send requests to partner providers at peak load. This route does not carry a verified privacy guarantee.",
+        provider_policy_url="https://refuseless.com/trust",
     ),
     "river": Provider(
         slug="river", name="River AI", supports_prepaid=True, supports_byok=False,
@@ -2746,6 +2786,10 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "doubleword",
         "hetzner",
         "lithosai",
+        "heabsy",
+        "lebrel",
+        "openuncensored",
+        "refuseless",
         "river",
         "subquadratic",
         "coralbricks",
@@ -2838,7 +2882,6 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "sambanova",
         "arcee",
         "perceptron-inc",
-        "inception",
         "io-net",
         "tencent",
         "scaleway",
@@ -2966,12 +3009,11 @@ ARCHIMEDES_1_0_BACKING_MODEL_ID = "mistralai/mistral-large-4"
 # name per tuned configuration, so a caller picks "the fast one" or "the cheap
 # one" without tracking which open model and host currently wins. The names
 # rhyme with Jev, the hosted decision model they sit beside; the first letter
-# is the family (t for TrustedRouter's flagship, m Mercury, z Z.ai's GLM, l
-# Llama, g Gemini, d DeepSeek, o gpt-oss). Gemma is "gemmev": it was mev-1.0 for
-# a few hours on 2026-09-20, before Mercury took that name.
+# is the family (t for TrustedRouter's flagship, z Z.ai's GLM, l Llama, g
+# Gemini, d DeepSeek, o gpt-oss). Gemma is "gemmev": mev-1.0 was Mercury, and
+# left on 2026-12-29 when Inception, its only host, shut down its API.
 TREV_1_0_MODEL_ID = "trustedrouter/trev-1.0"
 TREV_1_0_BACKING_MODEL_ID = "openai/gpt-oss-120b"
-MEV_1_0_MODEL_ID = "trustedrouter/mev-1.0"
 ZEV_1_0_MODEL_ID = "trustedrouter/zev-1.0"
 LEV_1_0_MODEL_ID = "trustedrouter/lev-1.0"
 GEV_1_0_MODEL_ID = "trustedrouter/gev-1.0"
@@ -3059,12 +3101,6 @@ NAMED_DECISION_MODELS: tuple[NamedDecisionModel, ...] = (
         "TrustedRouter Trev 1.0",
         TREV_1_0_BACKING_MODEL_ID,
         ("cerebras", "sambanova", "fireworks", "together"),
-    ),
-    # Mercury 3 since 2026-10-27: Inception, its only host, retires Mercury 2
-    # on 2026-11-15. Reasoning off: 370 ms median, 8/8 valid and 29/29 on the
-    # eval. At "low" effort it reasons past the budget, so the name stays off.
-    NamedDecisionModel(
-        MEV_1_0_MODEL_ID, "TrustedRouter Mev 1.0", "inception/mercury-3", ("inception",)
     ),
     # GLM 5.3 Fast since 2026-11-25: Baseten, GLM 5.2 Fast's last host, retires
     # it on 2026-12-24 01:00 UTC and names GLM 5.3 Fast as the successor.
@@ -4028,7 +4064,6 @@ NATIVE_DECISION_MODEL_IDS: tuple[str, ...] = (
     *(named.id for named in NAMED_DECISION_MODELS),
     # The chat models behind the names stay callable under their own ids, tuned
     # the same way: a name is a convenience, not a gate.
-    "inception/mercury-3",
     "z-ai/glm-5.3-fast",
     "meta-llama/llama-3.3-70b-instruct",
     "google/gemini-3.1-flash-lite",
@@ -4047,7 +4082,6 @@ NATIVE_DECISION_MODEL_IDS: tuple[str, ...] = (
 # only OpenAI route is bring-your-own-key, so most customers could not call it.
 NATIVE_DECISION_MODEL_PROVIDERS: dict[str, str] = {
     **{named.id: named.chain[0] for named in NAMED_DECISION_MODELS},
-    "inception/mercury-3": "inception",
     "z-ai/glm-5.3-fast": "fireworks",
     "meta-llama/llama-3.3-70b-instruct": "wandb",
     "google/gemini-3.1-flash-lite": "google-ai-studio",
@@ -4994,6 +5028,26 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
     "general-reasoning": ModelOrigin(
         country=None, lab_name="General Reasoning", source_url="https://www.gr.inc/releases/relic",
         note="The Relic announcement identifies the lab but does not specify the country of development.",
+    ),
+    "heabsy": ModelOrigin(
+        country=None, lab_name="Heabsy (API model namespace)",
+        source_url="https://api.heabsy.com/v1/models",
+        note="Heabsy's API lists serving IDs, not a verified country of development for these editions.",
+    ),
+    "lebrel": ModelOrigin(
+        country=None, lab_name="Lebrel (API model namespace)",
+        source_url="https://attested.lebrel.ai/v1/models",
+        note="Lebrel's API lists serving IDs, not a verified country of development for these editions.",
+    ),
+    "openuncensored": ModelOrigin(
+        country=None, lab_name="OpenUncensored (API model namespace)",
+        source_url="https://api.openuncensored.com/v1/models",
+        note="OpenUncensored's API lists serving IDs, not a verified country of development for these editions.",
+    ),
+    "refuseless": ModelOrigin(
+        country=None, lab_name="Refuseless (API model namespace)",
+        source_url="https://api.refuseless.com/v1/models",
+        note="Refuseless's API lists serving IDs, not a verified country of development for these editions.",
     ),
     "lyber": ModelOrigin(
         country=None, lab_name="Lyber (API model namespace)",
