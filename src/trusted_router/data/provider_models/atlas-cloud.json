@@ -7455,8 +7455,50 @@
           "cached_input_token_price_per_m": 800000
         }
       ]
+    },
+    {
+      "display_name": "Kimi K3.2 Flash",
+      "title": "moonshotai/kimi-k3.2-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.2-flash",
+      "upstream_id": "moonshotai/kimi-k3.2-flash",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
+      ],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-12-31T07:45:59Z",
-  "model_count": 219
+  "generated_at": "2026-12-31T08:46:08Z",
+  "model_count": 220
 }
