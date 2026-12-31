@@ -97,12 +97,10 @@ TR_FASTPATH_NOT_STREAMING_PERCENT="100"
 # asked, and take lease_mark="settle" (step 15 of
 # docs/design/fast-admission-messages.md; services/fastpath_marks.py).
 # Requires TR_FASTPATH_SETTLE_MARK_PERCENT="100". Rendered by rollout.sh and
-# copied by the settle-drain worker. Every workspace, as step 17's above and in
-# the same release, with a hundredth of its own: a row says which of the two it is
-# of. A request that Python leases itself is frozen and marked as the others are,
-# and gets a ticket only for a workspace on
-# TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES.
+# copied by the settle-drain worker. A quarter, in the place of a tenth. Step 17's
+# above goes up by its own numbers and at its own time: a row says which of the two
+# it is of.
 # docs/runbooks/fastpath-deploy.md, "Claude-style requests (/v1/messages)", has
 # the steps and the floors below which no release goes back from here on. 0 here
 # stops new freezing and marks, and existing marked rows keep theirs until settled.
-TR_FASTPATH_MESSAGES_PERCENT="100"
+TR_FASTPATH_MESSAGES_PERCENT="25"
