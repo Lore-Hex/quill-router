@@ -5,18 +5,19 @@ have to wait for customers (docs/runbooks/fastpath-deploy.md, "Traffic of our ow
                     --every 5 --most-dollars 1 [--without picture,picture_result]
 
 The requests go through the public gateway like anyone's, with the key in FILE,
-which is never printed, and neither is a word of any reply. They take turns
-through every pair of a route and a model, streamed and not, and the kinds in
-SHAPES, as far as the model's catalog entry takes them, in an order that --seed
-gives. One starts EVERY seconds after the last one did, or when that one is over
-if it takes longer.
+which is never printed, and neither is a word of any reply but the type of a
+refusal ("rate_limited"). They take turns through every pair of a route and a
+model, streamed and not, and the kinds in SHAPES, as far as the model's catalog
+entry takes them, in an order that --seed gives. One starts EVERY seconds after
+the last one did, or when that one is over if it takes longer.
 
-None starts once the time is over, which counts from the first, and one that is
-under way then is given up ANSWER_SECONDS after it began. None starts either
-once what they cost reaches the limit. A request that doesn't say what it cost
-counts as the most that it can have. REFUSED_IN_A_ROW requests in a row without
-a whole answer end it too, with exit code 1: then something is wrong with them
-or with the service.
+None starts once the time is over, which counts from the first. One that is under
+way then may take the rest of its ANSWER_SECONDS, which every wait for the
+service is cut to. None starts either once what the replies say that they cost
+reaches the limit, so the last one can pass it. Two things more end it, with exit
+code 1, because something is wrong then: REFUSED_IN_A_ROW requests in a row
+without a whole answer, and UNTOLD in all that don't say what they cost. Those
+are not in the sum.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ HOST = "api.trustedrouter.com"
 CATALOG = "https://trustedrouter.com/v1/models?view=compact"
 ROUTES = {"chat": "/v1/chat/completions", "responses": "/v1/responses", "messages": "/v1/messages"}
 REFUSED_IN_A_ROW = 8
+UNTOLD = 5
 ANSWER_SECONDS = 120.0
 _THINGS = ("tree", "river", "metal", "bird", "city", "spice", "planet", "tool", "fish", "stone")
 _WEATHER = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
@@ -202,7 +204,7 @@ def _ended(route: str, event: dict[str, Any], stream: bool) -> bool:
     if route == "messages":
         return event.get("type") == "message_stop" if stream else event.get("type") == "message" and bool(event.get("stop_reason"))
     if route == "chat":  # a stream of it ends in [DONE], after a reason
-        return any(choice.get("finish_reason") for choice in event.get("choices") or [])
+        return any(choice.get("finish_reason") not in (None, "", "error") for choice in event.get("choices") or [])
     if stream and event.get("type") not in ("response.completed", "response.incomplete"):
         return False
     answer = event["response"] if stream else event
@@ -210,38 +212,40 @@ def _ended(route: str, event: dict[str, Any], stream: bool) -> bool:
     return answer.get("status") == "completed" or cut_off
 
 
+def _event(text: str) -> dict[str, Any] | None:
+    """An event, or None for what broke off in the middle of one and for [DONE]."""
+    try:
+        event = json.loads(text)
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
 def read(route: str, stream: bool, status: int, text: str) -> Reply:
     """What a reply says of itself, and nothing of what it answers."""
+    if status != 200:
+        refusal = (_event(text) or {}).get("error")
+        error = refusal.get("type") if isinstance(refusal, dict) else None
+        return Reply(status, False, None, error if isinstance(error, str) and _ERROR_TYPE.fullmatch(error) else "")
+    charges: list[int] = []
     try:
-        if status != 200:
-            error = json.loads(text)["error"].get("type")
-            named = isinstance(error, str) and _ERROR_TYPE.fullmatch(error)
-            return Reply(status, False, None, error if named else "")
         lines = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")] if stream else [text]
         done = stream and bool(lines) and lines[-1] == "[DONE]"
-        events = [json.loads(line) for line in (lines[:-1] if done else lines)]
+        events = [event for line in lines if (event := _event(line)) is not None]
         charges = [charge for event in events if (charge := _charge(event)) is not None]
-        failed = any(event.get("error") or event.get("type") in ("error", "response.failed") for event in events)
+        # tr_finish_reason: the gateway ended it, and not the model.
+        failed = any(event.get("error") or event.get("tr_finish_reason") or (event.get("response") or {}).get("tr_finish_reason")
+                     or event.get("type") in ("error", "response.failed") for event in events)
         ended = any(_ended(route, event, stream) for event in events) and (done or not stream or route != "chat")
         return Reply(status, ended and not failed, charges[-1] if charges else None)
-    except (ValueError, KeyError, TypeError, AttributeError):  # no JSON, or not of the form
-        return Reply(status, False, None)
-
-
-def most_cost(prices: dict[str, Any], request: dict[str, Any]) -> int:
-    """More than the request can cost by the model's list prices, in
-    microdollars: a token for every byte of it and 2,000 for a picture, all that
-    it may be answered with, and the half of that again."""
-    asked = len(json.dumps(request)) + 2000
-    answered = request.get("max_tokens") or request["max_output_tokens"]
-    return math.ceil(1.5e6 * (asked * float(prices["prompt"]) + answered * float(prices["completion"])))
+    except (KeyError, TypeError, AttributeError):  # not of the form, but it may have said what it cost
+        return Reply(status, False, charges[-1] if charges else None)
 
 
 def run(
     turns: Iterator[Kind],
     send: Callable[[str, bool, dict[str, Any]], Reply],
     *,
-    prices: dict[str, dict[str, Any]],
     clock: Callable[[], float],
     sleep: Callable[[float], None],
     every: float,
@@ -249,26 +253,27 @@ def run(
     most_microdollars: int,
     say: Callable[[str], None],
 ) -> tuple[Counter[str], bool]:
-    """Sends until the time, the money or the patience is over. False with the
-    counts says that it was the patience."""
+    """Sends until the time or the money is over, or something is wrong. False
+    with the counts says that it was that."""
     counts: Counter[str] = Counter()
-    over, due, refused = clock() + seconds, clock(), 0
-    while (now := clock()) < over and counts["microdollars"] < most_microdollars:
-        if now < due:
-            sleep(min(due, over) - now)
-            continue
-        due = now + every
+    due = clock()
+    over, refused = due + seconds, 0
+    while counts["microdollars"] < most_microdollars:
         route, model, shape, stream = next(turns)
         request = body(route, model, shape, stream, counts["sent"])
+        while (now := clock()) < min(due, over):
+            sleep(min(due, over) - now)
+        if now >= over:
+            break
+        due = now + every
         reply = send(route, stream, request)
         kind = f"{route} {shape} {'streamed' if stream else 'whole'}"
         counts["sent"] += 1
         counts[f"status {reply.status}"] += 1
-        # The gateway refuses with a 4xx before it holds or bills anything.
-        free = 400 <= reply.status < 500
-        if reply.cost is None and not free:
+        if reply.cost is not None:
+            counts["microdollars"] += reply.cost
+        elif not 400 <= reply.status < 500:  # which the gateway answers before it holds or bills anything
             counts["no cost told"] += 1
-        counts["microdollars"] += reply.cost if reply.cost is not None else 0 if free else most_cost(prices[model], request)
         if reply.whole:
             counts["answered"] += 1
             counts[f"answered {kind}"] += 1
@@ -278,29 +283,39 @@ def run(
             say(f"not answered: {kind} {model} status {reply.status} {reply.error}".rstrip())
         if counts["sent"] % 100 == 0:
             say(f"{counts['sent']} sent, {counts['answered']} answered, {counts['microdollars'] / 1e6:.4f} dollars")
-        if refused == REFUSED_IN_A_ROW:
+        if refused == REFUSED_IN_A_ROW or counts["no cost told"] == UNTOLD:
             return counts, False
     return counts, True
 
 
-def sender(key: str, *, clock: Callable[[], float] = time.monotonic,
-           connect: Callable[..., Any] = http.client.HTTPSConnection) -> Callable[[str, bool, dict[str, Any]], Reply]:
+def sender(key: str, *, clock: Callable[[], float] = time.monotonic) -> Callable[[str, bool, dict[str, Any]], Reply]:
     """Posts to HOST and nowhere else: http.client follows no redirect."""
 
     def send(route: str, stream: bool, request: dict[str, Any]) -> Reply:
         until = clock() + ANSWER_SECONDS
-        connection = connect(HOST, timeout=ANSWER_SECONDS)
+        connection = http.client.HTTPSConnection(HOST, timeout=ANSWER_SECONDS)
         text, status = b"", 0
         try:
+            connection.connect()
+            wire = connection.sock  # the connection lets go of it once the reply has begun
+
+            def wait() -> None:
+                """Cuts the next wait to what is left."""
+                if (left := until - clock()) <= 0:
+                    raise TimeoutError
+                wire.settimeout(left)
+
+            wait()
             connection.request("POST", ROUTES[route], json.dumps(request), {
                 "Authorization": f"Bearer {key}", "Content-Type": "application/json", "anthropic-version": "2023-06-01",
                 "X-Title": "TrustedRouter bake traffic"})
+            wait()
             answer = connection.getresponse()
             status = answer.status
+            wait()
             while more := answer.read1(65536):
                 text += more
-                if clock() >= until:
-                    break  # not to its end, and read() sees that
+                wait()
         except (OSError, http.client.HTTPException):
             pass  # what came of it is read all the same: it may say what it cost
         finally:
@@ -351,11 +366,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), line, flush=True)
 
     say(f"{len(of)} kinds of request, one every {args.every:g} seconds")
-    counts, patient = run(in_turn(of, args.seed), sender(key), prices={name: listed[name]["pricing"] for name in wanted},
-                          clock=time.monotonic, sleep=time.sleep, every=args.every, seconds=args.hours * 3600,
-                          most_microdollars=round(args.most_dollars * 1e6), say=say)
+    counts, well = run(in_turn(of, args.seed), sender(key), clock=time.monotonic, sleep=time.sleep, every=args.every,
+                       seconds=args.hours * 3600, most_microdollars=round(args.most_dollars * 1e6), say=say)
     say(json.dumps(dict(sorted(counts.items()))))
-    return 0 if patient else 1
+    return 0 if well else 1
 
 
 if __name__ == "__main__":

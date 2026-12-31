@@ -3021,9 +3021,12 @@ Name models that answer on every route that is named. The script leaves out what
 a model's catalog entry doesn't take (pictures, tools), but the catalog doesn't
 say which routes a model answers on, and a request that the gateway refuses
 costs nothing and adds nothing. The script names each request without a whole
-answer, says every hundred requests how it goes, and stops at the time, at the
-money, or after eight in a row without a whole answer (exit code 1). A request
-that doesn't say what it cost counts as the most that it can have.
+answer and says every hundred requests how it goes. It stops at the time, or once
+the replies say that they cost `--most-dollars` together. It also stops, with exit
+code 1, after eight in a row without a whole answer, or five in all that don't
+say what they cost. So a run can pass the limit by what its last request cost and
+by those five, each with an answer of 400 tokens at most: look at the workspace's
+usage after a run that ended with 1.
 
 - *It adds to a size and replaces nothing of it.* E, the thousand, the
   hundredth's ten and the closing off stay as they are, and E is written down
@@ -3040,9 +3043,15 @@ that doesn't say what it cost counts as the most that it can have.
   `fastpath-terminal-counts.md` says ("Check the day files against the corpus"),
   and take as S the first tenth minute after the last check that names none. S
   may be later than "A size starts at S" has it, and never earlier. A kind that
-  turns up after S is added at once. It does not end the size, since the
-  standing comparison compared it like any other, but the next size waits for
-  its case.
+  turns up after S is added at once. The size goes on if the new case passes with
+  no change of the code compared, and begins again after one ("Answering
+  settles", 3 of "Before the first size"). The next size waits for the case
+  either way.
+- *The kinds that are read are those of the settles that Python saw.* While the
+  edge only compares, that is every one of a step. Once the edge answers the step
+  it is the hundredth that stays Python's, so a check that names no new kind then
+  doesn't show that all that the script sent has a case. Make the run of twenty
+  minutes while the edge only compares.
 - *A picture on a Claude-style request* needs a gateway that passes it on.
   Take `--without picture,picture_result` out once every gateway in use does.
 
