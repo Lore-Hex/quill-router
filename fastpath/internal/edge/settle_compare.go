@@ -474,7 +474,7 @@ func (s *settles) compareWinner(job *settleJob, authID string, pyStatus int, ask
 		job.req.finish(authID, "no_verdict")
 	default:
 		want := sha256.Sum256(ask.Settle.Full)
-		if bytes.Equal(disp.Digest, want[:]) {
+		if bytes.Equal(disp.Digest, want[:]) || bytes.Equal(disp.Digest, otherRequestIDDigest(ask.Settle.Full)) {
 			job.req.finish(authID, "same")
 			return
 		}
@@ -485,6 +485,49 @@ func (s *settles) compareWinner(job *settleJob, authID string, pyStatus int, ask
 		job.req.finish(authID, "differs")
 		s.recordDiffNow(authID, ask.Settle.Envelope, ask.Settle.Row.Lease, ask.Settle.Full, disp.Digest)
 	}
+}
+
+// otherRequestIDDigest is the digest of the record that is full but for one
+// thing: its generation and its activity row name the gateway's request id where
+// full's do not, or do not where full's do. An async-v1 settle has no id of its
+// own, so both used to be written without the one that the authorization has.
+// Python and the edge do not learn to write it in the same moment, and which of
+// the two a record says decides nothing. Nil if the authorization has none, or
+// full is not such a record.
+func otherRequestIDDigest(full []byte) []byte {
+	tree, err := pyjson.Decode(full)
+	top, _ := tree.(pyjson.Object)
+	authorization, _ := memberOf(top, "authorization").(pyjson.Object)
+	id, _ := memberOf(authorization, "gateway_request_id").(string)
+	if err != nil || id == "" {
+		return nil
+	}
+	for _, name := range []string{"generation", "activity"} {
+		event, _ := memberOf(top, name).(pyjson.Object)
+		text, _ := memberOf(event, "payload").(string)
+		tree, err := pyjson.Decode([]byte(text))
+		payload, _ := tree.(pyjson.Object)
+		at := slices.IndexFunc(payload, func(m pyjson.Member) bool { return m.Key == "gateway_request_id" })
+		if err != nil || at < 0 {
+			return nil
+		}
+		if payload[at].Value == nil {
+			payload[at].Value = id
+		} else {
+			payload[at].Value = nil
+		}
+		written, err := pyjson.Canonical(payload)
+		if err != nil {
+			return nil
+		}
+		event[slices.IndexFunc(event, func(m pyjson.Member) bool { return m.Key == "payload" })].Value = string(written)
+	}
+	other, err := pyjson.Dumps(top, pyjson.Options{EnsureASCII: true})
+	if err != nil {
+		return nil
+	}
+	digest := sha256.Sum256(other)
+	return digest[:]
 }
 
 func (s *settles) logDiff(authID, what string, pyStatus int, members string) {

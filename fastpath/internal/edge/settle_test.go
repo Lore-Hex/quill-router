@@ -3285,6 +3285,127 @@ func TestSettleTotalsKeepTheirLineShort(t *testing.T) {
 	}
 }
 
+// withRequestID is c with id as its authorization's gateway_request_id.
+func withRequestID(t *testing.T, c settleVectorCase, id string) settleVectorCase {
+	t.Helper()
+	tree, err := pyjson.Decode([]byte(*c.Row.Payload))
+	payload, _ := tree.(pyjson.Object)
+	if err != nil || payload == nil {
+		t.Fatalf("%s: its payload cannot be read: %v", c.Name, err)
+	}
+	payload = slices.DeleteFunc(payload, func(m pyjson.Member) bool { return m.Key == "gateway_request_id" })
+	canonical, err := pyjson.Canonical(append(payload, pyjson.Member{Key: "gateway_request_id", Value: id}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(canonical)
+	c.Row.GatewayRequestID, c.Row.Payload = &id, &text
+	return c
+}
+
+// TestSettleRecordsMayDifferInTheRequestID: the edge and Python do not learn in the
+// same moment to write the authorization's gateway_request_id into the generation
+// and the activity row of an async-v1 settle. A record that has it in both and one
+// that has it in neither are the same settle's. Nothing else about it is let by.
+func TestSettleRecordsMayDifferInTheRequestID(t *testing.T) {
+	const none, given = `\"gateway_request_id\":null`, `\"gateway_request_id\":\"rlog_0123456789abcdef0123456789abcdef\"`
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	id := "rlog_0123456789abcdef0123456789abcdef"
+	named := withRequestID(t, base, id)
+
+	for _, tc := range []struct {
+		name  string
+		c     settleVectorCase
+		other func(full string) string
+		end   string
+	}{
+		{"in neither", named, func(full string) string { return full }, "same"},
+		{"in both", named, func(full string) string { return strings.ReplaceAll(full, none, given) }, "same"},
+		{"in one alone", named, func(full string) string { return strings.Replace(full, none, given, 1) }, "differs"},
+		{"another's", named, func(full string) string {
+			return strings.ReplaceAll(full, none, strings.Replace(given, "rlog_0", "rlog_1", 1))
+		}, "differs"},
+		{"in both, and another charge", named, func(full string) string {
+			return strings.Replace(strings.ReplaceAll(full, none, given), `"charge":200`, `"charge":201`, 1)
+		}, "differs"},
+		{"in both, and the authorization has none", base, func(full string) string { return strings.ReplaceAll(full, none, given) }, "differs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				row, _, ours, _ := withSealedEnvelope(t, tc.c, "lease-request-id")
+				if n := strings.Count(string(ours), none); n != 2 {
+					t.Fatalf("our record has no id in %d places, want its generation and its activity row: %s", n, ours)
+				}
+				theirs := tc.other(string(ours))
+				if (theirs == string(ours)) != (tc.name == "in neither") {
+					t.Fatal("the other record is not the one meant")
+				}
+				digest := sha256.Sum256([]byte(theirs))
+				h := newSettleHarness(t, tc.c, nil, nil, nil)
+				h.rows.by[row.AuthorizationID] = row
+				h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+					return frontdoor.DispositionAnswer{Status: frontdoor.Settled, Outcome: "settled",
+						Cost: tc.c.Expect.Ask.Charge, CostKnown: true, Digest: digest[:]}
+				}
+				h.post(t, tc.c.Body, nil)
+				h.waitInflight()
+				ended, lines := h.assertPairs(t), h.linesWith(settleDiffPrefix)
+				if ended[0]["end"] != tc.end || (len(lines) > 0) != (tc.end == "differs") {
+					t.Fatalf("ended %+v with the lines %v, want %s", ended, lines, tc.end)
+				}
+				// Whichever of the two learns it first.
+				if back := otherRequestIDDigest([]byte(theirs)); tc.name == "in both" {
+					want := sha256.Sum256(ours)
+					if !bytes.Equal(back, want[:]) {
+						t.Fatal("a record with the id is not taken for one without")
+					}
+				}
+			})
+		})
+	}
+	// Whatever else a record holds is written again as it was.
+	held := 0
+	for _, c := range settleVectors(t) {
+		if c.Expect.Ask == nil {
+			continue
+		}
+		c = withRequestID(t, c, id)
+		parsed, why := asyncsettle.Read([]byte(c.Body), c.Rules.toAsyncRules(), c.Now)
+		if why != asyncsettle.ReasonNone {
+			t.Fatalf("%s: %s", c.Name, why)
+		}
+		ask, why := asyncsettle.Compose(parsed, c.Row.toSettleRow(t), c.ProviderName)
+		if why != asyncsettle.ReasonNone {
+			t.Fatalf("%s: %s", c.Name, why)
+		}
+		full := string(ask.Settle.Full)
+		theirs := strings.ReplaceAll(full, none, given)
+		want := sha256.Sum256([]byte(theirs))
+		if strings.Count(full, none) != 2 || !bytes.Equal(otherRequestIDDigest(ask.Settle.Full), want[:]) {
+			t.Errorf("%s: its record with the id is not known as the same settle's", c.Name)
+		}
+		held++
+	}
+	if held < 50 {
+		t.Fatalf("%d shared settles have a record, want 50 or more", held)
+	}
+	_, _, ours, _ := withSealedEnvelope(t, named, "lease-request-id")
+	accented := func(full string) string { return strings.Replace(full, `"kind":"settle"`, `"kind":"s\u00e9ttle"`, 1) }
+	want := sha256.Sum256([]byte(accented(strings.ReplaceAll(string(ours), none, given))))
+	if !bytes.Equal(otherRequestIDDigest([]byte(accented(string(ours)))), want[:]) {
+		t.Error("a letter that is not ASCII is not written as Python writes it")
+	}
+	if _, _, ours, _ := withSealedEnvelope(t, base, "lease-request-id"); otherRequestIDDigest(ours) != nil {
+		t.Error("a record whose authorization has no id has another")
+	}
+	for _, broken := range []string{"", "{}", `{"authorization":{"gateway_request_id":"` + id + `"}}`,
+		`{"authorization":{"gateway_request_id":"` + id + `"},"generation":{"payload":"{}"},"activity":{"payload":"{}"}}`} {
+		if got := otherRequestIDDigest([]byte(broken)); got != nil {
+			t.Errorf("%q has the other record %x", broken, got)
+		}
+	}
+}
+
 func TestSettleLateRecordLookup(t *testing.T) {
 	base := settleVectorNamed(t, "chat_stream_minimal")
 
