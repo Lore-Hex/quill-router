@@ -3007,15 +3007,23 @@ requests of ours through the public gateway, so that it need not:
 ```bash
 python3 scripts/fastpath/bake_traffic.py --key-file "$KEY_FILE" --routes messages \
   --models openai/gpt-oss-20b,z-ai/glm-5.3-flash,qwen/qwen3.7-flash \
-  --hours 4 --every 5 --most-dollars 2
+  --without picture,picture_result --hours 4 --every 5 --most-dollars 2
 ```
 
-`KEY_FILE` holds a key of our own workspace that the fast path has
-(`fastpathctl status WORKSPACE`) and whose requests get a ticket. Do not make a
-key for it, and do not use the load test's workspace, which must have none, nor
-the workspaces of the probes, which the fast path leaves out. The script says
-every hundred requests how many were answered and what they cost, and stops at
-the time or at the money.
+`KEY_FILE` holds one key of our own workspace and nothing else. The workspace
+must be one that the fast path has (`fastpathctl -database "$DB" status
+WORKSPACE` exits 3 and says enabled) and whose requests get a ticket: see on the
+first few that their rows are leased and their settles come by `async-v1`. Do
+not make a key for it, and do not use the load test's workspace, which must have
+none, nor the workspaces of the probes, which the fast path leaves out.
+
+Name models that answer on every route that is named. The script leaves out what
+a model's catalog entry doesn't take (pictures, tools), but the catalog doesn't
+say which routes a model answers on, and a request that the gateway refuses
+costs nothing and adds nothing. The script names each request without a whole
+answer, says every hundred requests how it goes, and stops at the time, at the
+money, or after eight in a row without a whole answer (exit code 1). A request
+that doesn't say what it cost counts as the most that it can have.
 
 - *It adds to a size and replaces nothing of it.* E, the thousand, the
   hundredth's ten and the closing off stay as they are, and E is written down
@@ -3023,11 +3031,20 @@ the time or at the money.
   size that they filled says less of what customers send than one of
   customers', and the thousand is not the reason to widen a step by itself:
   look at the kinds too.
-- *Its kinds of settle come first.* It can make kinds that no customer has
-  sent. Run it for twenty minutes with every route that the step covers, read the
-  kinds as for any size, and give each new one its case before S.
+- *It makes kinds of settle that no customer has sent*, and every kind has its
+  case in the corpus before a size begins. The kinds of the older wire can be
+  made at any time. Those of `async-v1` on a route that has no tickets yet can
+  only be made once the step's first percent is live, so S would pass before
+  they are known. Then run the script for twenty minutes with the kinds and the
+  models of the later run, read the kinds, add the new ones and check again as
+  `fastpath-terminal-counts.md` says ("Check the day files against the corpus"),
+  and take as S the first tenth minute after the last check that names none. S
+  may be later than "A size starts at S" has it, and never earlier. A kind that
+  turns up after S is added at once. It does not end the size, since the
+  standing comparison compared it like any other, but the next size waits for
+  its case.
 - *A picture on a Claude-style request* needs a gateway that passes it on.
-  Until every gateway in use does, add `--without picture,picture_result`.
+  Take `--without picture,picture_result` out once every gateway in use does.
 
 ### Closing off a day, or a size
 

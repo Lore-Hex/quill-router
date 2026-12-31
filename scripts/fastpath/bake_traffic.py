@@ -5,14 +5,18 @@ have to wait for customers (docs/runbooks/fastpath-deploy.md, "Traffic of our ow
                     --every 5 --most-dollars 1 [--without picture,picture_result]
 
 The requests go through the public gateway like anyone's, with the key in FILE,
-which is never printed. They take turns through every pair of a route and a
-model, streamed and not, and the kinds in SHAPES, as far as the model's catalog
-entry takes them, in an order that --seed gives. One starts every EVERY seconds,
-and one that would start while another is still under way is left out.
+which is never printed, and neither is a word of any reply. They take turns
+through every pair of a route and a model, streamed and not, and the kinds in
+SHAPES, as far as the model's catalog entry takes them, in an order that --seed
+gives. One starts EVERY seconds after the last one did, or when that one is over
+if it takes longer.
 
-It stops when the time is over, or before it when what the replies say they cost
-reaches the limit, and with exit code 1 when REFUSED_IN_A_ROW requests in a row
-were not answered, since then something is wrong with them or with the service.
+None starts once the time is over, which counts from the first, and one that is
+under way then is given up ANSWER_SECONDS after it began. None starts either
+once what they cost reaches the limit. A request that doesn't say what it cost
+counts as the most that it can have. REFUSED_IN_A_ROW requests in a row without
+a whole answer end it too, with exit code 1: then something is wrong with them
+or with the service.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ import base64
 import http.client
 import itertools
 import json
+import math
 import random
 import re
 import struct
@@ -32,15 +37,17 @@ import zlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 HOST = "api.trustedrouter.com"
 CATALOG = "https://trustedrouter.com/v1/models?view=compact"
 ROUTES = {"chat": "/v1/chat/completions", "responses": "/v1/responses", "messages": "/v1/messages"}
 REFUSED_IN_A_ROW = 8
+ANSWER_SECONDS = 120.0
 _THINGS = ("tree", "river", "metal", "bird", "city", "spice", "planet", "tool", "fish", "stone")
 _WEATHER = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
-_COST = re.compile(r'"total_cost_microdollars":\s*(\d+)')
+_KEY = re.compile(r"[\x21-\x7e]{8,512}")
+_ERROR_TYPE = re.compile(r"[a-z_]{1,60}")
 
 
 def picture(side: int = 32) -> str:
@@ -115,11 +122,10 @@ def body(route: str, model: str, shape: str, stream: bool, n: int) -> dict[str, 
         parts: list[dict[str, Any]] = []
         for block in _blocks(message["content"]):
             if block["type"] == "text":
-                kind = "text" if chat else "output_text" if message["role"] == "assistant" else "input_text"
-                parts.append({"type": kind, "text": block["text"]})
+                parts.append({"type": "text" if chat else "input_text", "text": block["text"]})
             elif block["type"] == "image":
                 parts.append({"type": "image_url", "image_url": {"url": _url(block)}} if chat
-                             else {"type": "input_image", "image_url": _url(block)})
+                             else {"type": "input_image", "image_url": _url(block), "detail": "auto"})
             elif block["type"] == "tool_use":
                 call = {"name": block["name"], "arguments": json.dumps(block["input"])}
                 items.append({"role": "assistant", "content": None, "tool_calls": [{"id": block["id"], "type": "function", "function": call}]}
@@ -128,7 +134,8 @@ def body(route: str, model: str, shape: str, stream: bool, n: int) -> dict[str, 
                 items.append({"role": "tool", "tool_call_id": block["tool_use_id"], "content": block["content"]} if chat
                              else {"type": "function_call_output", "call_id": block["tool_use_id"], "output": block["content"]})
         if parts:
-            items.append({"role": message["role"], "content": parts})
+            said = not chat and message["role"] == "assistant"  # Responses takes an old answer as a plain text
+            items.append({"role": message["role"], "content": parts[0]["text"] if said else parts})
     tool = {"name": "weather", "description": "The weather of a city.", "parameters": _WEATHER}
     if chat:
         out = {"model": model, "max_tokens": most, "stream": stream,
@@ -142,7 +149,7 @@ def body(route: str, model: str, shape: str, stream: bool, n: int) -> dict[str, 
     if system:
         out["instructions"] = system
     if tools:
-        out["tools"] = [{"type": "function", **tool}]
+        out["tools"] = [{"type": "function", "strict": False, **tool}]
     return out
 
 
@@ -171,16 +178,70 @@ def in_turn(of: Sequence[Kind], seed: int) -> Iterator[Kind]:
         yield from order.sample(of, len(of))
 
 
-def cost(reply: str) -> int:
-    """What the reply says that it cost, in microdollars. A stream says it last."""
-    told = _COST.findall(reply)
-    return int(told[-1]) if told else 0
+class Reply(NamedTuple):
+    """What came of a request."""
+
+    status: int  # 0: no answer came
+    whole: bool  # answered to its end, or to the most tokens that it asked for
+    cost: int | None  # in microdollars; None: it doesn't say
+    error: str = ""  # the type of a refusal
+
+
+def _charge(event: Any) -> int | None:
+    """What an event of a stream, or a whole reply, says that the request cost."""
+    for holder in (event, event.get("response")):
+        usage = holder.get("usage") if isinstance(holder, dict) else None
+        told = usage.get("total_cost_microdollars") if isinstance(usage, dict) else None
+        if type(told) is int and told >= 0:
+            return told
+    return None
+
+
+def _ended(route: str, event: dict[str, Any], stream: bool) -> bool:
+    """Whether the event, or the whole reply, ends an answer as it should."""
+    if route == "messages":
+        return event.get("type") == "message_stop" if stream else event.get("type") == "message" and bool(event.get("stop_reason"))
+    if route == "chat":  # a stream of it ends in [DONE], after a reason
+        return any(choice.get("finish_reason") for choice in event.get("choices") or [])
+    if stream and event.get("type") not in ("response.completed", "response.incomplete"):
+        return False
+    answer = event["response"] if stream else event
+    cut_off = answer.get("status") == "incomplete" and (answer.get("incomplete_details") or {}).get("reason") == "max_output_tokens"
+    return answer.get("status") == "completed" or cut_off
+
+
+def read(route: str, stream: bool, status: int, text: str) -> Reply:
+    """What a reply says of itself, and nothing of what it answers."""
+    try:
+        if status != 200:
+            error = json.loads(text)["error"].get("type")
+            named = isinstance(error, str) and _ERROR_TYPE.fullmatch(error)
+            return Reply(status, False, None, error if named else "")
+        lines = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")] if stream else [text]
+        done = stream and bool(lines) and lines[-1] == "[DONE]"
+        events = [json.loads(line) for line in (lines[:-1] if done else lines)]
+        charges = [charge for event in events if (charge := _charge(event)) is not None]
+        failed = any(event.get("error") or event.get("type") in ("error", "response.failed") for event in events)
+        ended = any(_ended(route, event, stream) for event in events) and (done or not stream or route != "chat")
+        return Reply(status, ended and not failed, charges[-1] if charges else None)
+    except (ValueError, KeyError, TypeError, AttributeError):  # no JSON, or not of the form
+        return Reply(status, False, None)
+
+
+def most_cost(prices: dict[str, Any], request: dict[str, Any]) -> int:
+    """More than the request can cost by the model's list prices, in
+    microdollars: a token for every byte of it and 2,000 for a picture, all that
+    it may be answered with, and the half of that again."""
+    asked = len(json.dumps(request)) + 2000
+    answered = request.get("max_tokens") or request["max_output_tokens"]
+    return math.ceil(1.5e6 * (asked * float(prices["prompt"]) + answered * float(prices["completion"])))
 
 
 def run(
     turns: Iterator[Kind],
-    send: Callable[[str, dict[str, Any]], tuple[int, str]],
+    send: Callable[[str, bool, dict[str, Any]], Reply],
     *,
+    prices: dict[str, dict[str, Any]],
     clock: Callable[[], float],
     sleep: Callable[[float], None],
     every: float,
@@ -191,47 +252,75 @@ def run(
     """Sends until the time, the money or the patience is over. False with the
     counts says that it was the patience."""
     counts: Counter[str] = Counter()
-    began, slot, refused = clock(), 0, 0
-    while (now := clock()) - began < seconds and counts["microdollars"] < most_microdollars:
-        due = began + slot * every
+    over, due, refused = clock() + seconds, clock(), 0
+    while (now := clock()) < over and counts["microdollars"] < most_microdollars:
         if now < due:
-            sleep(due - now)
+            sleep(min(due, over) - now)
             continue
-        slot = int((now - began) // every) + 1
+        due = now + every
         route, model, shape, stream = next(turns)
-        status, reply = send(ROUTES[route], body(route, model, shape, stream, counts["sent"]))
+        request = body(route, model, shape, stream, counts["sent"])
+        reply = send(route, stream, request)
+        kind = f"{route} {shape} {'streamed' if stream else 'whole'}"
         counts["sent"] += 1
-        counts[f"status {status}"] += 1
-        counts["microdollars"] += cost(reply)
-        if status == 200:
-            counts[f"answered {route} {shape} {'streamed' if stream else 'whole'}"] += 1
+        counts[f"status {reply.status}"] += 1
+        # The gateway refuses with a 4xx before it holds or bills anything.
+        free = 400 <= reply.status < 500
+        if reply.cost is None and not free:
+            counts["no cost told"] += 1
+        counts["microdollars"] += reply.cost if reply.cost is not None else 0 if free else most_cost(prices[model], request)
+        if reply.whole:
+            counts["answered"] += 1
+            counts[f"answered {kind}"] += 1
             refused = 0
         else:
             refused += 1
-            # The start of a refusal is the service's own words, and no answer.
-            say(f"{status} {route} {model} {shape} {'streamed' if stream else 'whole'}: {' '.join(reply.split())[:200]}")
-            if refused == REFUSED_IN_A_ROW:
-                return counts, False
+            say(f"not answered: {kind} {model} status {reply.status} {reply.error}".rstrip())
         if counts["sent"] % 100 == 0:
-            say(f"{counts['sent']} sent, {counts['status 200']} answered, {counts['microdollars'] / 1e6:.4f} dollars")
+            say(f"{counts['sent']} sent, {counts['answered']} answered, {counts['microdollars'] / 1e6:.4f} dollars")
+        if refused == REFUSED_IN_A_ROW:
+            return counts, False
     return counts, True
 
 
-def sender(key: str) -> Callable[[str, dict[str, Any]], tuple[int, str]]:
-    def send(path: str, of: dict[str, Any]) -> tuple[int, str]:
-        connection = http.client.HTTPSConnection(HOST, timeout=120)
+def sender(key: str, *, clock: Callable[[], float] = time.monotonic,
+           connect: Callable[..., Any] = http.client.HTTPSConnection) -> Callable[[str, bool, dict[str, Any]], Reply]:
+    """Posts to HOST and nowhere else: http.client follows no redirect."""
+
+    def send(route: str, stream: bool, request: dict[str, Any]) -> Reply:
+        until = clock() + ANSWER_SECONDS
+        connection = connect(HOST, timeout=ANSWER_SECONDS)
+        text, status = b"", 0
         try:
-            connection.request("POST", path, json.dumps(of), {
+            connection.request("POST", ROUTES[route], json.dumps(request), {
                 "Authorization": f"Bearer {key}", "Content-Type": "application/json", "anthropic-version": "2023-06-01",
                 "X-Title": "TrustedRouter bake traffic"})
             answer = connection.getresponse()
-            return answer.status, answer.read().decode(errors="replace")
-        except (OSError, http.client.HTTPException) as failed:
-            return 0, type(failed).__name__
+            status = answer.status
+            while more := answer.read1(65536):
+                text += more
+                if clock() >= until:
+                    break  # not to its end, and read() sees that
+        except (OSError, http.client.HTTPException):
+            pass  # what came of it is read all the same: it may say what it cost
         finally:
             connection.close()
+        return read(route, stream, status, text.decode(errors="replace"))
 
     return send
+
+
+def catalog() -> dict[str, dict[str, Any]]:
+    asked = urllib.request.Request(CATALOG, headers={"User-Agent": "trustedrouter-bake-traffic"})  # noqa: S310 - a constant
+    with urllib.request.urlopen(asked, timeout=60) as answer:  # noqa: S310
+        return {row["id"]: row for row in json.load(answer)["data"]}
+
+
+def _limit(text: str) -> float:
+    value = float(text)
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError("must be a number above 0")
+    return value
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -240,19 +329,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--routes", required=True, help=f"of {','.join(ROUTES)}, with commas")
     parser.add_argument("--models", required=True, help="model ids, with commas; cheap ones, several providers' at best")
     parser.add_argument("--without", default="", help=f"kinds to leave out, of {','.join(SHAPES)}")
-    parser.add_argument("--hours", type=float, required=True)
-    parser.add_argument("--every", type=float, default=5.0, help="seconds from one start to the next")
-    parser.add_argument("--most-dollars", type=float, default=1.0)
+    parser.add_argument("--hours", type=_limit, required=True)
+    parser.add_argument("--every", type=_limit, default=5.0, help="seconds from one start to the next, at least")
+    parser.add_argument("--most-dollars", type=_limit, default=1.0)
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args(argv)
     routes, wanted, without = (sorted({x for x in value.split(",") if x}) for value in (args.routes, args.models, args.without))
     if not routes or set(routes) - set(ROUTES) or set(without) - set(SHAPES):
         parser.error("no such route or kind")
-    asked = urllib.request.Request(CATALOG, headers={"User-Agent": "trustedrouter-bake-traffic"})  # noqa: S310 - a constant
-    with urllib.request.urlopen(asked, timeout=60) as answer:  # noqa: S310
-        listed = {row["id"]: row for row in json.load(answer)["data"]}
-    if missing := sorted(set(wanted) - set(listed)):
-        parser.error(f"not in the catalog: {', '.join(missing)}")
+    key = args.key_file.read_text().strip()
+    if not _KEY.fullmatch(key):
+        parser.error("the key file must hold one key and nothing else")
+    listed = catalog()
+    if missing := sorted(name for name in wanted if listed.get(name, {}).get("architecture", {}).get("output_modalities") != ["text"]):
+        parser.error(f"not in the catalog, or not for text: {', '.join(missing)}")
     of = kinds(routes, [listed[name] for name in wanted], without)
     if not of:
         parser.error("no kind of request is left")
@@ -261,10 +351,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), line, flush=True)
 
     say(f"{len(of)} kinds of request, one every {args.every:g} seconds")
-    counts, whole = run(in_turn(of, args.seed), sender(args.key_file.read_text().strip()), clock=time.monotonic, sleep=time.sleep,
-                        every=args.every, seconds=args.hours * 3600, most_microdollars=round(args.most_dollars * 1e6), say=say)
+    counts, patient = run(in_turn(of, args.seed), sender(key), prices={name: listed[name]["pricing"] for name in wanted},
+                          clock=time.monotonic, sleep=time.sleep, every=args.every, seconds=args.hours * 3600,
+                          most_microdollars=round(args.most_dollars * 1e6), say=say)
     say(json.dumps(dict(sorted(counts.items()))))
-    return 0 if whole else 1
+    return 0 if patient else 1
 
 
 if __name__ == "__main__":
