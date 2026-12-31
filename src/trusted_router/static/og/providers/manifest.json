@@ -586,10 +586,10 @@
   },
   "mancer": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 6,
     "name": "Mancer",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "mancer"
   },
@@ -973,10 +973,10 @@
   },
   "siliconflow": {
     "card_version": 2,
-    "model_count": 55,
+    "model_count": 54,
     "name": "SiliconFlow",
     "privacy": "Policy documented",
-    "route_count": 108,
+    "route_count": 106,
     "route_mode": "Prepaid + BYOK",
     "slug": "siliconflow"
   },
