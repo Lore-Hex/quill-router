@@ -22,7 +22,7 @@ resource "google_compute_security_policy" "webfonts" {
     action   = "allow"
     match {
       expr {
-        expression = "request.headers['host'].lower() == 'nytokenexchange.com' || request.headers['host'].lower() == 'trustedrouter.com'"
+        expression = "request.headers['host'].lower() == 'nytokenexchange.com' || request.headers['host'].lower() == 'nytex.com' || request.headers['host'].lower() == 'trustedrouter.com'"
       }
     }
   }

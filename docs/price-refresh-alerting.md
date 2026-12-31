@@ -39,12 +39,16 @@ the requested model ID, visible text, and consistent metered token counts.
   it is not named.
   Many rises of 2x or more end their own wait (`scripts/pricing/price_rises.py`):
   one below 100x needs no approval once the provider's price API
-  (`PRICE_FEEDS`) has stated exactly this price in every refresh for about
-  three hours, at most 100 minutes apart, unless the refresh finds a lower one
-  for that provider on OpenRouter. The provider's list publishes when nothing
+  (`PRICE_FEEDS`) has stated a rise of 2x or more from the published price in
+  every refresh for about three hours, at most 100 minutes apart, unless the
+  refresh finds a lower price for that provider on OpenRouter. The prices read
+  meanwhile may move, as some providers' do every hour or two, as long as the
+  highest is less than 2x the lowest; the latest is published. The provider's
+  list publishes when nothing
   else in it is held, and the refresh's log and commit message name each such
   rise. A person still approves the rest in
-  `APPROVED_ENDPOINT_PRICE_TRANSITIONS`: a rise read from a web page, one of a
+  `APPROVED_ENDPOINT_PRICE_TRANSITIONS`: a rise read from a web page (also when
+  the provider's other prices come from its API), one of a
   price that depends on the prompt's length, a rise or fall of 100x or more,
   and a rise that OpenRouter contradicts. The held-prices issue says which of
   the two each one waits for.
@@ -231,8 +235,15 @@ CI run 49989033960 hit the proof job's 45-minute limit. GitHub reported a
 cancellation, not a failure. Each proof shard now runs under a 40-minute
 process deadline (30 seconds to stop after TERM) inside that job limit.
 On a responsive runner this gives a stalled test process time to fail the
-step and the normal failed-job retry a chance to run. A cancellation,
-including a lost runner, still cannot authorize a retry or count as a pass.
+step and the normal failed-job retry a chance to run. A cancelled run, such
+as one that lost a runner, never counts as a pass. The publication step reruns
+its cut-off jobs once, as it does failed ones: those of the snapshot's own run,
+and those of main's push run on the parent that the snapshot's `base-ci` job
+waits for. The parent is rerun only if that was its first attempt, main has not
+moved since, and `base-ci` (with the `CI` summary) is all that failed in the
+snapshot's run: another failed job there may be the snapshot's own fault. On
+2026-12-30 the parent's rerun was still refused after a cancellation, and a
+good snapshot was withheld.
 
 Rounds are bounded: at most six exact-SHA CI dispatches. Their time limits
 count from the job's first step, which records `REFRESH_STARTED_UPTIME` before
@@ -271,9 +282,11 @@ next one, so the deadline checks go on and the run is still cancelled at the
 end. A dispatch that fails or times out may still have started its run, so
 its run is looked for all the same: waited for or cancelled like any other
 if it shows up, given up on 10 minutes after the call returned if not. The
-same holds for every rerun request, however it ends: one that fails or
-times out may still have reached GitHub, and one that succeeded can still
-list its attempt late. The rerun is looked for until 10 minutes after the
+same holds for every rerun request of a snapshot's run, however it ends: one
+that fails or times out may still have reached GitHub, and one that succeeded
+can still list its attempt late. (The parent's rerun on main is looked for only
+four times, 15 seconds apart; if it does not show, the snapshot is withheld.)
+The rerun is looked for until 10 minutes after the
 request returned, and if none appears the step fails, cancelling the run
 once more in case the rerun starts late. That search is checked before any
 read, so polls that fail cannot keep it going. It is timed on the uptime

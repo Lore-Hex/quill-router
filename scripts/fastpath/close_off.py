@@ -5,7 +5,7 @@ docs/runbooks/fastpath-deploy.md, "Closing off a day, or a size").
 
     close_off.py age --end E [--project P] [--region R] FILE
     close_off.py waiting FIRST LAST
-    close_off.py windows --from S --through R (--day-end E | --of N | --size-end E) [--too-large N] FILE
+    close_off.py windows --from S --through R (--day-end E | --of N | --size-end E [--may-be-empty]) [--too-large N] FILE
     close_off.py held-back [--not-streaming | --messages] --from S --to E [--short N] [--need N] FILE
     close_off.py heartbeat-apart --start S --end E --comparison FILE --apart FILE [--auths FILE ...] [--winners FILE ...]
 
@@ -39,7 +39,10 @@ and it has a thousand compared. A size (`--of N`, the marked rows that the
 auditor wrote in it) has as many compared as were written and the ten of the
 hundredth beside them, and no more than a hundredth of N late. A record that
 Python sent short was not compared, and there may be none but those that a
-service named as too large: `--too-large` says how many were.
+service named as too large: `--too-large` says how many were. Without a full
+record that was timed in it there is nothing to take the hundredth of, which is a
+fault. `--may-be-empty`, with `--size-end` alone, is for the time between two
+sizes, which is asked for no number: there it is none, unless one was late.
 
 `held-back` reads the lines of the routers' `settle_held_back` totals. A
 process writes its totals whole each minute, by the hour in which each settle's
@@ -627,10 +630,13 @@ def close_windows(
     day_end: dt.datetime | None = None,
     of: int | None = None,
     size_end: dt.datetime | None = None,
+    may_be_empty: bool = False,
     too_large: int = 0,
 ) -> dict[str, Any]:
     if (day_end is not None) + (of is not None) + (size_end is not None) != 1:
         raise Refused("one of --day-end, for a day, --of, for a settle size, and --size-end, for a heartbeat size, is needed")
+    if may_be_empty and size_end is None:
+        raise Refused("--may-be-empty is for --size-end alone")
     if size_end is None and window_of(start) != start:
         raise Refused("--from is not the start of a window: a tenth minute, and no seconds")
     if through < start:
@@ -700,7 +706,7 @@ def close_windows(
             f"short is {python_short} more than short_load"
             + (f", of which {too_large} were too large" if too_large else "")
         )
-    if whole <= 0:
+    if whole <= 0 and not may_be_empty:
         faults.append("nothing to take a hundredth of")
     elif late * 100 > whole:
         faults.append(f"late is {late} over the windows: a hundredth of {whole} allows {whole // 100}")
@@ -3426,6 +3432,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     windows.add_argument("--day-end")
     windows.add_argument("--of", type=_count)
     windows.add_argument("--size-end")
+    windows.add_argument("--may-be-empty", action="store_true")
     windows.add_argument("--too-large", type=_count, default=0)
     windows.add_argument("file")
     held = commands.add_parser("held-back")
@@ -3473,6 +3480,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if args.size_end
                     else None
                 ),
+                may_be_empty=args.may_be_empty,
                 too_large=args.too_large,
             )
         elif args.command == "held-back":

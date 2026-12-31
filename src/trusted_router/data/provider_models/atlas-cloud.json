@@ -3130,7 +3130,8 @@
       ],
       "input_token_price_per_m": 270000,
       "output_token_price_per_m": 2160000,
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "canary_failures": 2
     },
     {
       "display_name": "Qwen3.5 35B A3B",
@@ -7447,6 +7448,6 @@
       ]
     }
   ],
-  "generated_at": "2026-12-29T23:46:03Z",
+  "generated_at": "2026-12-30T23:46:33Z",
   "model_count": 219
 }

@@ -77,6 +77,11 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # 2026-12-30: authenticated api.novita.ai/openai/v1/models, USD/M: $0.834
+        # input, $2.501 output, $0.042 cached. A half-price sale ended.
+        ("tencent/hy4 [novita:novita:tencent/hy4]", "prompt", Decimal("4.17e-7"), Decimal("8.34e-7")),
+        ("tencent/hy4 [novita:novita:tencent/hy4]", "completion", Decimal("1.2505e-6"), Decimal("2.501e-6")),
+        ("tencent/hy4 [novita:novita:tencent/hy4] cached-input", "prompt", Decimal("2.1e-8"), Decimal("4.2e-8")),
         # 2026-12-29: www.morphllm.com/api/models/json, USD per token.
         ("deepseek/deepseek-v4.1-flash-1214 [morph:morph:morph-dsv41flash-1214]",
          "prompt", Decimal("2.9e-8"), Decimal("7.5e-8")),
@@ -1583,6 +1588,15 @@ class Rise(str):
         return value
 
 
+def rise_ratio(route: str, before: Decimal, now: Decimal) -> Decimal:
+    """How many times the old price the new one is; 0 for most prices that were 0."""
+    if before == 0 and route.endswith(CACHED_SUFFIX):
+        # A customer pays the least charge for cached input that the
+        # provider gives away.
+        return Decimal(_customer_price(int(now * MICRODOLLARS_PER_M))) / _customer_price(0)
+    return now / before if before > 0 else Decimal(0)
+
+
 def _compare(
     route: str, prev: dict[str, str], cur: dict[str, str], spike: Decimal, drop: Decimal,
     confirmed: Collection[Change] | None = None,
@@ -1600,11 +1614,7 @@ def _compare(
     both_zeroed = prev_p > 0 and prev_c > 0 and cur_p == 0 and cur_c == 0
     for dim, prv, curv in (("prompt", prev_p, cur_p), ("completion", prev_c, cur_c)):
         # Literal 2× spike on either dimension.
-        ratio = curv / prv if prv > 0 else Decimal(0)
-        if prv == 0 and route.endswith(CACHED_SUFFIX):
-            # A customer pays the least charge for cached input that the
-            # provider gives away.
-            ratio = Decimal(_customer_price(int(curv * MICRODOLLARS_PER_M))) / _customer_price(0)
+        ratio = rise_ratio(route, prv, curv)
         change = (route, dim, prv, curv)
         if ratio >= spike and not (approved_pair or change in APPROVED_ENDPOINT_PRICE_TRANSITIONS):
             line = f"{route} {dim}: {prv} → {curv} (×{ratio:.2f} ≥ ×{spike})"

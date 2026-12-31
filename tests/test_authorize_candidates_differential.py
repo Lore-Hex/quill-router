@@ -108,8 +108,8 @@ FROZEN_GATEWAY = _load_frozen()
 
 # Independent reference: the measured gateway's table, verbatim, not the
 # control-plane implementation. A catalog refresh may not extend this ceiling.
-_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_ca5622e5.go.txt").read_bytes()
-assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "ca5622e5f9e2da31222eac39dad242a4b79d0d35ab3bad1a5a13c523c88f197d"
+_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_45bbea43.go.txt").read_bytes()
+assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "45bbea438b18772c1f8deb01f11495b2fb471effb945e792b8e5ddb826cc13ae"
 _PRIVATE_IDENTITIES = {
     (provider, model, upstream, usage)
     for provider, model, upstream, byok in re.findall(

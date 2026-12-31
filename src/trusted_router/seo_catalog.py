@@ -17,26 +17,33 @@ from trusted_router.catalog import (
     META_MODEL_IDS,
     MODELS,
     PRIVACY_TIER_CONFIDENTIAL,
+    PRIVACY_TIER_STANDARD,
+    PRIVACY_TIER_TRUSTED,
     PROVIDERS,
     Model,
     ModelEndpoint,
     endpoint_e2ee,
     endpoint_meets_privacy_requirement,
+    endpoint_privacy_tier,
     endpoint_zero_data_retention,
     endpoints_for_model,
     is_publicly_listed,
+    model_max_privacy_tier,
     provider_confidential_inference,
 )
-from trusted_router.catalog_aliases import is_listing_alias, model_display_name
+from trusted_router.catalog_aliases import (
+    is_listing_alias,
+    model_display_name,
+    model_search_aliases,
+)
 from trusted_router.measured import measured_snapshot
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR
 from trusted_router.provider_branding import provider_logo_url
-from trusted_router.provider_contracts import SPONSORED_PROVIDER_MODELS
+from trusted_router.provider_contracts import OPEN_CHAT_EDITIONS, SPONSORED_PROVIDER_MODELS
 from trusted_router.public_catalog_aliases import provider_page_slug
 
 _MAX_MODELS = 6
-# A hub page that exists to list a whole model family shows more of it.
-_PAGE_MAX_MODELS: dict[str, int] = {"uncensored-ai-models": 24}
+_UNCENSORED_GUIDES = {"uncensored-ai-models", "abliterated-deepseek"}
 _MAX_PROVIDERS = 8
 
 _DEFAULT_MODEL_IDS: tuple[str, ...] = (
@@ -49,12 +56,8 @@ _DEFAULT_MODEL_IDS: tuple[str, ...] = (
 )
 
 _PAGE_FOCUS_TERMS: dict[str, tuple[str, ...]] = {
-    "uncensored-ai-models": ("uncensored", "abliterated"),
-    "abliterated-deepseek": (
-        "deepseek-v4.1-flash-1017-uncensored",
-        "deepseek-v4-1-flash-1017-uncensored",
-        "deepseek-v4-1-flash-uncensored",
-    ),
+    "uncensored-ai-models": ("uncensored", "abliterate"),
+    "abliterated-deepseek": ("deepseek",),
     "azure-openai-alternative": ("gpt-5", "claude-opus", "gemini"),
     "aws-bedrock-alternative": ("claude", "llama", "mistral"),
     "china-ai-models": ("deepseek", "kimi", "glm", "qwen", "minimax"),
@@ -125,6 +128,9 @@ def seo_catalog_evidence(page_key: str, *, test_mode: bool = False) -> dict[str,
         _model_row(model, measured_rows=measured_by_model.get(model.id, ()))
         for model in selected_models
     ]
+    if page_key in _UNCENSORED_GUIDES:
+        for model, row in zip(selected_models, model_rows, strict=True):
+            row["has_trusted"] = model_max_privacy_tier(model) == PRIVACY_TIER_TRUSTED
     provider_rows = _provider_rows(
         selected_models,
         public_models=public_models,
@@ -145,7 +151,28 @@ def seo_catalog_evidence(page_key: str, *, test_mode: bool = False) -> dict[str,
         "generated_at": str(snapshot.get("generated_at") or ""),
         "models": model_rows,
         "providers": provider_rows,
+        "open_editions": _open_editions(selected_models) if page_key in _UNCENSORED_GUIDES else [],
     }
+
+
+def _open_editions(models: Sequence[Model]) -> list[dict[str, str]]:
+    """Feature only the live Open Credits edition, not a provider's entire inventory."""
+    editions = []
+    for model in models:
+        for endpoint in endpoints_for_model(model.id):
+            slug = endpoint.provider
+            if (slug not in OPEN_CHAT_EDITIONS or endpoint.is_byok
+                    or endpoint_privacy_tier(endpoint) != PRIVACY_TIER_STANDARD):
+                continue
+            provider = PROVIDERS[slug]
+            editions.append({
+                "name": model_display_name(model).removeprefix(provider.name + " "),
+                "href": f"/models/{model.id}",
+                "provider": provider.name,
+                "slug": slug,
+                "provider_href": f"/providers/{provider_page_slug(slug)}",
+            })
+    return sorted(editions, key=lambda row: row["provider"])
 
 
 def _mapping_rows(value: object) -> list[Mapping[str, object]]:
@@ -174,9 +201,11 @@ def _select_models(
             model.id,
         )
     )
-    if page_key in _PAGE_MAX_MODELS:
-        # A family list is a price table: leave out names with no route to price.
-        return [model for model in focused if endpoints_for_model(model.id)][:_PAGE_MAX_MODELS[page_key]]
+    if page_key in _UNCENSORED_GUIDES:
+        # These guides list every routable variant. A provider's name alone
+        # (for example, OpenUncensored) does not identify a modified model.
+        return [model for model in focused if model_search_aliases(model.id, model.name)
+                and endpoints_for_model(model.id)]
     if page_key in _MODEL_PAGE_LABELS:
         return focused[:_MAX_MODELS]
     selected: list[Model] = []

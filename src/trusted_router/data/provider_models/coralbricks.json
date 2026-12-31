@@ -146,10 +146,12 @@
         "reasoning",
         "reasoning-effort"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 900000,
-      "cached_input_token_price_per_m": 9000
+      "cached_input_token_price_per_m": 9000,
+      "missing_since": "2026-12-30",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "deepseek-v4.1-flash-abliterated",
@@ -205,10 +207,12 @@
         "reasoning",
         "reasoning-effort"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 800000,
       "output_token_price_per_m": 2400000,
-      "cached_input_token_price_per_m": 24000
+      "cached_input_token_price_per_m": 24000,
+      "missing_since": "2026-12-30",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "deepseek-v4.1-flash-abliterated-value",
@@ -512,7 +516,7 @@
     }
   ],
   "source": "https://inference.coralbricks.ai/v1/models",
-  "generated_at": "2026-12-29T23:46:03Z",
+  "generated_at": "2026-12-30T23:46:33Z",
   "price_scale": "microdollars_per_million",
   "model_count": 17
 }

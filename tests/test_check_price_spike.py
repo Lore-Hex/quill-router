@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -2428,6 +2429,8 @@ def _manifest_rates(tmp_path: Path, slug: str, raw: dict) -> dict[str, dict[str,
 def test_zro_abyss1_live_table_refresh_passes_only_with_the_approval(tmp_path, monkeypatch):
     """The 2026-11-16 Zro page, through the adapter and manifest writer."""
     from scripts.pricing.providers import zro
+
+    monkeypatch.setattr(zro, "_now", lambda: datetime(2026, 11, 16, tzinfo=UTC))
 
     html = (ROOT / "tests/fixtures/pricing/zro_models_2026-11-16.html").read_text(encoding="utf-8")
     committed = json.loads(zro.MANIFEST_PATH.read_text(encoding="utf-8"))

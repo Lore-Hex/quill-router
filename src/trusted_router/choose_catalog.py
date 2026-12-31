@@ -160,7 +160,6 @@ _PICKER_SUPPLEMENT = {
     "cohere/command-r7b-12-2024": 1,
     "google/gemma-4-26b-a4b-it": 1,
     "upstage/solar-mini-4-5": 1,
-    "inception/mercury-3": 1,
 }
 
 # Only the intelligence axis is shared. These IDs are NOT interchangeable
@@ -333,7 +332,6 @@ def _fusion_task(grades: Mapping[str, int]) -> dict[str, Any]:
 # milliseconds, input and output tokens. Never disclose a named route's host.
 _DECISION_TASKS = {
     "trustedrouter/trev-1.0": (582, 335, 97),
-    "trustedrouter/mev-1.0": (576, 279, 31),
     "trustedrouter/lev-1.0": (688, 296, 26),
     "trustedrouter/zev-1.0": (704, 274, 33),
     "trustedrouter/gev-1.0": (1085, 275, 28),

@@ -131,6 +131,10 @@ locals {
     "trustedrouter-doubleword-api-key",
     "trustedrouter-hetzner-api-key",
     "trustedrouter-lithosai-api-key",
+    "trustedrouter-heabsy-api-key",
+    "trustedrouter-refuseless-api-key",
+    "trustedrouter-lebrel-api-key",
+    "trustedrouter-openuncensored-api-key",
     "trustedrouter-river-api-key",
     "trustedrouter-subquadratic-api-key",
     "trustedrouter-cloudflare-workers-ai-api-token",
@@ -190,7 +194,6 @@ locals {
     "trustedrouter-sambanova-api-key",
     "trustedrouter-streamlake-api-key",
     "trustedrouter-arcee-api-key",
-    "trustedrouter-inception-api-key",
     "trustedrouter-zero-g-api-key",
     "trustedrouter-tencentcloud-pricing-api-credential",
   ]

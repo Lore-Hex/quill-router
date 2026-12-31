@@ -77,19 +77,27 @@ def test_live_levels_match_the_models_page() -> None:
     levels = {model["name"]: model["level"] for model in homepage_skyline.skyline_models()}
     assert levels
     best: dict[str, int] = {}
-    for model_id in public_ids - {key for key in public_ids if ALTERED.search(key)}:
+    variants: dict[str, int] = {}
+    for model_id in public_ids:
         model = homepage_skyline.MODELS.get(model_id)
         view = dashboard._model_view(model, test_mode=True) if model else {}
         if view.get("prepaid") and not view["is_meta"]:
-            key = homepage_skyline._same_name_key(model.name)
-            best[key] = max(best.get(key, 0), ranks.index(str(dashboard._catalog_row_facts(view)["privacy_level"])))
+            level = ranks.index(str(dashboard._catalog_row_facts(view)["privacy_level"]))
+            if name := homepage_skyline._VARIANT_NAMES.get(model_id):
+                variants[name] = level
+            elif not ALTERED.search(model_id):
+                key = homepage_skyline._same_name_key(model.name)
+                best[key] = max(best.get(key, 0), level)
     # The label is the cleaned name; the grouping uses the raw one.
     shown = {
         homepage_skyline._display_name(str(dashboard._model_view(model)["name"])): model.name
         for _, model_id in skyline_model_ids()
-        if (model := homepage_skyline.MODELS.get(model_id))
+        if model_id not in homepage_skyline._VARIANT_NAMES and (model := homepage_skyline.MODELS.get(model_id))
     }
-    assert levels == {name: best[homepage_skyline._same_name_key(shown[name])] for name in levels}
+    assert levels == {
+        **{name: best[homepage_skyline._same_name_key(shown[name])] for name in levels.keys() - variants.keys()},
+        **variants,
+    }
 
 
 def test_a_seller_label_never_splits_a_model_from_its_other_hosts(
@@ -102,18 +110,35 @@ def test_a_seller_label_never_splits_a_model_from_its_other_hosts(
     assert (model["name"], [row["level"] for row in model["rows"]]) == ("Model A", [1, 0])
 
 
-def test_an_uncensored_copy_never_counts_as_the_original(routes: dict[str, list[SimpleNamespace]]) -> None:
-    homepage_skyline.MODELS["host/a-abliterated"] = SimpleNamespace(name="Lab: Model A")
+def test_variants_with_a_shared_catalog_name_use_their_own_routes(
+    routes: dict[str, list[SimpleNamespace]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    variants = {"host/a-uncensored": "Model A Uncensored", "host/a-abliterated": "Model A Abliterated"}
+    monkeypatch.setattr(homepage_skyline, "_VARIANT_NAMES", variants)
+    monkeypatch.setattr(homepage_skyline, "SKYLINE_MODELS", {"Lab": ("lab", "a host/a-uncensored host/a-abliterated")})
+    for model_id in variants:
+        homepage_skyline.MODELS[model_id] = SimpleNamespace(name="Lab: Model A")
+    homepage_skyline.MODELS["host/unpicked-uncensored"] = SimpleNamespace(name="Lab: Model A")
     routes["lab/a"] = [_route("Cheap", 0, 100_000)]
-    routes["host/a-abliterated"] = [_route("Other", 3, 100_000)]
-    model = homepage_skyline._build(routes)[0]
-    assert (model["level"], model["rows"]) == (0, [{"level": 0, "providers": 1, "price": "$0.10"}])
+    routes["host/a-uncensored"] = [_route("Uncensored host", 3, 200_000)]
+    routes["host/a-abliterated"] = [_route("Abliterated host", 2, 300_000)]
+    routes["host/unpicked-uncensored"] = [_route("Unpicked host", 3, 1)]
+    assert [(model["name"], model.get("checkpoint_publisher"), model["rows"]) for model in homepage_skyline._build(routes)] == [
+        ("Model A", None, [{"level": 0, "providers": 1, "price": "$0.10"}]),
+        ("Model A Uncensored", "host", [{"level": 3, "provider": "Uncensored host", "price": "$0.20"}]),
+        ("Model A Abliterated", "host", [{"level": 2, "provider": "Abliterated host", "price": "$0.30"}]),
+    ]
+    assert [model["name"] for model in homepage_skyline._build(["lab/a", "host/a-uncensored"])] == [
+        "Model A", "Model A Uncensored",
+    ]
 
 
-def test_picks_are_unique_and_leave_out_uncensored_models() -> None:
+def test_picks_are_unique_and_modified_picks_have_distinct_labels() -> None:
     ids = [model_id for _, model_id in skyline_model_ids()]
     assert len(ids) == len(set(ids))
-    assert not [model_id for model_id in ids if ALTERED.search(model_id)]
+    assert {model_id for model_id in ids if ALTERED.search(model_id)} == homepage_skyline._VARIANT_NAMES.keys()
+    names = homepage_skyline._VARIANT_NAMES.values()
+    assert len(set(names)) == len(names)
 
 
 def test_every_lab_has_a_place_on_the_street() -> None:

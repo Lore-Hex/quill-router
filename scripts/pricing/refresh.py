@@ -111,7 +111,8 @@ from trusted_router.provider_manifest_policy import (  # noqa: E402
 HELD_FOR_REVIEW_HEADING = "Held for price review (last published prices kept):"
 
 # Retiring particular models must not disable discovery for an entire provider.
-RETIRED_PROVIDER_SLUGS = frozenset({"system1models"})
+# Inception shut down its API after 28 December 2026: nothing left to read.
+RETIRED_PROVIDER_SLUGS = frozenset({"inception", "system1models"})
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT_PATH = refreshed_data.DIRECTORY / "openrouter_snapshot.json"
@@ -195,7 +196,6 @@ PROVIDER_SLUGS = [
     "sambanova",
     "arcee",
     "perceptron_inc",
-    "inception",
     "io_net",
     "tencent",
     "scaleway",
@@ -215,6 +215,10 @@ PROVIDER_SLUGS = [
     "doubleword",
     "hetzner",
     "lithosai",
+    "heabsy",
+    "lebrel",
+    "openuncensored",
+    "refuseless",
     "river",
     "subquadratic",
     "coralbricks",

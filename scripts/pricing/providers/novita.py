@@ -289,6 +289,7 @@ def fetch() -> ProviderPricingResult:
         discovered[mid]["pricing_source"] = MODELS_URL if mid in direct else URL
     _DISCOVERED_MANIFEST_ROWS = discovered
     result.source = "api"
+    result.page_priced = frozenset(result.prices.keys() - direct.keys())
     result.notes.append(f"used authenticated API pricing for {len(direct)} of {len(discovered)} live models")
     return result
 
