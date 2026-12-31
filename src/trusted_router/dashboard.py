@@ -1804,8 +1804,8 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "A specific model ID can be served by any provider on its model page. For private "
              "work, choose trustedrouter/trusted: it runs only on Trusted-tier confidential "
              "endpoints from Tinfoil, Privatemode and Maple, prefers DeepSeek V4.1 Flash, and fails "
-             "instead of falling back to a less private provider. trustedrouter/confidential also "
-             "stays on confidential providers, with more of them. Both choose the model too."),
+             "instead of falling back to a less private provider. trustedrouter/e2e also "
+             "stays on confidential providers, across a wider set of them. Both choose the model too."),
         ),
     ),
     "docs/gomodel": PublicPage(
