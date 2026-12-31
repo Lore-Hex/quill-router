@@ -307,10 +307,10 @@
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 59,
+    "model_count": 60,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 115,
+    "route_count": 117,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
@@ -748,10 +748,10 @@
   },
   "openuncensored": {
     "card_version": 2,
-    "model_count": 22,
+    "model_count": 23,
     "name": "OpenUncensored",
     "privacy": "Policy documented",
-    "route_count": 22,
+    "route_count": 23,
     "route_mode": "Prepaid",
     "slug": "openuncensored"
   },

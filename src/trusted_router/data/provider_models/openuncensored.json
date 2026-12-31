@@ -696,18 +696,26 @@
       "display_name": "kimi-k3.1-pro-uncensored",
       "title": "kimi-k3.1-pro-uncensored",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "openuncensored/kimi-k3.1-pro-uncensored",
       "upstream_id": "kimi-k3.1-pro-uncensored",
-      "routable": false,
+      "routable": true,
       "context_length": 1000000,
       "supported_parameters": [
         "max_tokens"
       ],
-      "routable_reason": "partner-hosted"
+      "input_token_price_per_m": 2250000,
+      "output_token_price_per_m": 4500000,
+      "cached_input_token_price_per_m": 225000
     },
     {
       "display_name": "openuncensored/l3-lunaris-8b",
@@ -1198,7 +1206,7 @@
   ],
   "source": "https://api.openuncensored.com/v1/models",
   "pricing_source": "https://api.openuncensored.com/v1/models",
-  "generated_at": "2026-12-31T06:52:23Z",
+  "generated_at": "2026-12-31T07:45:59Z",
   "price_scale": "microdollars_per_million",
   "model_count": 71
 }
