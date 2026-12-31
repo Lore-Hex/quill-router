@@ -1727,7 +1727,7 @@
   ],
   "source": "https://api.heabsy.com/v1/models",
   "pricing_source": "https://heabsy.com/models",
-  "generated_at": "2026-12-31T02:46:39Z",
+  "generated_at": "2026-12-31T03:45:37Z",
   "price_scale": "microdollars_per_million",
   "model_count": 112
 }
