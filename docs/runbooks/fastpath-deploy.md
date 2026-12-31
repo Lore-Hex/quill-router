@@ -3012,9 +3012,13 @@ python3 scripts/fastpath/bake_traffic.py --key-file "$KEY_FILE" --routes message
 
 `KEY_FILE` holds one key of our own workspace and nothing else. The workspace
 must be one that the fast path has (`fastpathctl -database "$DB" status
-WORKSPACE` exits 3 and says enabled) and whose requests get a ticket: see on the
-first few that their rows are leased and their settles come by `async-v1`. Do
-not make a key for it, and do not use the load test's workspace, which must have
+WORKSPACE` exits 3 and says enabled) and whose requests get a ticket. Send a few
+first, and go on only when their authorizations' rows give the step's own reason
+(`stage_d_reason`: `leased_messages` for the Claude-style ones,
+`leased_not_streaming` for those that don't stream) and their settles come by
+`async-v1`. A lease and a ticket alone don't show it: while a step has a part of
+the workspaces only, the workspace can be outside that part, and what it sends
+then counts for nothing. Do not make a key for it, and do not use the load test's workspace, which must have
 none, nor the workspaces of the probes, which the fast path leaves out.
 
 Name models that answer on every route that is named. The script leaves out what
@@ -3024,9 +3028,10 @@ costs nothing and adds nothing. The script names each request without a whole
 answer and says every hundred requests how it goes. It stops at the time, or once
 the replies say that they cost `--most-dollars` together. It also stops, with exit
 code 1, after eight in a row without a whole answer, or five in all that don't
-say what they cost. So a run can pass the limit by what its last request cost and
-by those five, each with an answer of 400 tokens at most: look at the workspace's
-usage after a run that ended with 1.
+say what they cost. A refusal with a 4xx is not one of the five: it costs
+nothing. So a run can pass the limit by what its last request cost and by those
+five, each with an answer of 400 tokens at most: look at the workspace's usage
+whenever the last line has a `no cost told`, also after a run that ended with 0.
 
 - *It adds to a size and replaces nothing of it.* E, the thousand, the
   hundredth's ten and the closing off stay as they are, and E is written down
@@ -3049,9 +3054,11 @@ usage after a run that ended with 1.
   either way.
 - *The kinds that are read are those of the settles that Python saw.* While the
   edge only compares, that is every one of a step. Once the edge answers the step
-  it is the hundredth that stays Python's, so a check that names no new kind then
-  doesn't show that all that the script sent has a case. Make the run of twenty
-  minutes while the edge only compares.
+  it is a sample: the hundredth that stays Python's, and besides it the settles
+  that are unmarked, came by the older wire, or were asked of the edge and not
+  answered. So a check that names no new kind then doesn't show that all that the
+  script sent has a case. Make the run of twenty minutes while the edge only
+  compares.
 - *A picture on a Claude-style request* needs a gateway that passes it on.
   Take `--without picture,picture_result` out once every gateway in use does.
 

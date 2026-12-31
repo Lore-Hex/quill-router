@@ -8,6 +8,7 @@ import importlib.util
 import io
 import itertools
 import json
+import signal
 import struct
 import sys
 import zlib
@@ -124,6 +125,7 @@ def test_each_kind_is_what_it_is_called() -> None:
     # Long enough that a provider keeps it (1,024 tokens and more), and the same each time.
     long, again = ask("long"), ask("long", 1)
     assert len(long["system"][0]["text"]) > 6000 and long["system"] == again["system"] and long["messages"] != again["messages"]
+    assert bake.body("chat", "a/b", "cut_off", True, 0)["max_tokens"] == bake.body("responses", "a/b", "cut_off", True, 0)["max_output_tokens"] == 24
     assert ask("cut_off")["max_tokens"] == 24 and "page" in ask("cut_off")["messages"][0]["content"]
     assert {ask(shape)["max_tokens"] for shape in bake.SHAPES if shape != "cut_off"} == {400}
     assert ask("tool")["tools"] and len(ask("tool")["messages"]) == 1
@@ -170,6 +172,7 @@ def test_a_whole_stream(route: str, text: str) -> None:
     assert bake.read(route, True, 200, text) == bake.Reply(200, True, 12)
     if route == "responses":  # which says [DONE] after its last event
         assert bake.read(route, True, 200, text + "data: [DONE]\n\n") == bake.Reply(200, True, 12)
+    assert bake.read(route, True, 200, text.replace("\n", "\r\n")) == bake.Reply(200, True, 12)
     # Broken off anywhere before its end it is no answer, and it has cost what it said by then.
     told = text.index("\n", text.index(json.dumps(COST)))
     for end in range(len(text.rstrip())):
@@ -196,8 +199,31 @@ def test_a_whole_reply(route: str, reply: dict[str, Any]) -> None:
         assert bake.read(route, False, 200, json.dumps({**reply, "usage": {"total_cost_microdollars": wrong}})).cost is None
 
 
+def test_a_line_ends_where_a_stream_has_it() -> None:
+    """A text may hold what Python takes for the end of a line."""
+    text = stream({"choices": [{"delta": {"content": "Oak\u0085\u2028"}, "finish_reason": "stop"}], "usage": COST})
+    raw = text.replace("\\u0085", "\u0085").replace("\\u2028", "\u2028")
+    assert len(raw.splitlines()) > len(text.splitlines())
+    assert bake.read("chat", True, 200, raw) == bake.Reply(200, True, 12)
+
+
+@pytest.mark.parametrize("reason", ["stop", "length", "tool_calls"])
+def test_the_ends_of_a_chat_answer(reason: str) -> None:
+    choice = {"choices": [{"delta": {}, "finish_reason": reason}], "usage": COST}
+    assert bake.read("chat", True, 200, stream(choice)) == bake.read("chat", False, 200, json.dumps(choice)) == bake.Reply(200, True, 12)
+
+
+@pytest.mark.parametrize("reason", ["end_turn", "max_tokens", "stop_sequence", "tool_use"])
+def test_the_ends_of_a_claude_style_answer(reason: str) -> None:
+    streamed = stream({**DELTA, "delta": {"stop_reason": reason}}, {"type": "message_stop"}, done=False)
+    whole = json.dumps({"type": "message", "stop_reason": reason, "usage": COST})
+    assert bake.read("messages", True, 200, streamed) == bake.read("messages", False, 200, whole) == bake.Reply(200, True, 12)
+
+
 def test_a_reply_that_names_no_end_is_not_whole() -> None:
-    for route, reply in (("chat", {"choices": [{"finish_reason": None}]}), ("chat", {"choices": [{"finish_reason": "error"}]}),
+    for route, reply in (("chat", {"choices": [{"finish_reason": None}]}), ("chat", {"choices": [{"finish_reason": "overloaded_error"}]}),
+                         ("chat", {"choices": []}), ("chat", {"choices": [{"finish_reason": "stop", "error": {"code": 1}}]}),
+                         ("messages", {"type": "message", "stop_reason": "overloaded_error"}), ("messages", {"stop_reason": "end_turn"}),
                          ("chat", {"choices": ["stop"]}), ("messages", {"type": "message", "stop_reason": None}),
                          ("responses", {"status": "in_progress"}), ("responses", {"status": "incomplete", "incomplete_details": None})):
         assert bake.read(route, False, 200, json.dumps({**reply, "usage": COST})) == bake.Reply(200, False, 12)
@@ -207,6 +233,14 @@ def test_a_reply_that_names_no_end_is_not_whole() -> None:
     ("chat", stream({"choices": [], "usage": COST}, {"error": {"message": "upstream"}})),
     ("chat", stream(*CHAT, {"choices": [], "usage": COST, "error": {"message": "late"}})),
     ("chat", stream({"choices": [], "usage": COST})),
+    ("chat", stream({"choices": [{"delta": {}, "finish_reason": "overloaded_error"}], "usage": COST})),
+    ("chat", stream(*CHAT, {"choices": [{"delta": {}, "finish_reason": "error"}], "usage": COST})),
+    ("chat", stream({"choices": [{"finish_reason": "stop"}, {"finish_reason": "error"}], "usage": COST})),
+    ("chat", stream(*CHAT, {"choices": [{"delta": {}, "error": {"message": "late"}}], "usage": COST})),
+    ("responses", stream({"type": "response.completed", "response": {"status": "completed", "error": {"code": "x"}, "usage": COST}})),
+    ("responses", stream({"type": "response.output_text.done"}, {"type": "trusted_router.settlement", "usage": COST})),
+    ("messages", stream({**DELTA, "delta": {"stop_reason": "overloaded_error"}}, {"type": "message_stop"}, done=False)),
+    ("messages", stream({"type": "message_stop", "usage": COST}, done=False)),
     ("chat", stream({"choices": [], "usage": {"total_cost_microdollars": 3}}, {"choices": ["stop"], "usage": COST})),
     ("responses", stream({"type": "response.failed", "response": {"status": "failed", "usage": COST}})),
     ("responses", stream({"type": "response.failed", "response": {"usage": COST}}, {"type": "response.completed", "response": {"status": "completed"}})),
@@ -342,6 +376,9 @@ def test_no_answer_so_many_times_in_a_row_ends_it() -> None:
     service = Service(replies=iter([bad] * (most - 1) + [bake.Reply(200, True, 1)] + [bad] * most))
     counts, well = service.run(seconds=1000.0)
     assert not well and counts["sent"] == 2 * most and counts["answered"] == 1
+    refused = Service(replies=itertools.repeat(bake.Reply(429, False, None)))
+    counts, well = refused.run(seconds=1000.0)
+    assert not well and counts == {"sent": most, "status 429": most}
 
 
 def test_it_says_every_hundred_how_it_goes() -> None:
@@ -356,121 +393,176 @@ KEY = "sk-tr-v1-" + "k" * 20
 WHOLE = json.dumps({"type": "message", "stop_reason": "end_turn", "usage": COST}).encode()
 
 
-class Wire:
-    """In the place of http.client's connection, one that goes nowhere. Each of
-    its steps takes `takes` seconds, or as long as it may wait if that is less."""
+def answer(body: bytes = WHOLE, status: int = 200, *headers: str, length: bool = True) -> bytes:
+    """A reply as it comes over the wire."""
+    named = [f"HTTP/1.1 {status} So", *headers, *([f"Content-Length: {len(body)}"] if length else [])]
+    return "\r\n".join([*named, "", ""]).encode() + body
 
-    def __init__(self, status: int = 200, parts: Any = (WHOLE, b""), takes: float = 0.0, headers: dict[str, str] | None = None) -> None:
-        self.status, self.parts, self.takes, self.now = status, iter(parts), takes, 50.0
-        self.headers = headers or {}
-        self.waits: list[float] = []
+
+def chunks(*of: bytes) -> list[bytes]:
+    return [answer(b"", 200, "Transfer-Encoding: chunked", length=False), *(b"%x\r\n%s\r\n" % (len(part), part) for part in of), b"0\r\n", b"\r\n"]
+
+
+class Wire(io.RawIOBase):
+    """In the place of a connection's socket, below the real http.client: one
+    that goes nowhere. To connect, to send and each time that something is read
+    take `takes` seconds. The alarm goes off once its time has come, whatever is
+    going on, as the system's does."""
+
+    def __init__(self, *parts: Any, takes: float = 0.0) -> None:
+        self.parts, self.takes, self.now = list(parts), takes, 50.0
+        self.due: float | None = None
+        self.alarms: list[float] = []
+        self.sent = b""
         self.opened: list[Any] = []
-        self.sent: list[Any] = []
-        self.closed = 0
-        self.sock: Any = None
+        self.left = 0
 
-    def __call__(self, host: str, *, timeout: float) -> Wire:
-        self.opened.append(host)
-        self.waits.append(timeout)
-        return self
-
-    def settimeout(self, seconds: float) -> None:
-        self.waits.append(seconds)
+    def setitimer(self, which: int, seconds: float) -> None:
+        assert which == signal.ITIMER_REAL
+        self.alarms.append(seconds)
+        self.due = self.now + seconds if seconds else None
 
     def step(self) -> None:
-        self.now += min(self.takes, self.waits[-1])
-        if self.takes > self.waits[-1]:
-            raise TimeoutError(KEY)
+        self.now += self.takes
+        if self.due is not None and self.now >= self.due:
+            self.now, self.due = self.due, None
+            signal.raise_signal(signal.SIGALRM)
+            raise AssertionError("the alarm ended nothing")
 
-    def connect(self) -> None:
+    def connect(self, connection: http.client.HTTPSConnection) -> None:
+        self.opened.append((connection.host, connection.port, connection.timeout))
         self.step()
-        self.sock = self
+        connection.sock = self
 
-    def request(self, *of: Any) -> None:
+    def sendall(self, data: bytes) -> None:
         self.step()
-        self.sent.append(of)
+        self.sent += data
 
-    def getresponse(self) -> Wire:
+    def makefile(self, mode: str) -> io.BufferedReader:
+        assert mode == "rb"
+        return io.BufferedReader(self)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
         self.step()
-        self.sock = None  # as http.client does for a reply that ends with the connection
-        return self
-
-    def getheader(self, name: str, default: Any = None) -> Any:
-        return self.headers.get(name, default)
-
-    def read1(self, most: int) -> bytes:
-        self.step()
-        part = next(self.parts)
+        part = self.parts.pop(0) if self.parts else b""
         if isinstance(part, Exception):
             raise part
-        assert len(part) <= most
-        return bytes(part)
+        if len(part) > len(buffer):
+            self.parts.insert(0, part[len(buffer):])
+        part = part[: len(buffer)]
+        buffer[: len(part)] = part
+        return len(part)
 
-    def close(self) -> None:
-        self.closed += 1
+    def close(self) -> None:  # http.client lets go of the socket before it has read the reply
+        self.left += 1
+
+    def asked(self) -> tuple[str, dict[str, str], Any]:
+        head, body = self.sent.split(b"\r\n\r\n", 1)
+        first, *headers = head.decode().split("\r\n")
+        return first, dict(line.split(": ", 1) for line in headers), json.loads(body)
 
 
 @pytest.fixture
 def send(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> Iterator[Callable[..., Any]]:
     """Sends over a Wire, which only TLS leads to, and says nothing of it."""
 
-    def plain(*of: Any, **more: Any) -> None:
+    def plain(*of: Any) -> None:
         raise AssertionError("the key would go in the clear")
 
-    monkeypatch.setattr(http.client, "HTTPConnection", plain)
+    before = signal.getsignal(signal.SIGALRM)
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", plain)
 
     def over(wire: Wire, route: str = "messages", stream: bool = False) -> Any:
-        monkeypatch.setattr(http.client, "HTTPSConnection", wire)
-        return bake.sender(KEY, clock=lambda: wire.now)(route, stream, {"model": "a/b"})
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda connection: wire.connect(connection))
+        monkeypatch.setattr(signal, "setitimer", wire.setitimer)
+        reply = bake.sender(KEY)(route, stream, {"model": "a/b"})
+        assert wire.alarms == [120, 0] and wire.left >= (wire.sent != b"")
+        return reply
 
     yield over
+    signal.signal(signal.SIGALRM, before)
     said = capsys.readouterr()
     assert (said.out, said.err) == ("", "")
 
 
 @pytest.mark.parametrize(("route", "path"), [("chat", "/v1/chat/completions"), ("responses", "/v1/responses"), ("messages", "/v1/messages")])
 def test_a_request_goes_to_our_gateway_with_the_key(send: Callable[..., Any], route: str, path: str) -> None:
-    wire = Wire()
+    wire = Wire(answer())
     assert send(wire, route) == bake.Reply(200, route == "messages", 12)
-    assert wire.opened == ["api.trustedrouter.com"] and wire.closed == 1
-    [(method, asked, body, headers)] = wire.sent
-    assert (method, asked, json.loads(body)) == ("POST", path, {"model": "a/b"})
-    assert headers == {"Authorization": f"Bearer {KEY}", "Content-Type": "application/json",
+    assert wire.opened == [("api.trustedrouter.com", 443, 120)]
+    first, headers, body = wire.asked()
+    assert (first, body) == (f"POST {path} HTTP/1.1", {"model": "a/b"})
+    assert headers == {"Host": "api.trustedrouter.com", "Accept-Encoding": "identity", "Content-Length": "16",
+                       "Authorization": f"Bearer {KEY}", "Content-Type": "application/json",
                        "anthropic-version": "2023-06-01", "X-Title": "TrustedRouter bake traffic"}
+
+
+@pytest.mark.parametrize(("route", "text"), [
+    ("chat", stream(*CHAT, {"choices": [], "usage": COST})),
+    ("responses", stream({"type": "response.completed", "response": {"status": "completed", "usage": COST}})),
+    ("messages", stream(DELTA, {"type": "message_stop"}, done=False)),
+])
+def test_a_stream_is_read_to_its_end(send: Callable[..., Any], route: str, text: str) -> None:
+    raw = text.encode()
+    wire = Wire(*chunks(b": still here\n\n", raw[:33], raw[33:]), takes=10.0)
+    assert send(wire, route, stream=True) == bake.Reply(200, True, 12) and wire.now < 50 + 120
+    # Without its last piece it is none, and one that ends with its connection is read the same way.
+    assert not send(Wire(*chunks(raw[:33])), route, stream=True).whole
+    assert send(Wire(answer(raw, 200, "Connection: close", length=False)), route, stream=True) == bake.Reply(200, True, 12)
 
 
 @pytest.mark.parametrize("status", [301, 302, 307, 308])
 def test_a_redirect_is_not_followed(send: Callable[..., Any], status: int) -> None:
-    wire = Wire(status, (b"",), headers={"Location": "https://elsewhere.example/v1/messages"})
-    assert send(wire) == bake.Reply(status, False, None) and len(wire.sent) == len(wire.opened) == 1
+    wire = Wire(answer(b"", status, "Location: https://elsewhere.example/v1/messages"))
+    assert send(wire) == bake.Reply(status, False, None) and wire.sent.count(b"POST") == len(wire.opened) == 1
 
 
-@pytest.mark.parametrize("failed", [http.client.IncompleteRead(b""), TimeoutError(KEY), ConnectionResetError()])
-def test_a_broken_connection_keeps_what_was_said_of_the_cost(send: Callable[..., Any], failed: Exception) -> None:
+@pytest.mark.parametrize("failed", [b"", TimeoutError(KEY), ConnectionResetError()])
+def test_a_broken_connection_keeps_what_was_said_of_the_cost(send: Callable[..., Any], failed: Any) -> None:
     said = stream(DELTA, done=False).encode()
-    wire = Wire(parts=(said[:40], said[40:], failed))
-    assert send(wire, stream=True) == bake.Reply(200, False, 12) and wire.closed == 1
+    wire = Wire(*chunks(said[:40], said[40:])[:-2], failed)
+    assert send(wire, stream=True) == bake.Reply(200, False, 12)
 
 
-@pytest.mark.parametrize("step", ["connect", "request", "getresponse"])
+@pytest.mark.parametrize("step", ["connect", "sendall", "readinto"])
 def test_no_reply_at_all(send: Callable[..., Any], monkeypatch: pytest.MonkeyPatch, step: str) -> None:
-    wire = Wire()
+    wire = Wire(answer())
 
     def fail(*of: Any) -> None:
         raise ConnectionRefusedError(KEY)
 
     monkeypatch.setattr(wire, step, fail)
-    assert send(wire) == bake.Reply(0, False, None) and wire.closed == 1
+    assert send(wire) == bake.Reply(0, False, None)
 
 
-@pytest.mark.parametrize(("takes", "waits"), [
-    (7.0, [120, 113, 106, 99, 92, 85, 78, 71, 64, 57, 50, 43, 36, 29, 22, 15, 8, 1]),
-    (50.0, [120, 70, 20]), (119.0, [120, 1]), (121.0, [120]), (40.0, [120, 80, 40]),
+def test_a_connection_that_cannot_be_made_is_no_reply(send: Callable[..., Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*of: Any, **more: Any) -> None:
+        raise OSError(KEY)
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "__init__", fail)
+    assert send(Wire()) == bake.Reply(0, False, None)
+
+
+SAID = stream(DELTA, done=False).encode()
+
+
+@pytest.mark.parametrize(("takes", "parts", "reply"), [
+    (121.0, [answer()], (0, None)),  # to connect
+    (61.0, [answer()], (0, None)),  # to send
+    # The parts of the reply's head, of a chunk's size, and of what follows the last
+    # chunk: one call of http.client reads them all.
+    (17.0, [b"HTTP/1.1 200 So\r\n", b"X-One: 1\r\n", b"X-Two: 2\r\n", b"X-Three: 3\r\n", b"X-Four: 4\r\n"], (0, None)),
+    (20.0, [*chunks()[:1], b"5", b"0", b"0", b"\r\n"], (200, None)),
+    (19.0, [*chunks(SAID)[:3], b"X-One: 1\r\n", b"X-Two: 2\r\n", b"X-Three: 3\r\n"], (200, 12)),
+    (1.0, [*chunks(SAID)[:2], *chunks(*[b": still here\n\n"] * 500)[1:]], (200, 12)),
 ])
-def test_every_wait_is_cut_to_what_is_left(send: Callable[..., Any], takes: float, waits: list[float]) -> None:
-    wire = Wire(parts=itertools.repeat(b": still here\n\n"), takes=takes)
-    assert not send(wire, stream=True).whole
-    assert wire.waits == waits and wire.now == 50 + 120 and wire.closed == 1
+def test_an_alarm_ends_a_request_wherever_it_is(send: Callable[..., Any], takes: float, parts: list[bytes], reply: tuple[int, int | None]) -> None:
+    wire = Wire(*parts, takes=takes)
+    assert send(wire, stream=True) == bake.Reply(reply[0], False, reply[1])
+    assert wire.now == 50 + 120
 
 
 class Main:
@@ -480,9 +572,9 @@ class Main:
         self.calls: list[dict[str, Any]] = []
         self.file = tmp_path / "key"
         self.file.write_text(key)
-        rows = {name: model(name) for name in ("a/b", "c/d", "e/f")}
+        rows = {name: model(name) for name in ("a/b", "c/d", "e/f", "g/h")}
         for name, row in rows.items():
-            row["architecture"]["output_modalities"] = ["embeddings"] if name == "e/f" else ["text"]
+            row["architecture"]["output_modalities"] = {"e/f": ["embeddings"], "g/h": ["text", "image"]}.get(name, ["text"])
         monkeypatch.setattr(bake, "catalog", lambda: rows)
         monkeypatch.setattr(bake, "sender", lambda key: ("sends with", key))
 
@@ -512,35 +604,45 @@ def test_the_command_line(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsy
     assert Main(monkeypatch, tmp_path, well=False)() == 1
 
 
-def test_a_run_says_neither_the_key_nor_a_word_of_a_reply(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """The whole script, but for the catalog, the clock and the wire."""
+def test_a_run_says_neither_the_key_nor_a_word_of_a_reply(
+    send: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The whole script, but for the catalog, the order, the clock and the wire."""
     real_sender, real_run = bake.sender, bake.run
     main = Main(monkeypatch, tmp_path)
     wires: list[Wire] = []
+    said = json.dumps({"type": "message", "stop_reason": "end_turn", "content": "secret", "usage": COST}).encode()
     replies: Iterator[Any] = itertools.cycle([
-        (200, [json.dumps({"type": "message", "stop_reason": "end_turn", "content": "secret", "usage": COST}).encode(), b""]),
-        (200, [b'{"type": "message", "content": "sec', ConnectionResetError("secret" + KEY)]),
-        (500, [b'{"error": {"type": "server_error", "message": "secret"}}', b""]),
-        (429, [b'{"error": {"type": "Secret words", "message": "secret"}}', b""]),
+        [answer(said)],
+        [answer(b'{"type": "message", "content": "sec', 200, "Transfer-Encoding: chunked", length=False), ConnectionResetError("secret" + KEY)],
+        [answer(b'{"error": {"type": "server_error", "message": "secret"}}', 500)],
+        [answer(b'{"error": {"type": "Secret words", "message": "secret"}}', 429)],
     ])
 
-    def connect(host: str, *, timeout: float) -> Wire:
+    def connect(connection: http.client.HTTPSConnection) -> None:
         wires.append(Wire(*next(replies)))
-        return wires[-1](host, timeout=timeout)
+        wires[-1].connect(connection)
 
     now = itertools.count(0.0, 0.5)
-    monkeypatch.setattr(http.client, "HTTPSConnection", connect)
-    monkeypatch.setattr(bake, "sender", lambda key: real_sender(key, clock=lambda: 0.0))
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+    monkeypatch.setattr(signal, "setitimer", lambda which, seconds: None)
+    monkeypatch.setattr(bake, "in_turn", lambda of, seed: itertools.cycle([("messages", "a/b", "short", False), ("messages", "c/d", "short", False)]))
+    monkeypatch.setattr(bake, "sender", real_sender)
     monkeypatch.setattr(bake, "run", lambda turns, send, **of: real_run(turns, send, **{**of, "clock": lambda: next(now), "sleep": lambda seconds: None}))
     assert main(routes="messages", models="a/b,c/d") == 1
-    assert [json.loads(wire.sent[0][2])["model"] for wire in wires].count("c/d") in range(1, len(wires))
-    said = capsys.readouterr()
-    assert "secret" not in (said.out + said.err).lower() and KEY not in said.out + said.err
-    assert "status 500 server_error" in said.out and '"no cost told": 5' in said.out.splitlines()[-1]
+    # Of each four, two don't say what they cost, so the fifth of those is the tenth of all.
+    assert [wire.asked()[2]["model"] for wire in wires] == ["a/b", "c/d"] * 5
+    shown = capsys.readouterr()
+    assert "secret" not in (shown.out + shown.err).lower() and KEY not in shown.out + shown.err
+    assert shown.out.count("status 500 server_error") == 2 and shown.out.count("status 429\n") == 2
+    assert json.loads(shown.out.splitlines()[-1].split(" ", 1)[1]) == {
+        "answered": 3, "answered messages short whole": 3, "microdollars": 36, "no cost told": 5, "sent": 10,
+        "status 200": 6, "status 429": 2, "status 500": 2}
 
 
 @pytest.mark.parametrize("wrong", [
     {"hours": "0"}, {"hours": "-1"}, {"hours": "inf"}, {"hours": "nan"}, {"every": "0"}, {"every": "-5"}, {"most_dollars": "nan"},
+    {"most_dollars": "0.0000001"}, {"most_dollars": "1e308"}, {"hours": "1e308"}, {"models": "a/b,g/h"},
     {"most_dollars": "0"}, {"routes": "batch"}, {"routes": ""}, {"without": "pictures"}, {"models": "no/such"}, {"models": "a/b,e/f"}, {"models": ""},
 ])
 def test_a_wrong_command_line_sends_nothing(
@@ -557,7 +659,8 @@ def test_a_key_file_that_holds_anything_else(key: str, monkeypatch: pytest.Monke
     main = Main(monkeypatch, tmp_path, key=key)
     with pytest.raises(SystemExit):
         main()
-    assert main.calls == [] and KEY not in capsys.readouterr().err
+    said = capsys.readouterr()
+    assert main.calls == [] and KEY not in said.out + said.err
 
 
 def test_the_catalog_is_asked_without_the_key(monkeypatch: pytest.MonkeyPatch) -> None:

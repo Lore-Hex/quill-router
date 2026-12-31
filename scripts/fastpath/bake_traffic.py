@@ -12,24 +12,25 @@ entry takes them, in an order that --seed gives. One starts EVERY seconds after
 the last one did, or when that one is over if it takes longer.
 
 None starts once the time is over, which counts from the first. One that is under
-way then may take the rest of its ANSWER_SECONDS, which every wait for the
-service is cut to. None starts either once what the replies say that they cost
-reaches the limit, so the last one can pass it. Two things more end it, with exit
-code 1, because something is wrong then: REFUSED_IN_A_ROW requests in a row
-without a whole answer, and UNTOLD in all that don't say what they cost. Those
-are not in the sum.
+way then may take the rest of its ANSWER_SECONDS, after which an alarm ends it,
+whatever it waits for. None starts either once what the replies say that they
+cost reaches the limit, so the last one can pass it. Two things more end it, with
+exit code 1, because something is wrong then: REFUSED_IN_A_ROW requests in a row
+without a whole answer, and UNTOLD in all that don't say what they cost, a
+refusal with a 4xx aside, which costs nothing. Those are not in the sum.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import http.client
 import itertools
 import json
-import math
 import random
 import re
+import signal
 import struct
 import sys
 import time
@@ -46,6 +47,9 @@ ROUTES = {"chat": "/v1/chat/completions", "responses": "/v1/responses", "message
 REFUSED_IN_A_ROW = 8
 UNTOLD = 5
 ANSWER_SECONDS = 120.0
+# How a model ends an answer. Any other reason, one that a gateway of ours or a
+# provider has for giving up among them, is no answer.
+ENDS = {"chat": ("stop", "length", "tool_calls"), "messages": ("end_turn", "max_tokens", "stop_sequence", "tool_use")}
 _THINGS = ("tree", "river", "metal", "bird", "city", "spice", "planet", "tool", "fish", "stone")
 _WEATHER = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
 _KEY = re.compile(r"[\x21-\x7e]{8,512}")
@@ -199,17 +203,24 @@ def _charge(event: Any) -> int | None:
     return None
 
 
-def _ended(route: str, event: dict[str, Any], stream: bool) -> bool:
-    """Whether the event, or the whole reply, ends an answer as it should."""
-    if route == "messages":
-        return event.get("type") == "message_stop" if stream else event.get("type") == "message" and bool(event.get("stop_reason"))
-    if route == "chat":  # a stream of it ends in [DONE], after a reason
-        return any(choice.get("finish_reason") not in (None, "", "error") for choice in event.get("choices") or [])
-    if stream and event.get("type") not in ("response.completed", "response.incomplete"):
+def _end(route: str, event: dict[str, Any], stream: bool) -> bool | None:
+    """Whether an event, or a whole reply, ends an answer as it should. None: it
+    says nothing of an end."""
+    response, choices = event.get("response") or {}, event.get("choices") or []
+    # tr_finish_reason: the gateway ended it, and not the model.
+    if event.get("type") in ("error", "response.failed") or any(
+            part.get("error") or part.get("tr_finish_reason") for part in (event, response, *choices)):
         return False
-    answer = event["response"] if stream else event
-    cut_off = answer.get("status") == "incomplete" and (answer.get("incomplete_details") or {}).get("reason") == "max_output_tokens"
-    return answer.get("status") == "completed" or cut_off
+    if route == "responses":
+        if stream and event.get("type") not in ("response.completed", "response.incomplete"):
+            return None
+        answer = event["response"] if stream else event
+        cut_off = answer.get("status") == "incomplete" and (answer.get("incomplete_details") or {}).get("reason") == "max_output_tokens"
+        return answer.get("status") == "completed" or cut_off
+    said = [choice.get("finish_reason") for choice in choices] if route == "chat" else [
+        event.get("stop_reason"), (event.get("delta") or {}).get("stop_reason")]
+    reasons = [reason for reason in said if reason]
+    return all(reason in ENDS[route] for reason in reasons) if reasons else None
 
 
 def _event(text: str) -> dict[str, Any] | None:
@@ -229,15 +240,14 @@ def read(route: str, stream: bool, status: int, text: str) -> Reply:
         return Reply(status, False, None, error if isinstance(error, str) and _ERROR_TYPE.fullmatch(error) else "")
     charges: list[int] = []
     try:
-        lines = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")] if stream else [text]
-        done = stream and bool(lines) and lines[-1] == "[DONE]"
+        # A line of a stream ends in CR or LF alone, and not where a text of Unicode does.
+        lines = [line[5:].strip() for line in re.split(r"[\r\n]+", text) if line.startswith("data:")] if stream else [text]
         events = [event for line in lines if (event := _event(line)) is not None]
         charges = [charge for event in events if (charge := _charge(event)) is not None]
-        # tr_finish_reason: the gateway ended it, and not the model.
-        failed = any(event.get("error") or event.get("tr_finish_reason") or (event.get("response") or {}).get("tr_finish_reason")
-                     or event.get("type") in ("error", "response.failed") for event in events)
-        ended = any(_ended(route, event, stream) for event in events) and (done or not stream or route != "chat")
-        return Reply(status, ended and not failed, charges[-1] if charges else None)
+        ends = [end for event in events if (end := _end(route, event, stream)) is not None]
+        closed = {"chat": not stream or lines[-1:] == ["[DONE]"], "responses": True,
+                  "messages": any(event.get("type") == ("message_stop" if stream else "message") for event in events)}
+        return Reply(status, bool(ends) and all(ends) and closed[route], charges[-1] if charges else None)
     except (KeyError, TypeError, AttributeError):  # not of the form, but it may have said what it cost
         return Reply(status, False, charges[-1] if charges else None)
 
@@ -288,38 +298,33 @@ def run(
     return counts, True
 
 
-def sender(key: str, *, clock: Callable[[], float] = time.monotonic) -> Callable[[str, bool, dict[str, Any]], Reply]:
-    """Posts to HOST and nowhere else: http.client follows no redirect."""
+def _late(*_: Any) -> None:
+    raise TimeoutError
+
+
+def sender(key: str) -> Callable[[str, bool, dict[str, Any]], Reply]:
+    """Posts to HOST and nowhere else: http.client follows no redirect. One call
+    of it can wait many times (addresses, a handshake, headers, chunks), so an
+    alarm, and no timeout of a single wait, holds a request to its time."""
+    signal.signal(signal.SIGALRM, _late)
 
     def send(route: str, stream: bool, request: dict[str, Any]) -> Reply:
-        until = clock() + ANSWER_SECONDS
-        connection = http.client.HTTPSConnection(HOST, timeout=ANSWER_SECONDS)
         text, status = b"", 0
         try:
-            connection.connect()
-            wire = connection.sock  # the connection lets go of it once the reply has begun
-
-            def wait() -> None:
-                """Cuts the next wait to what is left."""
-                if (left := until - clock()) <= 0:
-                    raise TimeoutError
-                wire.settimeout(left)
-
-            wait()
-            connection.request("POST", ROUTES[route], json.dumps(request), {
-                "Authorization": f"Bearer {key}", "Content-Type": "application/json", "anthropic-version": "2023-06-01",
-                "X-Title": "TrustedRouter bake traffic"})
-            wait()
-            answer = connection.getresponse()
-            status = answer.status
-            wait()
-            while more := answer.read1(65536):
-                text += more
-                wait()
+            try:
+                signal.setitimer(signal.ITIMER_REAL, ANSWER_SECONDS)
+                with contextlib.closing(http.client.HTTPSConnection(HOST, timeout=ANSWER_SECONDS)) as connection:
+                    connection.request("POST", ROUTES[route], json.dumps(request), {
+                        "Authorization": f"Bearer {key}", "Content-Type": "application/json", "anthropic-version": "2023-06-01",
+                        "X-Title": "TrustedRouter bake traffic"})
+                    answer = connection.getresponse()
+                    status = answer.status
+                    while more := answer.read1(65536):
+                        text += more
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
         except (OSError, http.client.HTTPException):
             pass  # what came of it is read all the same: it may say what it cost
-        finally:
-            connection.close()
         return read(route, stream, status, text.decode(errors="replace"))
 
     return send
@@ -333,8 +338,8 @@ def catalog() -> dict[str, dict[str, Any]]:
 
 def _limit(text: str) -> float:
     value = float(text)
-    if not (math.isfinite(value) and value > 0):
-        raise argparse.ArgumentTypeError("must be a number above 0")
+    if not 0.000001 <= value <= 1_000_000:  # which NaN is not either
+        raise argparse.ArgumentTypeError("must be a number from 0.000001 to 1000000")
     return value
 
 
