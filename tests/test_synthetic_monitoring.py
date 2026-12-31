@@ -4315,6 +4315,20 @@ _NON_BUDGET_FAILURES = [
         "probe_config_error", "unsupported", id="http_400",
     ),
     pytest.param(
+        _json_response(408, {"error": {"type": "invalid_request_error", "code": 408, "message": "engine stream timed out"}}),
+        "provider_timeout", "error", id="provider_408",
+    ),
+    pytest.param(
+        lambda _request: httpx.Response(200, content=(
+            b'data: {"error":{"type":"invalid_request_error","code":408,"message":"engine stream timed out"}}\n\n'
+        )),
+        "provider_timeout", "error", id="sse_provider_408",
+    ),
+    pytest.param(
+        _json_response(408, {"error": {"type": "bad_request", "source": "router", "message": "Request body timed out"}}),
+        "probe_config_error", "unsupported", id="router_408",
+    ),
+    pytest.param(
         _json_response(
             402,
             {"error": {"message": "Insufficient balance", "type": "provider_error",

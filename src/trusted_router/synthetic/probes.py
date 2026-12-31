@@ -2316,6 +2316,24 @@ def _provider_funding_error_type(
     return error_type
 
 
+def _route_probe_error_type(
+    error_type: str,
+    status: int | None,
+    message: str | None,
+    error: dict[str, Any] | None,
+) -> str:
+    """What a configured-route probe records for an error answer.
+
+    HTTP 408 is a timeout, whatever type comes with it. PrimaLabs labels its own
+    engine's timeouts invalid_request_error, which reads as a mistake in our
+    request and kept a route that was down out of the outage hold (Sentry
+    QUILL-ROUTER-RH). Our own router's 408 is about our request.
+    """
+    if status == 408 and error_type == "probe_config_error" and (error or {}).get("source") != "router":
+        return "provider_timeout"
+    return _provider_funding_error_type(error_type, status, message, error)
+
+
 class _StreamErrorTap:
     """Passes a response's bytes to _observe_provider_stream and keeps the
     first SSE error object among them, the one that stream error came from.
@@ -2638,7 +2656,7 @@ async def _rotation_stream_attempt(
                         region=monitor_region,
                         elapsed_ms=_elapsed_ms_with_clock(started, clock),
                         error_status=error_status,
-                        error_type=_provider_funding_error_type(
+                        error_type=_route_probe_error_type(
                             error_type, error_status, message, _response_error_object(response),
                         ),
                         error_message=message,
@@ -2660,7 +2678,7 @@ async def _rotation_stream_attempt(
                         region=monitor_region,
                         elapsed_ms=observation.elapsed_milliseconds,
                         error_status=status or 502,
-                        error_type=_provider_funding_error_type(error_type, status, message, tap.error),
+                        error_type=_route_probe_error_type(error_type, status, message, tap.error),
                         error_message=message,
                         error_detail=detail_from_error(None, response.headers),
                     )
