@@ -99,8 +99,9 @@ TR_FASTPATH_NOT_STREAMING_PERCENT="100"
 # Requires TR_FASTPATH_SETTLE_MARK_PERCENT="100". Rendered by rollout.sh and
 # copied by the settle-drain worker. Every workspace, the last size of the marks:
 # of its requests that would be marked otherwise, one in a hundred has its prices
-# frozen and no mark. The edge still leaves these settles to Python and compares
-# each marked one's that comes as async-v1. Step 17's above goes up by its own
+# frozen and no mark. The edge answers each marked one's settle that comes as
+# async-v1 (TR_FASTPATH_EDGE_SETTLE_MESSAGES in rollout.sh), and leaves a hundredth
+# of them to Python and compares it. Step 17's above goes up by its own
 # numbers and at its own time: a row says which of the two it is of. A request that
 # Python leases itself is frozen and marked as the others are, and gets a ticket
 # only for a workspace on TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES.
