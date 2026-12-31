@@ -1813,6 +1813,7 @@ def test_leased_not_streaming_hold_with_frozen_prices_ends_uncharged(
     payload = json.loads(row["payload"])
     payload["stage_d_reason"] = NOT_STREAMING_SNAPSHOT_REASON
     payload["pricing_snapshot"] = frozen
+    del payload["candidate_tariffs"]  # A row has it only without frozen prices.
     payload["heartbeat_seq"] = 0
     if mark is not None:
         payload["lease_mark"] = mark
