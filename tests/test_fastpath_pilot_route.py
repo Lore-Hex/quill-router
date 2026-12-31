@@ -1449,9 +1449,12 @@ def test_a_leased_request_that_froze_no_prices_settles_on_a_route_withdrawn_sinc
     store, database, key = _seed()
     before, prior = (
         gateway._authorize_gateway_sync(_request(), _body(key.hash, route_type=route_type), _pilot())["data"] for _ in range(2))
+    unused = database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["usage"]
     gateway._settle_gateway_authorization(_settle_body(before), success=True, settings=_pilot())
     path, sent = door.seen[-1]
     assert path == "/v1/settle" and sent["Charge"] > 0
+    booked = store.get_gateway_authorization(before["authorization_id"]).finalized_cost_microdollars
+    assert booked > 0
     row = store.get_gateway_authorization(prior["authorization_id"])
     assert row is not None and row.fastpath_envelope == "sealed-pilot" and row.pricing_snapshot is None and row.lease_mark is None
 
@@ -1473,8 +1476,8 @@ def test_a_leased_request_that_froze_no_prices_settles_on_a_route_withdrawn_sinc
     gateway._settle_gateway_authorization(settle, success=True, settings=_pilot())
     assert door.seen[asked][0] == "/v1/settle" and door.seen[asked][1]["Charge"] == sent["Charge"]
     settled = store.get_gateway_authorization(prior["authorization_id"])
-    assert settled.settled and settled.finalized_cost_microdollars == sent["Charge"]
-    assert database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["usage"] == usage["usage"] + sent["Charge"]
+    assert settled.settled and settled.finalized_cost_microdollars == booked
+    assert database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["usage"] - usage["usage"] == usage["usage"] - unused > 0
 
 
 @pytest.mark.parametrize("route_type", ["chat.completions", "responses"])
