@@ -3,7 +3,7 @@
   "source": "https://api.novita.ai/openai/v1/models",
   "price_source": "https://novita.ai/pricing",
   "price_scale_to_microdollars_per_million_tokens": 100,
-  "generated_at": "2026-12-31T10:46:46Z",
+  "generated_at": "2026-12-31T11:46:21Z",
   "model_count": 195,
   "models": [
     {
@@ -772,7 +772,9 @@
       "upstream_id": "deepseek/deepseek-v4-pro",
       "cached_input_token_price_per_m": 1350,
       "pricing_source": "https://api.novita.ai/openai/v1/models",
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "elephant",
@@ -1574,8 +1576,9 @@
       "status": 1,
       "upstream_id": "moonshotai/kimi-k2-0905",
       "pricing_source": "https://api.novita.ai/openai/v1/models",
-      "routable": true,
-      "missing_since": "2026-12-31"
+      "routable": false,
+      "missing_since": "2026-12-31",
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "moonshotai/kimi-k2-instruct",
@@ -1604,8 +1607,9 @@
       "status": 1,
       "upstream_id": "moonshotai/kimi-k2-instruct",
       "pricing_source": "https://api.novita.ai/openai/v1/models",
-      "routable": true,
-      "missing_since": "2026-12-31"
+      "routable": false,
+      "missing_since": "2026-12-31",
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "moonshotai/kimi-k2-thinking",
@@ -1707,7 +1711,9 @@
       "upstream_id": "moonshotai/kimi-k2.6",
       "cached_input_token_price_per_m": 1600,
       "pricing_source": "https://api.novita.ai/openai/v1/models",
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "moonshotai/kimi-k3",
@@ -1920,7 +1926,9 @@
       "status": 1,
       "upstream_id": "qwen/qwen-mt-plus",
       "pricing_source": "https://api.novita.ai/openai/v1/models",
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "qwen/qwen2.5-7b-instruct",
@@ -3059,7 +3067,9 @@
       "upstream_id": "zai-org/glm-4.5-air",
       "cached_input_token_price_per_m": 250,
       "pricing_source": "https://api.novita.ai/openai/v1/models",
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "zai-org/glm-4.5v",
@@ -3127,7 +3137,9 @@
       "upstream_id": "zai-org/glm-4.6",
       "cached_input_token_price_per_m": 1100,
       "pricing_source": "https://api.novita.ai/openai/v1/models",
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "zai-org/glm-4.6v",
@@ -3194,7 +3206,9 @@
       "upstream_id": "tencent/hy3",
       "cached_input_token_price_per_m": 350,
       "pricing_source": "https://api.novita.ai/openai/v1/models",
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "zai-org/glm-4.7",
@@ -3998,7 +4012,9 @@
       "output_token_price_per_m": 11500,
       "cached_input_token_price_per_m": 400,
       "pricing_source": "https://api.novita.ai/openai/v1/models",
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "teknium/openhermes-2.5-mistral-7b",
@@ -5324,7 +5340,9 @@
       "output_token_price_per_m": 27000,
       "cached_input_token_price_per_m": 1000,
       "pricing_source": "https://api.novita.ai/openai/v1/models",
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "deepseek/deepseek-v4.1-flash-1017",

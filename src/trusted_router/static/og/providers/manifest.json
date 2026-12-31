@@ -487,10 +487,10 @@
   },
   "kimi": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 4,
     "name": "Kimi",
     "privacy": "Policy documented",
-    "route_count": 14,
+    "route_count": 8,
     "route_mode": "Prepaid + BYOK",
     "slug": "kimi"
   },
@@ -712,10 +712,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 51,
+    "model_count": 41,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 102,
+    "route_count": 82,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
@@ -1036,10 +1036,10 @@
   },
   "tencent": {
     "card_version": 2,
-    "model_count": 59,
+    "model_count": 58,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 88,
+    "route_count": 87,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },

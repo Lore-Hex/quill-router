@@ -41,7 +41,9 @@
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 4000000,
       "cached_input_token_price_per_m": 160000,
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "moonshotai/kimi-k2.7-code",
@@ -63,7 +65,9 @@
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 4000000,
       "cached_input_token_price_per_m": 190000,
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "moonshotai/kimi-k2.7-code-highspeed",
@@ -85,7 +89,9 @@
       "input_token_price_per_m": 1900000,
       "output_token_price_per_m": 8000000,
       "cached_input_token_price_per_m": 380000,
-      "missing_since": "2026-12-31"
+      "missing_since": "2026-12-31",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "moonshotai/kimi-k3",
@@ -289,6 +295,6 @@
   "_about": "Provider-native Moonshot/Kimi routes. Refreshed hourly only for models present in both the official pricing docs and authenticated /v1/models feed.",
   "source": "https://api.moonshot.ai/v1/models",
   "pricing_source": "https://platform.kimi.ai/docs/llms.txt",
-  "generated_at": "2026-12-31T10:46:46Z",
+  "generated_at": "2026-12-31T11:46:21Z",
   "model_count": 4
 }
