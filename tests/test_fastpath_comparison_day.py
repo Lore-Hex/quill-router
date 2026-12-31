@@ -4645,8 +4645,10 @@ def test_few_tickets_does_not_excuse_a_window_in_which_nothing_was_compared(step
 def test_the_command_says_that_few_tickets_is_for_a_quarter_alone(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as shown:
         comparison_day.main(["--help"])
-    told = " ".join(capsys.readouterr().out.split()).split("--few-tickets ", 1)[1].split(" --", 1)[0]
-    assert shown.value.code == 0 and "for a quarter alone" in told and "the owner" in told and "never for all" in told, told
+    # The words after the flag, up to the next one: none of another flag's.
+    [told] = re.findall(r" --few-tickets((?: (?!--)\S+)*)", " ".join(capsys.readouterr().out.split()))
+    assert shown.value.code == 0
+    assert all(words in told for words in ("for a quarter alone", "only once the owner", "never for all")), told
 
 
 @pytest.mark.parametrize("step", [15, 17])

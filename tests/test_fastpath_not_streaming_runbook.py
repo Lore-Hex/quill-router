@@ -467,7 +467,7 @@ def test_a_quarter_with_few_tickets_is_read_by_the_commands_with_what_is_written
     flags, rows = _flags_of(step), _table(FEW_TICKETS)
     assert list(rows) == ["quarter with few tickets", "all after it"]
     text = SECTION.split(FEW_TICKETS, 1)[1].split("\n**", 1)[0]
-    assert re.findall(r"\ball \(`(\d+)`\) comes next\b", text) == ["100"]
+    assert re.findall(r"\ball \(`(\d+)`\) comes next\b", " ".join(text.split())) == ["100"]
     every = [str(n) for n in range(1, len(_items("**A size is closed off**")) + 1)]
     assert [re.findall(r"\d+", row["Items"]) for row in rows.values()] == [every, every]
     read, hundredth = ([flag if word == "--not-streaming" else word for word in _apart(_read_of(*names))]
