@@ -313,6 +313,11 @@ STREAMLAKE_QWEN3_VL_235B_RETIREMENT_AT = datetime(2026, 10, 16, 22, 1, tzinfo=UT
 STREAMLAKE_QWEN3_30B_THINKING_RETIREMENT_AT = datetime(2026, 10, 25, 17, 17, tzinfo=UTC)
 # Direct authenticated inference returned UnavailableModel at this observation.
 STREAMLAKE_QWEN3_VL_THINKING_RETIREMENT_AT = datetime(2026, 10, 28, 13, 3, tzinfo=UTC)
+# From December 30 19:07 UTC every probe was refused with HTTP 400 "The requested
+# model has been deprecated and is no longer available" (last success 16:39 UTC).
+# Its public catalog still lists the model. Dated by our sixth refusal in a row,
+# when the route was taken off sale; not an upstream cutover claim.
+STREAMLAKE_KIMI_K27_CODE_RETIREMENT_AT = datetime(2026, 12, 31, 18, 59, tzinfo=UTC)
 DEEPSEEK_V4_PRICING_EFFECTIVE_AT = datetime(2026, 8, 16, 16, 0, tzinfo=UTC)
 DEEPSEEK_V41_FLASH_EFFECTIVE_AT = datetime(2026, 9, 10, 4, 0, tzinfo=UTC)
 # The launch-day pricing page supersedes the earlier email: Pro remains
@@ -768,6 +773,12 @@ _RETIREMENTS = (
         model_ids=frozenset({"qwen/qwen3-vl-235b-a22b-thinking"}),
         upstream_ids=frozenset({"Qwen3-VL-235B-A22B-Thinking"}),
         effective_at=STREAMLAKE_QWEN3_VL_THINKING_RETIREMENT_AT,
+    ),
+    _Retirement(
+        provider="streamlake",
+        model_ids=frozenset({"moonshotai/kimi-k2.7-code"}),
+        upstream_ids=frozenset({"Kimi-K2.7-Code"}),
+        effective_at=STREAMLAKE_KIMI_K27_CODE_RETIREMENT_AT,
     ),
     # W&B's September notice gives October 5 without a time zone. Stop at
     # 00:00 UTC conservatively, only for these exact Serverless Inference ids.
