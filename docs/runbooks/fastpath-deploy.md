@@ -3014,12 +3014,16 @@ python3 scripts/fastpath/bake_traffic.py --key-file "$KEY_FILE" --routes message
 must be one that the fast path has (`fastpathctl -database "$DB" status
 WORKSPACE` exits 3 and says enabled) and whose requests get a ticket. Send a few
 first, and go on only when their authorizations' rows give the step's own reason
-(`stage_d_reason`: `leased_messages` for the Claude-style ones,
-`leased_not_streaming` for those that don't stream) and their settles come by
-`async-v1`. A lease and a ticket alone don't show it: while a step has a part of
-the workspaces only, the workspace can be outside that part, and what it sends
-then counts for nothing. Do not make a key for it, and do not use the load test's workspace, which must have
-none, nor the workspaces of the probes, which the fast path leaves out.
+(`stage_d_reason`) and their settles come by `async-v1`. The reason is
+`leased_messages` for every Claude-style request, and `leased_not_streaming` for
+the chat and Responses requests that don't stream. The script streams every
+second kind on those two routes as well: such a request belongs to no step here,
+and only the others are to be looked at and counted. One with a picture gets a
+ticket only where `TR_ASYNC_SETTLE_IMAGE_INPUT` is on. A lease and a ticket alone
+don't show it: while a step has a part of the workspaces only, the workspace can
+be outside that part, and what it sends then counts for nothing. Do not make a
+key for it, and do not use the load test's workspace, which must have none, nor
+the workspaces of the probes, which the fast path leaves out.
 
 Name models that answer on every route that is named. The script leaves out what
 a model's catalog entry doesn't take (pictures, tools), but the catalog doesn't
@@ -3044,9 +3048,16 @@ whenever the last line has a `no cost told`, also after a run that ended with 0.
   made at any time. Those of `async-v1` on a route that has no tickets yet can
   only be made once the step's first percent is live, so S would pass before
   they are known. Then run the script for twenty minutes with the kinds and the
-  models of the later run, read the kinds, add the new ones and check again as
-  `fastpath-terminal-counts.md` says ("Check the day files against the corpus"),
-  and take as S the first tenth minute after the last check that names none. S
+  models of the later run, wait until its kinds are written, read them, add the
+  new ones and check again as `fastpath-terminal-counts.md` says ("Check the day
+  files against the corpus"), and take as S the first tenth minute after the last
+  check that names none. A settle that Python saw is not in the logs yet: each
+  process writes its kinds once a minute, one line at a time. So begin to read
+  three minutes or more after the run's last settle, and once the latest line of
+  every process says `more=0`. What a process had not written when it ended, or
+  what a broken line held, is lost (the same page, "Each of the following is a
+  limit on the evidence"): after a deploy or a gap in that time make the run
+  again. S
   may be later than "A size starts at S" has it, and never earlier. A kind that
   turns up after S is added at once. The size goes on if the new case passes with
   no change of the code compared, and begins again after one ("Answering

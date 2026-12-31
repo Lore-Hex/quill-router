@@ -11,13 +11,14 @@ model, streamed and not, and the kinds in SHAPES, as far as the model's catalog
 entry takes them, in an order that --seed gives. One starts EVERY seconds after
 the last one did, or when that one is over if it takes longer.
 
-None starts once the time is over, which counts from the first. One that is under
-way then may take the rest of its ANSWER_SECONDS, after which an alarm ends it,
-whatever it waits for. None starts either once what the replies say that they
-cost reaches the limit, so the last one can pass it. Two things more end it, with
-exit code 1, because something is wrong then: REFUSED_IN_A_ROW requests in a row
-without a whole answer, and UNTOLD in all that don't say what they cost, a
-refusal with a 4xx aside, which costs nothing. Those are not in the sum.
+None starts once the time is over, which counts from when the first is made
+ready. One that is under way then may take the rest of its ANSWER_SECONDS, after
+which an alarm ends it, whatever it waits for. None starts either once what the
+replies say that they cost reaches the limit, so the last one can pass it. Two
+things more end it, with exit code 1, because something is wrong then:
+REFUSED_IN_A_ROW requests in a row without a whole answer, and UNTOLD in all that
+don't say what they cost, a refusal with a 4xx aside, which costs nothing. Those
+are not in the sum.
 """
 
 from __future__ import annotations
@@ -194,12 +195,14 @@ class Reply(NamedTuple):
 
 
 def _charge(event: Any) -> int | None:
-    """What an event of a stream, or a whole reply, says that the request cost."""
-    for holder in (event, event.get("response")):
-        usage = holder.get("usage") if isinstance(holder, dict) else None
-        told = usage.get("total_cost_microdollars") if isinstance(usage, dict) else None
-        if type(told) is int and told >= 0:
-            return told
+    """What an event of a stream, or a whole reply, says that the request cost: with
+    its usage, or as the settlement, which can come before that and says the same."""
+    for where, name in (("usage", "total_cost_microdollars"), ("trusted_router_settlement", "cost_microdollars")):
+        for holder in (event, event.get("response")):
+            said = holder.get(where) if isinstance(holder, dict) else None
+            told = said.get(name) if isinstance(said, dict) else None
+            if type(told) is int and told >= 0:
+                return told
     return None
 
 
@@ -209,7 +212,7 @@ def _end(route: str, event: dict[str, Any], stream: bool) -> bool | None:
     response, choices = event.get("response") or {}, event.get("choices") or []
     # tr_finish_reason: the gateway ended it, and not the model.
     if event.get("type") in ("error", "response.failed") or any(
-            part.get("error") or part.get("tr_finish_reason") for part in (event, response, *choices)):
+            part.get("error") is not None or part.get("tr_finish_reason") is not None for part in (event, response, *choices)):
         return False
     if route == "responses":
         if stream and event.get("type") not in ("response.completed", "response.incomplete"):
@@ -298,8 +301,13 @@ def run(
     return counts, True
 
 
+class Late(Exception):
+    """The time of a request is over. No OSError, which what connects takes for the
+    failure of one address, and then tries the next."""
+
+
 def _late(*_: Any) -> None:
-    raise TimeoutError
+    raise Late
 
 
 def sender(key: str) -> Callable[[str, bool, dict[str, Any]], Reply]:
@@ -323,7 +331,7 @@ def sender(key: str) -> Callable[[str, bool, dict[str, Any]], Reply]:
                         text += more
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
-        except (OSError, http.client.HTTPException):
+        except (Late, OSError, http.client.HTTPException):
             pass  # what came of it is read all the same: it may say what it cost
         return read(route, stream, status, text.decode(errors="replace"))
 
