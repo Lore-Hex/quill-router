@@ -7231,8 +7231,8 @@ class SpannerStore(OperationalAnalyticsReads):
                 video_pricing_snapshot=video_pricing_snapshot,
                 heartbeat_seq=0 if pricing_snapshot is not None else None,
                 pricing_snapshot=pricing_snapshot,
-                # The fast path's nodes write a leased row member by member as this does.
-                candidate_tariffs=candidate_tariffs if fastpath_envelope is None else None,
+                # A lease may have frozen the prices since: a row has one of the two.
+                candidate_tariffs=candidate_tariffs if pricing_snapshot is None else None,
                 stage_d_reason=stage_d_reason,
                 stage_d_prompt_tokens=stage_d_prompt_tokens,
                 stage_d_max_output_tokens=stage_d_max_output_tokens,

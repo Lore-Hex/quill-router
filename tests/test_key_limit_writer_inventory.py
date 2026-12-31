@@ -253,7 +253,7 @@ REVIEWED_FINGERPRINTS = {
     ('fastpath/schema/fastpath.sql', '<file>'): "9583bad423b417a8649d39dbf84f628b222602c5527864d8efc8b5abf949e2bb",
     ('fastpath/internal/store/keyusage.go', '<file>'): "cd75f00dd3b8fc4bf67ee9dac099c2fd27cc3b90556e7285ffe31c47b1ac2f0f",
     ('fastpath/testdata/key_usage_v1.json', '<file>'): "d6fa73287df29f99730039e2c17a57ddec64febada31ae7d4a0c053abb519c15",
-    ('fastpath/testdata/leased_rows_v1.json', '<file>'): "9b0080e15629c3cfd6c6ffaa654090db10762375f7f4fc6398848e971e05719f",
+    ('fastpath/testdata/leased_rows_v1.json', '<file>'): "956acc1319848ef1f81b56059864483aaedd60a7fb84b9f1dab362194ed0bf42",
     ('fastpath/testdata/marked_settle_v1.json', '<file>'): "d71d4b566a2cf7a642a976c87494424557aa9eadf998ec3e6afdcfe0cf9f5ce9",
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): "63f913f5b36d604bcc83fbd833d6e37c0d8ab156244c5f35f8a0481251201223",
     ('src/trusted_router/storage_gcp_counter_dml.py', 'lock_key_row_statement'): "f1eb9008b527b41f95c3949b3f4077d90def7320ec73a774c35b2477d3218cca",

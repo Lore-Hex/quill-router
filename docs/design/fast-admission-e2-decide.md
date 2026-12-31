@@ -735,6 +735,7 @@ always written. For the cohort (`storage_models.py:887-990`), every key:
 | `stage_d_prompt_tokens` | `estimated_input_tokens` (1 when omitted) |
 | `stage_d_max_output_tokens` | `max_tokens`, else `max_completion_tokens`, else `max_output_tokens`, else 512 |
 | `stage_d_boot_kid` | the boot's kid |
+| `candidate_tariffs` | on a row without a `pricing_snapshot`: twelve digits of the digest of each candidate's price at the clock reading, in candidate order (`stage_d.tariffs`), by which a release that no longer sells a route settles at its own price |
 | `invocation_nonce` | when the body sends one |
 | `fastpath_envelope` | `Authorized.Envelope` |
 | `fastpath_end_of_life` | `Authorized.EndOfLife` truncated to microseconds and written with its own UTC offset, exactly what Python's `_parse_time` and `isoformat` make of Go's JSON for that value today (`fastpath_frontdoor.py:359-376`): `+00:00` becomes `Z`, any other offset stays `±HH:MM`; no fraction when the microseconds are 0 |

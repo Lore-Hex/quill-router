@@ -94,6 +94,13 @@ func Stage(in ComposeInput) (Staged, error) {
 		}
 	}
 
+	var tariffs string
+	if frozenSnapshot == "" {
+		if tariffs, err = candidateTariffs(in.Candidates, in.At.Unix()); err != nil {
+			return Staged{}, err
+		}
+	}
+
 	generationID := GenerationID(in.AuthorizationID)
 	tags := mergeTags(in.KeyTags, in.RequestTags)
 	data, err := responseData(in, generationID, tags, async, stream)
@@ -122,7 +129,7 @@ func Stage(in ComposeInput) (Staged, error) {
 	staged := Staged{
 		in:                 in,
 		generationID:       generationID,
-		payload:            payloadMembers(in, tags, rowStageDReason, frozenSnapshot),
+		payload:            payloadMembers(in, tags, rowStageDReason, frozenSnapshot, tariffs),
 		inserted:           inserted,
 		readBack:           readBack,
 		async:              async,

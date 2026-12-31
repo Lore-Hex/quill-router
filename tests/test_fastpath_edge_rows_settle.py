@@ -771,6 +771,8 @@ class Observer:
         # The lease's id is a column alone, and a mark is in the payload too, whoever writes the row.
         payload = {} if authorization is None else json.loads(authorization["payload"])
         assert "lease_id" not in payload, name
+        # Nothing that ends or replays a request changes how its prices are told.
+        assert authorization is None or payload.get("candidate_tariffs") == self._initial_payload.get("candidate_tariffs"), name
         assert authorization is None or payload.get("lease_mark", "none") == (authorization.get("lease_mark") or "none"), name
         self.steps.append((name, {
             **_response(response),
