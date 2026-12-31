@@ -136,13 +136,17 @@ def test_each_kind_is_what_it_is_called() -> None:
     assert len(long["system"][0]["text"]) > 6000 and long["system"] == again["system"] and long["messages"] != again["messages"]
     assert bake.body("chat", "a/b", "cut_off", True, 0)["max_tokens"] == bake.body("responses", "a/b", "cut_off", True, 0)["max_output_tokens"] == 24
     assert ask("cut_off")["max_tokens"] == 24 and "page" in ask("cut_off")["messages"][0]["content"]
-    assert {ask(shape)["max_tokens"] for shape in bake.SHAPES if shape != "cut_off"} == {400}
+    for route, most in (("chat", "max_tokens"), ("responses", "max_output_tokens"), ("messages", "max_tokens")):
+        shapes = [shape for shape in bake.SHAPES if shape != "cut_off" and (route == "messages" or shape != "picture_result")]
+        assert {bake.body(route, "a/b", shape, False, 0)[most] for shape in shapes} == {400}
     assert "weather" in ask("tool")["messages"][0]["content"] and len(ask("tool")["messages"]) == 1
     for route, tool in (("chat", ("function", "parameters")), ("responses", ("strict", "parameters")), ("messages", ("name", "input_schema"))):
         [given] = bake.body(route, "a/b", "tool", False, 0)["tools"]
         assert tool[0] in given and tool[1] in given.get("function", given)
     assert [message["role"] for message in ask("turns")["messages"]] == ["user", "assistant", "user"]
-    assert [message["role"] for message in bake.body("chat", "a/b", "turns", False, 0)["messages"]] == ["system", "user", "assistant", "user"]
+    assert [(message["role"], message["content"]) for message in bake.body("chat", "a/b", "turns", False, 0)["messages"]] == [
+        ("system", "Be brief."), *((role, [{"type": "text", "text": text}]) for role, text in (
+            ("user", "Name one tree, and nothing else."), ("assistant", "Done."), ("user", "And another.")))]
 
 
 @pytest.mark.parametrize("route", ["chat", "responses", "messages"])
@@ -410,7 +414,7 @@ def test_each_turn_is_sent_as_it_is() -> None:
     assert service.asked == [(route, stream, bake.body(route, name, shape, stream, n))
                              for n, (route, name, shape, stream) in enumerate(turns)]
     assert [body["model"] for _, _, body in service.asked] == ["a/b", "c/d", "a/b"]
-    assert counts["answered chat tool streamed"] == counts["answered responses cut_off streamed"] == 1
+    assert counts["answered chat tool streamed"] == counts["answered responses cut_off streamed"] == 1 and counts["microdollars"] == 30
 
 
 def test_the_time_ends_a_wait_too() -> None:
@@ -423,6 +427,19 @@ def test_two_never_start_closer_than_every() -> None:
     service = Service(takes=[9.99, 0.1, 12.0, 0.1, 0.1])
     service.run(seconds=32.0)
     assert service.starts == [0, 9.99, 14.99, 26.99, 31.99]
+
+
+def test_the_next_one_waits_as_long_as_the_gateway_asks() -> None:
+    """From the answer on, and for that one alone. The time still ends the run."""
+    fine = bake.Reply(200, True, 10)
+    service = Service(replies=iter([bake.Reply(429, False, None, "rate_limited", wait=60), fine, bake.Reply(503, False, None, wait=2), fine, fine]))
+    counts, well = service.run(seconds=80.0)
+    assert service.starts == [0, 61, 66, 71, 76] and well and counts["sent"] == 5
+    assert service.lines == ["not answered: messages short whole a/b status 429 rate_limited (wait 60 seconds)",
+                             "not answered: messages short whole a/b status 503 (wait 2 seconds)"]
+    long = Service(replies=itertools.repeat(bake.Reply(429, False, None, wait=86_400)))
+    counts, well = long.run(seconds=80.0)
+    assert long.starts == [0] and long.now == 180 and well and counts["sent"] == 1
 
 
 def test_what_it_takes_to_choose_a_request_moves_no_start() -> None:
@@ -686,6 +703,25 @@ def test_a_stream_is_read_to_its_end(send: Callable[..., Any], route: str) -> No
 def test_a_redirect_is_not_followed(send: Callable[..., Any], status: int) -> None:
     wire = Wire(answer(b"", status, "Location: https://elsewhere.example/v1/messages"))
     assert send(wire) == bake.Reply(status, False, None) and wire.sent.count(b"POST") == len(wire.opened) == 1
+
+
+@pytest.mark.parametrize(("said", "wait"), [
+    ("60", 60), ("1", 1), ("0", 0), ("9999999", 9_999_999), ("12345678", 0), ("", 0), ("-1", 0), ("1.5", 0), ("60 seconds", 0),
+    ("Wed, 21 Oct 2026 07:28:00 GMT", 0),
+])
+@pytest.mark.parametrize("status", [429, 503])
+def test_how_long_the_gateway_asks_to_wait(send: Callable[..., Any], status: int, said: str, wait: int) -> None:
+    refusal = b'{"error": {"type": "rate_limited"}}'
+    assert send(Wire(answer(refusal, status, f"Retry-After: {said}"))) == bake.Reply(status, False, None, "rate_limited", wait)
+    # What follows the headers can be lost, and they have said it.
+    assert send(Wire(answer(b"", status, f"Retry-After: {said}", "Content-Length: 9", length=False), ConnectionResetError())).wait == wait
+    assert send(Wire(answer(refusal, status))) == bake.Reply(status, False, None, "rate_limited", 0)
+
+
+def test_one_too_deep_to_read_keeps_what_was_said_of_the_cost(send: Callable[..., Any]) -> None:
+    deep = "[" * 200_000
+    assert send(Wire(answer((stream(DELTA, done=False) + f"data: {deep}\n\n").encode())), stream=True) == bake.Reply(200, False, 12)
+    assert send(Wire(answer(deep.encode(), 400))) == bake.Reply(400, False, None)
 
 
 @pytest.mark.parametrize("failed", [b"", TimeoutError(KEY), ConnectionResetError()])

@@ -55,6 +55,7 @@ _THINGS = ("tree", "river", "metal", "bird", "city", "spice", "planet", "tool", 
 _WEATHER = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
 _KEY = re.compile(r"[\x21-\x7e]{8,512}")
 _ERROR_TYPE = re.compile(r"[a-z_]{1,60}")
+_SECONDS = re.compile("[0-9]{1,7}")  # the one form of Retry-After that the gateway sends
 
 
 def picture(side: int = 32) -> str:
@@ -192,6 +193,7 @@ class Reply(NamedTuple):
     whole: bool  # answered to its end, or to the most tokens that it asked for
     cost: int | None  # in microdollars; None: it doesn't say
     error: str = ""  # the type of a refusal
+    wait: int = 0  # the seconds that it asks to wait before the next one
 
 
 def _charge(event: Any) -> int | None:
@@ -250,7 +252,7 @@ def _event(text: str) -> dict[str, Any] | None:
     """An event, or None for [DONE] and for what is none."""
     try:
         event = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return event if isinstance(event, dict) else None
 
@@ -301,14 +303,14 @@ def run(
             sleep(min(due, over) - now)
         if now >= over:
             break
-        due = now + every
         reply = send(route, stream, request)
+        due = max(now + every, clock() + reply.wait) if reply.wait else now + every
         kind = f"{route} {shape} {'streamed' if stream else 'whole'}"
         counts["sent"] += 1
         counts[f"status {reply.status}"] += 1
         if reply.cost is not None:
             counts["microdollars"] += reply.cost
-        elif not 400 <= reply.status < 500:  # which the gateway answers before it holds or bills anything
+        elif not 400 <= reply.status < 500:  # which the gateway bills nothing for
             counts["no cost told"] += 1
         if reply.whole:
             counts["answered"] += 1
@@ -316,7 +318,8 @@ def run(
             refused = 0
         else:
             refused += 1
-            say(f"not answered: {kind} {model} status {reply.status} {reply.error}".rstrip())
+            asked = f" (wait {reply.wait} seconds)" if reply.wait else ""
+            say(f"not answered: {kind} {model} status {reply.status} {reply.error}".rstrip() + asked)
         if counts["sent"] % 100 == 0:
             say(f"{counts['sent']} sent, {counts['answered']} answered, {counts['microdollars'] / 1e6:.4f} dollars")
         if refused == REFUSED_IN_A_ROW or counts["no cost told"] == UNTOLD:
@@ -336,11 +339,12 @@ def _late(*_: Any) -> None:
 def sender(key: str) -> Callable[[str, bool, dict[str, Any]], Reply]:
     """Posts to HOST and nowhere else: http.client follows no redirect. One call
     of it can wait many times (addresses, a handshake, headers, chunks), so an
-    alarm, and no timeout of a single wait, holds a request to its time."""
+    alarm, and no timeout of a single wait, holds a request to its time. (Only the
+    system's search for the host's address can hold the alarm up.)"""
     signal.signal(signal.SIGALRM, _late)
 
     def send(route: str, stream: bool, request: dict[str, Any]) -> Reply:
-        text, status = b"", 0
+        text, status, wait = b"", 0, ""
         try:
             try:
                 signal.setitimer(signal.ITIMER_REAL, ANSWER_SECONDS)
@@ -349,14 +353,15 @@ def sender(key: str) -> Callable[[str, bool, dict[str, Any]], Reply]:
                         "Authorization": f"Bearer {key}", "Content-Type": "application/json", "anthropic-version": "2023-06-01",
                         "X-Title": "TrustedRouter bake traffic"})
                     answer = connection.getresponse()
-                    status = answer.status
+                    status, wait = answer.status, answer.getheader("Retry-After", "")
                     while more := answer.read1(65536):
                         text += more
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
         except (Late, OSError, http.client.HTTPException):
             pass  # what came of it is read all the same: it may say what it cost
-        return read(route, stream, status, text.decode(errors="replace"))
+        reply = read(route, stream, status, text.decode(errors="replace"))
+        return reply._replace(wait=int(wait)) if _SECONDS.fullmatch(wait) else reply
 
     return send
 

@@ -3016,8 +3016,8 @@ WORKSPACE` exits 3 and says enabled) and whose requests get a ticket. Send a few
 first, and go on only when their authorizations' rows give the step's own reason
 (`stage_d_reason`) and their settles come by `async-v1`. The reason is
 `leased_messages` for every Claude-style request, and `leased_not_streaming` for
-the chat and Responses requests that don't stream. The script streams every
-second kind on those two routes as well. Such a request belongs to no step here:
+the chat and Responses requests that don't stream. The script sends each kind on
+those two routes streamed as well. Such a request belongs to no step here:
 leave it out when you look for the step's reason, and it adds nothing to the
 step's thousand. It isn't left out of anything else: the closing looks at every
 settle, and a difference or a failure of a streamed one counts against the size
@@ -3032,7 +3032,9 @@ Name models that answer on every route that is named. The script leaves out what
 a model's catalog entry doesn't take (pictures, tools), but the catalog doesn't
 say which routes a model answers on, and a request that the gateway refuses
 costs nothing and adds nothing. The script names each request without a whole
-answer and says every hundred requests how it goes. It stops at the time, or once
+answer and says every hundred requests how it goes. When the gateway asks it to
+wait (`Retry-After`), it waits so long before the next one, or until its time is
+over. It stops at the time, or once
 the replies say that they cost `--most-dollars` together. It also stops, with exit
 code 1, after eight in a row without a whole answer, or five in all that don't
 say what they cost. A refusal with a 4xx is not one of the five: it costs
@@ -3066,8 +3068,9 @@ whenever the last line has a `no cost told`, also after a run that ended with 0.
   request. That makes a gap unlikely and proves nothing: no log says that every
   process has written all that it counted, a process that ended badly never does
   (`fastpath-terminal-counts.md`, "Each of the following is a limit on the
-  evidence"), and of the requests' own log lines only a tenth is kept. A kind
-  that was missed so is one that turns up after S, and is treated as above.
+  evidence"), and of the log lines of fast requests that went well only a tenth
+  is kept. A kind that was missed so is one that turns up after S, and is treated
+  as above.
 - *The kinds that are read are those of the settles that Python saw.* While the
   edge only compares, that is every one of a step. Once the edge answers the step
   it is a sample: the hundredth that stays Python's, and besides it the settles
@@ -3077,8 +3080,9 @@ whenever the last line has a `no cost told`, also after a run that ended with 0.
   compares.
 - *It is in the statistics like a customer's.* The title that it sends
   (`TrustedRouter bake traffic`) keeps it out of nothing: its answers count for
-  the providers' speed and success, and its tokens for the models. Look at those
-  numbers with that in mind while it runs.
+  the providers' success, for their speed as well where the settle says how long
+  the request took, and its tokens for the models. Look at those numbers with
+  that in mind while it runs.
 - *A picture on a Claude-style request* needs a gateway that passes it on.
   Take `--without picture,picture_result` out once every gateway in use does.
 
