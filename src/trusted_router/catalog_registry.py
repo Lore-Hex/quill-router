@@ -1977,9 +1977,14 @@ def _archive_retired_catalog_rows() -> None:
     start: a reader that fails on one leaves its routes unarchived."""
     before_any = datetime.min.replace(tzinfo=UTC)
     refused = set(_REFUSED_UNPRICED_ROWS)
+    # The first to have a route keeps it. A manifest outranks the snapshot, but not
+    # with a row on hold: a route of that name was then sold from the snapshot.
     readers: tuple[Callable[[], tuple[dict[str, Model], dict[str, ModelEndpoint]]], ...] = (
-        lambda: _supplemental_provider_models_and_endpoints(at=before_any, ended_by=CATALOG_RESOLVED_AT),
+        lambda: _supplemental_provider_models_and_endpoints(
+            at=before_any, ended_by=CATALOG_RESOLVED_AT, ended_held=False),
         lambda: _ingested_models_and_endpoints(at=before_any),
+        lambda: _supplemental_provider_models_and_endpoints(
+            at=before_any, ended_by=CATALOG_RESOLVED_AT, ended_held=True),
         _retired_rerank_routes,
     )
     for read in readers:
@@ -2063,11 +2068,13 @@ for _proxy_id, _backing_id in PRIVATE_PROXY_MODEL_TARGETS.items():
 consolidate_model_routes(MODELS, MODEL_ENDPOINTS)
 # Requests were authorized on those copies too, so a retired route keeps its own.
 for _model, _endpoint_row in tuple(HELD_CHAT_SETTLEMENT_ROUTES.values()):
-    if (_target := MODEL_LISTING_ALIASES.get(_model.id)) is not None:
-        _archive_retired({_target: replace(_model, id=_target)}, {
-            (_identity := f"{_target}@{_endpoint_row.id.rpartition('@')[2]}"):
-            replace(_endpoint_row, id=_identity, model_id=_target),
-        })
+    if (_target := MODEL_LISTING_ALIASES.get(_model.id)) is not None and provider_model_retired(
+        _endpoint_row.provider, _endpoint_row.model_id, _endpoint_row.upstream_id, at=CATALOG_RESOLVED_AT,
+    ):
+        _identity = f"{_target}@{_endpoint_row.id.rpartition('@')[2]}"
+        HELD_CHAT_SETTLEMENT_ROUTES.setdefault(_identity, (
+            replace(_model, id=_target), replace(_endpoint_row, id=_identity, model_id=_target),
+        ))
 
 
 def _has_confidential_route(model_id: str) -> bool:

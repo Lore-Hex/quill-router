@@ -1337,10 +1337,19 @@ def _decision_row_as_sold(row: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _as_before_retirement(provider_slug: str, row: dict[str, Any], *, ended_by: datetime) -> dict[str, Any] | None:
+def _as_before_retirement(
+    provider_slug: str, row: dict[str, Any], *, ended_by: datetime, held: bool | None = None,
+) -> dict[str, Any] | None:
     """A manifest row whose route had retired by then, as it was while sold, else
     None. Its provider delists it soon after the date, which changes no price
-    that it was sold at. A row that the parsers would raise on is left out."""
+    that it was sold at. A row that the parsers would raise on is left out.
+
+    held, unless None, takes only the rows on hold for another reason than that
+    delisting (True), or only the others (False)."""
+    if held is not None and held is not (
+        row.get("routable") is False and row.get("routable_reason") != "delisted-upstream"
+    ):
+        return None
     model_id = row.get("id")
     if not isinstance(model_id, str) or not isinstance(row.get("endpoints"), list) or not _numbers_are_readable(row):
         return None
@@ -1351,12 +1360,14 @@ def _as_before_retirement(provider_slug: str, row: dict[str, Any], *, ended_by: 
 
 def _supplemental_provider_models_and_endpoints(
     *, at: datetime | None = None, held_decisions_only: bool = False, ended_by: datetime | None = None,
+    ended_held: bool | None = None,
     delisted: dict[str, tuple[Model, ModelEndpoint]] | None = None,
     held: dict[str, tuple[Model, ModelEndpoint]] | None = None,
 ) -> tuple[
     dict[str, Model], dict[str, ModelEndpoint]
 ]:
-    """With ended_by, only the routes that had retired by then, as they were sold.
+    """With ended_by, only the routes that had retired by then, as they were sold
+    (ended_held: see _as_before_retirement).
 
     Read provider-native model manifests for providers whose live API
     lists more routes than OpenRouter's endpoint feed. These manifests
@@ -1505,7 +1516,7 @@ def _supplemental_provider_models_and_endpoints(
             if not isinstance(raw_model, dict):
                 continue
             if ended_by is not None:
-                raw_model = _as_before_retirement(provider_slug, raw_model, ended_by=ended_by)
+                raw_model = _as_before_retirement(provider_slug, raw_model, ended_by=ended_by, held=ended_held)
                 if raw_model is None:
                     continue
             if held_decisions_only:

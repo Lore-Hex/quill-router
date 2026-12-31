@@ -3860,6 +3860,12 @@ def _new_gateway_authorization_id() -> str:
     return f"gwa-{uuid.uuid4().hex}"
 
 
+def _route_has_retired(provider: str, model_id: str, upstream_id: str | None = None) -> bool:
+    """Whether the route has retired, under its own ID or one that it is listed for."""
+    aliases = (alias for alias, target in MODEL_LISTING_ALIASES.items() if target == model_id)
+    return any(provider_model_retired(provider, each, upstream_id) for each in (model_id, *aliases))
+
+
 def _authorization_endpoint_candidates(
     authorization: Any,
     fallback: list[tuple[Model, ModelEndpoint]],
@@ -3907,12 +3913,7 @@ def _authorization_endpoint_candidates(
             continue
         if endpoint is None:
             named = endpoint_provider_and_model(endpoint_id)
-            # A listing alias's retirement can name only the ID it stands for.
-            retired = retired or (named is not None and any(
-                provider_model_retired(named[0], model_id) for model_id in (
-                    named[1], *(alias for alias, target in MODEL_LISTING_ALIASES.items() if target == named[1]),
-                )
-            ))
+            retired = retired or (named is not None and _route_has_retired(*named))
             continue
         # A retired id can stand for a route with an id of its own. The
         # authorization does not hold that one.
@@ -3920,7 +3921,7 @@ def _authorization_endpoint_candidates(
             continue
         # A replay hands out routes to call. The provider no longer answers on one
         # that has retired, though a process started before that still lists it.
-        if provider_model_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id):
+        if _route_has_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id):
             retired = True
             continue
         # A replay never restores a route the request's privacy floor now

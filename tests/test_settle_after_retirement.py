@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from tests.test_settle_endpoint_missing_here import (
 )
 from tests.test_settle_held_chat_routes import _freeze_prices
 from trusted_router import catalog, catalog_ingest, catalog_registry, provider_lifecycle
+from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.provider_lifecycle import latest_scheduled_cutover
 from trusted_router.stage_d import tariffs
 from trusted_router.storage import STORE
@@ -140,6 +142,38 @@ def test_a_decision_route_keeps_the_price_its_hold_preserved(
     assert kept[0] == kept[1] and set(kept[0]) == {f"{model}@{provider}/prepaid"}
 
 
+@pytest.mark.parametrize(("change", "price"), [
+    ({}, 1), ({"routable": False, "routable_reason": "delisted-upstream"}, 1),
+    ({"routable": False, "routable_reason": "provider-canary-failed"}, 2),
+])
+def test_the_price_kept_is_of_the_source_that_sold_the_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: dict[str, Any], price: int,
+) -> None:
+    """The snapshot, when the manifest's own row was on hold."""
+    _serve(monkeypatch, tmp_path)
+    manifest, snapshot = _priced(1), _priced(2)
+    _retire(monkeypatch)
+
+    def manifests(*, ended_held: bool, ended_by: datetime, **_: Any) -> Any:
+        row = catalog_ingest._as_before_retirement(
+            "lyceum", {**LYCEUM_ROW, **change}, ended_by=ended_by, held=ended_held)
+        return manifest if row else ({}, {})
+
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
+    monkeypatch.setattr(catalog_registry, "_supplemental_provider_models_and_endpoints", manifests)
+    monkeypatch.setattr(catalog_registry, "_ingested_models_and_endpoints", lambda **_: snapshot)
+    catalog_registry._archive_retired_catalog_rows()
+    kept = catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES[LYCEUM_ENDPOINT][1]
+    assert kept.prompt_price_microdollars_per_million_tokens == price
+
+
+def _priced(rate: int) -> tuple[dict[str, Model], dict[str, ModelEndpoint]]:
+    model = catalog.MODELS[LYCEUM_MODEL]
+    endpoint = catalog.MODEL_ENDPOINTS[LYCEUM_ENDPOINT]
+    return {LYCEUM_MODEL: model}, {
+        LYCEUM_ENDPOINT: replace(endpoint, prompt_price_microdollars_per_million_tokens=rate)}
+
+
 @pytest.mark.parametrize("fails", [
     "_supplemental_provider_models_and_endpoints", "_ingested_models_and_endpoints", "_rerank_models",
 ])
@@ -154,11 +188,12 @@ def test_a_row_that_no_reader_can_read_never_stops_a_start(
     monkeypatch.setattr(catalog_registry, fails, broken)
     catalog_registry._archive_retired_catalog_rows()
     assert catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES  # what the other readers found
-    assert [record.message for record in caplog.records] == ["catalog.retired_routes_not_archived"]
+    assert {record.message for record in caplog.records} == {"catalog.retired_routes_not_archived"}
 
 
+@pytest.mark.parametrize("listed", [False, True])
 def test_an_alias_of_a_retired_route_lets_no_replacement_in(
-    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, listed: bool,
 ) -> None:
     from trusted_router.routes.internal import gateway
 
@@ -172,8 +207,13 @@ def test_an_alias_of_a_retired_route_lets_no_replacement_in(
         provider="nebius", model_ids=frozenset({"moonshotai/Kimi-K2.6"}), upstream_ids=frozenset(),
         effective_at=catalog_registry.CATALOG_RESOLVED_AT - timedelta(seconds=1),
     ),))
-    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, gone, raising=False)
     monkeypatch.setattr(stored, "candidate_endpoint_ids", [gone])
+    if listed:  # by a process that started before the date
+        monkeypatch.setitem(catalog.MODEL_ENDPOINTS, gone, replace(
+            catalog.MODEL_ENDPOINTS[LYCEUM_ENDPOINT], id=gone, model_id="moonshotai/kimi-k2.6",
+            provider="nebius", upstream_id="unnamed"))
+    else:
+        monkeypatch.delitem(catalog.MODEL_ENDPOINTS, gone, raising=False)
     monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
     offered = [(catalog.MODELS[LYCEUM_MODEL], catalog.MODEL_ENDPOINTS[LYCEUM_ENDPOINT])]
     with pytest.raises(HTTPException) as refused:
