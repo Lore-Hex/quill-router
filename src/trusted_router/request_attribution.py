@@ -64,7 +64,7 @@ def validate_request_attribution(
     user = _bounded_string(user, "user", MAX_USER_CHARS)
     session_id = _bounded_string(session_id, "session_id", MAX_SESSION_CHARS)
     app = _bounded_string(app, "app title", MAX_APP_CHARS)
-    http_referer = _valid_referer(http_referer)
+    http_referer = valid_referer(http_referer)
     categories = _valid_categories(app_categories)
     trace = _valid_trace(trace)
     if app is None and http_referer is not None:
@@ -87,7 +87,7 @@ def _bounded_string(value: str | None, field: str, limit: int) -> str | None:
     return value
 
 
-def _valid_referer(value: str | None) -> str | None:
+def valid_referer(value: str | None) -> str | None:
     value = _bounded_string(value, "HTTP-Referer", MAX_REFERER_CHARS)
     if value is None:
         return None

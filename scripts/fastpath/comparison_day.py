@@ -299,7 +299,7 @@ SETTLE_READ_REASONS = frozenset({
     "snapshot_hash", "excluded", "decide_off", "price", "usage", "ticket_expired", "ticket_epoch", "journal_region",
 })
 SETTLE_COMPOSE_REASONS = frozenset({
-    "not_marked", "settled", "not_as_written", "not_the_tickets", "not_let_in", "no_provider_name", "unrecordable",
+    "not_marked", "settled", "not_as_written", "not_the_tickets", "not_let_in", "monitors", "no_provider_name", "unrecordable",
     "record_too_large", "not_taken", "no_row",
 })
 SETTLE_HELD_BACK_WORDS = frozenset({

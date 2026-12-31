@@ -2781,6 +2781,38 @@ func TestSettleHasOneEndInEveryWayARequestEnds(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("logs contain nothing that a settle says of its request", func(t *testing.T) {
+		says := settleVectorNamed(t, "activity_whole")
+		private := []string{"Example App", "tool_calls", "user-7", "session-7", "app.example", "cli-agent",
+			"openai-python", "cpython", "read_timeout"}
+		for _, word := range private {
+			if !strings.Contains(says.Body, word) {
+				t.Fatalf("the case doesn't say %q", word)
+			}
+		}
+		// One that the edge takes, and one that it doesn't, which goes to the router.
+		wrong := strings.Replace(says.Body, "https://app.example", "a line of app.example", 1)
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, says, nil, nil, nil)
+			h.post(t, says.Body, nil)
+			h.post(t, wrong, nil)
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if len(ended) != 2 {
+				t.Fatalf("got %d ended", len(ended))
+			}
+			if _, reason := asyncsettle.Read([]byte(wrong), says.Rules.toAsyncRules(), says.Now); reason != asyncsettle.ReasonBody {
+				t.Fatalf("the wrong one is read as %q", reason)
+			}
+			all := h.logs.all()
+			for _, word := range private {
+				if strings.Contains(all, word) {
+					t.Errorf("%q appeared in logs: %s", word, all)
+				}
+			}
+		})
+	})
 }
 
 func TestSettlePassThroughMatchesSettlesNil(t *testing.T) {

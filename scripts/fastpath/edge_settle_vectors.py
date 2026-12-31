@@ -2275,14 +2275,14 @@ def _activity_cases() -> list[dict[str, Any]]:
         "client": client,
     }
     lowest = {
-        **least, "elapsed_ms": 1, "first_token_ms": 1, "user": "", "session_id": "", "http_referer": "",
+        **least, "elapsed_ms": 1, "first_token_ms": 1, "user": "", "session_id": "", "http_referer": "http://a",
         "app_categories": [],
         "client": {"attempt": 0, "prev_elapsed_ms": 0, "since_first_ms": 0, "timeout_ms": 1, "stream": False, "failover_used": False},
     }
     highest = {
         **least, "app": "\U0001f600\u00e9\n\"\\" * 24, "finish_reason": "~" * 64, "elapsed_ms": 86_400_000,
         "first_token_ms": 86_400_000, "user": "\U0001f600" * 256, "session_id": "s" + "\u2028" * 254 + "s",
-        "http_referer": "https://app.example/" + "\u00e9" * 2_028, "app_categories": ["a" * 30, "b" * 30],
+        "http_referer": "https://app.example/" + "~" * 2_028, "app_categories": ["a" * 30, "b" * 30],
     }
     ends_at_midnight = "2026-10-14T23:59:59.999500Z"
     snapshot = _billing_snapshot([BASE_ENDPOINT])
@@ -2295,6 +2295,8 @@ def _activity_cases() -> list[dict[str, Any]]:
         ("highest", highest, {}, {}),
         ("nothing_written", whole, {"raw_usage": {"input_tokens": 100, "output_tokens": 0}}, {}),
         ("past_midnight", {**whole, "elapsed_ms": 1_001}, {}, {"created_at": ends_at_midnight}),
+        # Past the last time that Python holds the row keeps its own.
+        ("past_all_time", {**least, "elapsed_ms": 86_400_000}, {}, {"created_at": "9999-12-31T12:00:00Z"}),
         ("not_streaming", whole, {"streamed": False}, {}),
         ("responses", {**least, "finish_reason": "stop"}, {"route_type": "responses"}, {}),
         # The authorization keeps its own request id, and the settle's rows have the settle's.

@@ -86,6 +86,16 @@ func TestActivityThatGoesToTheRouter(t *testing.T) {
 		"a client's number is -0":     `,"client":{"attempt":-0}`,
 		"a client's v is 1.0":         `,"client":{"v":1.0}`,
 		"space around a client's own": `,"client":{"runtime":" node/20 "}`,
+		"an address with a name":      `,"http_referer":"https://user:word@app.example/"`,
+		"an address in capitals":      `,"http_referer":"HTTPS://app.example/"`,
+		"an address in numbers":       `,"http_referer":"https://[2001:db8::1]/"`,
+		"a host with a wide letter":   `,"http_referer":"https://b\u00fccher.example/"`,
+		"a page with a wide letter":   `,"http_referer":"https://app.example/\u00e9"`,
+		"a page with a space":         `,"http_referer":"https://app.example/a line"`,
+		"a line behind an address":    `,"http_referer":"https://app.example/\n"`,
+		"a host that begins wrong":    `,"http_referer":"https://.app.example/"`,
+		"no number of a port":         `,"http_referer":"https://app.example:/"`,
+		"a port that begins with 0":   `,"http_referer":"https://app.example:080/"`,
 	} {
 		if _, ok := readActivity([]byte(least + more + `}`)); ok {
 			t.Errorf("%s: taken", name)
@@ -97,6 +107,16 @@ func TestActivityThatGoesToTheRouter(t *testing.T) {
 	} {
 		if _, ok := readActivity([]byte(strings.Replace(least, "Example App", app, 1) + `}`)); ok {
 			t.Errorf("an app, %s: taken", name)
+		}
+	}
+	for _, port := range []string{"1", "9999", "10000", "65535"} {
+		if _, ok := readActivity([]byte(least + `,"http_referer":"https://app.example:` + port + `/"}`)); !ok {
+			t.Errorf("port %s: not taken", port)
+		}
+	}
+	for _, port := range []string{"0", "65536", "99999", "100000"} {
+		if _, ok := readActivity([]byte(least + `,"http_referer":"https://app.example:` + port + `/"}`)); ok {
+			t.Errorf("port %s: taken", port)
 		}
 	}
 	if _, ok := readActivity([]byte(strings.Replace(least, "Example App", `A\u2028 \n\u001fp`, 1) + `}`)); !ok {

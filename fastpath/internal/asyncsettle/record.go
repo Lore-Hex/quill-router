@@ -218,6 +218,9 @@ func composeWithStats(s *Settle, row store.SettleRow, provider string, stats *re
 	if !letIn(s, open) {
 		return nil, ReasonNotLetIn
 	}
+	if s.Activity != nil && slices.Contains(open.tags, pyjson.Member{Key: "purpose", Value: "synthetic_monitoring"}) {
+		return nil, ReasonMonitors
+	}
 	if provider == "" || !utf8.ValidString(provider) {
 		return nil, ReasonNoProviderName
 	}
@@ -866,7 +869,9 @@ func validUsage(u billingv1.NormalizedUsage) bool {
 func endedWith(s *Settle, row store.SettleRow, open openRow) (openRow, string) {
 	at := row.CreatedAt.UTC()
 	if s.Activity != nil {
-		at = at.Add(time.Duration(s.Activity.ElapsedMS) * time.Millisecond)
+		if ended := at.Add(time.Duration(s.Activity.ElapsedMS) * time.Millisecond); ended.Year() <= 9999 {
+			at = ended // Python's times end there, and it then keeps the row's own
+		}
 		// An authorization without a request id takes its generation's.
 		if id := s.Activity.GatewayRequestID; id != nil && !open.hasGatewayRequestID {
 			open.gatewayRequestID, open.hasGatewayRequestID = *id, true

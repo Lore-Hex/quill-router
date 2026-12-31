@@ -608,12 +608,23 @@ def _activity_cases(good_body: dict[str, Any], rules: dict[str, Any]) -> list[di
     # Each bound, from inside and from outside. A character is one, whatever it takes in bytes.
     wide = "\U0001f600"
     for member, least, most in (
-        ("app", 1, 120), ("user", 0, 256), ("session_id", 0, 256), ("http_referer", 0, 2_048),
+        ("app", 1, 120), ("user", 0, 256), ("session_id", 0, 256),
     ):
         case(f"activity_{member}_shortest", {**LEAST_ACTIVITY, member: "a" * least})
         case(f"activity_{member}_longest", {**LEAST_ACTIVITY, member: wide * most})
         case(f"refuse_activity_{member}_too_long", {**LEAST_ACTIVITY, member: "a" * (most + 1)}, "parse")
         case(f"refuse_activity_{member}_number", {**LEAST_ACTIVITY, member: 7}, "parse")
+    page = "https://app.example/"
+    for name, address in (
+        ("shortest", "http://a"), ("longest", page + "~" * (2_048 - len(page))), ("port", "https://app.example:8443/a?b=c#d"),
+    ):
+        case(f"activity_http_referer_{name}", {**LEAST_ACTIVITY, "http_referer": address})
+    for name, address in (
+        ("too_long", page + "~" * (2_049 - len(page))), ("number", 7), ("empty", ""), ("words", "a line of a letter"),
+        ("no_scheme", "app.example/chat"), ("other_scheme", "ftp://app.example/chat"), ("no_host", "https:///chat"),
+        ("high_port", "https://app.example:65536/"),
+    ):
+        case(f"refuse_activity_http_referer_{name}", {**LEAST_ACTIVITY, "http_referer": address}, "parse")
     case("refuse_activity_app_empty", {**LEAST_ACTIVITY, "app": ""}, "parse")
     case("activity_finish_reason_longest", {**LEAST_ACTIVITY, "finish_reason": "!" * 32 + "~" * 32})
     for name, reason in (
@@ -653,7 +664,8 @@ def _activity_cases(good_body: dict[str, Any], rules: dict[str, Any]) -> list[di
 
     client("activity_client_empty")
     client("refuse_activity_client_unknown_member", "parse", ip="203.0.113.9")
-    client("refuse_activity_client_v_two", "parse", v=2)
+    for name, version in (("two", 2), ("float", 1.0), ("bool", True)):
+        client(f"refuse_activity_client_v_{name}", "parse", v=version)
     for name, value in (("list", []), ("text", "tr-py")):
         case(f"refuse_activity_client_{name}", {**LEAST_ACTIVITY, "client": value}, "parse")
     for member in words:

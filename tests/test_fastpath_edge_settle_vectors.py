@@ -190,6 +190,7 @@ REQUIRED_CASES: frozenset[str] = frozenset(
         "activity_highest",
         "activity_nothing_written",
         "activity_past_midnight",
+        "activity_past_all_time",
         "activity_not_streaming",
         "activity_responses", "activity_other_request_id",
         "activity_fastest",

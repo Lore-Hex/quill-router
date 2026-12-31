@@ -501,6 +501,40 @@ def test_synchronous_winner_before_memory_writer(env, ram, monkeypatch, caplog, 
     assert memory_commit_outcomes(caplog) == ['reservation_not_open']
 
 
+SAID = {'v': 1, 'app': 'Example App', 'finish_reason': 'length', 'elapsed_ms': 1_234}
+SAID_AGAIN = {'v': 1, 'app': 'Another App', 'finish_reason': 'stop', 'elapsed_ms': 9}
+
+
+@pytest.mark.parametrize('different', [False, True])
+@pytest.mark.parametrize(('first', 'again'), [(SAID, SAID_AGAIN), (SAID, None), (None, SAID_AGAIN)])
+def test_a_synchronous_retry_keeps_what_the_accepted_settle_said(
+        env, ram, monkeypatch, caplog, first, again, different):
+    """The accepted settle is known here before its row is written, so a retry of
+    it is the first, whatever it says of its request. One with another charge is
+    another settle, which wins with all that it says."""
+    def with_activity(body, activity):
+        return {**body, 'activity': activity} if activity is not None else body
+
+    body, writer, clock = ram
+    retry = different_valid_payload(env, body) if different else body
+    caplog.set_level(logging.INFO, logger=memory.logger.name)
+    assert call(env, with_activity(body, first)).status_code == 202
+    assert call(env, with_activity(retry, again), synchronous=True).status_code == 200
+
+    def app():
+        store = env[0]
+        row = store.get_gateway_authorization(body['terminal']['authorization_id'])
+        return store.get_generation(row.finalized_generation_id).app
+
+    kept = (again if different else first) or {'app': 'TrustedRouter Gateway'}
+    assert app() == kept['app']
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once() and not writer.index
+    assert memory_commit_outcomes(caplog) == ['reservation_not_open']
+    assert_settled_once(env, retry)
+    assert app() == kept['app']
+
+
 @pytest.mark.parametrize('retry_reason', ['expired', 'disabled'])
 def test_duplicate_survives_writer_eviction(env, ram, monkeypatch, caplog, retry_reason):
     body, writer, clock = ram

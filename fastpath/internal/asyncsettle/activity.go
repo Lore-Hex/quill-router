@@ -3,6 +3,7 @@ package asyncsettle
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,6 +33,9 @@ const (
 )
 
 var (
+	// refererForm is narrower than the router's rule, which reads an address as
+	// Python's urllib does: what it leaves out goes there.
+	refererForm      = regexp.MustCompile(`^https?://[A-Za-z0-9][A-Za-z0-9.-]*(?::([1-9][0-9]{0,4}))?(?:[/?#][!-~]*)?$`)
 	finishReasonForm = regexp.MustCompile(`^[!-~]{1,64}$`)
 	categoryForm     = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 	requestIDForm    = regexp.MustCompile(`^rlog_[0-9a-f]{32}$`)
@@ -104,6 +108,7 @@ func readActivity(raw []byte) (*Activity, bool) {
 			out.SessionID, ok = optionalText(value, 256)
 		case "http_referer":
 			out.HTTPReferer, ok = optionalText(value, 2048)
+			ok = ok && isAddress(*out.HTTPReferer)
 		case "gateway_request_id":
 			out.GatewayRequestID, ok = optionalText(value, 37)
 			ok = ok && requestIDForm.MatchString(*out.GatewayRequestID)
@@ -236,4 +241,14 @@ func isOneOf(word string, words []string) bool {
 		}
 	}
 	return false
+}
+
+// isAddress: text is a web address in refererForm, of a port that there is.
+func isAddress(text string) bool {
+	parts := refererForm.FindStringSubmatch(text)
+	if parts == nil {
+		return false
+	}
+	port, _ := strconv.Atoi("0" + parts[1]) // five digits at most
+	return port <= math.MaxUint16
 }

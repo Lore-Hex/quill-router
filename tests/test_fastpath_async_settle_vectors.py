@@ -227,7 +227,10 @@ ACTIVITY_CASES = frozenset(
         activity_user_longest refuse_activity_user_too_long refuse_activity_user_number
         activity_session_id_shortest activity_session_id_longest refuse_activity_session_id_too_long
         refuse_activity_session_id_number activity_http_referer_shortest activity_http_referer_longest
-        refuse_activity_http_referer_too_long refuse_activity_http_referer_number refuse_activity_app_empty
+        activity_http_referer_port refuse_activity_http_referer_too_long refuse_activity_http_referer_number
+        refuse_activity_http_referer_empty refuse_activity_http_referer_words refuse_activity_http_referer_no_scheme
+        refuse_activity_http_referer_other_scheme refuse_activity_http_referer_no_host refuse_activity_http_referer_high_port
+        refuse_activity_app_empty
         activity_finish_reason_longest refuse_activity_finish_reason_empty
         refuse_activity_finish_reason_too_long refuse_activity_finish_reason_space
         refuse_activity_finish_reason_not_ascii refuse_activity_finish_reason_line_end
@@ -253,7 +256,7 @@ ACTIVITY_CASES = frozenset(
         refuse_activity_app_categories_null refuse_activity_app_categories_line_end
         refuse_activity_unknown_member refuse_activity_null refuse_activity_list refuse_activity_text
         refuse_activity_empty activity_client_empty refuse_activity_client_unknown_member
-        refuse_activity_client_v_two refuse_activity_client_list refuse_activity_client_text
+        refuse_activity_client_v_two refuse_activity_client_v_float refuse_activity_client_v_bool refuse_activity_client_list refuse_activity_client_text
         refuse_activity_client_source_unknown refuse_activity_client_source_number
         refuse_activity_client_sdk_unknown refuse_activity_client_sdk_number
         refuse_activity_client_lang_unknown refuse_activity_client_lang_number

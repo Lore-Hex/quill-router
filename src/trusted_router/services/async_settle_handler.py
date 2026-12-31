@@ -190,7 +190,7 @@ def parse(raw: bytes) -> Input:
                      billing.RawUsage.model_validate(obj["raw_usage"]),
                      billing.parse_eligibility(json.dumps(obj["observed"])), obj["settlement_ticket"],
                      parse_activity(obj["activity"]) if "activity" in obj else None)
-    except (ValueError, TypeError, OverflowError) as exc:
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
         raise api_error(400, "Invalid async settlement snapshot", "bad_request") from exc
 
 
@@ -819,6 +819,11 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                     # one is not made: the gateway's older-wire copy settles
                     # it with the refill attached.
                     raise unavailable("refill_unattached")
+                kept = runtime.memory.get(row.authorization_id, kind) if runtime.memory is not None else None
+                if kept is not None and kept.payload_hash == row.payload_hash:
+                    # Accepted here and not yet in the outbox, which finish()
+                    # reads after this: what the first said of its request stays.
+                    row = replace(row, settle_body=kept.settle_body)
                 return finish_here(row)
             if not synchronous:
                 expected = claims.model_dump(mode="json")

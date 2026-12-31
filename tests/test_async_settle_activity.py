@@ -8,12 +8,16 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import logging
 from typing import Any
 
 import pytest
 from fastapi import HTTPException
 
 from tests.test_async_settle_handler import WIRE, _drain_async, call, env, prepare, row_for
+from trusted_router.routes.internal import gateway
+from trusted_router.schemas import GatewaySettleRequest
+from trusted_router.services import async_settle_handler as handler
 from trusted_router.storage_models import Generation
 
 __all__ = ["env"]
@@ -119,6 +123,96 @@ def test_a_wrong_one_refuses_the_settle_whole(env: Any, wrong: Any) -> None:
     assert refused.value.status_code == 400
     assert not db.settle_outbox
     assert call(env, body).status_code == 202
+
+
+def _older(**said: Any) -> dict[str, Any]:
+    """What the older wire's route keeps of a request."""
+    body = gateway._settle_body_with_safe_attribution(
+        GatewaySettleRequest(authorization_id="auth-v1", app="Example App", **said), "auth-v1")
+    return gateway._settle_body_with_safe_client_context(body, "auth-v1")
+
+
+@pytest.mark.parametrize(("address", "kept"), [
+    ("https://app.example/chat", True), ("HTTPS://App.Example", True), ("http://app.example:8443?a=b#c", True),
+    ("https://user:word@app.example/", True), ("https://[2001:db8::1]:8443/", True),
+    ("https://b\u00fccher.example/\u00e9", True), ("https://app.example/a line", True),
+    ("a line of a letter", False), ("", False), ("app.example/chat", False), ("ftp://app.example/", False),
+    ("javascript:alert(1)", False), ("https:///chat", False), ("https://", False), ("https://[2001:db8::1/", False),
+    ("https://app.example:65536/", False), ("https://app.example:port/", False),
+])
+def test_an_address_is_kept_as_the_older_wire_keeps_it(env: Any, address: str, kept: bool) -> None:
+    assert _older(http_referer=address).get("http_referer") == (address if kept else None)
+
+    body, _, _ = prepare(env)
+    said = {**body, "activity": {**ACTIVITY, "http_referer": address}}
+    if kept:
+        assert json.loads(row_for(env, said).settle_body)["http_referer"] == address
+    else:
+        with pytest.raises(HTTPException) as refused:
+            handler.parse(json.dumps(said).encode())
+        assert refused.value.status_code == 400
+
+
+def test_the_older_wire_keeps_the_same_client() -> None:
+    kept = _older(client=CLIENT, gateway_request_id=REQUEST_ID)
+    assert kept["client"] == CLIENT and kept["gateway_request_id"] == REQUEST_ID
+
+
+# As deep as Python reads and can't write again, and deeper than it reads.
+@pytest.mark.parametrize("depth", [900, 5_000, 200_000])
+def test_one_that_is_too_deep_is_refused_as_any_other(env: Any, depth: int) -> None:
+    body, _, _ = prepare(env)
+    said = json.dumps({**body, "activity": {**ACTIVITY, "client": "deep"}})
+    deep = said.replace('"deep"', '{"sdk": ' * depth + "1" + "}" * depth)
+    assert deep != said
+    with pytest.raises(HTTPException) as refused:
+        handler.parse(deep.encode())
+    assert refused.value.status_code == 400
+
+
+@pytest.mark.parametrize("purpose", ["synthetic_monitoring", "something_else"])
+@pytest.mark.parametrize("said", [True, False])
+def test_our_monitors_rows_are_marked_when_its_settle_says_something(env: Any, purpose: str, said: bool) -> None:
+    store, _, _, _ = env
+    body, auth, _ = prepare(env, authorize={"tags": {"purpose": purpose}})
+    assert call(env, {**body, "activity": ACTIVITY} if said else body).status_code == 202
+    assert _drain_async()["outcomes"] == {"settled_now": 1}
+
+    generation = store.get_generation(store.get_gateway_authorization(auth.id).finalized_generation_id)
+    monitors = said and purpose == "synthetic_monitoring"
+    assert generation.synthetic is monitors
+    # Without a word of its request it is the row that every node writes.
+    assert generation.app == (
+        "TrustedRouter Synthetic" if monitors else "Example App" if said else "TrustedRouter Gateway")
+    assert generation.elapsed_milliseconds == (1_234 if said else None)
+
+
+def test_no_log_has_a_word_of_it(env: Any, caplog: pytest.LogCaptureFixture) -> None:
+    mark = "zebra-7431"
+    private: dict[str, Any] = {
+        "v": 1, "app": f"{mark} app", "finish_reason": f"{mark}-reason", "elapsed_ms": 1_234,
+        "user": f"{mark} user", "session_id": f"{mark} session", "http_referer": f"https://{mark}.example/",
+        "app_categories": [mark], "gateway_request_id": "rlog_" + "7431" * 8,
+        "client": {"sdk": "openai-python", "sdk_version": "7431.7431.7431", "runtime": f"node/{mark}"},
+    }
+    wrong = [
+        *({**private, name: [mark, 7431]} for name in private),
+        {**private, "http_referer": f"{mark} said"}, {**private, mark: 1},
+        {**private, "client": {"sdk": mark}}, {**private, "client": {mark: 1}},
+    ]
+    body, _, _ = prepare(env)
+    with caplog.at_level(logging.DEBUG):
+        for activity in wrong:
+            with pytest.raises(HTTPException) as refused:
+                call(env, {**body, "activity": activity})
+            assert refused.value.status_code == 400
+            assert mark not in str(refused.value.detail) and "7431" not in str(refused.value.detail)
+        assert call(env, {**body, "activity": private}).status_code == 202
+        assert call(env, {**body, "activity": private}, synchronous=True).status_code == 200
+        _drain_async()
+    said = "\n".join(record.getMessage() + str(record.__dict__) for record in caplog.records)
+    assert "async_settle" in said, "nothing was logged at all"
+    assert mark not in said and "7431" not in said
 
 
 def test_the_wire_without_it_is_as_it_was(env: Any) -> None:

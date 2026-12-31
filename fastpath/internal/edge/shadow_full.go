@@ -858,8 +858,8 @@ func leasedUnleased(d Decided, a pyAnswer) (pyAnswer, bool) {
 	return a, true
 }
 
-// leasedBytes is a ticketed 200 with settlement_ticket and
-// settlement_status_url removed, async_eligible false and, when
+// leasedBytes is a ticketed 200 with settlement_ticket, settlement_status_url
+// and settlement_activity removed, async_eligible false and, when
 // async_eligible was true, invocation_nonce removed (Python's 200 carries
 // it only beside async_eligible true, or on a replay, which carries no
 // ticket), re-encoded as the 200 is (pyjson.DumpsPydantic); false when the
@@ -885,7 +885,7 @@ func leasedBytes(raw []byte) ([]byte, bool) {
 	kept := make(pyjson.Object, 0, len(data))
 	for _, m := range data {
 		switch m.Key {
-		case "settlement_ticket", "settlement_status_url":
+		case "settlement_ticket", "settlement_status_url", "settlement_activity":
 			continue
 		case "invocation_nonce":
 			if eligible {
@@ -1241,7 +1241,7 @@ const (
 // asyncMemberKeys are the members an async-v1 200 can add, in the order
 // Python adds them (G15 §2.2).
 var asyncMemberKeys = []string{"async_eligible", "billing_snapshot", "billing_snapshot_hash", "settlement_ticket",
-	"settlement_status_url"}
+	"settlement_status_url", "settlement_activity"}
 
 // asyncShapeTicket is Python's shape C, which Go never composes.
 const asyncShapeTicket = "ticket"

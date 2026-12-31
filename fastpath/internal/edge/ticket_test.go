@@ -781,13 +781,25 @@ func TestEdgeTicketWireFixture(t *testing.T) {
 	if ticket, stage := parseTicket(fixture.IssuedActivity, ticketStatusURL(body.AuthorizationID)); ticket == nil || *ticket != permitted || stage != "" {
 		t.Fatalf("issued answer that permits an activity: ticket %+v stage %q", ticket, stage)
 	}
-	for _, other := range []string{`"settlement_activity": false`, `"settlement_activity": null`, `"settlement_activity": 1`, `"settlement_activities": true`} {
-		raw := bytes.Replace(fixture.IssuedActivity, []byte(`"settlement_activity": true`), []byte(other), 1)
-		if bytes.Equal(raw, fixture.IssuedActivity) {
-			t.Fatal("the fixture is written in another way")
+	for _, other := range []struct {
+		name  string
+		value any
+	}{{"settlement_activity", false}, {"settlement_activity", nil}, {"settlement_activity", 1}, {"settlement_activities", true}} {
+		var said map[string]any
+		if err := json.Unmarshal(fixture.IssuedActivity, &said); err != nil {
+			t.Fatal(err)
+		}
+		if said["settlement_activity"] != true {
+			t.Fatal("the fixture doesn't permit an activity")
+		}
+		delete(said, "settlement_activity")
+		said[other.name] = other.value
+		raw, err := json.Marshal(said)
+		if err != nil {
+			t.Fatal(err)
 		}
 		if ticket, stage := parseTicket(raw, ticketStatusURL(body.AuthorizationID)); ticket != nil || stage != "parse" {
-			t.Errorf("%s: ticket %+v stage %q", other, ticket, stage)
+			t.Errorf("%s %v: ticket %+v stage %q", other.name, other.value, ticket, stage)
 		}
 	}
 	if ticket, stage := parseTicket([]byte(`{"async_eligible":false,"settlement_activity":true}`), "x"); ticket != nil || stage != "parse" {

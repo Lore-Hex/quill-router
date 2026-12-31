@@ -769,7 +769,7 @@ func TestTheShadowCountsTheAsyncPopulations(t *testing.T) {
 func unticketed(d pyjson.Object) pyjson.Object {
 	eligible, _ := memberOf(d, "async_eligible").(bool)
 	d = slices.DeleteFunc(d, func(m pyjson.Member) bool {
-		return m.Key == "settlement_ticket" || m.Key == "settlement_status_url" ||
+		return m.Key == "settlement_ticket" || m.Key == "settlement_status_url" || m.Key == "settlement_activity" ||
 			(eligible && m.Key == "invocation_nonce")
 	})
 	return setMember(d, "async_eligible", false)
@@ -790,6 +790,19 @@ func ticketed(t *testing.T, raw string) []byte {
 		return slices.Insert(d, at+1,
 			pyjson.Member{Key: "settlement_ticket", Value: "eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJ0ZXN0In0.c2lnbmF0dXJl"},
 			pyjson.Member{Key: "settlement_status_url", Value: "/v1/settlements/" + id + ".settle"})
+	})
+}
+
+// permitting is a ticketed 200 that also says that the settle may have an
+// activity, as Python answers with TR_ASYNC_SETTLE_ACTIVITY on.
+func permitting(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	return mutated(t, string(raw), func(d pyjson.Object) pyjson.Object {
+		at := slices.IndexFunc(d, func(m pyjson.Member) bool { return m.Key == "settlement_status_url" })
+		if at < 0 {
+			t.Fatal("not a ticketed 200")
+		}
+		return slices.Insert(d, at+1, pyjson.Member{Key: "settlement_activity", Value: true})
 	})
 }
 

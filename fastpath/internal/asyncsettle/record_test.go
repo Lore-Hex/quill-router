@@ -1909,3 +1909,42 @@ func TestParseOpenMarkedRowLeasedMessages(t *testing.T) {
 		})
 	}
 }
+
+// TestOurMonitorsRowsAreTheRouters: a settle that says something of a request
+// with the monitor's tag goes to the router, which marks its records. Without a
+// word of it the row is made here, as before, and so is one with another tag.
+func TestOurMonitorsRowsAreTheRouters(t *testing.T) {
+	compose := func(name string, says bool) Reason {
+		for _, c := range loadSettleCases(t) {
+			if c.Name != name {
+				continue
+			}
+			s := c.Settle.toSettle()
+			if s.Activity != nil {
+				t.Fatalf("%s says something already", name)
+			}
+			if says {
+				s.Activity = &Activity{App: "Example App", FinishReason: "stop", ElapsedMS: 1}
+			}
+			ask, reason := Compose(&s, c.Row.toSettleRow(t), c.ProviderName)
+			if (ask == nil) != (reason != ReasonNone) {
+				t.Fatalf("%s: ask %v, reason %q", name, ask, reason)
+			}
+			return reason
+		}
+		t.Fatalf("no case %s", name)
+		return ""
+	}
+	for _, v := range []struct {
+		name string
+		says bool
+		want Reason
+	}{
+		{"synthetic_monitoring_tag", false, ReasonNone}, {"synthetic_monitoring_tag", true, ReasonMonitors},
+		{"responses_stream_all_optionals", false, ReasonNone}, {"responses_stream_all_optionals", true, ReasonNone},
+	} {
+		if got := compose(v.name, v.says); got != v.want {
+			t.Errorf("%s, says something %v: %q, want %q", v.name, v.says, got, v.want)
+		}
+	}
+}

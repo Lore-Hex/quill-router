@@ -55,13 +55,15 @@ def test_an_answer_says_that_the_settle_may_have_an_activity_only_when_it_may(fa
     def answer(**changes):
         return service.edge_ticket(body=body, settings=settings(**changes), runtime=facts.runtime, typed=True, now=NOW)
 
-    on, off = answer(async_settle_activity=True), answer()
+    on, off = answer(async_settle_activity=True), answer(async_settle_activity=False)
     assert list(on) == list(WIRE["issued_activity"]) == [*WIRE["issued"], "settlement_activity"] and list(off) == list(WIRE["issued"])
     assert on["settlement_activity"] is WIRE["issued_activity"]["settlement_activity"] is True
     assert on["settlement_ticket"] == off["settlement_ticket"]  # it is no part of the ticket
     assert answer(async_settle_activity=True, fastpath_edge_async_ticket_workspaces="ws_other") == WIRE["declined"]
     monkeypatch.setenv("TR_ASYNC_SETTLE_ACTIVITY", "true")
     assert settings().async_settle_activity is True
+    monkeypatch.delenv("TR_ASYNC_SETTLE_ACTIVITY")
+    assert settings().async_settle_activity is False
 
 
 def test_a_refusal_is_the_declined_answer(facts):

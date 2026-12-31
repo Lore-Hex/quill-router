@@ -17,15 +17,15 @@ from __future__ import annotations
 import json
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from trusted_router.request_attribution import (
     MAX_APP_CHARS,
     MAX_CATEGORIES,
     MAX_CATEGORY_CHARS,
-    MAX_REFERER_CHARS,
     MAX_SESSION_CHARS,
     MAX_USER_CHARS,
+    valid_referer,
 )
 from trusted_router.schemas import GatewayClientContext
 
@@ -46,12 +46,18 @@ class SettleActivity(BaseModel):
     synthetic: bool = False
     user: str | None = Field(default=None, max_length=MAX_USER_CHARS)
     session_id: str | None = Field(default=None, max_length=MAX_SESSION_CHARS)
-    http_referer: str | None = Field(default=None, max_length=MAX_REFERER_CHARS)
+    http_referer: str | None = None
     app_categories: list[
         Annotated[str, Field(max_length=MAX_CATEGORY_CHARS, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")]
     ] = Field(default_factory=list, max_length=MAX_CATEGORIES)
     gateway_request_id: str | None = Field(default=None, pattern=r"^rlog_[0-9a-f]{32}$")
     client: GatewayClientContext | None = None
+
+    @field_validator("http_referer")
+    @classmethod
+    def _is_a_web_address(cls, value: str | None) -> str | None:
+        """As on the older wire, which drops any other text: it may be anything."""
+        return valid_referer(value)
 
     def settle_fields(self) -> dict[str, Any]:
         """It in the older wire's names, for the row that both are made into
@@ -75,4 +81,7 @@ class SettleActivity(BaseModel):
 
 def parse_activity(value: Any) -> SettleActivity:
     """Strictly: a number that comes as a text, or a yes as a 1, is not taken."""
+    client = value.get("client") if isinstance(value, dict) else None
+    if isinstance(client, dict) and type(client.get("v")) in (bool, float):
+        raise ValueError("client version")  # which a Literal[1] takes, being equal to it
     return SettleActivity.model_validate_json(json.dumps(value), strict=True)

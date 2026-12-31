@@ -3978,6 +3978,20 @@ def test_async_v1s_signature_carries_nothing_the_request_said() -> None:
     assert leaks == [], leaks
 
 
+def test_what_a_settle_says_of_its_request_changes_no_signature() -> None:
+    wire = json.loads(json.dumps(async_harness.WIRE))
+    wire["activity"] = {
+        "v": 1, "app": "Zebra App", "finish_reason": "zebra", "elapsed_ms": 7_431, "first_token_ms": 743,
+        "user": "zebra", "session_id": "zebra", "http_referer": "https://zebra.example/", "app_categories": ["zebra"],
+        "gateway_request_id": "rlog_" + "7431" * 8, "client": {"sdk": "openai-python", "attempt": 2, "stream": True},
+    }
+    told = handler.parse(json.dumps(wire).encode())
+    assert told.activity is not None
+    for kind, synchronous in (("settle", False), ("settle", True), ("refund", False)):
+        assert shape_counts.async_settle_signature(told, kind=kind, synchronous=synchronous) == (
+            shape_counts.async_settle_signature(_async(), kind=kind, synchronous=synchronous))
+
+
 # -- counting never fails its caller -----------------------------------------
 
 

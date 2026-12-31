@@ -216,6 +216,7 @@ func TestReadVectors(t *testing.T) {
 // directReasonTests lists every Reason that is not produced by any generated
 // vector fixture, naming the Go test (and subtest) that covers it directly.
 var directReasonTests = map[Reason]string{
+	ReasonMonitors:       "TestOurMonitorsRowsAreTheRouters",
 	ReasonNoProviderName: "TestComposeGoBoundaryRules/provider_display_name",
 	ReasonUnrecordable:   "TestComposeGoBoundaryRules/unrecordable_settle_fields",
 	ReasonRecordTooLarge: "TestComposeGoBoundaryRules/full_record_max_bytes_exact_boundary",

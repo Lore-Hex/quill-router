@@ -47,7 +47,9 @@ The body may hold one more member, `activity`, beside its five:
 `v`, `app`, `finish_reason` and `elapsed_ms` are always there. The rest is left
 out when there is nothing to say. The limits are those of the older wire's
 fields, and the rules are in `services/settle_activity.py`. A time is a whole
-number of milliseconds and at most a day.
+number of milliseconds and at most a day. An `http_referer` must be a web
+address (`http` or `https`, with a host), because the header can hold any text:
+the gateway leaves out one that isn't, as the older wire does.
 
 These are the same facts, under the same limits, that the gateway sends with a
 settle on the older wire. No word of a prompt or an answer is among them.
@@ -56,9 +58,14 @@ settle on the older wire. No word of a prompt or an answer is among them.
 
 - **It prices nothing.** Neither the ticket nor `terminal`'s hash covers it, and
   no part of the charge, the usage or the identity is read from it.
-- **It doesn't make a settle another one.** A settle that comes again is the
-  same whatever its `activity` says, and the first one's is kept: the row that
-  waits in the outbox has it, and the full record has it.
+- **It doesn't make a settle another one.** The gateway builds a settle once and
+  sends the same bytes on every try. Should one come again that says something
+  else here, it is the same settle, it charges nothing more, and what the first
+  one said is kept wherever the first is known: in the outbox, in the memory of
+  the process that took it, and in the authorization's own record. Of an
+  authorization with a mark, the lease has the first one's charge and the digest
+  of its record, not the record. There the second is told to come again until
+  the auditor has written the first one's record, and is then answered from it.
 - **A refund has none.** A body with it whose `terminal_kind` isn't `settle` is
   taken, and it is left aside.
 
@@ -73,6 +80,13 @@ the same full record, byte for byte: `edge_settles_v1.json` holds cases for the
 least and the most of it, and each limit. The two readers may differ in one
 direction. What Go doesn't take goes on to the router as `body`, which takes it
 or refuses it, so Go may be the stricter one. What Go takes, Python must take.
+Go is stricter about web addresses: it takes the common form alone, with a host
+of plain letters, digits, points and hyphens.
+
+A request of our own monitor has the monitor's name as its app, whatever the
+settle says (`authorization_is_synthetic`, as on the older wire). The router
+writes these, and the edge passes them on (`monitors`). A settle of the monitor
+without `activity` is written as before, by either.
 
 Any fault in it refuses the whole settle with 400, like a fault anywhere else in
 the body. The gateway then settles on the older wire, which has all of this
