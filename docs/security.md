@@ -117,39 +117,40 @@ changed.
 The production GCP combined service uses `ingress_edge_header`. Deployment
 checks the normal and terminal backends' client-IP overwrite and Cloud Armor
 policy before staging, and checks restricted Cloud Run ingress before traffic.
-These limiters use the header in this mode: the in-process ingress limiter, the
-sign-in poll limiter, and the limits of the public forms (support, partner and
-enterprise brief) and of the token exchange (site events, quotes, checkout and
-holder actions). The partner form also names the address in the email that it
-sends us. Other consumers still see the untrusted identity. A missing,
-duplicate, or invalid header shares the conservative fallback bucket; on the
-combined service, in every mode, the forms and the token exchange then use the
-socket peer, which is one address for everybody. Forwarded-for is never used.
+These limiters use the header in this mode: the in-process ingress limiter, and
+the limits of the OAuth code exchange and its polling, of the public forms
+(support, partner and enterprise brief) and of the token exchange (site events,
+quotes, checkout and holder actions). The partner form also names the address
+in the email that it sends us. Other consumers still see the untrusted
+identity. A missing, duplicate, or invalid header shares the conservative
+fallback bucket; on the combined service, in every mode, all of them but the
+ingress limiter then use the socket peer, which is one address for everybody.
+Forwarded-for is never used.
 
 The application always ignores `X-Forwarded-For`, `CF-Connecting-IP`,
 `X-TrustedRouter-User`, and Host when deriving limiter identity. In
 `edge_header` mode, a missing, duplicated, or malformed trusted header also
-collapses into `untrusted_lb`; it never falls back to caller-controlled headers.
-Two cases use the socket peer: explicit `local` and `test` environments, and
-the combined service's forms and token exchange described above. Canary and
+collapses into `untrusted_lb`; it never falls back to caller-controlled
+headers. Two cases use the socket peer: explicit `local` and `test`
+environments, and the combined service's fallback described above. Canary and
 staging retain deployed trust semantics.
 
 The ingress and credential counters below are bounded and process-local so
 request admission cannot create a Spanner read-modify-write hotspot. The public
 forms that send email have a process-local count too, and then one stored count
-per visitor and clock hour that all instances share. It is asked only after the
-local one has admitted the form, and in a deployed service only when the edge
-supplied the visitor's address.
+per visitor and clock hour, which all instances with a shared store have in
+common. It is asked only after the local one has admitted the form, and in a
+deployed service only when the edge supplied the visitor's address.
 
 The ingress bucket is keyed only by trusted source and uses the IP allowance
-even when a caller supplies a Bearer value or cookie. Only a correctly matched internal gateway secret earns
-the higher internal allowance before route authentication. The dedicated
-federation directory, settlement, and credit secrets earn that allowance only
-on their exact inbound routes; they are never treated as generic internal
-credentials. After ordinary API key or session authentication succeeds, a
-second credential bucket is applied exactly once for that request. Invalid or
-arbitrary Bearer values therefore neither mint credential buckets nor make
-public routes perform authentication.
+even when a caller supplies a Bearer value or cookie. Only a correctly matched
+internal gateway secret earns the higher internal allowance before route
+authentication. The dedicated federation directory, settlement, and credit
+secrets earn that allowance only on their exact inbound routes; they are never
+treated as generic internal credentials. After ordinary API key or session
+authentication succeeds, a second credential bucket is applied exactly once for
+that request. Invalid or arbitrary Bearer values therefore neither mint
+credential buckets nor make public routes perform authentication.
 
 Three paths are exempt from the ingress bucket: a request to them is neither
 counted nor refused. `/health` and `/v1/health` are the load balancer's

@@ -23,6 +23,7 @@ from trusted_router.middleware import (
     STATUS_DOCUMENT_SURFACES,
     _rate_limit_request,
 )
+from trusted_router.routes import oauth_keys
 from trusted_router.routes import public as public_routes
 from trusted_router.services.email import EmailMessage
 from trusted_router.storage import STORE, InMemoryStore
@@ -1480,3 +1481,25 @@ def test_a_form_still_arrives_when_only_the_stored_count_fails(
     # This process still counts.
     assert client.post(path, json=payload, headers=headers).status_code == 429
     assert len(sent) == 5
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    (
+        ("/v1/auth/keys", {"json": {"code": "no-such-code"}}),
+        ("/v1/auth/keys", {"json": {"code_verifier": "v" * 43}}),
+        ("/v1/oauth/token", {"data": {"grant_type": "invalid"}}),
+    ),
+)
+def test_one_visitor_cannot_use_up_another_ones_sign_in_exchanges(
+    path: str, body: dict[str, dict[str, str]], contact_forms, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(oauth_keys, "OAUTH_TOKEN_RATE_LIMIT", 3)
+    client_for, _sent = contact_forms
+    client = client_for("ingress_edge_header")
+    first = {"x-trustedrouter-client-ip": "198.51.100.10"}
+    answers = [client.post(path, headers=first, **body).status_code for _ in range(4)]
+    assert 429 not in answers[:3]
+    assert answers[3] == 429
+    other = {"x-trustedrouter-client-ip": "203.0.113.20"}
+    assert client.post(path, headers=other, **body).status_code == answers[0]

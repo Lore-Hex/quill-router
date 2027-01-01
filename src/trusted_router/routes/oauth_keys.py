@@ -31,7 +31,7 @@ from trusted_router.money import (
     microdollars_to_decimal,
 )
 from trusted_router.oauth_app_policy import oauth_app_can_authorize, oauth_app_owner_is_blocked
-from trusted_router.request_limits import normalized_client_identity
+from trusted_router.request_limits import visitor_identity
 from trusted_router.routes.helpers import enforce_rate_limit, json_body
 from trusted_router.schemas import CheckoutRequest
 from trusted_router.scopes import (
@@ -382,9 +382,10 @@ def register_oauth_key_routes(router: APIRouter) -> None:
         has_code = "code" in body
         limited = _rate_limit_exchange(
             request,
+            settings,
             rfc=False,
             # Agents ask again and again while they wait; ordinary exchanges ask once.
-            poll_ip=None if has_code else normalized_client_identity(request, settings, ingress=True),
+            polling=not has_code,
         )
         if limited is not None:
             return limited
@@ -465,8 +466,8 @@ def register_oauth_key_routes(router: APIRouter) -> None:
         )
 
     @router.post("/oauth/token")
-    async def oauth_token(request: Request) -> JSONResponse:
-        limited = _rate_limit_exchange(request, rfc=True)
+    async def oauth_token(request: Request, settings: SettingsDep) -> JSONResponse:
+        limited = _rate_limit_exchange(request, settings, rfc=True)
         if limited is not None:
             return limited
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
@@ -1108,15 +1109,15 @@ def _pkce_matches(code: OAuthAuthorizationCode, verifier: str) -> bool:
 
 def _rate_limit_exchange(
     request: Request,
+    settings: Settings,
     *,
     rfc: bool,
-    poll_ip: str | None = None,
+    polling: bool = False,
 ) -> JSONResponse | None:
-    namespace = "oauth_token" if poll_ip is None else "oauth_agent_poll"
-    ip = poll_ip or (request.client.host if request.client else "unknown")
+    namespace = "oauth_agent_poll" if polling else "oauth_token"
     # App identity keeps independently-created TestClient applications from
     # sharing a bucket; production has one long-lived app per process.
-    subject = f"{id(request.app)}:{ip}"
+    subject = f"{id(request.app)}:{visitor_identity(request, settings)}"
     hit = enforce_rate_limit(namespace, subject, OAUTH_TOKEN_RATE_LIMIT, window_seconds=60)
     if hit is None or hit.allowed:
         return None

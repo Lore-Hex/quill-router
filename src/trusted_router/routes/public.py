@@ -193,6 +193,7 @@ from trusted_router.request_limits import (
     UNTRUSTED_LOAD_BALANCER_SUBJECT,
     fingerprint_subject,
     normalized_client_identity,
+    visitor_identity,
 )
 from trusted_router.routes.mcp import MCP_PROTOCOL_VERSION
 from trusted_router.routes.notes import register_notes
@@ -619,26 +620,6 @@ def _bound_inquiry_clients(cutoff: float) -> None:
         _INQUIRY_HITS.popitem(last=False)
 
 
-def _inquiry_client_identity(request: Request, settings: Settings) -> str:
-    """Select the bounded form limiter's client identity.
-
-    Behind an edge that overwrites the dedicated client-IP header, that address
-    is the visitor. The socket peer is not: on Cloud Run it is one and the same
-    address for everybody. Only the explicit combined bridge without such an
-    edge still uses it. Split surfaces keep the fail-closed edge identity, and
-    forwarding headers are never trusted.
-    """
-
-    identity = normalized_client_identity(request, settings, ingress=True)
-    if (
-        identity == UNTRUSTED_LOAD_BALANCER_SUBJECT
-        and settings.service_surface == "combined"
-        and settings.allow_deployed_combined_surface
-    ):
-        return request.client.host if request.client else "unknown"
-    return identity
-
-
 def _refuse_foreign_form(request: Request) -> JSONResponse | None:
     """Our pages send these forms as JSON to their own origin. Another site may
     not send one from a visitor's browser: it would use up that visitor's
@@ -659,7 +640,7 @@ async def _inquiry_admitted(request: Request, settings: Settings, *, prefix: str
     edge vouches for, or one visitor could use up everybody's allowance.
     """
 
-    subject = f"{prefix}{_inquiry_client_identity(request, settings)}"
+    subject = f"{prefix}{visitor_identity(request, settings)}"
     if not _inquiry_rate_ok(subject):
         return False
     if normalized_client_identity(request, settings, ingress=True) == UNTRUSTED_LOAD_BALANCER_SUBJECT:
@@ -711,7 +692,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     if not name or not message or not _EMAIL_RE.match(email):
         return JSONResponse({"ok": False, "error": "missing_fields"}, status_code=422)
 
-    client_ip = _inquiry_client_identity(request, settings)
+    client_ip = visitor_identity(request, settings)
     if not await _inquiry_admitted(request, settings):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
@@ -934,7 +915,7 @@ async def _handle_exchange_event(settings: Settings, request: Request) -> Respon
     except ValidationError:
         # Do not echo a rejected payload, which could contain private text.
         return Response(status_code=422, headers=headers)
-    if not accept_event(_inquiry_client_identity(request, settings)):
+    if not accept_event(visitor_identity(request, settings)):
         return Response(status_code=429, headers={**headers, "Retry-After": "60"})
     campaign = exchange_site_campaign(request, event.campaign)
     touch = exchange_site_touch(origin + "/", campaign, referrer_host=event.referrer_host, page_path=event.page)
@@ -1090,7 +1071,7 @@ async def _handle_reservation(settings: Settings, request: Request, *, checkout:
             parsed is not None and (parsed.scheme not in {"http", "https"} or parsed.netloc != request.url.netloc)
         ):
             return error("invalid_origin", 403)
-    identity = _inquiry_client_identity(request, settings)
+    identity = visitor_identity(request, settings)
     namespace = "reserve-checkout" if checkout else "reserve-quote"
     allowed = _inquiry_rate_ok(f"{namespace}:{identity}") if checkout else accept_event(f"{namespace}:{identity}")
     if not allowed:
