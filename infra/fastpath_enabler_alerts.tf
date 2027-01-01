@@ -10,9 +10,10 @@
 # longer event name, matches.
 #
 #   - fastpath_enabler_mass_disable: a run would have turned off more
-#     enabled workspaces for a change of facts (tier, balance, a federated
-#     home, a deletion, a probe, a bypass) than its cap, the larger of 20 and
-#     a tenth of the enabled set, so it turned none of them off.
+#     workspaces for a change of facts (tier, balance, a federated home, a
+#     deletion, a probe, a bypass) than its cap, the larger of 20 and a tenth
+#     of the enabled set, so it turned none of them off. One that is off and
+#     still has a lease open counts too, when its leases are to be revoked.
 #   - fastpath_enabler_trust_stale: more than half of a run's eligible
 #     workspaces had a trust watermark older than the reconciler's maximum
 #     age, which points at the reconciler; their new enables are frozen.
