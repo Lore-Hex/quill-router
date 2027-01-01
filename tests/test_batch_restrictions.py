@@ -55,7 +55,7 @@ class TestRestrictions(unittest.TestCase):
         self.store.get_video_job_for_key.return_value = None
         self.request = _request()
         self.settings = SimpleNamespace(speculative_provider_shadow_enabled=False)
-        self.body = SimpleNamespace(api_key_hash=None, api_key_lookup_hash=_OWNER, route_type="chat",
+        self.body = SimpleNamespace(api_key_hash=None, api_key_lookup_hash=_OWNER, route_type="chat", gateway_fault=None,
                                     video_resolution=None, lenience_probe=False, contract_rejection=None)
         for module in (gateway, auction, designs, federation, video_jobs, mcp, oauth_keys):
             stack.enter_context(patch.object(module, "STORE", self.store))

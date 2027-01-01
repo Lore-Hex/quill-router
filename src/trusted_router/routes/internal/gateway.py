@@ -229,6 +229,7 @@ from trusted_router.services.broadcast import (
     should_drain_inline,
 )
 from trusted_router.services.federation import FederationClient, FederationUnavailable
+from trusted_router.services.gateway_faults import report_gateway_fault
 from trusted_router.services.keyed_admission import KeyedConcurrencyAdmission
 from trusted_router.services.receipt_key_collector import collect_receipt_keys
 from trusted_router.services.settle_outbox_apply import normalized_prompt_accounting
@@ -3191,6 +3192,8 @@ def _gateway_validate_sync(
     settings: Settings,
 ) -> dict[str, Any]:
     require_internal_gateway(request, settings)
+    # Before the key is looked up: a request with an unknown key can fail inside too.
+    report_gateway_fault(body.gateway_fault, route=body.route_type)
     api_key = _api_key_for_gateway_lookup(
         api_key_hash=body.api_key_hash,
         api_key_lookup_hash=body.api_key_lookup_hash,
