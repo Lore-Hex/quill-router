@@ -129,7 +129,8 @@ def test_nothing_changes_without_the_state_between_runs() -> None:
 def test_time_confirms_no_price_that_a_page_or_our_own_code_states(tmp_path: Path, slug: str, source: str) -> None:
     assert _refreshes(tmp_path, [NEW] * 8, slug=slug, source=source) == [False] * 8
     # OpenRouter's word does not help: some of these readers state an old price from our code.
-    assert _refreshes(tmp_path, [NEW] * 4, slug=slug, source=source, listed=_listed({"prompt": str(NEW)})) == [False] * 4
+    same = _listed({"prompt": str(NEW)})
+    assert _refreshes(tmp_path / "listed", [NEW] * 4, slug=slug, source=source, listed=same) == [False] * 4
     # Those readings do not count for the API either.
     assert _refreshes(tmp_path, [NEW], hours=[8]) == [False]
 
