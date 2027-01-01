@@ -357,8 +357,7 @@
       "status": 1,
       "id": "heabsy/deepseek-v4.1-flash",
       "upstream_id": "deepseek-v4.1-flash",
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "context_length": 1048576,
       "supported_parameters": [
         "max_tokens"
@@ -383,8 +382,7 @@
       "status": 1,
       "id": "heabsy/deepseek-v4.1-flash-1017",
       "upstream_id": "deepseek-v4.1-flash-1017",
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "context_length": 2600000,
       "supported_parameters": [
         "max_tokens"
@@ -1765,7 +1763,7 @@
   ],
   "source": "https://api.heabsy.com/v1/models",
   "pricing_source": "https://heabsy.com/models",
-  "generated_at": "2027-01-01T09:46:30Z",
+  "generated_at": "2027-01-01T10:46:53Z",
   "price_scale": "microdollars_per_million",
   "model_count": 112
 }

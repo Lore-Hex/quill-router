@@ -406,10 +406,10 @@
   },
   "heabsy": {
     "card_version": 2,
-    "model_count": 18,
+    "model_count": 20,
     "name": "Heabsy",
     "privacy": "Policy documented",
-    "route_count": 18,
+    "route_count": 20,
     "route_mode": "Prepaid",
     "slug": "heabsy"
   },
@@ -865,10 +865,10 @@
   },
   "refuseless": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Refuseless",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "refuseless"
   },
