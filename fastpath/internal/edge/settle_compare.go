@@ -491,8 +491,8 @@ func (s *settles) compareWinner(job *settleJob, settle *asyncsettle.Settle, pySt
 
 // otherRequestIDDigest is the digest of the record that is full but for one
 // thing: its generation and its activity row name the gateway's request id where
-// full's do not, or do not where full's do. An async-v1 settle has no id of its
-// own, so both used to be written without the one that the authorization has.
+// full's do not, or do not where full's do. An async-v1 settle without an activity
+// has no id, so both used to be written without the one that the authorization has.
 // Python and the edge do not learn to write it in the same moment, and which of
 // the two a record says decides nothing. (Of a settle with an activity there is
 // one record alone: who reads that member writes the id.) Nil if the authorization

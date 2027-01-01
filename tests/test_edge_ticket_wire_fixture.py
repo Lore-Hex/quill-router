@@ -13,7 +13,14 @@ import json
 import re
 from pathlib import Path
 
-from tests.test_fastpath_edge_async_ticket import NOW, TOKEN, client, facts, settings  # noqa: F401
+from tests.test_fastpath_edge_async_ticket import (  # noqa: F401
+    NOW,
+    TOKEN,
+    _no_process_settings,
+    client,
+    facts,
+    settings,
+)
 from trusted_router.billing_snapshot import canonical_hash
 from trusted_router.config import Settings
 from trusted_router.routes.internal import fastpath_async_ticket as route

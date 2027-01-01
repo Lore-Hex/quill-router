@@ -80,8 +80,9 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
-# Settings must not take routing inputs from the shell that runs this.
-for _name in [name for name in os.environ if name.startswith("TR_")]:
+# Settings must not take routing inputs from the shell that runs this, and it
+# reads a name in small letters too.
+for _name in [name for name in os.environ if name.upper().startswith("TR_")]:
     del os.environ[_name]
 os.environ["TR_TEST_CATALOG"] = "frozen"
 os.environ["TR_ENVIRONMENT"] = "test"

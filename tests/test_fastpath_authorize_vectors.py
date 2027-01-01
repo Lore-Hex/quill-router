@@ -959,21 +959,22 @@ def test_the_async_vectors_are_what_the_app_answers_now() -> None:
 
 
 def test_a_developers_own_settings_change_no_vector(tmp_path: Path) -> None:
-    """Settings reads the environment, and a .env of the folder that it runs in."""
-    (tmp_path / ".env").write_text("TR_STRIPE_SECRET_KEY=of_the_file\n")
+    """Settings reads the environment, in letters of either size, and a .env of
+    the folder that it runs in. What a setting holds is not printed."""
+    (tmp_path / ".env").write_text("TR_SERVICE_NAME=of the file\n")
     program = (
         "import os, sys; sys.path.insert(0, sys.argv[1]); import authorize_vectors as vectors\n"
         "from trusted_router.config import Settings\n"
         "os.environ['TR_ASYNC_SETTLE_ACTIVITY'] = 'true'\n"
         "pinned = vectors.settings_for(vectors.FINGERPRINT_POLICY, vectors.FINGERPRINT_KEY)\n"
-        "print([[s.async_settle_activity, s.stripe_secret_key] for s in (Settings(environment='test'), pinned)])")
+        "print([[s.async_settle_activity, s.service_name == 'of the file'] for s in (Settings(environment='test'), pinned)])")
     result = subprocess.run(  # noqa: S603 - fixed program and repository files, no shell or caller input
         [sys.executable, "-c", program, str(GENERATOR.parent)],
-        env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src"), "tr_service_name": "of the shell"}, cwd=tmp_path,
         capture_output=True, text=True, timeout=120, check=False,
     )
     assert result.returncode == 0, result.stderr[-4000:]
-    assert result.stdout.splitlines()[-1] == "[[True, 'of_the_file'], [False, None]]"
+    assert result.stdout.splitlines()[-1] == "[[True, True], [False, False]]"
 
 
 def test_every_async_case_has_the_shape_its_name_claims() -> None:
