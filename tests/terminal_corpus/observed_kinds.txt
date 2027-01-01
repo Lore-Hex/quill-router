@@ -1612,6 +1612,7 @@ wire=async-v1 kind=settle mode=sync candidates=s route=responses stream=f raw=ms
 wire=async-v1 kind=settle mode=sync candidates=s route=responses stream=f raw=mss0s usage=smss0s charge=s observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=s route=responses stream=f raw=ss000 usage=sss000 charge=s observed=tpppfp0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=s route=responses stream=f raw=ss00s usage=sss00s charge=s observed=tpppfn0000ffffffffffff
+wire=async-v1 kind=settle mode=sync candidates=s route=responses stream=f raw=sss0s usage=1sss0s charge=s observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=s route=responses stream=t raw=lm00m usage=llm00m charge=l observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=s route=responses stream=t raw=lm00m usage=llm00m charge=m observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=s route=responses stream=t raw=lml00 usage=mlml00 charge=m observed=tppptn0000ffffffffffff
@@ -2739,6 +2740,7 @@ wire=older kind=settle again=0 endpoint=first route=responses fields=ms------s-p
 wire=older kind=settle again=0 endpoint=first route=responses fields=ms------s-pppttpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses fields=ms------sppppffp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses fields=ms------spppptfpp--p-p-pp------ppp------ extra=0
+wire=older kind=settle again=0 endpoint=first route=responses fields=ms--m-----pppffp---p-p-p-------p-p------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses fields=ms--m-----pppffp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses fields=ms--m-----ppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses fields=ms--m----ppppffp---p-p-p-------ppp------ extra=0
