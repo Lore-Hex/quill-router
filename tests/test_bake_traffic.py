@@ -383,7 +383,7 @@ def test_the_repositorys_own_streams_that_the_gateway_ended_are_no_answers(name:
 @pytest.mark.parametrize(("text", "error"), [
     ('{"error": {"type": "rate_limited", "message": "secret"}}', "rate_limited"),
     ('{"error": {"type": "Bearer sk-secret"}}', ""), ('{"error": {"type": "sk-tr-v1-secret"}}', ""), ('{"error": {"type": "rate_limited sk-secret"}}', ""),
-    ('{"error": {"type": 7}}', ""), ('{"error": "secret"}', ""), ("<html>secret", ""), ("", ""),
+    ('{"error": {"type": "stra\u00dfe"}}', ""), ('{"error": {"type": 7}}', ""), ('{"error": "secret"}', ""), ("<html>secret", ""), ("", ""),
 ])
 def test_a_refusal_is_known_by_its_type_alone(text: str, error: str) -> None:
     assert bake.read("chat", True, 429, text) == bake.Reply(429, False, None, error)
@@ -525,6 +525,25 @@ def test_what_failed_costs_what_it_says_and_a_refusal_nothing() -> None:
     counts, _ = service.run(seconds=30.0)
     assert counts["microdollars"] == 407 and counts["answered"] == 2 and "no cost told" not in counts
     assert service.lines == [f"not answered: messages short whole a/b status {of}" for of in ("200", "429 rate_limited", "400", "499")]
+
+
+def test_a_refused_stream_costs_nothing_either() -> None:
+    """It is refused before it begins."""
+    service = Service(replies=iter([bake.Reply(429, False, None), bake.Reply(200, True, 7)]))
+    counts, well = service.run(itertools.repeat(("messages", "a/b", "short", True)), seconds=10.0)
+    assert well and counts["microdollars"] == 7 and "no cost told" not in counts
+
+
+def test_a_sleep_that_ends_early_moves_no_start() -> None:
+    service, slept = Service(takes=0.0), []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        service.now += min(seconds, 2.0)
+
+    service.sleep = sleep  # type: ignore[method-assign]
+    service.run(seconds=11.0)
+    assert service.starts == [0, 5, 10] and slept == [5, 3, 1, 5, 3, 1, 1]
 
 
 def test_no_answer_so_many_times_in_a_row_ends_it() -> None:
@@ -853,20 +872,20 @@ class Main:
 
         monkeypatch.setattr(bake, "run", run)
 
-    def __call__(self, **of: str) -> int:
-        of = {"routes": "chat,messages", "models": "a/b", "hours": "2", **of}
-        result: int = bake.main(["--key-file", str(self.file), *(x for name, value in of.items() for x in (f"--{name.replace('_', '-')}={value}",))])
+    def __call__(self, leave_out: str = "", **of: str) -> int:
+        of = {"key_file": str(self.file), "routes": "chat,messages", "models": "a/b", "hours": "2", **of}
+        result: int = bake.main([f"--{name.replace('_', '-')}={value}" for name, value in of.items() if name != leave_out])
         return result
 
 
 def test_the_command_line(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     main = Main(monkeypatch, tmp_path)
-    assert main(every="3", most_dollars="1.5", seed="7", without="picture", models="c/d,a/b") == 0
+    assert main(every="3", most_dollars="1.5", seed="7", without="tool,picture", models="c/d,a/b") == 0
     [call] = main.calls
     assert call["send"] == ("sends with", KEY)
     assert (call["every"], call["seconds"], call["most_microdollars"]) == (3.0, 7200.0, 1_500_000)
     assert call["clock"] is time.monotonic and call["sleep"] is time.sleep  # which go on while it waits
-    of = bake.kinds(["chat", "messages"], [model("a/b"), model("c/d")], ["picture"])
+    of = bake.kinds(["chat", "messages"], [model("a/b"), model("c/d")], ["picture", "tool"])
     assert list(itertools.islice(call["turns"], 60)) == list(itertools.islice(bake.in_turn(of, 7), 60))
     said = capsys.readouterr()
     assert f"{len(of)} kinds of request, one every 3 seconds" in said.out and KEY not in said.out + said.err
@@ -965,6 +984,19 @@ def test_a_wrong_command_line_sends_nothing(
     with pytest.raises(SystemExit) as ended:
         main(**wrong)
     assert ended.value.code == 2 and main.calls == [] and KEY not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["key_file", "routes", "models", "hours"])
+def test_what_decides_the_run_has_no_default(
+    name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Not even the catalog is asked for when one is missing."""
+    main, asked = Main(monkeypatch, tmp_path), []
+    monkeypatch.setattr(bake, "catalog", lambda: asked.append(1))
+    with pytest.raises(SystemExit) as ended:
+        main(leave_out=name)
+    assert ended.value.code == 2 and main.calls == [] and asked == []
+    assert capsys.readouterr().err.splitlines()[-1].endswith(f"the following arguments are required: --{name.replace('_', '-')}")
 
 
 @pytest.mark.parametrize("key", [KEY + "\nX-Other: 1", KEY + " " + KEY, "", KEY[:7], KEY * 20, "sk-\u00fc" + KEY])

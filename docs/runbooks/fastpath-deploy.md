@@ -3041,8 +3041,10 @@ the replies say that they cost `--most-dollars` together. It also stops, with ex
 code 1, after eight in a row without a whole answer, or five in all that don't
 say what they cost. A refusal with a 4xx is not one of the five: it costs
 nothing. So a run can pass the limit by what its last request cost and by those
-five, each with an answer of 400 tokens at most: look at the workspace's usage
-whenever the last line has a `no cost told`, also after a run that ended with 0.
+five. Each request asks for an answer of 400 tokens at most, which is no limit of
+what is billed: some providers count more, such as the steps that a model of
+theirs took by itself. Look at the workspace's usage whenever the last line has a
+`no cost told`, also after a run that ended with 0.
 
 - *It adds to a size and replaces nothing of it.* E, the thousand, the
   hundredth's ten and the closing off stay as they are, and E is written down

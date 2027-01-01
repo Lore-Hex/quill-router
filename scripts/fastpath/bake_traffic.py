@@ -20,9 +20,9 @@ reaches the limit, so the last one can pass it. Two
 things more end it, with exit code 1, because something is wrong then:
 REFUSED_IN_A_ROW requests in a row without a whole answer, and UNTOLD in all that
 don't say what they cost, a refusal with a 4xx aside. Those are not in the sum.
-Such a refusal costs nothing, as the models asked have one stage each: of ours
-(trustedrouter/...) some have several, each with its own charge, so none of them
-is taken.
+Such a refusal costs nothing, as no model asked has a charge for a stage before
+the one that is refused. Some of ours (trustedrouter/...) do, so none of them is
+taken.
 """
 
 from __future__ import annotations

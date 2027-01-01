@@ -268,7 +268,7 @@ reads `select`, and a partner's routes read `partner.top_level` and
 `partner.internal`, whoever the partner. The field is free text on the
 older wire, so any other text reads `other` and is never written. A new
 route type reads `other` until it is added to the list. On `async-v1` the
-schema allows three: `chat.completions`, `responses` and `decide`.
+schema allows four: `chat.completions`, `responses`, `messages` and `decide`.
 
 ### `heartbeat_verdicts`
 
