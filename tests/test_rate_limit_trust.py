@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import threading
 
@@ -1322,6 +1323,7 @@ _FORMS = (
         "/trustedos/inquiry",
         {"name": "Ada", "email": "ada@example.com", "company": "Engines", "message": "Partnership request"},
     ),
+    ("/token-exchange/brief", {"email": "ada@example.com"}),
 )
 
 
@@ -1349,7 +1351,8 @@ def contact_forms(monkeypatch: pytest.MonkeyPatch):
             environment="production",
             service_surface="combined",
             allow_deployed_combined_surface=True,
-            rate_limit_enabled=False,
+            rate_limit_enabled=mode == "ingress_edge_header",
+            rate_limit_ip_per_window=100,
             rate_limit_client_ip_mode=mode,
             partner_inquiry_email="leads@example.com",
         )
@@ -1383,7 +1386,7 @@ def test_the_two_forms_have_separate_allowances_and_name_the_real_visitor(contac
     client_for, sent = contact_forms
     client = client_for("ingress_edge_header")
     headers = {"x-trustedrouter-client-ip": "198.51.100.10"}
-    (support, support_payload), (partner, partner_payload) = _FORMS
+    (support, support_payload), (partner, partner_payload), _brief = _FORMS
     for _ in range(5):
         assert client.post(support, json=support_payload, headers=headers).status_code == 200
     assert client.post(support, json=support_payload, headers=headers).status_code == 429
@@ -1406,7 +1409,31 @@ def test_visitors_nobody_vouches_for_share_no_stored_form_count(
 
 
 @pytest.mark.parametrize(("path", "payload"), _FORMS)
-def test_a_form_still_arrives_when_the_stored_count_is_unavailable(
+def test_the_stored_count_runs_off_the_event_loop_and_only_after_the_local_one(
+    path: str, payload: dict[str, str], contact_forms, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    on_event_loop: list[bool] = []
+    stored = InMemoryStore.hit_rate_limit
+
+    def watched(self: InMemoryStore, **kwargs: object):
+        try:
+            asyncio.get_running_loop()
+            on_event_loop.append(True)
+        except RuntimeError:
+            on_event_loop.append(False)
+        return stored(self, **kwargs)
+
+    monkeypatch.setattr(InMemoryStore, "hit_rate_limit", watched)
+    client_for, _sent = contact_forms
+    client = client_for("ingress_edge_header")
+    headers = {"x-trustedrouter-client-ip": "198.51.100.10"}
+    answers = [client.post(path, json=payload, headers=headers).status_code for _ in range(8)]
+    assert answers == [200] * 5 + [429] * 3
+    assert on_event_loop == [False] * 5
+
+
+@pytest.mark.parametrize(("path", "payload"), _FORMS)
+def test_a_form_still_arrives_when_only_the_stored_count_fails(
     path: str, payload: dict[str, str], contact_forms, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def unavailable(_self: InMemoryStore, **_kwargs: object) -> None:

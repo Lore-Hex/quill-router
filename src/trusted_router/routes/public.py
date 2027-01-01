@@ -994,8 +994,7 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
     except EmailNotValidError:
         return error("invalid_email", 422)
 
-    client_ip = _inquiry_client_identity(request, settings)
-    if not _inquiry_rate_ok(f"enterprise-brief:{client_ip}"):
+    if not await _inquiry_admitted(request, settings, prefix="enterprise-brief:"):
         return error("rate_limited", 429)
     if not asset.is_file():
         log.error("enterprise_brief.asset_unavailable")
