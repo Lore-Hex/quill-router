@@ -550,22 +550,22 @@
         "stop",
         "presence_penalty"
       ],
-      "pricing_source": "https://github.com/Lore-Hex/quill-router/blob/main/docs/providers/river.md#river-1-base",
+      "pricing_source": "https://console.river.ai/api/public/pricing",
       "documentation": {
-        "description": "Pretrained base model for raw text and code continuation, not instruction-tuned. Pricing uses a provisional TrustedRouter estimate, not a published River rate.",
+        "description": "Pretrained base model for raw text and code continuation, not instruction-tuned.",
         "input_format": "Send one user text message as a prompt. No system message, chat history or tools.",
         "output_format": "Text continuing the prompt. Streaming is supported.",
         "example_input": "def square(x):\n    return",
         "example_output": " x * x"
       },
-      "input_token_price_per_m": 6000000,
-      "output_token_price_per_m": 30000000,
-      "cached_input_token_price_per_m": 600000
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 2500000,
+      "cached_input_token_price_per_m": 50000
     }
   ],
   "source": "https://api.river.ai/v1/models",
   "pricing_source": "https://console.river.ai/api/public/pricing",
-  "generated_at": "2027-01-01T21:45:38Z",
+  "generated_at": "2027-01-01T22:46:36Z",
   "price_scale": "microdollars_per_million",
   "model_count": 14
 }
