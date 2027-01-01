@@ -189,7 +189,11 @@ from trusted_router.receipt_keys import (
     is_canonical_receipt_kid,
     with_receipt_attestation_sha256,
 )
-from trusted_router.request_limits import normalized_client_identity
+from trusted_router.request_limits import (
+    UNTRUSTED_LOAD_BALANCER_SUBJECT,
+    fingerprint_subject,
+    normalized_client_identity,
+)
 from trusted_router.routes.mcp import MCP_PROTOCOL_VERSION
 from trusted_router.routes.notes import register_notes
 from trusted_router.routes.oauth_keys import agent_auth_md
@@ -456,7 +460,8 @@ if not _leads_log.handlers:
 
 # Simple in-process sliding-window limiter for the public TrustedOS inquiry
 # form. Not a substitute for an edge WAF, but enough to blunt casual abuse of
-# an unauthenticated POST that fans out to email. Keyed by client IP.
+# an unauthenticated POST that fans out to email. Keyed by client IP. Behind a
+# trusted edge the store adds one count for all instances (_inquiry_admitted).
 _INQUIRY_RATE_LOCK = threading.Lock()
 _INQUIRY_MAX_CLIENTS = 4096
 _INQUIRY_HITS: OrderedDict[str, list[float]] = OrderedDict()
@@ -617,15 +622,49 @@ def _bound_inquiry_clients(cutoff: float) -> None:
 def _inquiry_client_identity(request: Request, settings: Settings) -> str:
     """Select the bounded form limiter's client identity.
 
-    The explicit combined bridge preserves the pre-#714 socket identity until
-    #712 moves these actions behind an edge that overwrites the dedicated
-    client-IP header. Split surfaces retain the fail-closed edge identity
-    contract and never trust forwarding headers or an arbitrary socket peer.
+    Behind an edge that overwrites the dedicated client-IP header, that address
+    is the visitor. The socket peer is not: on Cloud Run it is one and the same
+    address for everybody. Only the explicit combined bridge without such an
+    edge still uses it. Split surfaces keep the fail-closed edge identity, and
+    forwarding headers are never trusted.
     """
 
-    if settings.service_surface == "combined" and settings.allow_deployed_combined_surface:
+    identity = normalized_client_identity(request, settings, ingress=True)
+    if (
+        identity == UNTRUSTED_LOAD_BALANCER_SUBJECT
+        and settings.service_surface == "combined"
+        and settings.allow_deployed_combined_surface
+    ):
         return request.client.host if request.client else "unknown"
-    return normalized_client_identity(request, settings)
+    return identity
+
+
+async def _inquiry_admitted(request: Request, settings: Settings, *, prefix: str = "") -> bool:
+    """Whether this visitor may send one more form.
+
+    Each process counts first, so the store is asked only a bounded number of
+    times. The store's count is the one that all instances share: without it a
+    visitor had a new allowance on every instance. It needs an address that the
+    edge vouches for, or one visitor could use up everybody's allowance.
+    """
+
+    subject = f"{prefix}{_inquiry_client_identity(request, settings)}"
+    if not _inquiry_rate_ok(subject):
+        return False
+    if normalized_client_identity(request, settings, ingress=True) == UNTRUSTED_LOAD_BALANCER_SUBJECT:
+        return True
+    try:
+        hit = await run_in_threadpool(
+            STORE.hit_rate_limit,
+            namespace="contact_form",
+            subject=fingerprint_subject(subject),
+            limit=_INQUIRY_MAX_PER_WINDOW,
+            window_seconds=int(_INQUIRY_WINDOW_SECONDS),
+        )
+    except Exception as exc:  # noqa: BLE001 - a customer's message outweighs the shared count
+        log.warning("contact_form.shared_limit_unavailable error=%s", type(exc).__name__)
+        return True
+    return hit.allowed
 
 
 def _send_email(settings: Settings, message: EmailMessage) -> bool:
@@ -660,7 +699,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         return JSONResponse({"ok": False, "error": "missing_fields"}, status_code=422)
 
     client_ip = _inquiry_client_identity(request, settings)
-    if not _inquiry_rate_ok(client_ip):
+    if not await _inquiry_admitted(request, settings):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
     # A real inbox, never the sender: the sender address receives no mail. If
@@ -759,8 +798,7 @@ async def _handle_support_inquiry(
     ):
         return JSONResponse({"ok": False, "error": "missing_fields"}, status_code=422)
 
-    client_ip = _inquiry_client_identity(request, settings)
-    if not _inquiry_rate_ok(f"support:{client_ip}"):
+    if not await _inquiry_admitted(request, settings, prefix="support:"):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
     verified_display = support_display(verified_account_email) if verified_account_email else "(not verified for this request)"

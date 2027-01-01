@@ -117,8 +117,9 @@ changed.
 The production GCP combined service uses `ingress_edge_header`. Deployment
 checks the normal and terminal backends' client-IP overwrite and Cloud Armor
 policy before staging, and checks restricted Cloud Run ingress before traffic.
-Only the in-process ingress limiter uses the header in this mode. Other
-consumers still see the untrusted identity. A missing, duplicate, or invalid
+Only the in-process ingress limiter, the sign-in poll limiter and the limits of
+the public contact forms use the header in this mode. Other consumers still see
+the untrusted identity. A missing, duplicate, or invalid
 header shares the conservative fallback bucket; forwarded-for is never used.
 
 The application always ignores `X-Forwarded-For`, `CF-Connecting-IP`,
@@ -129,7 +130,9 @@ or the deployed socket peer. Only explicit `local` and `test` environments use
 the direct ASGI peer, so canary and staging retain deployed trust semantics.
 
 All HTTP limiter counters are bounded and process-local so request admission
-cannot create a Spanner read-modify-write hotspot. The ingress bucket is keyed
+cannot create a Spanner read-modify-write hotspot. (The public contact forms,
+which send email, add one stored count per visitor, asked only after the local
+one has admitted the form.) The ingress bucket is keyed
 only by trusted source and uses the IP allowance even when a caller supplies a
 Bearer value or cookie. Only a correctly matched internal gateway secret earns
 the higher internal allowance before route authentication. The dedicated
