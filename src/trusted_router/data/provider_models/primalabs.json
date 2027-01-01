@@ -185,9 +185,9 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 1400000,
+      "input_token_price_per_m": 1050000,
       "output_token_price_per_m": 7000000,
-      "cached_input_token_price_per_m": 140000
+      "cached_input_token_price_per_m": 105000
     },
     {
       "display_name": "primalabs-ai/DeepSeek-V4.1-Flash-1214-experimental",
@@ -237,9 +237,9 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 8000000,
+      "cached_input_token_price_per_m": 150000
     },
     {
       "display_name": "primalabs-ai/GLM-5.4",
@@ -269,7 +269,7 @@
     }
   ],
   "source": "https://api.primalabs.ai/v1/models",
-  "generated_at": "2027-01-01T01:47:53Z",
+  "generated_at": "2027-01-01T02:46:47Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }

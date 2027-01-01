@@ -165,9 +165,9 @@
       "supported_parameters": [
         "max_tokens"
       ],
-      "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 1500000,
-      "cached_input_token_price_per_m": 20000
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 15000
     },
     {
       "display_name": "deepseek-rsi-thinking",
@@ -190,9 +190,9 @@
       "supported_parameters": [
         "max_tokens"
       ],
-      "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 1500000,
-      "cached_input_token_price_per_m": 20000
+      "input_token_price_per_m": 330000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 15000
     },
     {
       "display_name": "openuncensored/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic",
@@ -1206,7 +1206,7 @@
   ],
   "source": "https://api.openuncensored.com/v1/models",
   "pricing_source": "https://api.openuncensored.com/v1/models",
-  "generated_at": "2027-01-01T01:47:53Z",
+  "generated_at": "2027-01-01T02:46:47Z",
   "price_scale": "microdollars_per_million",
   "model_count": 71
 }
