@@ -6,11 +6,14 @@ heavy tests import from would have every change of those run them too
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from pathlib import Path
 
 import pytest
 
+from tests.deploy_script_harness import DeployScriptHarness, summarise
 from tests.test_fastpath_lists import code_of, env_vars_of
 from tests.test_fastpath_p1 import _source_at
 from trusted_router.config import Settings
@@ -18,7 +21,13 @@ from trusted_router.config import Settings
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = [ROOT / "scripts" / "deploy", ROOT / ".github"]
 IMAGES = "TR_ASYNC_SETTLE_IMAGE_INPUT"
+ROLLOUT = ROOT / "scripts" / "deploy" / "rollout.sh"
+REGIONS = ("us-central1", "us-east4", "europe-west4", "southamerica-east1")
 ACTIVITY = "TR_ASYNC_SETTLE_ACTIVITY"
+# What every region's router is given. The way back changes it here and in rollout.sh.
+ACTIVITY_DEPLOYED = "true"
+# The vectors that the edge's Go tests read: a router's answers, and settles.
+VECTORS, TICKET, SETTLES = ROOT / "fastpath" / "testdata", "edge_ticket_wire_v1.json", "edge_settles_v1.json"
 
 # The pinned-source check may fetch into the same shallow checkout.
 pytestmark = pytest.mark.xdist_group("fastpath-pinned-source")
@@ -55,9 +64,15 @@ def test_a_setting_is_found_in_whatever_file_names_it(tmp_path: Path) -> None:
     assert _named_in([tmp_path], name) == sorted(tmp_path / file for file in named)
 
 
+def _clear(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """Takes the setting off the machine's environment, whichever letters name it there."""
+    for given in [given for given in os.environ if given.upper() == name]:
+        monkeypatch.delenv(given)
+
+
 @pytest.mark.parametrize("name", ["fastpath_strict_streams", "async_settle_image_input", "async_settle_activity"])
 def test_a_member_that_older_nodes_refuse_is_off_by_default(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    monkeypatch.delenv(f"TR_{name.upper()}", raising=False)
+    _clear(monkeypatch, f"TR_{name.upper()}")
     assert getattr(Settings(_env_file=None, environment="test", sentry_dsn=None), name) is False  # type: ignore[call-arg]
     monkeypatch.setenv(f"TR_{name.upper()}", "true")
     assert getattr(Settings(_env_file=None, environment="test", sentry_dsn=None), name) is True  # type: ignore[call-arg]
@@ -70,42 +85,76 @@ def test_no_deploy_has_the_strict_streams() -> None:
     assert _named_in(DEPLOY, "fastpath_strict_streams") == []
 
 
-def _activity_wrong(rollout: str, ticket: str, body: str) -> list[str]:
-    """What is wrong with a deploy that lets a settle have an activity, by
-    rollout.sh and by the sources with which the nodes read a router's ticket
-    and the body of a settle."""
-    given = [value for name, value in env_vars_of(rollout) if name == ACTIVITY]
-    if len(re.findall(ACTIVITY, code_of(rollout), re.I)) != len(given) or len(given) > 1 or not set(given) <= {"true", "false"}:
-        return ["it is not one element of ENV_VARS, true or false"]
-    if given != ["true"]:
-        return []
-    return ["the nodes take no ticket that allows one"] * ('fields["settlement_activity"]' not in ticket) + [
-        "the nodes refuse a settle with one"] * ('case "activity":' not in body)
+@pytest.fixture(scope="module")
+def deploy(tmp_path_factory: pytest.TempPathFactory) -> DeployScriptHarness:
+    return DeployScriptHarness(tmp_path_factory.mktemp("activity"))
 
 
-def test_a_deploy_lets_a_settle_have_an_activity_only_once_the_nodes_read_one() -> None:
+def _activity_given(deploy: DeployScriptHarness, rollout: str) -> dict[str, list[str]]:
+    """Runs the script, with stand-ins for the cloud's commands: each region's
+    router, and the values that it gets of the setting, whichever letters name it."""
+    run = deploy.run(deploy.write_script("scripts/deploy/rollout.sh", rollout), extra_env={"TR_DEPLOY_TARGET_REGIONS": ",".join(REGIONS)})
+    assert run.returncode == 0, summarise(run)
+    given: dict[str, list[str]] = {}
+    for call in run.calls:
+        if call[0] == "gcloud" and call[3:6] == ["run", "deploy", "trusted-router"]:
+            region = call[call.index("--region") + 1]
+            assert region not in given
+            settings = call[call.index("--set-env-vars") + 1].removeprefix("^|^").split("|")
+            given[region] = [value for name, _, value in (setting.partition("=") for setting in settings) if name.upper() == ACTIVITY]
+    return given
+
+
+def _not_read(ticket: str, settles: str) -> list[str]:
+    """What a node release doesn't read of an activity, by the vectors in its own
+    commit. A release is built only of a commit whose CI passed
+    (.github/workflows/fastpath-release.yml), where the edge's Go tests read both
+    files: one that holds these vectors reads them."""
+    def members(text: str) -> set[str]:
+        return {name for case in json.loads(text) if case["name"] == "activity_whole" for name in json.loads(case["body"])["activity"]}
+
+    ours = {name: (VECTORS / name).read_text(encoding="utf-8") for name in (TICKET, SETTLES)}
+    allowed = json.loads(ours[TICKET])["issued_activity"]
+    assert allowed["settlement_activity"] is True and members(ours[SETTLES])
+    return ["an answer that allows one"] * (json.loads(ticket).get("issued_activity", {}).keys() != allowed.keys()) + [
+        f"its {name}" for name in sorted(members(ours[SETTLES]) - members(settles))]
+
+
+def test_a_settle_may_have_an_activity_only_while_the_nodes_read_one(monkeypatch: pytest.MonkeyPatch, deploy: DeployScriptHarness) -> None:
     """Step 3 of "The order" in docs/design/async-settle-activity.md."""
-    rollout = ROOT / "scripts" / "deploy" / "rollout.sh"
-    text = rollout.read_text(encoding="utf-8")
+    assert _named_in(DEPLOY, ACTIVITY) == [ROLLOUT]
+    assert _activity_given(deploy, ROLLOUT.read_text(encoding="utf-8")) == {region: [ACTIVITY_DEPLOYED] for region in REGIONS}
+    _clear(monkeypatch, ACTIVITY)
+    monkeypatch.setenv(ACTIVITY, ACTIVITY_DEPLOYED)
+    on = Settings(_env_file=None, environment="test", sentry_dsn=None).async_settle_activity  # type: ignore[call-arg]
+    assert on is {"true": True, "false": False}[ACTIVITY_DEPLOYED]
     [pinned] = re.findall(r'^\s*fastpath_release\s*=\s*"([0-9a-f]{40})"', (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"), re.M)
-    assert _named_in(DEPLOY, ACTIVITY) == [rollout] * any(name == ACTIVITY for name, _ in env_vars_of(text))
-    assert _activity_wrong(text, _source_at(pinned, "fastpath/internal/edge/ticket.go"),
-                           _source_at(pinned, "fastpath/internal/asyncsettle/price.go")) == []
+    not_read = _not_read(*(_source_at(pinned, f"fastpath/testdata/{name}") for name in (TICKET, SETTLES)))
+    assert not (on and not_read), not_read
 
-    beside = '  "TR_ASYNC_SETTLE_DECIDE_ROUTE=true"\n'
+
+def test_a_routers_setting_is_read_from_what_the_deploy_gives_it(deploy: DeployScriptHarness) -> None:
+    text, end = ROLLOUT.read_text(encoding="utf-8"), 'SET_ENV_VARS="$('
     bare = "".join(line for line in text.splitlines(keepends=True) if ACTIVITY not in line)
-    assert bare.count(beside) == 1
-    on, off = f'  "{ACTIVITY}=true"\n', f'  "{ACTIVITY}=false"\n'
-    ticket, body = 'fields["settlement_activity"]', 'case "activity":'
+    assert bare.count(end) == 1
+    assert _activity_given(deploy, bare) == {region: [] for region in REGIONS}
+    # However the script writes it, and as often as it gives it.
+    added = f'ENV_VARS+=("{ACTIVITY}=true" "tr_async_""settle_activity=false")\n'
+    assert _activity_given(deploy, bare.replace(end, added + end)) == {region: ["true", "false"] for region in REGIONS}
 
-    def wrong(added: str, ticket: str = ticket, body: str = body) -> list[str]:
-        return _activity_wrong(bare.replace(beside, beside + added), ticket, body)
 
-    assert wrong(on) == wrong(off, "", "") == wrong("", "", "") == wrong(f"  # {on}", "", "") == []
-    assert wrong(on, ticket="") == ["the nodes take no ticket that allows one"]
-    assert wrong(on, body="") == ["the nodes refuse a settle with one"]
-    for other in (on + off, on + on, on.replace("true", "yes"), on.replace("TR_", "tr_")):
-        assert wrong(other) == ["it is not one element of ENV_VARS, true or false"], other
+def test_a_release_that_reads_no_activity_is_known_by_its_vectors() -> None:
+    ticket, settles = (json.loads((VECTORS / name).read_text(encoding="utf-8")) for name in (TICKET, SETTLES))
+    assert _not_read(json.dumps(ticket), json.dumps(settles)) == []
+    older = {name: answer for name, answer in ticket.items() if name != "issued_activity"}
+    assert _not_read(json.dumps(older), json.dumps(settles)) == ["an answer that allows one"]
+    assert _not_read(json.dumps({**older, "issued_activity": ticket["issued"]}), json.dumps(settles)) == ["an answer that allows one"]
+    [whole] = [case for case in settles if case["name"] == "activity_whole"]
+    body = json.loads(whole["body"])
+    assert _not_read(json.dumps(ticket), json.dumps([case for case in settles if case is not whole])) == [f"its {name}" for name in sorted(body["activity"])]
+    del body["activity"]["finish_reason"]
+    whole["body"] = json.dumps(body)
+    assert _not_read(json.dumps(ticket), json.dumps(settles)) == ["its finish_reason"]
 
 
 PERCENT = "TR_FASTPATH_NOT_STREAMING_PERCENT"

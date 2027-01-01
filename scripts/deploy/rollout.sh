@@ -1203,8 +1203,10 @@ ENV_VARS=(
   # client and times, so that its analytics row has what one of the older wire
   # has. Only while every router and every node that serves reads one: a node of
   # an older release takes no ticket from such an answer, and its requests settle
-  # on the older wire. The way back is "false", deployed to every region: no
-  # request authorized after it has one, and the settles on their way keep theirs.
+  # on the older wire. The way back is "false" here and in
+  # tests/test_edge_policy_new_members.py, deployed to every region: no request
+  # authorized after it has one, and the settles on their way keep theirs. Before
+  # an older release follows it, the design's wait.
   "TR_ASYNC_SETTLE_ACTIVITY=true"
   # Purpose signer, design runbook step 2 and the 2026-10-09 decisions: the key
   # file is the Secret Manager mount declared in SECRET_ENVS, pinned as a literal

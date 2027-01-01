@@ -1,7 +1,7 @@
 # What an async settle says of its request
 
-Status: the readers are built (the router and the edge), and the setting that
-lets the gateway send it, which is off. Nobody sends it yet.
+Status: the routers and the nodes read it, and the setting that lets the gateway
+send it is on ("The order", step 3).
 
 ## The gap
 
@@ -109,15 +109,18 @@ know. So:
    2 are done, and is the way back for all that follows. A node from before 2
    takes no ticket from a router that says it, and its requests settle on the
    older wire. It is one element of `ENV_VARS` in `scripts/deploy/rollout.sh`,
-   and `tests/test_edge_policy_new_members.py` refuses it with a pinned node
-   release that doesn't read an `activity`.
+   and `tests/test_edge_policy_new_members.py` holds its value, which it refuses
+   with a pinned node release that doesn't read an `activity`.
 4. The gateway sends it when the answer to that request's own authorize said so.
    It builds the settle once and sends the same bytes on every try, but for one
    that was refused with it.
 
 While 3 is on, no router and no node from before 1 and 2 may serve.
-Before an older release is deployed or pinned this exits 0 with that release in
-place of `HEAD`, or 3 is `false` in every region first:
+The way back of 3 is `false`, in the script and in that test's `ACTIVITY_DEPLOYED`
+in one change, deployed to every region. An older release is deployed, or pinned
+for the nodes, only if this exits 0 with it in place of `HEAD`, or once 3 has been
+`false` in every region for as long as a ticket lasts, which is 300 seconds at
+most:
 
 ```bash
 git merge-base --is-ancestor 9cecf4f375a344e63c14c3e23b853c10f4e75114 HEAD
