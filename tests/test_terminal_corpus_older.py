@@ -12,7 +12,9 @@ import inspect
 import itertools
 import json
 import math
+import os
 import re
+import subprocess
 import sys
 import types
 import typing
@@ -27,6 +29,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
+from tests.patience import HANG
 from tests.terminal_corpus import observed, older, older_replay
 from trusted_router import (
     authorize_candidates,
@@ -1358,6 +1361,16 @@ def _assert_golden_digest_matches(bundle: older_replay.ReplayBundle, golden: old
         "Regenerate tests/terminal_corpus/older_golden.json with `.venv/bin/python -m tests.terminal_corpus.generate_golden` "
         "only when the behavior change is intended."
     )
+
+
+def test_a_script_that_records_answers_reads_the_catalog_of_the_suite() -> None:
+    environment = {k: v for k, v in os.environ.items() if not k.upper().startswith("TR_")} | {"PYTHONPATH": "src"}
+    script = ("import tests.terminal_corpus.generate_golden\n"
+              "from trusted_router import refreshed_data\n"
+              "print(refreshed_data.DIRECTORY == refreshed_data.FROZEN)")
+    told = subprocess.run([sys.executable, "-c", script], env=environment, cwd=Path(__file__).parents[1],  # noqa: S603 - a fixed script
+                          capture_output=True, text=True, check=True, timeout=HANG)
+    assert told.stdout == "True\n"
 
 
 def test_replay_matches_golden_digest_and_canonical_contract(replay_bundle: older_replay.ReplayBundle) -> None:
