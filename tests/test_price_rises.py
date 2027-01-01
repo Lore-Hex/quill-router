@@ -119,14 +119,39 @@ def test_nothing_changes_without_the_state_between_runs() -> None:
     assert PriceRises([], None, START).waits("together", _read(ModelPrice(77_000, 1)), route) is route
 
 
+@pytest.mark.parametrize("listed", [[], [NEW * 2], [NEW, NEW * 2]])
 @pytest.mark.parametrize(("slug", "source"), [
     ("together", "deterministic"), ("together", "self_healed"), ("together", "stale_snapshot"), ("azure", "api"),
     ("phala", "api"), ("near_ai", "api"), ("grok", "api"),
 ])
-def test_time_confirms_no_price_that_a_page_or_our_own_code_states(tmp_path: Path, slug: str, source: str) -> None:
-    assert _refreshes(tmp_path, [NEW] * 8, slug=slug, source=source) == [False] * 8
+def test_time_alone_confirms_no_price_that_a_page_or_our_own_code_states(
+    tmp_path: Path, slug: str, source: str, listed: list[Decimal],
+) -> None:
+    openrouter = _listed(*({"prompt": str(price)} for price in listed))
+    assert _refreshes(tmp_path, [NEW] * 8, slug=slug, source=source, listed=openrouter) == [False] * 8
     # Those readings do not count for the API either.
     assert _refreshes(tmp_path, [NEW], hours=[8]) == [False]
+
+
+@pytest.mark.parametrize(("slug", "source", "published"), [
+    ("gemini", "deterministic", True), ("google_vertex", "api", True), ("together", "deterministic", True),
+    # A price that a model read from the page, and one that nobody read this time.
+    ("gemini", "self_healed", False), ("gemini", "stale_snapshot", False),
+])
+def test_a_price_page_is_confirmed_by_the_same_price_on_openrouter(
+    tmp_path: Path, slug: str, source: str, published: bool,
+) -> None:
+    same = _listed({"prompt": str(NEW)})
+    confirmed = _refreshes(tmp_path, [NEW] * 4, slug=slug, source=source, listed=same)
+    assert confirmed == [False, False, False, published]
+
+
+def test_openrouter_has_to_confirm_a_price_page_in_every_refresh(tmp_path: Path) -> None:
+    for hour, listed in enumerate([NEW, NEW, OLD, NEW, NEW, NEW]):
+        openrouter = _listed({"prompt": str(listed)})
+        assert _refreshes(tmp_path, [NEW], slug="gemini", source="deterministic", listed=openrouter, hours=[hour]) == [False]
+    openrouter = _listed({"prompt": str(NEW)})
+    assert _refreshes(tmp_path, [NEW], slug="gemini", source="deterministic", listed=openrouter, hours=[6]) == [True]
 
 
 def _state(lowest: str = str(NEW), highest: str = str(NEW), *, since: str = "2026-12-29T09:00:00+00:00",
@@ -264,63 +289,14 @@ def test_a_kept_a_missing_and_a_tiered_price_were_not_just_read(tmp_path: Path) 
     assert _waits_for_a_person(tmp_path, _read(flat, price_holds={MODEL: "kept"}), _spike())
     assert not _waits_for_a_person(tmp_path, _read(flat, price_holds={"z-ai/glm-5.2": "kept"}), _spike())
     # Read from a page this time, by a reader that reads the other models from the API.
-    assert _waits_for_a_person(tmp_path, _read(flat, page_priced=frozenset({MODEL})), _spike())
+    from_page = _read(flat, page_priced=frozenset({MODEL}))
+    assert _waits_for_a_person(tmp_path, from_page, _spike())
+    waiting = PriceRises(_listed({"prompt": str(NEW)}), tmp_path, START).waits("together", from_page, _spike())
+    assert waiting is not None and "its price page and OpenRouter have said so" in waiting.reasons[-1]
     assert not _waits_for_a_person(tmp_path, _read(flat, page_priced=frozenset({"z-ai/glm-5.2"})), _spike())
     assert _waits_for_a_person(tmp_path, _read(flat), _spike(Decimal("7.7E-8"), route=CACHED))
     tiers = ModelPrice(tiers=[PriceTier(200_000, 77_000, 1), PriceTier(None, 154_000, 2)])
     assert _waits_for_a_person(tmp_path, _read(tiers), _spike())
-
-
-# --- The price page announced it ----------------------------------------------
-
-GEMINI = "google/gemini-3.8-flash"
-GEMINI_ROUTE = f"{GEMINI} [google-ai-studio:google-ai-studio:gemini-3.8-flash]"
-GEMINI_RISES = tuple((route, dim, Decimal(old), Decimal(new)) for route, dim, old, new in (
-    (GEMINI_ROUTE, "prompt", "7.5E-7", "0.0000015"), (GEMINI_ROUTE, "completion", "0.00000375", "0.0000075"),
-    (GEMINI_ROUTE + check_price_spike.CACHED_SUFFIX, "prompt", "7.5E-8", "1.5E-7")))
-INTRODUCTORY, STANDARD = ModelPrice(750_000, 3_750_000, prompt_cached_micro_per_m=75_000), ModelPrice(1_500_000, 7_500_000, prompt_cached_micro_per_m=150_000)
-
-
-def _announced(*before: ModelPrice, now: ModelPrice = STANDARD) -> ProviderPricingResult:
-    return _read(now, slug="gemini", source="deterministic", model=GEMINI, announced={GEMINI: before})
-
-
-@pytest.mark.parametrize("before", [
-    (INTRODUCTORY,),
-    (INTRODUCTORY, STANDARD),  # Another change came after this one.
-    (ModelPrice(750_000, 3_750_000, prompt_cached_micro_per_m=150_000), ModelPrice(1_500_000, 7_500_000, prompt_cached_micro_per_m=75_000)),
-])
-def test_a_page_that_states_the_old_price_and_the_new_one_confirms_the_rise_at_once(
-    tmp_path: Path, before: tuple[ModelPrice, ...],
-) -> None:
-    openrouter = [{"id": GEMINI, "endpoints": [{"provider": "google-ai-studio", "pricing": {"prompt": "0.00000075"}}]}]
-    rises = PriceRises(openrouter, tmp_path, START)
-    assert rises.waits("gemini", _announced(*before), SpikingRoute(GEMINI_ROUTE, ("a",), GEMINI_RISES)) is None
-    assert set(rises.confirmed) == set(GEMINI_RISES)
-
-
-PROMPT_RISE, COMPLETION_RISE, CACHED_RISE = GEMINI_RISES
-
-
-@pytest.mark.parametrize(("before", "now", "confirmed"), [
-    ((), STANDARD, ()),  # It announced nothing.
-    ((STANDARD,), STANDARD, ()),  # The change it announced is not this model's.
-    # It gives another old price than the published one.
-    ((ModelPrice(700_000, 3_750_000, prompt_cached_micro_per_m=75_000),), STANDARD, (COMPLETION_RISE, CACHED_RISE)),
-    ((ModelPrice(750_000, 3_000_000, prompt_cached_micro_per_m=75_000),), STANDARD, (PROMPT_RISE, CACHED_RISE)),
-    ((ModelPrice(750_000, 3_750_000),), STANDARD, (PROMPT_RISE, COMPLETION_RISE)),
-    # What this run read is not the rise in question.
-    ((INTRODUCTORY,), ModelPrice(3_000_000, 7_500_000, prompt_cached_micro_per_m=150_000), (COMPLETION_RISE, CACHED_RISE)),
-    # The price depends on the prompt's length.
-    ((ModelPrice(tiers=[PriceTier(200_000, 750_000, 3_750_000, 75_000), PriceTier(None, 1, 1, 1)]),), STANDARD, ()),
-])
-def test_a_page_that_does_not_state_both_prices_does_not_confirm_that_rise(
-    tmp_path: Path, before: tuple[ModelPrice, ...], now: ModelPrice, confirmed: tuple[tuple[str, str, Decimal, Decimal], ...],
-) -> None:
-    rises = PriceRises([], tmp_path, START)
-    waiting = rises.waits("gemini", _announced(*before, now=now), SpikingRoute(GEMINI_ROUTE, ("a",), GEMINI_RISES))
-    assert waiting is not None and "waits for an approval: no price API confirms it" in " ".join(waiting.reasons)
-    assert set(rises.confirmed) == set(confirmed)
 
 
 def test_every_rise_of_a_route_has_to_be_confirmed_and_other_failures_never_are(tmp_path: Path) -> None:

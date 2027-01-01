@@ -282,9 +282,6 @@ class ProviderPricingResult:
     broken_promises: frozenset[str] = frozenset()
     # Models whose price a reader of a price API took from a web page this time.
     page_priced: frozenset[str] = frozenset()
-    # What the same page says each model cost on the day before each price
-    # change that it announced and that has come. Empty without one.
-    announced: dict[str, tuple[ModelPrice, ...]] = field(default_factory=dict)
 
 
 def read_stale_provider_manifest(
@@ -1702,7 +1699,6 @@ def fetch_provider(
     require_runtime_models: bool = True,
     extra_headers: dict[str, str] | None = None,
     source_transform: Callable[[str], str] | None = None,
-    sources_before_changes: Callable[[str], list[str]] | None = None,
 ) -> ProviderPricingResult:
     """Fetch one provider's prices via the deterministic parser, with
     LLM self-heal as fallback.
@@ -1714,9 +1710,6 @@ def fetch_provider(
     ``require_runtime_models=False`` lets an adapter isolate unpriced launch
     hints from third-party discovery. Explicit ``required_models`` and all
     price validation still apply; the adapter must keep unpriced models dark.
-
-    ``sources_before_changes`` gives the page as it read before each announced
-    price change that has come, for ``ProviderPricingResult.announced``.
 
     Steps:
       1. fetch_html(url, extra_headers=...)
@@ -1778,20 +1771,11 @@ def fetch_provider(
             required_models=strict_models,
         )
     if not errors:
-        announced: dict[str, tuple[ModelPrice, ...]] = {}
-        try:
-            for page in sources_before_changes(raw_html) if sources_before_changes else []:
-                before, _ = _coerce_to_model_prices(parse_fn(normalize_parser_input(page)))
-                for model_id, price in (before or {}).items():
-                    announced[model_id] = (*announced.get(model_id, ()), price)
-        except Exception as exc:  # The old prices only explain a rise; today's were read.
-            log.warning("pricing.old_prices_unread slug=%s err=%s message=%r", slug, type(exc).__name__, str(exc)[:300])
         return ProviderPricingResult(
             slug=slug,
             prices=prices or {},
             source="deterministic",
             fetched_url=url,
-            announced=announced,
             notes=(
                 ["applied approved price aliases: " + ", ".join(applied_price_aliases)]
                 if applied_price_aliases

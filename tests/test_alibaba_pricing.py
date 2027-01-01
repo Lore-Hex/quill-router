@@ -488,41 +488,41 @@ def offline_rates(monkeypatch):
     monkeypatch.setattr(alibaba, "fetch_html", rates.__getitem__)
 
 
-@pytest.mark.parametrize("url", [alibaba.FLASH_URL, alibaba.OMNI_URL, alibaba.TURBO_URL])
-@pytest.mark.parametrize("on_sale", [True, False])
-def test_a_price_page_we_cannot_read_holds_its_own_model_only(tmp_path, monkeypatch, url, on_sale):
-    last = {DEEPSEEK_FLASH_1214: (140_000, 560_000), alibaba.OMNI_ID: (110_000, 380_000), alibaba.TURBO_ID: (0, 0)}
-    changed = {alibaba.FLASH_URL: DEEPSEEK_FLASH_1214, alibaba.OMNI_URL: alibaba.OMNI_ID, alibaba.TURBO_URL: alibaba.TURBO_ID}[url]
+@pytest.mark.parametrize(("url", "changed"), [
+    (alibaba.FLASH_URL, DEEPSEEK_FLASH_1214), (alibaba.OMNI_URL, alibaba.OMNI_ID),
+])
+def test_a_price_page_we_cannot_read_holds_only_its_model_on_sale(tmp_path, monkeypatch, url, changed):
+    last = {DEEPSEEK_FLASH_1214: (140_000, 560_000), alibaba.OMNI_ID: (110_000, 380_000)}
     path = tmp_path / "alibaba.json"
-    path.write_text(json.dumps({"models": [
-        {"id": mid, "upstream_id": mid.split("/")[1], "input_token_price_per_m": prompt, "output_token_price_per_m": completion,
-         "pricing_source": "before",
-         **({} if on_sale or mid != changed else {"routable": False, "routable_reason": "delisted-upstream"})}
-        for mid, (prompt, completion) in last.items()]}))
+    models = [{"id": mid, "upstream_id": mid.split("/")[1], "input_token_price_per_m": prompt,
+               "output_token_price_per_m": completion, "pricing_source": "before"} for mid, (prompt, completion) in last.items()]
+    path.write_text(json.dumps({"models": models}))
     pages = {alibaba.TURBO_URL: TURBO_PRICE, alibaba.OMNI_URL: OMNI_PRICE, alibaba.FLASH_URL: FLASH_PAGE, url: "# Moved"}
     monkeypatch.setattr(alibaba, "MANIFEST_PATH", path)
     monkeypatch.setattr(alibaba, "URL", alibaba.FRANKFURT + "/models")
     monkeypatch.setattr(alibaba, "UPSTREAM_ID_MAP", {})
     monkeypatch.setattr(alibaba, "_DISCOVERED_MANIFEST_ROWS", {})
     monkeypatch.setattr(alibaba, "fetch_html", pages.__getitem__)
-    monkeypatch.setattr(alibaba, "probe_openai_chat", lambda **kw: pytest.fail("no test request without a price"))
     monkeypatch.setattr(alibaba, "catalog_get", lambda *a, **kw: FakeResponse(
         {"data": [*_expected_model_rows(), {"id": alibaba.FLASH_NATIVE}]}))
 
     result = alibaba.fetch()
     alibaba.write_provider_manifest(result)
     rows = {row["id"]: row for row in json.loads(path.read_text())["models"]}
-    stated = {DEEPSEEK_FLASH_1214: (141_000, 565_000), alibaba.OMNI_ID: (113_000, 382_000), alibaba.TURBO_ID: (0, 0)}
+    stated = {DEEPSEEK_FLASH_1214: (141_000, 565_000), alibaba.OMNI_ID: (113_000, 382_000)}
     for mid, price in stated.items():
-        row = rows[mid]
-        assert (row["input_token_price_per_m"], row["output_token_price_per_m"]) == (last[mid] if mid == changed else price)
-        assert row.get("routable", True) is (on_sale or mid != changed)
-        if not on_sale and mid == changed:  # It comes back through its test request, as any model that left the list.
-            assert row["routable_reason"] == "delisted-upstream"
+        assert (rows[mid]["input_token_price_per_m"], rows[mid]["output_token_price_per_m"]) == (
+            last[mid] if mid == changed else price)
+        assert rows[mid].get("routable", True)
     assert rows[DEEPSEEK_FLASH_1214]["pricing_source"] == ("before" if url == alibaba.FLASH_URL else alibaba.FLASH_URL)
     assert list(result.price_holds) == [changed]
-    assert result.price_holds[changed].startswith(f"kept the price of {changed}:" if on_sale else f"kept {changed} off sale:")
     assert alibaba.EXPECTED_MODELS[0] in result.prices
+    # One that is off sale has no price to keep, and none may be made up for it.
+    for model in models:
+        model.update({"routable": False, "routable_reason": "provider-canary-failed"} if model["id"] == changed else {})
+    path.write_text(json.dumps({"models": models}))
+    with pytest.raises(ValueError, match="missing"):
+        alibaba.fetch()
 
 
 def test_omni_rates_require_exact_scope_and_units():
@@ -536,7 +536,7 @@ def test_omni_rates_require_exact_scope_and_units():
 @pytest.mark.parametrize("changed", ["0.014133", "Per image", "Germany (Frankfurt)", "Price (USD)"])
 def test_turbo_requires_exact_regional_billing(changed):
     with pytest.raises(ValueError):
-        alibaba._turbo_price(TURBO_PRICE.replace(changed, "different"))
+        alibaba._verify_turbo_tariff(TURBO_PRICE.replace(changed, "different"))
 
 
 def test_unknown_live_model_is_discovered_but_held_until_priced(

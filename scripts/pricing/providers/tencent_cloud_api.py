@@ -50,10 +50,7 @@ PAGE_LIMIT = 100
 MAX_PAGES = 20
 # Tencent notice 101622: from Nov 24, billing tiers (not model limits) use SI units.
 PRICE_TIER_K = 1_000
-# The bound itself belongs to the short prompts, and nothing else may be in the
-# name: a second range there (of the output, say) is a tariff we do not know.
-_SHORT_PROMPTS = re.compile(r"Input length\s*(?:[\[(]\s*0k?\s*,\s*\d+[km]\s*\]|(?:\u2264|<=)\s*\d+[km])", re.I | re.A)
-_LONG_PROMPTS = re.compile(r"Input length\s*(?:\d+[km]\s*\+|>\s*\d+[km]|\(\s*\d+[km]\s*,\s*\+?\u221e\s*\))", re.I | re.A)
+_OPEN_ENDED = re.compile(r"[0-9]\s*[kKmM]\s*\+|>")
 
 # Byte-for-byte the official tencentcloud-sdk-python-common signing.
 _SIGNED_HEADERS = "content-type;host"
@@ -353,15 +350,16 @@ def model_price(model: Mapping[str, Any], *, scheduled: bool) -> ModelPrice | No
         tier = _tier(infos[0], scheduled=scheduled, max_prompt_tokens=None)
         return None if tier is None else ModelPrice(tiers=[tier])
     if len(infos) == 2 and all(info.get("Type") == "Tiered" for info in infos) and not scheduled:
-        # "Input length (0, 512k]" and "Input length 512k+", in either order.
-        names = [str(info.get("Name") or "").strip() for info in infos]
-        log.info("pricing.tiers slug=tencent model=%s names=%s", model.get("ModelId"), names)
-        if _LONG_PROMPTS.fullmatch(names[0]):
-            infos, names = infos[::-1], names[::-1]
-        short, long = _SHORT_PROMPTS.fullmatch(names[0]), _LONG_PROMPTS.fullmatch(names[1])
-        if not short or not long or _tier_bounds(names[0])[-1:] != _tier_bounds(names[1]):
+        # e.g. "Input length (0, 512k]" then "Input length 512k+": the first
+        # block's upper bound must be the only size the second names. Put the
+        # open-ended one last: on 2026-12-31 the short prompts of MiniMax M3
+        # seemed to cost just what the long ones did.
+        log.info("pricing.tiers slug=tencent model=%s names=%s", model.get("ModelId"), [info.get("Name") for info in infos])
+        infos.sort(key=lambda info: _OPEN_ENDED.search(str(info.get("Name") or "")) is not None)
+        low_bounds, high_bounds = _tier_bounds(infos[0].get("Name")), _tier_bounds(infos[1].get("Name"))
+        if not low_bounds or set(high_bounds) != {max(low_bounds)}:
             return None
-        low = _tier(infos[0], scheduled=False, max_prompt_tokens=_tier_bounds(names[0])[-1])
+        low = _tier(infos[0], scheduled=False, max_prompt_tokens=max(low_bounds))
         high = _tier(infos[1], scheduled=False, max_prompt_tokens=None)
         return None if low is None or high is None else ModelPrice(tiers=[low, high])
     return None

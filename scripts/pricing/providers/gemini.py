@@ -39,11 +39,7 @@ from scripts.pricing.base import (
     reconcile_manifest_tombstones,
     validate,
 )
-from scripts.pricing.gemini_prices import (
-    current_price_source,
-    price_sources_before_changes,
-    pricing_document,
-)
+from scripts.pricing.gemini_prices import current_price_source, pricing_document
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from trusted_router import refreshed_data
 from trusted_router.provider_contracts import GEMINI_1K_IMAGES, GEMINI_PREVIEW_SPEECH
@@ -410,7 +406,6 @@ def fetch() -> ProviderPricingResult:
         expected_models=EXPECTED_MODELS,
         required_models=required_price_ids,
         source_transform=current_price_source,
-        sources_before_changes=price_sources_before_changes,
     )
     result.prices = {
         model_id: price for model_id, price in result.prices.items()

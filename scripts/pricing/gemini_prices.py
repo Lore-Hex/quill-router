@@ -8,21 +8,13 @@ from bs4 import BeautifulSoup
 # A rate may name the input modalities it covers, "$1.00 (text / image / video /
 # audio) through ...", and Markdoc may end the first line with a "\\" hard break
 # (Gemini Robotics ER 2 Preview uses both).
-_MODALITIES = r"(?:\s*\(([^()\n]*)\))?"
+_MODALITIES = r"(?:\s*\([^()\n]*\))?"
 _SCHEDULE = re.compile(
     r"\$(\d+(?:\.\d+)?)" + _MODALITIES + r"\s+through\s+([A-Za-z]+ \d{1,2}, \d{4})\.\s*"
     r"(?:\\\\\s*)?"
     r"\$(\d+(?:\.\d+)?)" + _MODALITIES + r"\s+starting\s+([A-Za-z]+ \d{1,2}, \d{4})\.",
     re.IGNORECASE,
 )
-
-
-# What a price row of a text model is called, and the one other amount that the
-# cell of a dated rate may state (the rent of a cached prompt).
-_PRICE_ROW = re.compile(r"(?m)^\s*\*\s*((?:Input|Output|Context caching) price.*?)\s*$")
-_ROW_COVERS = re.compile(r"(?:Input|Output|Context caching) price(?: \((.*)\))?")
-_CACHE_RENT = re.compile(r"\$[\d.]+\s*/\s*1,000,000\s+tokens\s+per\s+hour\b")
-_KINDS_OF_INPUT = {"text", "image", "video", "audio", "pdf"}
 
 
 def pricing_document(source: str) -> str:
@@ -72,53 +64,15 @@ def standard_document(source: str) -> str:
     return pricing_document(source)
 
 
-def price_sources_before_changes(source: str, *, today: date | None = None) -> list[str]:
-    """The page as it read on the day before each of its dated changes that has come.
-
-    Such a price lets a rise through without a person, so it counts only where
-    the page has the one shape that cannot be read wrong: _is_the_text_price. $0
-    stands in every other place, which is no model's price.
-    """
-    today = today or datetime.now(UTC).date()
-    document = standard_document(source)
-    starts = {_day(match[6]) for match in _SCHEDULE.finditer(document)}
-    return [_resolve(document, start - timedelta(days=1), announced=True) for start in sorted(starts) if start <= today]
-
-
 def current_price_source(source: str, *, today: date | None = None) -> str:
     """Resolve adjacent dated rates; malformed schedules remain rejected by the parser."""
-    return _resolve(standard_document(source), today or datetime.now(UTC).date())
+    today = today or datetime.now(UTC).date()
 
-
-def _day(text: str) -> date:
-    return datetime.strptime(text, "%B %d, %Y").date()
-
-
-def _covers_text(kinds: str | None) -> bool:
-    """Whether a rate for KINDS ("text / image", or no such words) is the text rate at every prompt length."""
-    named = {kind.strip().casefold() for kind in re.split(r"[,/]", kinds or "text")}
-    return "text" in named and named <= _KINDS_OF_INPUT
-
-
-def _is_the_text_price(dated: re.Match[str]) -> bool:
-    """Whether the dated rate is all that its cell states, for text, in a model without a price row of another kind."""
-    before, after = dated.string[:dated.start()], dated.string[dated.end():]
-    cell = re.split(r"(?m)^\s*(?:\*|---|\{%)", after, maxsplit=1)[0]
-    section = re.split(r"(?m)^## ", before)[-1] + dated[0] + re.split(r"(?m)^## ", after, maxsplit=1)[0]
-    rows = [_ROW_COVERS.fullmatch(name) for name in _PRICE_ROW.findall(section)]
-    return (re.fullmatch(r"\s*\*\s*", before.rpartition("\n")[2]) is not None
-            and "$" not in _CACHE_RENT.sub("", cell)
-            and _covers_text(dated[2]) and _covers_text(dated[5])
-            and all(row and (row[1] == "including thinking tokens" or _covers_text(row[1])) for row in rows))
-
-
-def _resolve(document: str, day: date, *, announced: bool = False) -> str:
     def select(match: re.Match[str]) -> str:
-        through, starting = _day(match[3]), _day(match[6])
+        through = datetime.strptime(match[2], "%B %d, %Y").date()
+        starting = datetime.strptime(match[4], "%B %d, %Y").date()
         if starting != through + timedelta(days=1):
             raise ValueError("gemini: overlapping or discontinuous price schedule")
-        if announced and not _is_the_text_price(match):
-            return "$0"
-        return "$" + (match[1] if day <= through else match[4])
+        return "$" + (match[1] if today <= through else match[3])
 
-    return _SCHEDULE.sub(select, document)
+    return _SCHEDULE.sub(select, standard_document(source))

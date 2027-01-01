@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from scripts.check_price_spike import _load_provider_manifests
-from scripts.pricing import base, refresh
+from scripts.pricing import refresh
 from scripts.pricing.base import (
     ModelPrice,
     PriceTier,
@@ -19,7 +19,7 @@ from scripts.pricing.base import (
     _coerce_to_model_prices,
     normalize_parser_input,
 )
-from scripts.pricing.gemini_prices import current_price_source, price_sources_before_changes
+from scripts.pricing.gemini_prices import current_price_source
 from scripts.pricing.parsers import gemini as parser
 from scripts.pricing.providers import gemini as provider
 
@@ -225,64 +225,6 @@ def test_embedded_standard_table_only_dates_and_cache() -> None:
         }}
     with pytest.raises(ValueError, match="ambiguous Standard"):
         current_price_source(section + "Standard\n" + table)
-
-
-def _dated(name: str, through: str, starting: str) -> str:
-    def rate(before: str, now: str) -> str:
-        return f"${before} through {through}. ${now} starting {starting}."
-
-    return f'## {name} {{% id="{name.lower().replace(" ", "-")}" %}}\n' + _tab(
-        "Standard", _table(rate("0.75", "1.50"), rate("3.75", "7.50"), rate("0.075", "0.15")))
-
-
-def _before(source: str, day: date) -> list[dict[str, int]]:
-    pages = price_sources_before_changes(source, today=day)
-    prices = [_coerce_to_model_prices(parser.parse(normalize_parser_input(page)))[0] or {} for page in pages]
-    return [{model: price.prompt_micro_per_m for model, price in page.items()} for page in prices]
-
-
-def test_the_page_states_what_a_model_cost_before_each_change_that_has_come() -> None:
-    source = (_dated("Gemini 3.6 Flash", "November 30, 2026", "December 1, 2026")
-              + _dated("Gemini 3.8 Flash", "December 31, 2026", "January 1, 2027"))
-    older, newer = "google/gemini-3.6-flash", "google/gemini-3.8-flash"
-    december, january = {older: 750_000, newer: 750_000}, {older: 1_500_000, newer: 750_000}
-    assert _before(source, date(2026, 11, 30)) == []
-    assert _before(source, date(2026, 12, 1)) == _before(source, date(2026, 12, 31)) == [december]
-    assert _before(source, date(2027, 1, 1)) == _before(source, date(2027, 3, 1)) == [december, january]
-
-
-PLAIN = _dated("Gemini 3.8 Flash", "December 31, 2026", "January 1, 2027")
-INPUT = "$0.75 through December 31, 2026. $1.50 starting January 1, 2027."
-
-
-@pytest.mark.parametrize(("source", "before"), [
-    (PLAIN, 750_000),
-    (PLAIN.replace("0.75 through", "0.75 (text / image) through").replace("1.50 starting", "1.50 (text / image) starting"), 750_000),
-    (PLAIN.replace("* Input price", "* Input price (text, image, video, audio, PDF)"), 750_000),
-    # A dated rate for audio, before or without the text rate.
-    (PLAIN.replace("0.75 through", "0.75 (audio) through").replace("1.50 starting", "3.00 (audio) starting"), 0),
-    (PLAIN.replace("* Input price", "* Input price (audio)"), 0),
-    # A price that depends on the prompt's length.
-    (PLAIN.replace("0.75 through", "0.75 (text, \u2264 200k tokens) through").replace(
-        "1.50 starting", "1.50 (text, \u2264 200k tokens) starting"), 0),
-    (PLAIN.replace(INPUT, INPUT + " $3.00 for long prompts."), 0),
-    (PLAIN.replace(INPUT, "For short prompts " + INPUT), 0),
-])
-def test_only_a_dated_rate_that_must_be_the_text_price_counts_as_announced(source: str, before: int) -> None:
-    assert source == PLAIN or source.count("\n") == PLAIN.count("\n") and source != PLAIN
-    page, = _before(source, date(2027, 1, 1))
-    assert page == {"google/gemini-3.8-flash": before}
-
-
-def test_old_prices_that_cannot_be_read_do_not_stop_the_current_ones(monkeypatch: pytest.MonkeyPatch) -> None:
-    source = _dated("Gemini 3.8 Flash", "December 31, 2998", "January 1, 2999")
-    monkeypatch.setattr(base, "fetch_html", lambda url, extra_headers=None: source)
-    result = base.fetch_provider(
-        slug="gemini", url=provider.URL, expected_models=[], require_runtime_models=False,
-        source_transform=current_price_source, sources_before_changes=lambda page: [page],  # Its dates are unresolved.
-    )
-    assert result.source == "deterministic" and result.announced == {}
-    assert result.prices["google/gemini-3.8-flash"].prompt_micro_per_m == 750_000
 
 
 def test_embedded_image_and_input_only_standard_tables() -> None:

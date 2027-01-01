@@ -426,37 +426,19 @@ def test_api_unknown_tier_labels_leave_the_model_unpriced() -> None:
     assert "minimax-m3" not in prices and "hy3" in prices
 
 
-def test_api_reads_the_tiers_by_their_labels_in_either_order() -> None:
-    rows = models()
-    _, expected = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
-    model("minimax-m3", rows)["ModelChargingInfo"].reverse()
-    _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
-    assert prices == expected
-    assert [(t.max_prompt_tokens, t.prompt_micro_per_m) for t in prices["minimax-m3"].tiers] == [(512_000, 300_000), (None, 600_000)]
-
-
 @pytest.mark.parametrize("names", [
-    ("Input length 512k+", "Input length 512k+"), ("Input length (0, 512k]", "Input length (0, 512k]"), ("512k", "512k+"),
-    ("Input length \u2264 512k", "Input length 512k+, output length (0, 64k]"),
-    ("Input length (0, 512k]", "Input length 512k+, output length (0, 64k]"),
-    ("Input length (0, \uff15\uff11\uff12k]", "Input length \uff15\uff11\uff12k+"),
-    ("Input length (0, 512k)", "Input length [512k, \u221e)"),  # Exactly 512k costs the long price there.
+    ("Input length (0, 512k]", "Input length 512k+"), ("Input length (0, 512k]", "Input length > 512k"),
 ])
-def test_api_tiers_that_do_not_say_which_prompts_are_short_leave_the_model_unpriced(names: tuple[str, str]) -> None:
-    rows = models()
-    for info, name in zip(model("minimax-m3", rows)["ModelChargingInfo"], names, strict=True):
-        info["Name"] = name
-    _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
-    assert "minimax-m3" not in prices and "hy3" in prices
-
-
-def test_api_tiers_may_write_the_bound_as_a_comparison() -> None:
+def test_api_reads_the_two_tiers_in_either_order(names: tuple[str, str]) -> None:
     rows = models()
     infos = model("minimax-m3", rows)["ModelChargingInfo"]
-    _, expected = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
-    infos[0]["Name"], infos[1]["Name"] = "Input length \u2264 512k", "Input length > 512k"
-    _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
-    assert prices == expected
+    for info, name in zip(infos, names, strict=True):
+        info["Name"] = name
+    for _ in range(2):
+        _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+        assert [(t.max_prompt_tokens, t.prompt_micro_per_m, t.completion_micro_per_m, t.prompt_cached_micro_per_m)
+                for t in prices["minimax-m3"].tiers] == [(512_000, 300_000, 1_200_000, 60_000), (None, 600_000, 2_400_000, 120_000)]
+        infos.reverse()
 
 
 def test_fetch_paginates_and_reports_only_error_codes() -> None:

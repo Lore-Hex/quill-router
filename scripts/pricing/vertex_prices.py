@@ -8,8 +8,7 @@ priority, batch, audio, images and cache storage. None are interchangeable.
 from __future__ import annotations
 
 import re
-from contextlib import suppress
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 from bs4 import BeautifulSoup, Tag
@@ -19,28 +18,18 @@ from scripts.pricing.base import ModelPrice, PriceTier
 _MODEL = re.compile(
     r"^Gemini (\d+(?:\.\d+)?) (Pro|Flash(?:[ -]Lite)?|Argon|Carbon)( Preview| Cyber)?$", re.I
 )
-# A label may go on after its dates with a second model of the same price:
-# "Gemini 4 Carbon (Starting December 1, 2026), Gemini 4 Carbon Cyber Permissive".
-_AFTER_DATES = re.compile(r"[\s()*]*(?:, Gemini [\w. -]+)?")
 _DATE = re.compile(r"\b(through|starting) ([A-Za-z]+ \d{1,2}, \d{4})\b", re.I)
 
 
 def _model(label: str, today: date) -> str | None:
-    periods = list(_DATE.finditer(label))
-    for period in periods:
-        try:
-            boundary = datetime.strptime(period[2], "%B %d, %Y").date()
-        except ValueError:
-            return None
+    period = _DATE.search(label)
+    if period:
+        boundary = datetime.strptime(period[2], "%B %d, %Y").date()
         if (period[1].lower() == "through" and today > boundary) or (
             period[1].lower() == "starting" and today < boundary
         ):
             return None
-    if periods:
-        # Words that we do not know may end the price ("until January 8, 2027").
-        if not _AFTER_DATES.fullmatch(_DATE.sub("", label[periods[0].start():])):
-            return None
-        label = label[: periods[0].start()].rstrip(" (")
+        label = label[: period.start()].rstrip(" (")
     label = label.replace("*", "").strip()
     if label == "Gemini Helium":
         return "google/gemini-helium"
@@ -77,32 +66,13 @@ def parse(html: str, *, as_of: date | None = None) -> dict[str, ModelPrice]:
     return prices
 
 
-def before_changes(html: str, *, as_of: date | None = None) -> dict[str, tuple[ModelPrice, ...]]:
-    """Each model's price on the day before each of the page's dated changes that has come."""
-    today = as_of or datetime.now(UTC).date()
-    starts: set[date] = set()
-    for row in BeautifulSoup(html, "html.parser").find_all("tr"):
-        label = row.find(["th", "td"])
-        for period in _DATE.finditer(label.get_text(" ", strip=True) if label else ""):
-            with suppress(ValueError):  # Other tables may write a date in another way.
-                if period[1].lower() == "starting":
-                    starts.add(datetime.strptime(period[2], "%B %d, %Y").date())
-    before: dict[str, tuple[ModelPrice, ...]] = {}
-    for start in sorted(starts):
-        if start <= today:
-            with suppress(ValueError):
-                for model_id, price in _scan(html, as_of=start - timedelta(days=1), past=True)[0].items():
-                    before[model_id] = (*before.get(model_id, ()), price)
-    return before
-
-
 def cache_write_held(html: str, *, as_of: date | None = None) -> frozenset[str]:
     """Models withheld only because they publish a cache-write tariff we cannot bill."""
     return _scan(html, as_of=as_of)[1]
 
 
 def _scan(
-    html: str, *, as_of: date | None = None, past: bool = False
+    html: str, *, as_of: date | None = None
 ) -> tuple[dict[str, ModelPrice], frozenset[str]]:
     today = as_of or datetime.now(UTC).date()
     parts: dict[str, dict[str, tuple[int, int, int | None, int | None]]] = {}
@@ -178,9 +148,6 @@ def _scan(
             )
             previous = parts.setdefault(model_id, {}).get(direction)
             if previous is not None and previous != rate:
-                if past:  # An old rate beside an undated one: no one price for that day.
-                    unbillable.add(model_id)
-                    continue
                 raise ValueError(f"vertex: conflicting current {direction} rates for {model_id}")
             parts[model_id][direction] = rate
     prices: dict[str, ModelPrice] = {}

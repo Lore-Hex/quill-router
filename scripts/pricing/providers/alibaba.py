@@ -45,15 +45,13 @@ from trusted_router.provider_lifecycle import (
     provider_model_retired,
 )
 
-log = logging.getLogger("pricing")
+log = logging.getLogger(__name__)
 
 SLUG = "alibaba"
 TURBO_ID = "qwen/qwen-image-2.1-turbo"
 TURBO_URL = "https://www.alibabacloud.com/help/en/model-studio/qwen-image-2-1-turbo.md"
 OMNI_ID = "qwen/qwen3.8-omni-flash"
 OMNI_URL = "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md"
-# All rates of DeepSeek V4.1 Flash and its snapshots, cached input too. The page
-# about the context cache stopped stating that one on 2026-12-31.
 FLASH_URL = "https://www.alibabacloud.com/help/en/model-studio/deepseek-v4-1-flash.md"
 FLASH_NATIVE = DEEPSEEK_FLASH_1214.removeprefix("deepseek/")
 FRANKFURT = "https://ws-el6e4bpnggpx7g88.eu-central-1.maas.aliyuncs.com/compatible-mode/v1"
@@ -295,7 +293,7 @@ def _manifest_row(
     return row
 
 
-def _turbo_price(source: str) -> ModelPrice:
+def _verify_turbo_tariff(source: str) -> None:
     # The billed unit is compiled into the gateway. A different region or
     # unit cannot be substituted by an automatic price refresh.
     section = re.search(r"(?ms)^## Pricing\b(.*?)(?:^## |\Z)", source)
@@ -308,7 +306,6 @@ def _turbo_price(source: str) -> ModelPrice:
     rate = f"{ALIBABA_IMAGES[TURBO_ID][1] / 1_000_000:.6f}"
     if rows != [["Billing Item", "Price (USD)", "Unit"], ["Image Generation", rate, "Per image"]]:
         raise ValueError("alibaba: Frankfurt Turbo tariff differs from gateway")
-    return ModelPrice(0, 0)
 
 
 def _omni_price(source: str) -> ModelPrice:
@@ -442,23 +439,19 @@ def fetch() -> ProviderPricingResult:
     on_sale = published_prices(MANIFEST_PATH, on_sale=True)
     holds: dict[str, str] = {}
 
-    def stated(mid: str, url: str, read: Callable[[str], ModelPrice]) -> ModelPrice | None:
-        """The price on a model's own page, which must not stop the other models.
-
-        On 2026-12-31 one page lost one price, and all of Alibaba's stood still.
-        A model on sale keeps its price, another one counts as not listed, and
-        the review list names it.
-        """
+    def stated(mid: str, url: str, read: Callable[[str], ModelPrice]) -> ModelPrice:
+        """The price on a model's page. One that we cannot read must not stop the
+        others, as on 2026-12-31: a model on sale keeps its price, and the
+        review list names it."""
         try:
             return read(fetch_html(url))
         except Exception as exc:
+            if mid not in on_sale:
+                raise
             log.warning("pricing.model_page_unread slug=%s model=%s err=%s message=%r",
                         SLUG, mid, type(exc).__name__, str(exc)[:300])
-            kept = f"kept the price of {mid}" if mid in on_sale else f"kept {mid} off sale"
-            holds[mid] = f"{kept}: its price page cannot be read, or does not state the price that we bill"
-            if mid not in on_sale:
-                manifest_rows.pop(mid, None)
-            return on_sale.get(mid)
+            holds[mid] = f"kept the price of {mid}: its price page cannot be read, or does not state the price that we bill"
+            return on_sale[mid]
 
     for mid in (TURBO_ID, OMNI_ID):
         native = mid.removeprefix("qwen/")
@@ -466,18 +459,14 @@ def fetch() -> ProviderPricingResult:
             continue
         if provider_model_retired(SLUG, mid, native):
             continue
-        price = stated(mid, TURBO_URL, _turbo_price) if mid == TURBO_ID else stated(mid, OMNI_URL, _omni_price)
-        if price is None:
-            continue
-        if mid == OMNI_ID:  # An image has no token price to publish.
-            prices[mid] = price
+        if mid == TURBO_ID:
+            _verify_turbo_tariff(fetch_html(TURBO_URL))
+        else:
+            prices[mid] = stated(mid, OMNI_URL, _omni_price)
             remember_upstream_id(UPSTREAM_ID_MAP, mid, native)
         manifest_rows.setdefault(mid, _manifest_row(model_id=mid, native_id=native, source_row={}))
-    flash = stated(DEEPSEEK_FLASH_1214, FLASH_URL, _flash_tariff) if DEEPSEEK_FLASH_1214 in manifest_rows else None
-    if flash is not None:
-        prices[DEEPSEEK_FLASH_1214] = flash
-        if DEEPSEEK_FLASH_1214 not in holds:
-            manifest_rows[DEEPSEEK_FLASH_1214]["pricing_source"] = FLASH_URL
+    if DEEPSEEK_FLASH_1214 in manifest_rows:
+        prices[DEEPSEEK_FLASH_1214] = stated(DEEPSEEK_FLASH_1214, FLASH_URL, _flash_tariff)
         remember_upstream_id(UPSTREAM_ID_MAP, DEEPSEEK_FLASH_1214, FLASH_NATIVE)
         checked = models_requiring_canary(MANIFEST_PATH, {DEEPSEEK_FLASH_1214})
         if checked:
@@ -568,8 +557,8 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         if model_id == DEEPSEEK_FLASH_1214:
             row.update(context_length=1_000_000, max_output_tokens=384_000, input_modalities=["text"],
                        output_modalities=["text"])
-            if "pricing_source" in discovered:
-                row["pricing_source"] = discovered["pricing_source"]
+            if model_id not in result.price_holds:
+                row["pricing_source"] = FLASH_URL
                 row.pop("cache_pricing_source", None)
             if "routable" in discovered:
                 row.pop("routable_reason", None)
