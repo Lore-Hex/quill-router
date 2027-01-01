@@ -901,10 +901,10 @@
   },
   "river": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 12,
     "name": "River AI",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 12,
     "route_mode": "Prepaid",
     "slug": "river"
   },
