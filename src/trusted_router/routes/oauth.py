@@ -23,7 +23,7 @@ import logging
 import secrets
 from dataclasses import dataclass
 from typing import TypedDict
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, FastAPI, Request, Response
@@ -41,6 +41,7 @@ from trusted_router.config import Settings
 from trusted_router.domains import configured_control_domains, request_hostname
 from trusted_router.domains import safe_next_path as _safe_next_path
 from trusted_router.errors import api_error, expected_api_error
+from trusted_router.first_call_model import model_from_page_path
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
 from trusted_router.oauth_provider import (
     OAUTH_PROVIDERS,
@@ -411,6 +412,7 @@ async def _handle_callback(
     pending_reveal_raw_key = login.pending_reveal_raw_key
     raw_token = login.raw_token
     next_target = login.next_target
+    signup_path = _from_target(request)
     if login.attribution is not None:
         # Attribution is analytics, not part of signing the user in. Record it
         # after the redirect has been sent so its commit is off the critical
@@ -425,10 +427,12 @@ async def _handle_callback(
             starter_credit_microdollars=starter_credit,
             user_id=login.user_id,
             verified_email=info.email,
-            signup_path=_from_target(request),
+            signup_path=signup_path,
         )
 
-    target = next_target or ("/console/welcome?first=1" if first_time else "/console/api-keys")
+    target = next_target or (
+        _welcome_target(signup_path) if first_time else "/console/api-keys"
+    )
     response = RedirectResponse(url=target, status_code=302)
     set_session_cookie(response, raw_token, settings)
     _clear_state_and_next_cookies(response, settings)
@@ -655,6 +659,14 @@ def _set_from_cookie(response: Response, from_path: str | None, settings: Settin
 def _from_target(request: Request) -> str | None:
     safe = _safe_next_path(request.cookies.get(OAUTH_FROM_COOKIE))
     return safe[:256] if safe else None
+
+
+def _welcome_target(signup_path: str | None) -> str:
+    """The welcome page, told which model's page the sign-up began on, if any."""
+    query = {"first": "1"}
+    if model := model_from_page_path(signup_path):
+        query["model"] = model
+    return f"/console/welcome?{urlencode(query, safe='/')}"
 
 
 def _is_credit_delegation_target(value: str | None) -> bool:

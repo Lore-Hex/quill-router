@@ -1,8 +1,8 @@
 {% set agent_intro = "Paste this message into your coding agent, such as Claude Code or Codex." %}
 {% set agent_rotation_note %}Then <a href="/console/api-keys#existing-keys">disable the key</a> once you&rsquo;re done testing and make a new secret key.{% endset %}
 
-{% macro agent_chat_prompt(raw_key) -%}
-<span class="agent-prompt-line">Use TrustedRouter.com with the key below to ask DeepSeek Flash: "What is the capital of France?"</span>
+{% macro agent_chat_prompt(raw_key, model=None) -%}
+<span class="agent-prompt-line">Use TrustedRouter.com with the key below to ask {{ model or "DeepSeek Flash" }}: "What is the capital of France?"</span>
 <span class="agent-prompt-line">TrustedRouter API key: {{ raw_key }}</span>
 <span class="agent-prompt-line">Then open trustedrouter.com/choose to learn about {% if on_demand_model_count is defined and on_demand_model_count() >= 1000 %}1,000+ {% endif %}other models and next steps.</span>
 {%- endmacro %}

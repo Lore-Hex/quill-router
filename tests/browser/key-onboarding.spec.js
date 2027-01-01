@@ -3,14 +3,14 @@ const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 const root = path.resolve(__dirname, '../..');
 const key = 'sk-tr-demo-not-a-real-key';
-function welcome(canManage = true) {
+function welcome(canManage = true, model = 'trustedrouter/cheap') {
   return execFileSync(process.env.TEST_PYTHON || path.join(root, '.venv/bin/python'), ['-c', `
 from jinja2 import Environment, FileSystemLoader
 env = Environment(loader=FileSystemLoader('src/trusted_router/templates'))
-print(env.get_template('console/welcome.html').render(revealed_key='${key}', api_base_url='https://api.example.test/v1', credits_available='$0.15', can_run_first_call=True, onboarding_cell='run_request', user={'id': 'test-user'}, can_manage=${canManage ? 'True' : 'False'}))
+print(env.get_template('console/welcome.html').render(revealed_key='${key}', api_base_url='https://api.example.test/v1', credits_available='$0.15', can_run_first_call=True, onboarding_cell='run_request', user={'id': 'test-user'}, can_manage=${canManage ? 'True' : 'False'}, live_check_model='${model}', sample_model='${model}'))
 `], { cwd: root, encoding: 'utf8' });
 }
-async function load(page, reply = {status: 200, json: {choices: [{message: {content: '<b>Safe text</b>'}}]}}, canManage = true) {
+async function load(page, reply = {status: 200, json: {choices: [{message: {content: '<b>Safe text</b>'}}]}}, canManage = true, model = undefined) {
   const inference = [], analytics = [];
   await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: {writeText: async value => {window.copied = value;}} }));
   await page.route('https://api.example.test/**', async route => {
@@ -23,7 +23,7 @@ async function load(page, reply = {status: 200, json: {choices: [{message: {cont
     if (url.pathname === '/console/social-rewards') return route.fulfill({json: {enabled: false, eligible: false, actions: []}});
     if (url.pathname.startsWith('/chat-proxy/')) throw new Error('Inference reached the control plane');
     if (url.pathname === '/analytics/events') { analytics.push(route.request().postDataJSON()); return route.fulfill({status: 204}); }
-    return route.fulfill({contentType: 'text/html', body: welcome(canManage)});
+    return route.fulfill({contentType: 'text/html', body: welcome(canManage, model)});
   });
   await page.goto('https://onboarding.test/console/welcome');
   return {inference, analytics};
@@ -69,6 +69,47 @@ test('payment failure offers recovery without reporting success', async ({page})
   await expect.poll(() => analytics.length).toBe(2);
   expect(analytics[1].event).toBe('onboarding_call_failed');
   expect(JSON.stringify(analytics)).not.toContain('private provider detail');
+});
+
+test('a first call to the model someone signed up for falls back to the default route', async ({page}) => {
+  const chosen = 'example/chosen-model';
+  const reply = {status: 503, json: {error: {message: 'private provider detail'}}};
+  const {inference} = await load(page, reply, true, chosen);
+  await expect(page.locator('#welcome-python-code')).toContainText(`model="${chosen}"`);
+  await page.getByRole('button', {name: 'Run my first API request'}).click();
+  await expect(page.locator('[data-call-error]')).toContainText(`${chosen} did not complete the request`);
+  await expect(page.locator('[data-call-error-action]')).toBeHidden();
+  Object.assign(reply, {status: 200, json: {choices: [{message: {content: 'PONG'}}]}});
+  await page.getByRole('button', {name: 'Try the live request again'}).click();
+  await expect(page.locator('[data-call-result]')).toBeVisible();
+  await expect(page.locator('[data-result-model]')).toHaveText('trustedrouter/cheap');
+  const sent = inference.map(request => request.postDataJSON());
+  expect(sent.map(body => body.model)).toEqual([chosen, 'trustedrouter/cheap']);
+  expect(sent.map(body => 'temperature' in body)).toEqual([false, true]);
+});
+
+test('a rejected key keeps the chosen model and the key error', async ({page}) => {
+  const chosen = 'example/chosen-model';
+  const {inference} = await load(page, {status: 401, json: {error: {message: 'Invalid API key'}}}, true, chosen);
+  const run = page.locator('[data-action="run-first-call"]');
+  await run.click();
+  await expect(page.locator('[data-call-error]')).toContainText('This key was not accepted');
+  await expect(run).toBeEnabled();
+  await run.click();
+  await expect.poll(() => inference.length).toBe(2);
+  expect(inference.map(request => request.postDataJSON().model)).toEqual([chosen, chosen]);
+});
+
+test('no credits on the chosen model still offers the way to add them', async ({page}) => {
+  const {inference} = await load(page, {status: 402, json: {error: {message: 'private provider detail'}}}, true, 'example/chosen-model');
+  const run = page.locator('[data-action="run-first-call"]');
+  await run.click();
+  await expect(page.locator('[data-call-error]')).toContainText('Credits are required');
+  await expect(page.locator('[data-call-error-action]')).toHaveAttribute('href', '/console/credits');
+  await expect(run).toBeEnabled();
+  await run.click();
+  await expect.poll(() => inference.length).toBe(2);
+  expect(inference.map(request => request.postDataJSON().model)).toEqual(['example/chosen-model', 'trustedrouter/cheap']);
 });
 
 test('mobile header contains large balances and keeps Menu usable', async ({page}) => {
