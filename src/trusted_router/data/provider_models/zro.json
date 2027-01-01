@@ -312,11 +312,12 @@
         "reasoning",
         "prompt_caching"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 30000,
-      "missing_since": "2027-01-01"
+      "missing_since": "2027-01-01",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1214",
@@ -373,16 +374,17 @@
         "reasoning",
         "prompt_caching"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 30000,
-      "missing_since": "2027-01-01"
+      "missing_since": "2027-01-01",
+      "routable_reason": "delisted-upstream"
     }
   ],
   "source": "https://zro.moonmath.ai/v1/models",
   "pricing_source": "https://zro.moonmath.ai/docs/models",
-  "generated_at": "2027-01-01T00:58:33Z",
+  "generated_at": "2027-01-01T01:47:53Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }
