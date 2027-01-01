@@ -120,17 +120,17 @@ policy before staging, and checks restricted Cloud Run ingress before traffic.
 These limiters use the header in this mode: the in-process ingress limiter, the
 sign-in poll limiter, and the limits of the public forms (support, partner and
 enterprise brief) and of the token exchange (site events, quotes, checkout and
-holder links). The partner form also names the address in the email that it
+holder actions). The partner form also names the address in the email that it
 sends us. Other consumers still see the untrusted identity. A missing,
 duplicate, or invalid header shares the conservative fallback bucket; on the
-combined service the forms and the token exchange then use the socket peer,
-which is one address for everybody. Forwarded-for is never used.
+combined service, in every mode, the forms and the token exchange then use the
+socket peer, which is one address for everybody. Forwarded-for is never used.
 
 The application always ignores `X-Forwarded-For`, `CF-Connecting-IP`,
 `X-TrustedRouter-User`, and Host when deriving limiter identity. In
 `edge_header` mode, a missing, duplicated, or malformed trusted header also
 collapses into `untrusted_lb`; it never falls back to caller-controlled headers
-or the deployed socket peer. Only explicit `local` and `test` environments use
+or, apart from those forms on the combined service, the deployed socket peer. Only explicit `local` and `test` environments use
 the direct ASGI peer, so canary and staging retain deployed trust semantics.
 
 All HTTP limiter counters are bounded and process-local so request admission
