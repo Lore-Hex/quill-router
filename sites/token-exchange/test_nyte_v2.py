@@ -153,11 +153,9 @@ class NyteV2Tests(unittest.TestCase):
             change = quote["change_7d"]
             # A move within +/-0.05 renders unsigned, as "0.0%", with class "flat".
             label = f'{change:+.1f}%' if abs(change) > 0.05 else '0.0%'
-            self.assertIn(f'{label} 7d', panel)
-            if abs(change) <= 0.05:
-                self.assertIn('idx-change flat', panel)
-        self.assertIn('idx-change up', panel)
-        self.assertIn('idx-change down', panel)
+            direction = 'flat' if abs(change) <= 0.05 else 'up' if change > 0 else 'down'
+            self.assertIn(f'${quote["value"]:,}<span class="idx-change {direction}" '
+                          f'aria-label="{label} over seven days">{label} 7d</span>', panel)
         page = render_nyte('sup')
         self.assertIn('href="/index">Explore the index</a>', page)
         self.assertNotIn('Index figures are dated published prices', page)
