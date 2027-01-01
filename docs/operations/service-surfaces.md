@@ -198,18 +198,19 @@ and URL map exist. Until the full cutover in #712 lands, the guarded GCP
 workflow therefore explicitly sets
 `TR_SERVICE_SURFACE=combined` together with the temporary
 `TR_ALLOW_DEPLOYED_COMBINED_SURFACE=true` bridge. The application and rollout
-both reject deployed combined mode without that second opt-in. The bridge also
-requires `TR_RATE_LIMIT_ENABLED=false`: the legacy backend does not yet receive
-the edge-overwritten client identity, so #714's process limiter would otherwise
-collapse all Internet traffic into one bucket. Its existing synthetic and
+both reject deployed combined mode without that second opt-in. The bridge
+requires either `TR_RATE_LIMIT_CLIENT_IP_MODE=ingress_edge_header` with the
+limiter on, which production uses since #3903 because its edge overwrites the
+client address, or `TR_RATE_LIMIT_ENABLED=false`: without that address #714's
+process limiter would collapse all Internet traffic into one bucket. Its existing synthetic and
 Sentry callers continue using the legacy internal gateway token only on this
 explicit bridge; split `internal` and `observer` services remain restricted to
 their dedicated observer token. The bridge also preserves the legacy
 session-aware `/bedrock-group-buy` page and its form return URLs; split
 `public` remains anonymous/cache-safe and split `control` owns the private
-`/bedrock-group-buy/manage` page. The two bounded inquiry/support form limiters
-likewise retain their pre-#714 socket-client identity only on the bridge;
-split `actions` continues to require the edge-overwritten identity contract.
+`/bedrock-group-buy/manage` page. The public form limiters use the
+client address that the edge writes, and only on the bridge fall back to the
+pre-#714 socket-client identity when that address is missing; split `actions` continues to require the edge-overwritten identity contract.
 Remove the flag, rate-limit exception, legacy credential, form-identity and
 group-buy selections, and workflow wiring when #712 installs the split edge
 identity, services, and callers together. This is not an alternative

@@ -73,7 +73,8 @@ def register(app: FastAPI, settings: Settings) -> None:
     async def action(request: Request, background: BackgroundTasks) -> JSONResponse:
         if not settings.resale_enabled:
             return JSONResponse({"message": resale.GENERIC_RESPONSE}, headers=_headers(request) or HEADERS)
-        from trusted_router.routes.public import _inquiry_client_identity, _inquiry_rate_ok
+        from trusted_router.request_limits import visitor_identity
+        from trusted_router.routes.public import _inquiry_rate_ok
 
         headers = _headers(request)
         if headers is None:
@@ -89,7 +90,7 @@ def register(app: FastAPI, settings: Settings) -> None:
                     return response({"error": "Request too large"}, 413)
                 raw.extend(chunk)
             body = HolderRequest.model_validate_json(raw)
-            identity = _inquiry_client_identity(request, settings)
+            identity = visitor_identity(request, settings)
             if body.action == "email":
                 if _inquiry_rate_ok("nyte-holder-email:" + identity):
                     background.add_task(resale.send_holder_link, body.email, settings)

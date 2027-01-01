@@ -189,7 +189,12 @@ from trusted_router.receipt_keys import (
     is_canonical_receipt_kid,
     with_receipt_attestation_sha256,
 )
-from trusted_router.request_limits import normalized_client_identity
+from trusted_router.request_limits import (
+    UNTRUSTED_LOAD_BALANCER_SUBJECT,
+    fingerprint_subject,
+    normalized_client_identity,
+    visitor_identity,
+)
 from trusted_router.routes.mcp import MCP_PROTOCOL_VERSION
 from trusted_router.routes.notes import register_notes
 from trusted_router.routes.oauth_keys import agent_auth_md
@@ -456,7 +461,8 @@ if not _leads_log.handlers:
 
 # Simple in-process sliding-window limiter for the public TrustedOS inquiry
 # form. Not a substitute for an edge WAF, but enough to blunt casual abuse of
-# an unauthenticated POST that fans out to email. Keyed by client IP.
+# an unauthenticated POST that fans out to email. Keyed by client IP. Behind a
+# trusted edge the store adds one count for all instances (_inquiry_admitted).
 _INQUIRY_RATE_LOCK = threading.Lock()
 _INQUIRY_MAX_CLIENTS = 4096
 _INQUIRY_HITS: OrderedDict[str, list[float]] = OrderedDict()
@@ -614,18 +620,43 @@ def _bound_inquiry_clients(cutoff: float) -> None:
         _INQUIRY_HITS.popitem(last=False)
 
 
-def _inquiry_client_identity(request: Request, settings: Settings) -> str:
-    """Select the bounded form limiter's client identity.
+def _refuse_foreign_form(request: Request) -> JSONResponse | None:
+    """Our pages send these forms as JSON to their own origin. Another site may
+    not send one from a visitor's browser: it would use up that visitor's
+    allowance. A plain-text body is how such a page avoids a CORS preflight."""
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        return JSONResponse({"ok": False, "error": "invalid_origin"}, status_code=403)
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        return JSONResponse({"ok": False, "error": "invalid_request"}, status_code=415)
+    return None
 
-    The explicit combined bridge preserves the pre-#714 socket identity until
-    #712 moves these actions behind an edge that overwrites the dedicated
-    client-IP header. Split surfaces retain the fail-closed edge identity
-    contract and never trust forwarding headers or an arbitrary socket peer.
+
+async def _inquiry_admitted(request: Request, settings: Settings, *, prefix: str = "") -> bool:
+    """Whether this visitor may send one more form.
+
+    Each process counts first, so the store is asked only a bounded number of
+    times. The store's count is the one that all instances share: without it a
+    visitor had a new allowance on every instance. It needs an address that the
+    edge vouches for, or one visitor could use up everybody's allowance.
     """
 
-    if settings.service_surface == "combined" and settings.allow_deployed_combined_surface:
-        return request.client.host if request.client else "unknown"
-    return normalized_client_identity(request, settings)
+    subject = f"{prefix}{visitor_identity(request, settings)}"
+    if not _inquiry_rate_ok(subject):
+        return False
+    if normalized_client_identity(request, settings, ingress=True) == UNTRUSTED_LOAD_BALANCER_SUBJECT:
+        return True
+    try:
+        hit = await run_in_threadpool(
+            STORE.hit_rate_limit,
+            namespace="contact_form",
+            subject=fingerprint_subject(subject),
+            limit=_INQUIRY_MAX_PER_WINDOW,
+            window_seconds=int(_INQUIRY_WINDOW_SECONDS),
+        )
+    except Exception as exc:  # noqa: BLE001 - a customer's message outweighs the shared count
+        log.warning("contact_form.shared_limit_unavailable error=%s", type(exc).__name__)
+        return True
+    return hit.allowed
 
 
 def _send_email(settings: Settings, message: EmailMessage) -> bool:
@@ -638,6 +669,8 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     configured recipient. Returns an opaque {"ok": true} on accept so the
     endpoint never leaks whether email delivery or suppression happened."""
     ok = JSONResponse({"ok": True})
+    if (refused := _refuse_foreign_form(request)) is not None:
+        return refused
 
     try:
         payload = await request.json()
@@ -659,8 +692,8 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     if not name or not message or not _EMAIL_RE.match(email):
         return JSONResponse({"ok": False, "error": "missing_fields"}, status_code=422)
 
-    client_ip = _inquiry_client_identity(request, settings)
-    if not _inquiry_rate_ok(client_ip):
+    client_ip = visitor_identity(request, settings)
+    if not await _inquiry_admitted(request, settings):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
     # A real inbox, never the sender: the sender address receives no mail. If
@@ -730,6 +763,8 @@ async def _handle_support_inquiry(
     settings: Settings, request: Request, *, verified_account_email: str | None = None,
 ) -> JSONResponse:
     """Send support mail without logging submitted free text or identity fields."""
+    if (refused := _refuse_foreign_form(request)) is not None:
+        return refused
     try:
         payload = await request.json()
     except (json.JSONDecodeError, ValueError):
@@ -759,8 +794,7 @@ async def _handle_support_inquiry(
     ):
         return JSONResponse({"ok": False, "error": "missing_fields"}, status_code=422)
 
-    client_ip = _inquiry_client_identity(request, settings)
-    if not _inquiry_rate_ok(f"support:{client_ip}"):
+    if not await _inquiry_admitted(request, settings, prefix="support:"):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
     verified_display = support_display(verified_account_email) if verified_account_email else "(not verified for this request)"
@@ -881,7 +915,7 @@ async def _handle_exchange_event(settings: Settings, request: Request) -> Respon
     except ValidationError:
         # Do not echo a rejected payload, which could contain private text.
         return Response(status_code=422, headers=headers)
-    if not accept_event(_inquiry_client_identity(request, settings)):
+    if not accept_event(visitor_identity(request, settings)):
         return Response(status_code=429, headers={**headers, "Retry-After": "60"})
     campaign = exchange_site_campaign(request, event.campaign)
     touch = exchange_site_touch(origin + "/", campaign, referrer_host=event.referrer_host, page_path=event.page)
@@ -956,8 +990,7 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
     except EmailNotValidError:
         return error("invalid_email", 422)
 
-    client_ip = _inquiry_client_identity(request, settings)
-    if not _inquiry_rate_ok(f"enterprise-brief:{client_ip}"):
+    if not await _inquiry_admitted(request, settings, prefix="enterprise-brief:"):
         return error("rate_limited", 429)
     if not asset.is_file():
         log.error("enterprise_brief.asset_unavailable")
@@ -1038,7 +1071,7 @@ async def _handle_reservation(settings: Settings, request: Request, *, checkout:
             parsed is not None and (parsed.scheme not in {"http", "https"} or parsed.netloc != request.url.netloc)
         ):
             return error("invalid_origin", 403)
-    identity = _inquiry_client_identity(request, settings)
+    identity = visitor_identity(request, settings)
     namespace = "reserve-checkout" if checkout else "reserve-quote"
     allowed = _inquiry_rate_ok(f"{namespace}:{identity}") if checkout else accept_event(f"{namespace}:{identity}")
     if not allowed:

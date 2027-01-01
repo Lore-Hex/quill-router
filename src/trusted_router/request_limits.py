@@ -76,6 +76,26 @@ def normalized_client_identity(
         return peer or "unknown"
 
 
+def visitor_identity(request: Request, settings: Settings) -> str:
+    """Whom a public form's or a sign-in exchange's limit counts.
+
+    Behind an edge that overwrites the dedicated client-IP header, that address
+    is the visitor. The socket peer is not: on Cloud Run it is one and the same
+    address for everybody. Only the explicit combined bridge without such an
+    edge still uses it. Split surfaces keep the fail-closed edge identity, and
+    forwarding headers are never trusted.
+    """
+
+    identity = normalized_client_identity(request, settings, ingress=True)
+    if (
+        identity == UNTRUSTED_LOAD_BALANCER_SUBJECT
+        and settings.service_surface == "combined"
+        and settings.allow_deployed_combined_surface
+    ):
+        return request.client.host if request.client else "unknown"
+    return identity
+
+
 def fingerprint_subject(value: str) -> str:
     return sha256(value.encode("utf-8")).hexdigest()
 

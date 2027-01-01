@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import json
 import threading
 
 import pytest
@@ -21,6 +23,7 @@ from trusted_router.middleware import (
     STATUS_DOCUMENT_SURFACES,
     _rate_limit_request,
 )
+from trusted_router.routes import oauth_keys
 from trusted_router.routes import public as public_routes
 from trusted_router.services.email import EmailMessage
 from trusted_router.storage import STORE, InMemoryStore
@@ -1311,3 +1314,224 @@ def test_combined_bridge_forms_keep_legacy_client_identity_without_weakening_spl
         f"{subject_prefix}untrusted_lb",
         f"{subject_prefix}untrusted_lb",
     ]
+
+
+_FORMS = (
+    (
+        "/support/inquiry",
+        {"name": "Ada", "email": "ada@example.com", "category": "api", "subject": "Help", "message": "Please help"},
+    ),
+    (
+        "/trustedos/inquiry",
+        {"name": "Ada", "email": "ada@example.com", "company": "Engines", "message": "Partnership request"},
+    ),
+    ("/token-exchange/brief", {"email": "ada@example.com"}),
+)
+
+
+def _forget_this_process_s_forms() -> None:
+    """What a visitor meets on another instance: no memory of earlier forms."""
+    with public_routes._INQUIRY_RATE_LOCK:
+        public_routes._INQUIRY_HITS.clear()
+        public_routes._INQUIRY_GLOBAL_HITS.clear()
+
+
+@pytest.fixture
+def contact_forms(monkeypatch: pytest.MonkeyPatch):
+    """Send a form to the production bridge, through an edge that names the visitor."""
+    sent: list[EmailMessage] = []
+
+    class FakeEmailService:
+        def send(self, message: EmailMessage) -> bool:
+            sent.append(message)
+            return True
+
+    monkeypatch.setattr(public_routes, "get_email_service", lambda _settings: FakeEmailService())
+
+    def client(mode: str) -> TestClient:
+        settings = Settings.model_construct(
+            environment="production",
+            service_surface="combined",
+            allow_deployed_combined_surface=True,
+            rate_limit_enabled=mode == "ingress_edge_header",
+            rate_limit_ip_per_window=100,
+            rate_limit_client_ip_mode=mode,
+            partner_inquiry_email="leads@example.com",
+        )
+        app = create_app(settings, configure_store_arg=False, init_observability=False)
+        # Cloud Run's socket peer is the same address for every visitor.
+        return TestClient(app, client=("169.254.169.126", 50000))
+
+    _forget_this_process_s_forms()
+    yield client, sent
+    _forget_this_process_s_forms()
+
+
+@pytest.mark.parametrize(("path", "payload"), _FORMS)
+def test_one_visitor_has_one_form_allowance_on_all_instances_together(
+    path: str, payload: dict[str, str], contact_forms, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def at(hour: int, minute: int) -> None:
+        now = dt.datetime(2026, 8, 19, hour, minute, 30, tzinfo=dt.UTC)
+        monkeypatch.setattr(storage_rate_limits, "utcnow", lambda: now)
+
+    client_for, sent = contact_forms
+    client, second_instance = client_for("ingress_edge_header"), client_for("ingress_edge_header")
+    first = {"x-trustedrouter-client-ip": "198.51.100.10"}
+    for _ in range(5):
+        assert second_instance.post(path, json=payload, headers=first).status_code == 200
+        _forget_this_process_s_forms()
+    at(12, 59)  # The allowance is for the whole clock hour.
+    assert client.post(path, json=payload, headers=first).status_code == 429
+    assert len(sent) == 5
+    # The visitor who used up an allowance used up only their own.
+    other = {"x-trustedrouter-client-ip": "203.0.113.20"}
+    assert client.post(path, json=payload, headers=other).status_code == 200
+    at(13, 0)
+    _forget_this_process_s_forms()
+    assert client.post(path, json=payload, headers=first).status_code == 200
+
+
+def test_the_two_forms_have_separate_allowances_and_name_the_real_visitor(contact_forms) -> None:
+    client_for, sent = contact_forms
+    client = client_for("ingress_edge_header")
+    headers = {"x-trustedrouter-client-ip": "198.51.100.10"}
+    (support, support_payload), (partner, partner_payload), _brief = _FORMS
+    for _ in range(5):
+        assert client.post(support, json=support_payload, headers=headers).status_code == 200
+    assert client.post(support, json=support_payload, headers=headers).status_code == 429
+    assert client.post(partner, json=partner_payload, headers=headers).status_code == 200
+    assert "IP:      198.51.100.10" in sent[-1].text_body
+    # The same process, which remembers the first visitor, takes a second one's form.
+    other = {"x-trustedrouter-client-ip": "203.0.113.20"}
+    assert client.post(support, json=support_payload, headers=other).status_code == 200
+
+
+@pytest.mark.parametrize(("path", "payload"), _FORMS)
+@pytest.mark.parametrize("mode", ("untrusted", "ingress_edge_header"))
+def test_visitors_nobody_vouches_for_share_no_stored_form_count(
+    mode: str, path: str, payload: dict[str, str], contact_forms, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[object] = []
+    monkeypatch.setattr(InMemoryStore, "hit_rate_limit", lambda _self, **kwargs: asked.append(kwargs))
+    client_for, sent = contact_forms
+    client = client_for(mode)
+    # In untrusted mode the caller wrote this header, so it must not name a new visitor.
+    written = [{"x-trustedrouter-client-ip": f"198.51.100.{n}"} if mode == "untrusted" else {} for n in range(6)]
+    answers = [client.post(path, json=payload, headers=headers).status_code for headers in written]
+    assert answers == [200] * 5 + [429]
+    assert asked == []
+    assert len(sent) == 5
+
+
+@pytest.mark.parametrize(("path", "payload"), _FORMS)
+def test_another_site_cannot_use_up_a_visitors_form_allowance(
+    path: str, payload: dict[str, str], contact_forms
+) -> None:
+    client_for, sent = contact_forms
+    client = client_for("ingress_edge_header")
+    visitor = {"x-trustedrouter-client-ip": "198.51.100.10"}
+    for _ in range(6):
+        plain = {**visitor, "content-type": "text/plain"}
+        assert client.post(path, content=json.dumps(payload), headers=plain).status_code == 415
+        foreign = {**visitor, "origin": "https://other.example", "sec-fetch-site": "cross-site"}
+        assert client.post(path, json=payload, headers=foreign).status_code == 403
+    assert sent == []
+    own = {**visitor, "origin": "http://testserver", "sec-fetch-site": "same-origin"}
+    assert client.post(path, json=payload, headers=own).status_code == 200
+
+
+@pytest.mark.parametrize(("path", "payload"), _FORMS)
+def test_the_stored_count_runs_off_the_event_loop_and_only_after_the_local_one(
+    path: str, payload: dict[str, str], contact_forms, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    on_event_loop: list[bool] = []
+    stored = InMemoryStore.hit_rate_limit
+
+    def watched(self: InMemoryStore, **kwargs: object):
+        try:
+            asyncio.get_running_loop()
+            on_event_loop.append(True)
+        except RuntimeError:
+            on_event_loop.append(False)
+        return stored(self, **kwargs)
+
+    monkeypatch.setattr(InMemoryStore, "hit_rate_limit", watched)
+    client_for, _sent = contact_forms
+    client = client_for("ingress_edge_header")
+    headers = {"x-trustedrouter-client-ip": "198.51.100.10"}
+    answers = [client.post(path, json=payload, headers=headers).status_code for _ in range(8)]
+    assert answers == [200] * 5 + [429] * 3
+    assert on_event_loop == [False] * 5
+
+
+@pytest.mark.parametrize(("path", "payload"), _FORMS)
+def test_a_form_still_arrives_when_only_the_stored_count_fails(
+    path: str, payload: dict[str, str], contact_forms, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable(_self: InMemoryStore, **_kwargs: object) -> None:
+        raise TimeoutError
+
+    monkeypatch.setattr(InMemoryStore, "hit_rate_limit", unavailable)
+    client_for, sent = contact_forms
+    client = client_for("ingress_edge_header")
+    headers = {"x-trustedrouter-client-ip": "198.51.100.10"}
+    for _ in range(5):
+        assert client.post(path, json=payload, headers=headers).status_code == 200
+    # This process still counts.
+    assert client.post(path, json=payload, headers=headers).status_code == 429
+    assert len(sent) == 5
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    (
+        ("/v1/auth/keys", {"json": {"code": "no-such-code"}}),
+        ("/v1/auth/keys", {"json": {"code_verifier": "v" * 43}}),
+        ("/v1/oauth/token", {"data": {"grant_type": "invalid"}}),
+    ),
+)
+def test_one_visitor_cannot_use_up_another_ones_sign_in_exchanges(
+    path: str, body: dict[str, dict[str, str]], contact_forms, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(oauth_keys, "OAUTH_TOKEN_RATE_LIMIT", 3)
+    client_for, _sent = contact_forms
+    client = client_for("ingress_edge_header")
+    first = {"x-trustedrouter-client-ip": "198.51.100.10"}
+    answers = [client.post(path, headers=first, **body).status_code for _ in range(4)]
+    assert 429 not in answers[:3]
+    assert answers[3] == 429
+    other = {"x-trustedrouter-client-ip": "203.0.113.20"}
+    assert client.post(path, headers=other, **body).status_code == answers[0]
+
+
+@pytest.mark.parametrize("surface", ("split", "combined"))
+def test_exchanges_without_a_named_visitor_still_count_by_socket_peer(
+    surface: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(oauth_keys, "OAUTH_TOKEN_RATE_LIMIT", 1)
+    settings = (
+        _production_settings(rate_limit_client_ip_mode="untrusted")
+        if surface == "split"
+        else Settings.model_construct(
+            environment="production",
+            service_surface="combined",
+            allow_deployed_combined_surface=True,
+            rate_limit_enabled=False,
+            rate_limit_client_ip_mode="untrusted",
+        )
+    )
+    app = create_app(settings, configure_store_arg=False, init_observability=False)
+    written = {"x-trustedrouter-client-ip": "192.0.2.1"}
+
+    def answers(path: str, **body: dict[str, str]) -> list[int]:
+        return [
+            TestClient(app, client=(peer, 50000)).post(path, headers=written, **body).status_code
+            for peer in ("198.51.100.10", "203.0.113.20", "198.51.100.10")
+        ]
+
+    assert answers("/v1/oauth/token", data={"grant_type": "invalid"}) == [400, 400, 429]
+    # Agents that wait share one count instead: they ask all the time.
+    first, *others = answers("/v1/auth/keys", json={"code_verifier": "v" * 43})
+    assert first != 429
+    assert others == [429, 429]
