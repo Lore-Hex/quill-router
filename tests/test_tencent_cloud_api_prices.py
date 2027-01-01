@@ -426,20 +426,25 @@ def test_api_unknown_tier_labels_leave_the_model_unpriced() -> None:
     assert "minimax-m3" not in prices and "hy3" in prices
 
 
-def test_api_reads_the_two_tiers_in_either_order() -> None:
+@pytest.mark.parametrize(("short", "long"), [
+    ("Input length (0, 512k]", "Input length 512k+"),
+    ("Input≤512k", "Input>512k"),  # Sent since 2026-12-31, the long one first.
+])
+def test_api_reads_the_two_tiers_in_either_order(short: str, long: str) -> None:
     rows = models()
     infos = model("minimax-m3", rows)["ModelChargingInfo"]
-    assert [info["Name"] for info in infos] == ["Input length (0, 512k]", "Input length 512k+"]
-    long = infos[1]["Name"]
+    infos[0]["Name"], infos[1]["Name"] = short, long
     for _ in range(2):
         _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
         assert [(t.max_prompt_tokens, t.prompt_micro_per_m, t.completion_micro_per_m, t.prompt_cached_micro_per_m)
                 for t in prices["minimax-m3"].tiers] == [(512_000, 300_000, 1_200_000, 60_000), (None, 600_000, 2_400_000, 120_000)]
         infos.reverse()
     # Names that do not say where a prompt of exactly 512k belongs stay as they came.
-    infos[:] = [{**infos[1], "Name": long}, {**infos[0], "Name": "Input length < 512k"}]
-    _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
-    assert prices["minimax-m3"].tiers[0].prompt_micro_per_m == 600_000
+    for first, second in ((long, "Input length < 512k"), ("Input>=512k", short)):
+        infos[:] = [{**infos[1], "Name": first}, {**infos[0], "Name": second}]
+        _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+        assert prices["minimax-m3"].tiers[0].prompt_micro_per_m == 600_000
+        infos.reverse()
 
 
 def test_fetch_paginates_and_reports_only_error_codes() -> None:
