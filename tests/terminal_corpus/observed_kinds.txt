@@ -2768,8 +2768,10 @@ wire=older kind=settle again=0 endpoint=first route=responses fields=ss------s-p
 wire=older kind=settle again=0 endpoint=first route=responses fields=ss------s-ppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses fields=ss------s-pppttpp--p-p-p-------p-p------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses fields=ss------sppppffp---p-p-p-------ppp------ extra=0
+wire=older kind=settle again=0 endpoint=first route=responses fields=ss------spppptfpp--p-p-p-------p-p------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses fields=ss------spppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses fields=ss--s-----ppptfpp--p-p-p-------p-p------ extra=0
+wire=older kind=settle again=0 endpoint=first route=responses fields=ss--s---s-pppffp---p-p-p-------p-p------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses fields=ss--s---s-pppffp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses fields=ss--s---s-ppptfpp--p-p-p-------p-p------ extra=0
 wire=older kind=settle again=0 endpoint=first route=responses.web_search.final fields=mm--------pppffp---p-p-p---p---ppp------ extra=0
@@ -2866,6 +2868,7 @@ wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s---m-pppffp---p-p-p-------ppp------ extra=1
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s---m-ppptfpp--p-p-p-p-----ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s---m-ppptfpp--p-p-p-p-----ppp------ extra=1
+wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s---s-pppffp---p-p-p-------ppp------ extra=1
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=mm--s---s-ppptfpp--p-p-p-p-----ppp------ extra=0
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ms--------pppffp---p-p-p-------ppp------ extra=1
 wire=older kind=settle again=0 endpoint=other route=chat.completions fields=ms--------ppptfpp--p-p-p-------p-p------ extra=0
