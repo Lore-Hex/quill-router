@@ -57,13 +57,13 @@ def database(request, native_emulator_resources):
 
 
 def _seed(database: Any, workspace: str, *, enabled: bool | None = None, tier: int = 3,
-          leases: int = 0) -> None:
+          leases: int = 0, credits: int = 1_000_000_000) -> None:
     now = datetime.now(UTC)
     with database.batch() as batch:
         batch.insert("tr_credit_balance",
                      columns=("workspace_id", "shard", "total_credits", "total_usage", "reserved", "trust_tier",
                               "trust_reconciled_through", "in_debt"),
-                     values=[(workspace, 0, 1_000_000_000, 0, 0, tier, now, False)])
+                     values=[(workspace, 0, credits, 0, 0, tier, now, False)])
         batch.insert("tr_entities", columns=("kind", "id", "body", "updated_at"),
                      values=[("workspace", workspace, json.dumps({"id": workspace}), COMMIT_TIMESTAMP)])
         if enabled is not None:
@@ -73,7 +73,7 @@ def _seed(database: Any, workspace: str, *, enabled: bool | None = None, tier: i
             batch.insert("tr_lease", columns=("workspace_id", "lease_id", "region", "workspace_shard", "owner_node",
                                               "owner_epoch", "state", "granted", "allocation", "expiry",
                                               "key_status_version"),
-                         values=[(workspace, f"lease{i}", "us-central1", 0, "node", 1, "open", 10, 10,
+                         values=[(workspace, f"{workspace}-lease{i}", "us-central1", 0, "node", 1, "open", 10, 10,
                                   now + timedelta(minutes=5), 1)])
 
 
@@ -150,6 +150,31 @@ def test_nothing_is_written_without_the_arm_and_the_writes_hold_nothing(database
     assert _switch(database) == {"ws-synthetic-join": True, "ws-synthetic-leave": False}
     assert _holds(database) == {fe.ARMED_ROW: "armed"}
     assert _rows(database, "SELECT COUNT(*) FROM tr_lease WHERE revoked") == [(2,)]
+    # One that leaves for its balance alone keeps its leases, unrevoked.
+    _seed(database, "ws-synthetic-spent", enabled=True, leases=1, credits=39_999_999)
+    spent = fe.run(database, pt, CONFIG, commit_timestamp=COMMIT_TIMESTAMP).report
+    assert spent["writes"] == {"disabled": 1} and (spent["let_go"], spent["revoked_leases"]) == (1, 0)
+    assert _switch(database)["ws-synthetic-spent"] is False
+    assert _rows(database, "SELECT workspace_id, COUNT(*) FROM tr_lease WHERE NOT revoked GROUP BY workspace_id") == [
+        ("ws-synthetic-spent", 1)]
+    # Held since by an operator's hand in the hold table alone, it is stopped: its leases
+    # are revoked and its switch row stays as it was.
+    def rows() -> dict[str, tuple[Any, ...]]:
+        return {workspace: tuple(rest) for workspace, *rest in _rows(database, fe.ENABLER_SWITCH_SQL)}
+
+    went = rows()
+    _hold_row(database, "ws-synthetic-spent", "operator")
+    stopped = fe.run(database, pt, CONFIG, commit_timestamp=COMMIT_TIMESTAMP).report
+    assert stopped["writes"] == {"revoked": 1} and (stopped["let_go"], stopped["revoked_leases"]) == (0, 1)
+    assert len(stopped["commit_times"]) == 1 and rows() == went
+    assert _rows(database, "SELECT COUNT(*) FROM tr_lease WHERE NOT revoked") == [(0,)]
+    # A lease that is draining takes no renewal, so there is nothing to stop.
+    _seed(database, "ws-synthetic-drains", enabled=False, tier=1, leases=1)
+    assert database.run_in_transaction(lambda transaction: transaction.execute_update(
+        "UPDATE tr_lease SET state = 'draining', drained_by = 'owner', "
+        "fence_time = TIMESTAMP_ADD(expiry, INTERVAL 1 SECOND) WHERE workspace_id = 'ws-synthetic-drains'")) == 1
+    drains = fe.run(database, pt, CONFIG, commit_timestamp=COMMIT_TIMESTAMP).report
+    assert drains["writes"] == {} and drains["would_disable"] == {}
     # Each row's changed_at is its write's commit timestamp, as the report has it.
     changed = {fe._stamp(at) for _, _, at in _rows(database, fe.ENABLER_SWITCH_SQL)}
     assert set(report["commit_times"]) <= changed and len(report["commit_times"]) == 2

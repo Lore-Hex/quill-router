@@ -78,6 +78,8 @@ class FakeDatabase:
             return [(w, r, at) for w, (r, at) in sorted(self.holds.items())]
         if sql == fe.ENABLER_KILLS_SQL:
             return [(at,) for at in sorted(self.kills)]
+        if sql == fe.ENABLER_LEASED_SQL:
+            return [(w,) for w, leases in sorted(self.open_leases.items()) if leases]
         if sql == fe.ENABLER_WORKSPACE_IDS_SQL:
             return [(w,) for w in sorted(self.credit)]
         if sql == fe.ENABLER_BALANCE_SQL:
@@ -181,12 +183,13 @@ def go_disable(db: FakeDatabase, workspace: str) -> None:
 
 
 def go_disable_all(db: FakeDatabase) -> None:
-    """fastpathctl disable-all: every enabled row off at the commit, the
-    fleet hold and a kill row with that same timestamp."""
+    """fastpathctl disable-all: every enabled row off at the commit, every
+    open lease revoked, the fleet hold and a kill row with that same timestamp."""
     at = db.tick()
     for workspace, (enabled, _) in list(db.switch.items()):
         if enabled:
             db.switch[workspace] = (False, at)
+    db.open_leases.clear()
     db.holds[fe.FLEET_HOLD] = ("kill", at)
     db.kills.append(at)
 

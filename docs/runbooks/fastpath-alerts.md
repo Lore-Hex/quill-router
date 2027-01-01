@@ -859,7 +859,7 @@ lines the workspaces.
 
 | Kind | What happened | What to do |
 |---|---|---|
-| `mass_disable` | A run would have turned off more enabled workspaces for a change of facts (tier below 3, balance under the disable balance, incomplete credit rows, credit rows that break the debt rules, a federated home, a deletion, a probe, a bypass) than its cap, the larger of 20 and a tenth of the enabled set, so it turned none of them off. Latches, pauses, debt and holds were still turned off, and the grant refuses those at once anyway. | Read the report's `would_disable` and the `disable` list. A sudden mass change of facts is more likely a reading defect (the tier job, the snapshot, a setting) than a fact: find it before anything else. To keep the enabler from acting meanwhile, `fastpathctl enabler pause`. If the facts are real, lower the set in steps (exclude list, `disable`) rather than raising the cap. |
+| `mass_disable` | A run would have turned off more workspaces, those let go before whose leases it would revoke among them, for a change of facts (tier below 3, balance under the disable balance, incomplete credit rows, credit rows that break the debt rules, a federated home, a deletion, a probe, a bypass) than its cap, the larger of 20 and a tenth of the enabled set, so it turned none of them off and revoked none of their leases. Latches, pauses, debt and holds were still turned off, and the grant refuses those at once anyway. | Read the report's `would_disable`, which counts them by cause; the `disable` list leaves them out. A sudden mass change of facts is more likely a reading defect (the tier job, the snapshot, a setting) than a fact: find it before anything else. To keep the enabler from acting meanwhile, `fastpathctl enabler pause`. If the facts are real, lower the set in steps (exclude list, `disable`) rather than raising the cap. |
 | `trust_stale` | More than half of a run's eligible workspaces had a `trust_reconciled_through` older than `TR_TRUST_RECONCILE_MAX_AGE_SECONDS` or none. Their new enables are frozen; nothing already on is turned off for it. | Check the trust reconciler and the tier job (their runs, their `trust.*` lines). Leases are unaffected: the grant reads latches at once. The freeze lifts by itself at the first run after the reconciler catches up. |
 
 ## The edge's counts
@@ -1218,7 +1218,9 @@ while its usage has no `refill`, of the newest release.
    anything else, with FROM the grant and TO now, and keep all that they print:
    its first days are the next that the logs drop. Step 5 then needs only the
    time since.
-2. Turn the workspace off, and wait until `fastpathctl -database "$DB" status
+2. Turn the workspace off with `fastpathctl disable`, also when its switch is
+   off already, since the enabler can turn one off and leave its leases to be
+   renewed (`fastpath-turn-off.md`), and wait until `fastpathctl -database "$DB" status
    WORKSPACE` counts no open lease. It names none, so wait for all of them. The
    ticker drains a lease some minutes after its expiry. An owner that still
    renews it has to be revoked, which turning the workspace off does.

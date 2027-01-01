@@ -63,6 +63,11 @@ Then the switch:
 fastpathctl -database projects/P/instances/I/databases/D disable WORKSPACE
 ```
 
+Run it also for a workspace that `status` already shows off: the enabler lets
+a workspace go for its balance or its rank without revoking its leases, which
+are then renewed until the streams open under them end, and it writes no
+hold.
+
 In one transaction the switch turns off, every open lease of the
 workspace is revoked, and the workspace is held, reason `operator`
 (`docs/design/fast-admission-widening.md` §5.6), so the enabler never
@@ -74,9 +79,9 @@ enabler to manage again (`fastpath-deploy.md`, "Holds"). From then:
 - each node's copy of the switch drops it within three seconds, since a
   copy older than that enables nothing, and the front door answers `off`,
   the gateway taking today's path;
-- an owner learns its lease is revoked at its next renewal round, every
-  five seconds by default and later if a round stalls, and admits nothing
-  more under it; whatever the delay, a revoked lease takes no renewal, so
+- an owner finds the workspace off, or its lease revoked, at its next renewal
+  round, every five seconds by default and later if a round stalls, and admits
+  nothing more under it; whatever the delay, a revoked lease takes no renewal, so
   nothing is admitted under it past its cutoff, the expiry less the skew
   allowance, within the renewal window, 30 seconds, of its last renewal;
 - what the leases admitted still settles, is reaped or released.
@@ -88,7 +93,8 @@ allow-list:
 fastpathctl -database projects/P/instances/I/databases/D disable-all
 ```
 
-It turns every enabled workspace off and revokes every open lease, in one
+It turns every enabled workspace off and revokes every open lease, also one
+of a workspace that was off already, in one
 transaction, and in the same one writes the fleet hold `*`, so the enabler
 writes nothing while it stands, and a kill row whose time is the `at` it
 prints, which every row it turned off keeps as its `changed_at`. The rest
@@ -196,8 +202,13 @@ other exit means the check did not finish, and says why.
 
 ## 4. Only then stop nodes
 
-Once every enabled workspace has been turned off and checked done, the nodes
-may stop, but only after the enclave's authorize route no longer sends
+Once every enabled workspace has been turned off, and every workspace that has
+a row in `tr_fastpath_workspace` has been checked done, also one that was off
+already, the nodes may stop: one that the enabler let go for its balance or
+its rank can still have a lease, and with it a reservation, that only running
+nodes end. If `status` of such a one counts an open lease, `disable` it too,
+though its switch is off.
+They may stop only after the enclave's authorize route no longer sends
 through them. A workspace's switch does not move that route: at
 `fastpath_edge_route_weight` 100 (`infra/fastpath_edge_backend.tf`) every
 authorize, the pilot's and everyone else's, reaches the control plane

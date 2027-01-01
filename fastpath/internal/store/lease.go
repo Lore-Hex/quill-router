@@ -83,8 +83,7 @@ func (l *Lease) scan(row *spanner.Row) error {
 var ErrNoLease = errors.New("store: no such lease")
 
 // ReadLease reads a lease's row in a strong read, and returns the read's
-// timestamp: the owner's re-read of a lease a renewal did not take, and a
-// front door's look at a lease it may append to.
+// timestamp.
 func (s *Store) ReadLease(ctx context.Context, ref LeaseRef) (Lease, time.Time, error) {
 	ro := s.client.Single()
 	defer ro.Close()
@@ -228,7 +227,7 @@ type RenewResult struct {
 // than it was, so a renewal applied twice, or after a later one, extends
 // nothing, and a renewal changes nothing else. A lease that takes none is
 // draining, closed, revoked, too old or another process's; its owner stops
-// using it. The expiries returned are Spanner's, read in the transaction, for
+// using it, at once or by its cutoff. The expiries returned are Spanner's, read in the transaction, for
 // the owner to take rather than its own clock. It returns the commit timestamp
 // too.
 func (s *Store) Renew(ctx context.Context, owner Owner, refs []LeaseRef) ([]RenewResult, time.Time, error) {

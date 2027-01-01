@@ -4469,10 +4469,11 @@ INFO trusted_router.fastpath_enabler fastpath_enabler.list enable=WS,WS,...
 
 which names every workspace the run set out to enable. The same run's
 `fastpath_enabler.report` line counts under `writes` how many of them it
-did enable; one it did not is only held by the `disable`. Each `disable`
-revokes the workspace's leases and holds it, reason `operator`, so the
-enabler leaves it off; once the enabler is resumed, `fastpathctl release
-WS` hands one back.
+did enable. Each `disable` revokes the workspace's leases and holds it,
+reason `operator`, so the enabler leaves it off. That goes for one the run
+did not enable too: it may still have leases open from a run that let it
+go, and their streams end at the cutoff. Once the enabler is resumed,
+`fastpathctl release WS` hands one back.
 
 The way back, in this order. First `fastpathctl enabler pause`, so the
 enabler writes nothing while its balances move. Then the enabler's

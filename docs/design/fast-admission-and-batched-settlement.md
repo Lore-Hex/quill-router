@@ -441,8 +441,10 @@ other is a shortfall write (above).
 - The write is conditional on the lease being open and not revoked, and on
   the owner's epoch.
 - In a batch, each lease is its own conditional statement. One that changes
-  no row means the lease was revoked or is draining. The owner re-reads it
-  and stops using it.
+  no row means the lease was revoked, is no longer open, is another owner's or
+  is past the longest age that a lease is renewed at. The owner stops using it:
+  at once, or, where its own copy of the switch has the workspace off, at its
+  cutoff, serving until then what it admitted.
 - The owner takes a lease's new expiry from the write's answer, never from
   its own clock, and only for a lease it still holds. Nothing waits for an
   answer, so one can arrive after the owner has marked the lease draining or

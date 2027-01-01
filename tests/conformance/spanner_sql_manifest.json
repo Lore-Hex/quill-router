@@ -5044,6 +5044,15 @@
         }
       ]
     },
+    "fastpath_enabler:constants:12": {
+      "fingerprint": "8561c267235126cce6b31ecfb739277e8c0472404896a15e73c54dfa68547df3",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {}
+        }
+      ]
+    },
     "storage_gcp_counter_dml:key_limit_any_shard_exists:1": {
       "fingerprint": "ababcecd96f7c70c001098060fffbe290f8ea89ded6b5968121f027e310d133c",
       "scenarios": [
@@ -5576,7 +5585,7 @@
     "fastpath_enabler:_apply": "6a8a00147c9134c0d51066f76a698952ebd94f2846ebf1afc25f53cf998a53a6",
     "fastpath_enabler:_guard": "236b40cb2a9b592568679ce7fcb3944f300662f856d6e4cd789dc1637ea2b214",
     "fastpath_enabler:_switch_enabled": "0ef39fbca3f5a7f6e9f47053eba62610d7230f28fde2a8740848edcf94f71d5e",
-    "fastpath_enabler:read_snapshot": "044725b4c1f059c1ffd0d705b32dd2bfb4697a818341c153744be5e963df0d73",
+    "fastpath_enabler:read_snapshot": "4ba33c709772416c5d8d000156bd772e307ada6c14c9d8292fb713294520f399",
     "fastpath_enabler:_entities": "eabe79b5070d172ccb827d7dd175367cdf0674b4c8c20dd6d0e2fc6f9656f3f7",
     "fastpath_enabler:write_enable.tx": "dfda1b596529a3777460234fe7f023e57c4be4149853f2f989fd950c7584dac0",
     "storage_gcp_counter_dml:key_limit_any_shard_exists": "ababcecd96f7c70c001098060fffbe290f8ea89ded6b5968121f027e310d133c",

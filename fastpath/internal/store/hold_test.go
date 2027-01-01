@@ -268,8 +268,29 @@ func TestDisableAllWritesTheFleetHoldTheSwitchAndTheRevocationsInOneCommit(t *te
 	}
 	on(t, s, before)
 	stoppedAt := off(t, s, before)
+	// Off with its lease not revoked, as the enabler lets a workspace go.
+	letGo := storetest.UniqueID("ws")
+	if _, err := db.Apply(ctx, []*spanner.Mutation{storetest.Enabled(letGo),
+		spanner.InsertMap("tr_credit_balance", map[string]any{"workspace_id": letGo, "shard": int64(0),
+			"total_credits": int64(100), "trust_tier": int64(3)})}); err != nil {
+		t.Fatal(err)
+	}
+	req := grantOf(letGo, 10)
+	if got, err := s.Grant(ctx, req); err != nil || got.Refused != "" {
+		t.Fatalf("the grant: %+v %v", got, err)
+	}
+	leases = append(leases, LeaseRef{letGo, req.LeaseID})
+	wentAt, err := db.Apply(ctx, []*spanner.Mutation{spanner.UpdateMap("tr_fastpath_workspace", map[string]any{
+		"workspace_id": letGo, "enabled": false, "changed_at": spanner.CommitTimestamp})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Until the kill its lease takes renewals: the switch alone refuses none.
+	if got := renewOne(t, s, req.Owner, LeaseRef{letGo, req.LeaseID}); !got.Renewed {
+		t.Fatalf("a renewal of a workspace let go: %+v", got)
+	}
 	turnedOff, revoked, at, err := s.DisableAll(ctx)
-	if err != nil || turnedOff != 2 || revoked != 2 {
+	if err != nil || turnedOff != 2 || revoked != 3 {
 		t.Fatalf("disable-all: %d, %d, %v", turnedOff, revoked, err)
 	}
 	holds := holdsOf(t, db)
@@ -289,6 +310,9 @@ func TestDisableAllWritesTheFleetHoldTheSwitchAndTheRevocationsInOneCommit(t *te
 	}
 	if _, changed := switchOf(t, db, before); !changed.Equal(stoppedAt) {
 		t.Fatalf("a row stopped before the kill: changed_at %v, stopped at %v", changed, stoppedAt)
+	}
+	if _, changed := switchOf(t, db, letGo); !changed.Equal(wentAt) {
+		t.Fatalf("a row let go before the kill: changed_at %v, let go at %v", changed, wentAt)
 	}
 	for _, ref := range leases {
 		if l := readLease(t, s, ref); !l.Revoked {

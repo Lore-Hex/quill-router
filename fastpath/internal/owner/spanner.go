@@ -69,17 +69,24 @@ func (o *Owner) every(ctx context.Context, f func()) {
 // for each lease the owner holds and still renews. A lease takes its new
 // expiry from Spanner's answer, and only while the owner holds it; one that
 // takes no renewal is draining, revoked, another process's or 25 days old
-// (§4.8), and the owner
+// (§4.8), and while its workspace is on the owner
 // stops using it at once, as LeaseLifecycle's OwnerDrops does: it lets it
 // go, and answers what names it as an owner past its cutoff does. With each
 // round every lease publishes a checkpoint record. A lease of a workspace the
-// switch does not enable (W1) is closed, admitting nothing more even once
-// the switch is on again, since it may have been revoked meanwhile and only
-// a renewal would tell; it serves its holds, and is not renewed while the
-// switch is off. A lease the owner no longer renews, its publishes failing
-// or its workspace off, is let go once past its cutoff. The auditor
-// finishes a lease let go so. Rounds run one at a time, and each
-// ends with ctx or the owner, which waits for it to end when it stops.
+// round finds off by the switch (W1) is closed, admitting nothing more even
+// once the switch is on again, returns its free room before the first renewal
+// that follows, and serves its holds. With none open, that checkpoint is its
+// final one: the round asks for no renewal and begins its finish. Else it is
+// renewed like any other, so that a stream open under it runs to its end, until
+// its final checkpoint is acknowledged or every hold it admitted has had its
+// time (abandoned): a stop revokes the workspace's leases with the switch, and
+// the enabler's letting go of a workspace for its balance or its rank does not.
+// Refused a renewal while its workspace is off, for whatever reason, a lease is
+// not let go at once: it serves its holds until its cutoff, with no renewal
+// asked for it again. A lease the owner no longer renews (pastRenewing,
+// abandoned) is let go once past its cutoff. The auditor finishes a lease let
+// go so. Rounds run one at a time, and each ends with ctx or the owner, which
+// waits for it to end when it stops.
 func (o *Owner) Renew(ctx context.Context) error {
 	if o.cfg.Spanner == nil {
 		return errors.New("owner: no store to renew in")
@@ -108,11 +115,13 @@ func (o *Owner) Renew(ctx context.Context) error {
 	var refs []store.LeaseRef
 	var renewing []*Lease
 	for _, l := range leases {
-		if o.abandoned(l, now) {
-			l.Close()
-			continue
+		// What a lease found off has free is returned before the renewal is
+		// asked for, not after it: of a lease that was revoked with the switch,
+		// the refusal may come past the cutoff, when nothing can be returned.
+		if !o.cfg.Enabled(l.workspace) && l.closeOff(now) && o.checkpoint(l) {
+			continue // that was its final checkpoint, so there is nothing to renew it for
 		}
-		if l.renewable(now) {
+		if !o.abandoned(l, now) && l.renewable(now) {
 			refs, renewing = append(refs, l.ref()), append(renewing, l)
 		}
 	}
@@ -124,12 +133,15 @@ func (o *Owner) Renew(ctx context.Context) error {
 		if len(results) != len(refs) {
 			return errors.New("owner: a renewal answered for other leases than it renewed")
 		}
-		// Every refused lease is released before any is waited for, so a
-		// slow finish of one keeps no other in use.
+		// Every refused lease that is dropped is released before any is
+		// waited for, so a slow finish of one keeps no other in use. One whose
+		// workspace is off is kept until its cutoff.
 		var dropped []<-chan struct{}
 		for i, r := range results {
 			if r.Renewed {
 				renewing[i].Renewed(r.Expiry)
+			} else if !o.cfg.Enabled(renewing[i].workspace) {
+				renewing[i].renewNoMore(now)
 			} else if stopped := o.release(renewing[i].id); stopped != nil {
 				dropped = append(dropped, stopped)
 			}
@@ -142,9 +154,7 @@ func (o *Owner) Renew(ctx context.Context) error {
 	for _, l := range leases {
 		o.adoptDrain(ctx, l)
 		l.closeIfDone(now, o.cfg.TopUps)
-		if final := l.checkpoint(); final != nil {
-			go o.finish(l, final)
-		}
+		o.checkpoint(l)
 		if l.letIfAbandoned(now, o.abandoned(l, now)) {
 			o.Let(l.id)
 		}
@@ -154,42 +164,91 @@ func (o *Owner) Renew(ctx context.Context) error {
 }
 
 // abandoned: the owner renews the lease no more, and lets it go past its
-// cutoff, for the auditor to finish (§4.8): its workspace is off, or the
-// owner retired a hold's life and the grace ago, so every hold admitted
-// before has had its time, and one still open, a request whose terminal
-// never came and whose release the reaper could not decide (adopt.go),
-// would otherwise keep the lease, and the node, for ever.
+// cutoff, for the auditor to finish (§4.8): the lease was closed a hold's life
+// and the grace ago, as the owner retired or as its workspace was found off, so
+// every hold admitted before has had its time, and one still open, a request
+// whose terminal never came and whose release the reaper could not decide
+// (adopt.go), would otherwise keep the lease, its reservation and the node, for
+// ever.
 func (o *Owner) abandoned(l *Lease, now time.Time) bool {
-	if !o.cfg.Enabled(l.workspace) {
-		return true
+	over := func(closed time.Time) bool {
+		return !closed.IsZero() && !now.Before(closed.Add(o.cfg.HoldLife+o.cfg.Grace))
 	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.retiring && !now.Before(o.retiredAt.Add(o.cfg.HoldLife+o.cfg.Grace))
+	retired := o.retiredAt
+	o.mu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return over(retired) || over(l.offAt)
 }
 
-// renewable: the owner renews a lease it holds, unless its publishes have
-// failed for longer than the expiry window (§4.2). That lease then expires
-// and drains, and a hold whose records were never stored ends at its close.
+// closeOff closes the lease as its workspace is found off, and says whether that
+// is the first time.
+func (l *Lease) closeOff(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closing = true
+	if !l.offAt.IsZero() {
+		return false
+	}
+	l.offAt = now
+	return true
+}
+
+// checkpoint publishes the lease's checkpoint, and says whether it was the
+// final one, with which the lease's finish begins.
+func (o *Owner) checkpoint(l *Lease) bool {
+	final := l.checkpoint()
+	if final != nil {
+		go o.finish(l, final)
+	}
+	return final != nil
+}
+
+// renewable: the owner renews a lease it holds, unless the lease has no
+// renewal left (pastRenewing).
 func (l *Lease) renewable(now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return !l.let && !l.failingTooLong(now)
+	return !l.let && !l.pastRenewing(now)
+}
+
+// pastRenewing: the owner asks for no renewal of the lease again, for one of
+// three reasons. Its publishes have failed for longer than the expiry window
+// (§4.2). Spanner refused it a renewal while its workspace was off. Or its
+// workspace was found off and its final checkpoint is acknowledged, so nothing
+// is left to renew it for: renewed all the same, while the owner's write that
+// marks it draining does not land (finish), it would keep the auditor from
+// marking it. The lease then expires and drains, and a hold whose records were
+// never stored ends at its close.
+func (l *Lease) pastRenewing(now time.Time) bool {
+	ended := !l.offAt.IsZero() && l.final != nil && l.final.acked
+	return ended || l.unrenewed || l.failingTooLong(now)
+}
+
+// renewNoMore keeps the lease to its cutoff without another renewal. It admits
+// nothing more: the switch may have turned off with the renewal on its way,
+// after the round looked at it, and may be on again before the next round. This
+// round found it off then, and its checkpoint returns the free room.
+func (l *Lease) renewNoMore(now time.Time) {
+	l.closeOff(now)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.unrenewed = true
 }
 
 func (l *Lease) failingTooLong(now time.Time) bool {
 	return !l.failedAt.IsZero() && now.Sub(l.failedAt) > l.o.cfg.Window
 }
 
-// letIfAbandoned marks the lease let go if it is no longer renewed, its
-// publishes failing too long or its workspace off, and is past its cutoff,
-// in one step under its lock: a renewal's answer that comes after, which a
-// lease let go ignores, cannot bring it back between the check and the
-// letting go.
-func (l *Lease) letIfAbandoned(now time.Time, off bool) bool {
+// letIfAbandoned marks the lease let go if it is no longer renewed, as it is
+// past renewing or its holds' time is over (abandoned), and is past its cutoff,
+// in one step under its lock: a renewal's answer that comes after, which a lease let go
+// ignores, cannot bring it back between the check and the letting go.
+func (l *Lease) letIfAbandoned(now time.Time, abandoned bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.let || !(off || l.failingTooLong(now)) || l.withinCutoff(now) {
+	if l.let || !(abandoned || l.pastRenewing(now)) || l.withinCutoff(now) {
 		return false
 	}
 	l.let = true

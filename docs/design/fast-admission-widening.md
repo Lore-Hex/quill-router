@@ -523,6 +523,8 @@ priority:
   `identity_bypass = true`; no owner read is needed;
 - `tr_fastpath_workspace` and `tr_fastpath_workspace_hold`, whole (one row
   per workspace ever enabled or held);
+- the workspaces that have an open lease not revoked, by the index of leases
+  by state (§5.5);
 - the probe and monitor keys' workspaces, resolved by lookup hash with
   complete-key reads;
 - its settings (§5.7).
@@ -546,7 +548,7 @@ past `max_rank` itself when `max_rank` is 0: at 0 nobody off the include
 list belongs, so there are no near-ties to absorb.
 Lifetime usage moves slowly and workspaces near the boundary trade places
 on small differences, so without a margin the enabler would enable and
-disable them in turn, each disable revoking leases. A margin of a tenth,
+disable them in turn, each disable closing leases. A margin of a tenth,
 at least five, absorbs those near-ties, while a real fall in rank still
 leaves at the next run. It needs no memory of earlier runs, which a rule
 of N runs out of rank would.
@@ -654,6 +656,34 @@ common one. Go has no unheld disable at all, so a new Go caller gets the
 hold whether or not it knows about holds. The enabler does not wait for a
 disabled workspace to drain: W2's `fastpathctl status` and the fleet audit
 (§7) see that.
+
+**A workspace that leaves for its balance or its rank alone is let go, not
+stopped.** It did nothing wrong, and a lease that takes no renewal ends the
+streams open under it within the expiry window, each charged for what it had
+sent. So for these two causes, with no other beside them, the enabler writes
+the switch row of `disable_unheld` and not its revocation (`let_go`). An
+owner closes each lease of a workspace that a renewal round finds off to
+admission, also when the switch comes on again later, returns what it has
+free, and goes on renewing it until the last hold open under it ends; then the
+lease ends by its final checkpoint, as at the end of its life. A hold that never ends keeps it no longer than a hold's
+longest life and the grace: after that the owner renews it no more, lets it go
+past its cutoff, and the auditor finishes it. The money is the same either
+way: the lease reserved it when it was granted, and a closed lease admits
+nothing more. Where the lease was revoked, its renewal is refused, and the
+owner serves its holds until its cutoff, or drops it at once if its copy of
+the switch still has the workspace on. Every other cause still revokes, and
+so does every stop that is not the enabler's. `let_go` in the report counts
+these beside `revoked_leases`.
+
+A workspace let go can get another cause while a lease of it is still renewed.
+So the enabler also reads which workspaces have an open lease that is not
+revoked, and one that is off, has such a lease and has any cause beside or in
+place of its balance is stopped by the next run like one that is on, under the
+same caps: its leases are revoked and its switch row is left as it is (`writes`
+counts it as `revoked`).
+A node from before this change renews no lease of a workspace that is off,
+revoked or not, so the streams under that node's leases still end, and those
+under the leases of a node that has it do not.
 
 ### 5.6 Holds and pausing
 
@@ -1566,7 +1596,8 @@ step.
    workspace off, and a `pause` committed between the run's read and a
    disable stops that disable; nothing written without `#armed`; no code
    path of the enabler writing the hold table, its disable going through
-   `disable_unheld` and leaving no hold row; `unheld_disabled` counting
+   `disable_unheld`, or `let_go` for a balance or a rank alone (§5.5), and
+   leaving no hold row; `unheld_disabled` counting
    every unheld disabled row whatever its rank; a stale or absent watermark
    freezing that workspace's enable and no disable, an override still
    enabled; dry-run writing nothing; the credit recheck refusing an enable

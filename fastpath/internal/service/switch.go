@@ -19,8 +19,8 @@ import (
 // lock.
 // A copy older than three intervals, by the node's clock from the start of
 // the read that made it, enables none, so a node that cannot read the
-// switch admits for no workspace. The store refuses a grant, and revokes the
-// leases, of a workspace turned off, whatever a node's copy says.
+// switch admits for no workspace. The store refuses a grant for a workspace
+// turned off, whatever a node's copy says, and a stop revokes its leases.
 type workspaceSwitch struct {
 	read    func(context.Context) (map[string]bool, time.Time, error)
 	every   time.Duration

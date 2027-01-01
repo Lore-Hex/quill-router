@@ -20,8 +20,11 @@ switched on by merging it.
   Enabled workspaces are an allow-list in the service's configuration,
   empty by default, with one switch that empties it for all (W1).
 - **Turning a workspace off ends its leases, and only then does anything
-  stop.** Its owners stop admitting and stop renewing; its leases expire,
-  drain and close; and the auditor, the ticker, the stager and the pending
+  stop.** Its owners stop admitting. A stop revokes its leases, so none is
+  renewed: they expire, drain and close. The enabler's own letting go, for a
+  balance or a rank alone, revokes nothing: its owners renew each lease until
+  the last hold open under it ends, and then close it
+  (`fast-admission-widening.md` §5.5). The auditor, the ticker, the stager and the pending
   worker keep running until a read-only check shows every lease of it
   closed, its reservations returned and its pending work done (W2). The
   fleet is never scaled to zero with a lease open.
@@ -41,10 +44,11 @@ switched on by merging it.
 
 - **W1. The switch.** The front door and the owner refuse an authorize for a
   workspace not on the allow-list, the direct owner route included; the
-  owner asks for no grant and makes no renewal for one; `Store.Grant`
+  owner asks for no grant for one; `Store.Grant`
   refuses one as well, so no caller can reserve for it. Taking a workspace
-  off the list closes its leases to admission at once and stops their
-  renewal; settles, reaps and recovery of what they admitted go on. The
+  off the list closes its leases to admission at once, and a stop, which
+  revokes them, also ends their renewal; heartbeats, settles, reaps and
+  recovery of what they admitted go on. The
   list's changes reach every node within a stated bound, and a test holds
   each refusal and the bound.
 - **W2. Turning off, and stopping the fleet.** A command reads, by the
