@@ -1,8 +1,9 @@
-"""infra-apply.yml applies once more after a new log-based metric's 404, and on nothing else.
+"""infra-apply.yml applies once more after a new log-based metric's refusal, and on nothing else.
 
 An alert policy over a log-based metric created in the same apply is refused
 with a 404 until the metric reaches Cloud Monitoring, up to ten minutes later
-(the apply of #3203). infra/tools/check_metric_propagation_failure.py tells
+(the apply of #3203), and with a 400 where its condition is PromQL (the apply
+of #4268). infra/tools/check_metric_propagation_failure.py tells
 that failure from every other; the workflow's apply step then waits, plans
 again, runs every guard on the new plan and applies once more.
 
@@ -46,6 +47,23 @@ def created(metric: str, address: str | None = None) -> str:
     )
 
 
+def planned(metric: str, value_type: str | None) -> dict[str, object]:
+    """A metric in the applied plan. One without a descriptor is a counter."""
+    descriptor = [] if value_type is None else [{"metric_kind": "DELTA", "value_type": value_type}]
+    return {"type": "google_logging_metric", "change": {
+        "actions": ["create"], "after": {"name": metric, "metric_descriptor": descriptor}}}
+
+
+# What every apply here had planned: metrics of each kind, a resource that is going and one of another type.
+DISTRIBUTIONS = ("d", "nginx/latency-5xx", "fastpath_settle_answered", "fastpath_heartbeat_answered")
+PLAN: dict[str, object] = {"resource_changes": [
+    *(planned(metric, "DISTRIBUTION") for metric in DISTRIBUTIONS), planned("m", "INT64"), planned("n", None),
+    {"type": "google_logging_metric", "change": {"actions": ["delete"], "after": None}},
+    {"type": "google_monitoring_metric_descriptor", "change": {"actions": ["create"], "after": {
+        "name": "n", "metric_descriptor": [{"value_type": "DISTRIBUTION"}]}}},
+]}
+
+
 # The provider's wording (terraform-provider-google 7.46.1): "Error creating
 # AlertPolicy: %s", and "Error updating AlertPolicy %q: %s" with the policy's id.
 CREATING = "Error creating AlertPolicy"
@@ -58,6 +76,12 @@ def not_found(metric: str, operation: str = CREATING, metric_type: str | None = 
         f'"{metric_type or "logging.googleapis.com/user/" + metric}". If a metric was created recently, it could'
         " take up to 10 minutes to become available. Please try again soon."
     )
+
+
+def not_in_promql(series: str, operation: str = CREATING) -> str:
+    """The refusal of a PromQL condition, with the two spaces that it has."""
+    return (f"{operation}: googleapi: Error 400: The following PromQL metric(s) are invalid:  "
+            f"logging_googleapis_com:user_{series}")
 
 
 def diagnostic(summary: str, *, severity: str = "Error", colour: bool = True) -> str:
@@ -101,12 +125,21 @@ APPLY_3203 = (
     + diagnostic(not_found("dns_reconciler_fatal"))
     + diagnostic(not_found("dns_reconciler_pass_completed"))
 )
+# The apply of #4268: two distributions, and a policy in PromQL over each one's sum.
+APPLY_4268 = (
+    created("fastpath_settle_answered", address='fastpath_answered["settle"]')
+    + created("fastpath_heartbeat_answered", address='fastpath_answered["heartbeat"]')
+    + diagnostic(not_in_promql("fastpath_heartbeat_answered_sum"))
+    + diagnostic(not_in_promql("fastpath_settle_answered_sum"))
+)
 OTHER_ERROR = diagnostic('Error creating Service: googleapi: Error 403: Permission denied on resource "example"')
 
 
-def classify(output: str) -> subprocess.CompletedProcess[str]:
+def classify(output: str, folder: Path) -> subprocess.CompletedProcess[str]:
+    plan = folder / "plan.json"
+    plan.write_text(json.dumps(PLAN), encoding="utf-8")
     return subprocess.run(  # noqa: S603 -- repository script with fixture input
-        [sys.executable, str(CLASSIFIER)], input=output, text=True, capture_output=True, encoding="utf-8",
+        [sys.executable, str(CLASSIFIER), str(plan)], input=output, text=True, capture_output=True, encoding="utf-8",
     )
 
 
@@ -118,9 +151,21 @@ def classify(output: str) -> subprocess.CompletedProcess[str]:
     # A metric name may hold "/"; the 404 names it whole.
     pytest.param(created("nginx/requests", address="nginx_requests") + diagnostic(not_found("nginx/requests")),
                  id="a-metric-whose-name-holds-a-slash"),
+    pytest.param(APPLY_4268, id="the-apply-of-4268"),
+    pytest.param(APPLY_3203 + APPLY_4268, id="both-refusals-in-one-apply"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m", UPDATING), colour=False),
+                 id="a-promql-policy-updated-onto-a-new-metric"),
+    pytest.param(created("n") + diagnostic(not_in_promql("n")), id="a-counter-without-a-descriptor"),
+    pytest.param(created("d") + diagnostic(not_in_promql("d_sum"), colour=False), id="a-distributions-sum"),
+    pytest.param(created("d") + diagnostic(not_in_promql("d_count")), id="a-distributions-count"),
+    pytest.param(created("d") + diagnostic(not_in_promql("d_bucket")), id="a-distributions-buckets"),
+    pytest.param(created("nginx/requests-5xx", address="nginx") + diagnostic(not_in_promql("nginx_requests_5xx")),
+                 id="a-name-that-promql-writes-otherwise"),
+    pytest.param(created("nginx/latency-5xx", address="nginx") + diagnostic(not_in_promql("nginx_latency_5xx_sum")),
+                 id="a-distribution-whose-name-promql-writes-otherwise"),
 ])
-def test_a_new_metrics_404_alone_is_retried(output: str) -> None:
-    result = classify(output)
+def test_a_new_metrics_refusal_alone_is_retried(output: str, tmp_path: Path) -> None:
+    result = classify(output, tmp_path)
     assert result.returncode == 0, result.stderr
     assert "Applying once more" in result.stdout
 
@@ -136,8 +181,36 @@ def test_a_new_metrics_404_alone_is_retried(output: str) -> None:
     pytest.param(created("m") + diagnostic(not_found("m", metric_type="compute.googleapis.com/m")),
                  id="not-a-log-based-metric"),
     pytest.param(created("m") + diagnostic(not_found("m").replace("Error 404", "Error 400")), id="not-a-404"),
-    pytest.param(created("m") + diagnostic("Error creating Metric: " + not_found("m")), id="not-an-alert-policy"),
+    pytest.param(created("m") + diagnostic(not_found("m", "Error creating Metric")), id="not-an-alert-policy"),
     pytest.param(created("m") + diagnostic(not_found("m") + " Quota exceeded."), id="the-404-and-more-after-it"),
+    pytest.param(APPLY_4268 + OTHER_ERROR, id="the-promql-400-beside-another-error"),
+    pytest.param(diagnostic(not_in_promql("d_sum")), id="a-promql-metric-this-apply-did-not-create"),
+    pytest.param(created("m") + diagnostic(not_in_promql("d_sum")), id="another-promql-metric-than-the-one-created"),
+    # One refusal to wait for does not excuse the one beside it.
+    pytest.param(created("m") + diagnostic(not_in_promql("m")) + diagnostic(not_in_promql("n")),
+                 id="a-metric-created-and-then-one-not"),
+    pytest.param(created("m") + diagnostic(not_in_promql("n")) + diagnostic(not_in_promql("m")),
+                 id="a-metric-not-created-and-then-one-that-was"),
+    # A policy that names a series its metric never has is refused however long it waits.
+    pytest.param(created("d") + diagnostic(not_in_promql("d_mean")), id="a-series-that-no-distribution-has"),
+    pytest.param(created("d") + diagnostic(not_in_promql("d")), id="a-distribution-by-its-bare-name"),
+    *(pytest.param(created(metric) + diagnostic(not_in_promql(metric + series)), id=f"a-counters-{metric}{series}")
+      for metric in ("m", "n") for series in ("_sum", "_count", "_bucket")),
+    pytest.param(created("m") + diagnostic(not_in_promql("m").replace(
+        "The following PromQL metric(s) are invalid:  ", "The PromQL query is malformed near ")),
+        id="a-400-for-the-query-itself"),
+    pytest.param(created("requests") + diagnostic(not_in_promql("nginx_requests_sum")),
+                 id="a-promql-metric-that-only-ends-like-the-one-created"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m").replace("logging_", "compute_")),
+                 id="a-promql-metric-that-is-not-log-based"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m").replace("Error 400", "Error 403")),
+                 id="the-promql-words-with-another-status"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m") + ", compute_googleapis_com:n"),
+                 id="a-second-promql-metric-beside-the-one-created"),
+    pytest.param(created("m") + created("n") + diagnostic(not_in_promql("m") + ", logging_googleapis_com:user_n"),
+                 id="two-created-metrics-in-one-refusal"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m", "Error creating Metric")),
+                 id="a-promql-400-of-no-alert-policy"),
     # Distinct metrics that share a suffix are distinct.
     pytest.param(created("nginx/requests", address="nginx_requests") + diagnostic(not_found("requests")),
                  id="a-404-for-requests-after-creating-nginx-requests"),
@@ -152,14 +225,16 @@ def test_a_new_metrics_404_alone_is_retried(output: str) -> None:
                  id="cut-off-in-a-second-error-heading"),
     pytest.param(without_line(created("m") + diagnostic(not_found("m")), "╵"), id="the-404s-box-never-closed"),
     pytest.param(created("m") + "\nError: " + not_found("m")[:-30], id="cut-off-inside-the-404-without-colour"),
+    # What is left of user_d_sum_typo names a series that d has.
+    pytest.param(created("d") + "\nError: " + not_in_promql("d_sum"), id="cut-off-inside-a-promql-name"),
     pytest.param(without_line(created("m") + diagnostic(not_found("m")), "╷"), id="the-404s-box-never-opened"),
     pytest.param(created("m") + diagnostic(not_found("m")) + "\x1b[31m╵\x1b[0m\x1b[0m\n", id="a-box-closed-twice"),
     pytest.param(created("m") + "\x1b[31m╷\x1b[0m\x1b[0m\n" + diagnostic(not_found("m")), id="a-box-opened-twice"),
     pytest.param(created("m") + diagnostic(not_found("m")) + RED_BAR + "\x1b[0m  on example.tf line 2:\n",
                  id="a-box-side-outside-any-box"),
 ])
-def test_anything_else_is_not_retried(output: str) -> None:
-    result = classify(output)
+def test_anything_else_is_not_retried(output: str, tmp_path: Path) -> None:
+    result = classify(output, tmp_path)
     assert result.returncode == 1
     assert "no retry" in result.stderr
 
@@ -185,7 +260,7 @@ def log(*entry):
         calls.write(json.dumps(list(entry)) + "\n")
 
 if args == ["-chdir=src/infra", "show", "-json", "tfplan"]:
-    print(json.dumps({"plan": count("plans")}))
+    print(json.dumps({"plan": count("plans"), **json.loads(os.environ["FAKE_PLAN"])}))
 elif args == ["-chdir=src/infra", "plan", "-out=tfplan"]:
     log("plan", count("plans", bump=True) + 1)
 elif args == ["-chdir=src/infra", "apply", "tfplan"]:
@@ -212,8 +287,9 @@ def log(*entry):
     with (state / "calls.jsonl").open("a") as calls:
         calls.write(json.dumps(list(entry)) + "\n")
 
-if args == ["src/infra/tools/check_metric_propagation_failure.py"]:
-    log("classify")
+if args[:1] == ["src/infra/tools/check_metric_propagation_failure.py"]:
+    # Which plan it is given: the one that the failed apply applied.
+    log("classify", *(json.loads(Path(path).read_text())["plan"] for path in args[1:]))
     os.execv(sys.executable, [sys.executable, "-B", *args])
 if args == ["src/scripts/deploy/check_apply_is_of_main.py", "src", "example-owner/example-repository"]:
     # The one guard that reads no plan: it asks the checkout. The plan it
@@ -315,6 +391,7 @@ def run_apply_step(
             "RUNNER_TEMP": str(runner_temp),
             "FAKE_STATE": str(state),
             "FAKE_APPLIES": json.dumps([{"stdout": out, "stderr": err, "code": code} for out, err, code in applies]),
+            "FAKE_PLAN": json.dumps(PLAN),
             "FAKE_REFUSE": refuse,
             "FAKE_TEE_KEEPS": str(tee_keeps),
             "WEBFONTS_ONLY": flag,
@@ -339,6 +416,10 @@ def guards(plan: int, *, only_flags: bool = False) -> list[list[object]]:
 METRIC_404 = (created("dns_reconciler_pass_completed") + created("dns_reconciler_fatal"),
               CHECK_WARNING + diagnostic(not_found("dns_reconciler_fatal"))
               + diagnostic(not_found("dns_reconciler_pass_completed")), 1)
+# The same of two distributions read in PromQL, which the plan alone says they are.
+METRIC_400 = (created("fastpath_settle_answered") + created("fastpath_heartbeat_answered"),
+              diagnostic(not_in_promql("fastpath_heartbeat_answered_sum"))
+              + diagnostic(not_in_promql("fastpath_settle_answered_sum")), 1)
 APPLIED = ("\x1b[0m\x1b[1mApply complete! Resources: 2 added, 0 changed, 0 destroyed.\x1b[0m\n", "", 0)
 FAILED_OTHERWISE = (created("m"), OTHER_ERROR, 1)
 
@@ -363,7 +444,7 @@ def test_the_stand_ins_run_in_a_folder_of_any_name(tmp_path: Path) -> None:
     for name in ("terraform", "python3", "sleep"):
         assert (odd / "bin" / name).read_text(encoding="utf-8").count(shlex.quote(str(odd))[:-1]) == 2, name
     assert result.returncode == 0, result.stdout + result.stderr
-    assert calls == [*guards(0), ["apply", 0], ["classify"], ["sleep", "600"], ["plan", 1], *guards(1), ["apply", 1]]
+    assert calls == [*guards(0), ["apply", 0], ["classify", 0], ["sleep", "600"], ["plan", 1], *guards(1), ["apply", 1]]
 
 
 @pytest.mark.parametrize("only_flags", [False, True])
@@ -372,17 +453,23 @@ def test_a_new_metrics_404_waits_plans_guards_and_applies_once_more(tmp_path: Pa
     assert result.returncode == 0, result.stdout + result.stderr
     assert calls == [
         *guards(0, only_flags=only_flags), ["apply", 0],
-        ["classify"], ["sleep", "600"], ["plan", 1],
+        ["classify", 0], ["sleep", "600"], ["plan", 1],
         *guards(1, only_flags=only_flags), ["apply", 1],
     ]
     # The failed apply's output still reaches the job's log.
     assert "Error 404: Cannot find metric(s)" in result.stdout
 
 
+def test_a_new_distributions_400_is_told_from_the_applied_plan(tmp_path: Path) -> None:
+    result, calls = run_apply_step(tmp_path, [METRIC_400, APPLIED])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls == [*guards(0), ["apply", 0], ["classify", 0], ["sleep", "600"], ["plan", 1], *guards(1), ["apply", 1]]
+
+
 def test_the_retry_happens_once(tmp_path: Path) -> None:
     result, calls = run_apply_step(tmp_path, [METRIC_404, METRIC_404, APPLIED])
     assert result.returncode != 0
-    assert calls == [*guards(0), ["apply", 0], ["classify"], ["sleep", "600"], ["plan", 1], *guards(1), ["apply", 1]]
+    assert calls == [*guards(0), ["apply", 0], ["classify", 0], ["sleep", "600"], ["plan", 1], *guards(1), ["apply", 1]]
 
 
 @pytest.mark.parametrize("apply", [
@@ -393,7 +480,7 @@ def test_the_retry_happens_once(tmp_path: Path) -> None:
 def test_any_other_failure_fails_at_once(tmp_path: Path, apply: tuple[str, str, int]) -> None:
     result, calls = run_apply_step(tmp_path, [apply, APPLIED])
     assert result.returncode != 0
-    assert calls == [*guards(0), ["apply", 0], ["classify"]]
+    assert calls == [*guards(0), ["apply", 0], ["classify", 0]]
     assert "no retry" in result.stderr
 
 

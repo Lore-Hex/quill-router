@@ -180,13 +180,15 @@ jobs:
           fi
           if (( codes[0] != 0 )); then
             # An alert policy over a log-based metric created in the same
-            # apply is refused with a 404 until the metric reaches Cloud
-            # Monitoring, up to ten minutes later (the apply of #3203). On
+            # apply is refused until the metric reaches Cloud Monitoring, up
+            # to ten minutes later: with a 404 (the apply of #3203), or a 400
+            # where its condition is PromQL (the apply of #4268). On
             # that failure alone: wait, plan again (a saved plan is stale once
             # part of it is applied), guard the new plan and apply it, once.
             # Any other failure fails the job here, as it always did
             # (infra/tools/check_metric_propagation_failure.py).
-            python3 src/infra/tools/check_metric_propagation_failure.py < "$RUNNER_TEMP/terraform-apply.log"
+            terraform -chdir=src/infra show -json tfplan > "$RUNNER_TEMP/terraform-applied-plan.json"
+            python3 src/infra/tools/check_metric_propagation_failure.py "$RUNNER_TEMP/terraform-applied-plan.json" < "$RUNNER_TEMP/terraform-apply.log"
             sleep 600
             terraform -chdir=src/infra plan -out=tfplan
             guard_plan
