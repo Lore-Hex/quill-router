@@ -188,6 +188,28 @@ class DirectOpenAIProvider:
     def _canary_options(self, native_id: str) -> dict[str, Any]:
         return {"extra_body": self.spec.canary_extra_body}
 
+    def _probe_model(self, model_id: str, api_key: str) -> bool:
+        passed = probe_openai_chat(
+            base_url=self.spec.base_url,
+            api_key=api_key,
+            model=self.upstream_id_map[model_id],
+            max_tokens=self.spec.canary_model_max_tokens.get(model_id, self.spec.canary_max_tokens),
+            expected_content=self.spec.canary_expected_content,
+            require_usage=self.spec.canary_require_usage,
+            require_message=self.spec.canary_require_message,
+            **({"require_model_match": True} if self.spec.canary_require_model_match else {}),
+            **({"stop_on_rate_limit": True} if self.spec.canary_batch_limit is not None else {}),
+            **({"require_visible_content": True} if self.spec.canary_require_visible_content else {}),
+            endpoint_path=self.spec.canary_endpoint_path,
+            prompt=self.spec.canary_prompt,
+            **self._canary_options(self.upstream_id_map[model_id]),
+        )
+        if passed and self.spec.stream_check is not None:
+            passed = self.spec.stream_check(
+                self.spec.base_url, api_key, self.upstream_id_map[model_id], self.spec.canary_max_tokens,
+            )
+        return passed
+
     def _price_rows(
         self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
     ) -> ProviderPricingResult:
@@ -270,25 +292,7 @@ class DirectOpenAIProvider:
         healthy: set[str] = set()
         for model_id in scheduled:
             try:
-                passed = probe_openai_chat(
-                    base_url=self.spec.base_url,
-                    api_key=api_key,
-                    model=self.upstream_id_map[model_id],
-                    max_tokens=self.spec.canary_model_max_tokens.get(model_id, self.spec.canary_max_tokens),
-                    expected_content=self.spec.canary_expected_content,
-                    require_usage=self.spec.canary_require_usage,
-                    require_message=self.spec.canary_require_message,
-                    **({"require_model_match": True} if self.spec.canary_require_model_match else {}),
-                    **({"stop_on_rate_limit": True} if limit is not None else {}),
-                    **({"require_visible_content": True} if self.spec.canary_require_visible_content else {}),
-                    endpoint_path=self.spec.canary_endpoint_path,
-                    prompt=self.spec.canary_prompt,
-                    **self._canary_options(self.upstream_id_map[model_id]),
-                )
-                if passed and self.spec.stream_check is not None:
-                    passed = self.spec.stream_check(
-                        self.spec.base_url, api_key, self.upstream_id_map[model_id], self.spec.canary_max_tokens,
-                    )
+                passed = self._probe_model(model_id, api_key)
             except ProviderCanaryRateLimited as exc:
                 # A model-only throttle defers this ID, never counts it as a pass.
                 if self.spec.canary_model_busy_code and exc.code == self.spec.canary_model_busy_code:

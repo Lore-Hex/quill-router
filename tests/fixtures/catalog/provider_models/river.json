@@ -492,9 +492,9 @@
       "status": 1,
       "id": "z-ai/glm-5.4",
       "upstream_id": "zai-org/GLM-5.4",
+      "routable": true,
       "context_length": 262144,
       "max_output_tokens": 131072,
-      "routable": true,
       "supported_parameters": [
         "tools",
         "tool_choice",
@@ -519,11 +519,53 @@
       "input_token_price_per_m": 1120000,
       "output_token_price_per_m": 3520000,
       "cached_input_token_price_per_m": 208000
+    },
+    {
+      "display_name": "River-1-Base",
+      "title": "river/River-1-Base",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "river/river-1-base",
+      "upstream_id": "river/River-1-Base",
+      "routable": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supports_reasoning": false,
+      "supported_features": [],
+      "supported_parameters": [
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop",
+        "presence_penalty"
+      ],
+      "pricing_source": "https://github.com/Lore-Hex/quill-router/blob/main/docs/providers/river.md#river-1-base",
+      "documentation": {
+        "description": "Pretrained base model for raw text and code continuation, not instruction-tuned. Pricing uses a provisional TrustedRouter estimate, not a published River rate.",
+        "input_format": "Send one user text message as a prompt. No system message, chat history or tools.",
+        "output_format": "Text continuing the prompt. Streaming is supported.",
+        "example_input": "def square(x):\n    return",
+        "example_output": " x * x"
+      },
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 1200000
     }
   ],
   "source": "https://api.river.ai/v1/models",
   "pricing_source": "https://console.river.ai/api/public/pricing",
-  "generated_at": "2026-12-25T21:10:48Z",
+  "generated_at": "2027-01-01T13:55:50Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 13
+  "model_count": 14
 }
