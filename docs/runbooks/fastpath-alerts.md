@@ -77,10 +77,20 @@ policy opens an incident at `WARNING` and notifies no one:
   compared**, when for about twelve hours Monitoring has had no point of a node's
   minute line that counts one compared, the same or not (metrics
   `logging.googleapis.com/user/fastpath_settle_compared` and
-  `fastpath_heartbeat_compared`, absent): without a comparison there is no
+  `fastpath_heartbeat_compared`, absent across every region in
+  `local.fastpath_edge_regions` together): without a comparison there is no
   difference to page on. Each is on while its route is there
   (`terminal_c1_route_enabled`) and its weight is `100`. See
   [Nothing compared](#nothing-compared).
+- **TR Fast path: settles answered and none compared** and **TR Fast path:
+  heartbeats answered and none compared**, when over the last twelve hours a
+  single region answered more than 2,000 settles, or 20,000 heartbeats
+  (`logging.googleapis.com/user/fastpath_settle_answered` and
+  `fastpath_heartbeat_answered`, `_sum`), and compared none
+  (`fastpath_settle_compared` or `fastpath_heartbeat_compared`): watches each
+  region on its own while it answers traffic, so one busy region cannot hide
+  another that stopped comparing. Each is on with the same route weight `100`.
+  See [Nothing compared](#nothing-compared).
 - **TR Fast path: second region cell check silent**, when for fifteen minutes no
   node of us-east4 has written a passing cell check line
   (`fastpath cell check: ok=true ...` from unit `fastpath-check.service`,
@@ -650,12 +660,21 @@ stop").
 
 ## Nothing compared
 
-**TR Fast path: no settle compared** or **no heartbeat compared**. The edge
-counts a settle or a heartbeat that it compared as `same` or `differs` among the
-`ends` of its minute line, and for about twelve hours Monitoring has had no point of
-such a line from a node of the region that the balancer sends to. Read the lines of the
-route that the mail names (`heartbeats` in the place of `settles` for a heartbeat), one a
-minute from each node. First the last ten minutes:
+**TR Fast path: no settle compared**, **no heartbeat compared**, **settles
+answered and none compared**, or **heartbeats answered and none compared**. The
+edge counts a settle or a heartbeat that it compared as `same` or `differs`
+among the `ends` of its minute line, and one that it answered itself as
+`answered` among `ends`. The first pair pages when for about twelve hours
+Monitoring has had no point of a compared line from any node of the regions
+that the balancer sends to (`local.fastpath_edge_regions`). The second pair
+pages per region when over the last twelve hours a region answered more than
+2,000 settles, or 20,000 heartbeats, and compared none; its incident carries the `region` label. Read the
+lines of the route that the mail names (`heartbeats` in the place of `settles`
+for a heartbeat), one a minute from each node. With two regions behind the
+balancer, change the zone filter below to take both
+(`(resource.labels.zone:"us-central1-" OR resource.labels.zone:"us-east4-")`),
+or to the region named in an answered-and-none-compared alert. First the last ten
+minutes:
 
 ```bash
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-central1-" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: "' \
@@ -677,6 +696,18 @@ its `--freshness`.
 
 - Lines with `same` or `differs` among their `ends`: the edge compared one in
   that minute. See whether the metric has a point for it.
+- Lines with `answered` among their `ends` and no `same` or `differs` (the
+  answered-and-none-compared alert): the edge is answering without holding back
+  its reference hundredth, or the comparison fails before it counts `same` or
+  `differs`. Check `ends`, `reasons`, and the edge policy on that region's
+  nodes. A heartbeat is held back by its stream, so a few hundred very long
+  streams can go by with none held back. `held_back` in the region's lines
+  `fastpath edge heartbeats total:` has what became of those that were, since the
+  process began. If it grew over these hours, some were held back and not one was
+  compared: that is a fault. If it did not grow, take it for a fault too, unless
+  the streams that were open in the region in these hours are counted and were no
+  more than a few hundred. Settles do not count them: a stream can be open still,
+  or end without one.
 - No line at all: see whether the nodes run (`fastpath-p1.md`), then the journal
   on a node.
 - Lines with `arrived=0`: the edge took none in to compare. See a settle line's
