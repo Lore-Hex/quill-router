@@ -22,8 +22,9 @@ provider for the model on OpenRouter stops it, if the refresh got one from there
 A web page confirms a rise only by announcing it: it states the published price
 up to a day that has come, and the new one from then on
 (ProviderPricingResult.announced). A reader that took the wrong column would
-not find the published price there. This needs no three hours. Google's Gemini
-Flash models doubled that way on 2027-01-01, and waited for a person.
+not find the published price there. This needs no three hours, and OpenRouter
+cannot stop it. Google's Gemini Flash models doubled that way on 2027-01-01, and
+waited for a person.
 
 Everything else waits for a person as before: another price read from a web page (a
 reader that takes the wrong column takes it every hour), one that depends on
@@ -131,7 +132,8 @@ class PriceRises:
         base = route.removesuffix(CACHED_SUFFIX)
         model_id = base.partition(" [")[0]
         dim = "input_cache_read" if base != route else dim
-        if (_rates(result.announced.get(model_id)).get(dim), _rates(result.prices.get(model_id)).get(dim)) == (old, new):
+        if (_rates(result.prices.get(model_id)).get(dim) == new
+                and any(_rates(price).get(dim) == old for price in result.announced.get(model_id, ()))):
             self.confirmed[change] = "its price page announced the change"
             return None
         if slug not in PRICE_FEEDS or _just_read(result, model_id).get(dim) != new:

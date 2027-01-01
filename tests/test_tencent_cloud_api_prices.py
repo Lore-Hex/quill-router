@@ -437,6 +437,9 @@ def test_api_reads_the_tiers_by_their_labels_in_either_order() -> None:
 
 @pytest.mark.parametrize("names", [
     ("Input length 512k+", "Input length 512k+"), ("Input length (0, 512k]", "Input length (0, 512k]"), ("512k", "512k+"),
+    ("Input length \u2264 512k", "Input length 512k+, output length (0, 64k]"),
+    ("Input length (0, 512k]", "Input length 512k+, output length (0, 64k]"),
+    ("Input length (0, 512k)", "Input length [512k, \u221e)"),  # Exactly 512k costs the long price there.
 ])
 def test_api_tiers_that_do_not_say_which_prompts_are_short_leave_the_model_unpriced(names: tuple[str, str]) -> None:
     rows = models()
@@ -444,6 +447,15 @@ def test_api_tiers_that_do_not_say_which_prompts_are_short_leave_the_model_unpri
         info["Name"] = name
     _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
     assert "minimax-m3" not in prices and "hy3" in prices
+
+
+def test_api_tiers_may_write_the_bound_as_a_comparison() -> None:
+    rows = models()
+    infos = model("minimax-m3", rows)["ModelChargingInfo"]
+    _, expected = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    infos[0]["Name"], infos[1]["Name"] = "Input length \u2264 512k", "Input length > 512k"
+    _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    assert prices == expected
 
 
 def test_fetch_paginates_and_reports_only_error_codes() -> None:

@@ -23,14 +23,15 @@ _DATE = re.compile(r"\b(through|starting) ([A-Za-z]+ \d{1,2}, \d{4})\b", re.I)
 
 
 def _model(label: str, today: date) -> str | None:
-    period = _DATE.search(label)
-    if period:
+    periods = list(_DATE.finditer(label))
+    for period in periods:
         boundary = datetime.strptime(period[2], "%B %d, %Y").date()
         if (period[1].lower() == "through" and today > boundary) or (
             period[1].lower() == "starting" and today < boundary
         ):
             return None
-        label = label[: period.start()].rstrip(" (")
+    if periods:
+        label = label[: periods[0].start()].rstrip(" (")
     label = label.replace("*", "").strip()
     if label == "Gemini Helium":
         return "google/gemini-helium"
@@ -67,17 +68,23 @@ def parse(html: str, *, as_of: date | None = None) -> dict[str, ModelPrice]:
     return prices
 
 
-def before_change(html: str, *, as_of: date | None = None) -> dict[str, ModelPrice]:
-    """The prices on the day before the page's last dated change that has come, if it states one."""
+def before_changes(html: str, *, as_of: date | None = None) -> dict[str, tuple[ModelPrice, ...]]:
+    """Each model's price on the day before each of the page's dated changes that has come."""
     today = as_of or datetime.now(UTC).date()
-    labels = (row.find(["th", "td"]) for row in BeautifulSoup(html, "html.parser").find_all("tr"))
-    periods = (_DATE.search(label.get_text(" ", strip=True)) for label in labels if label is not None)
-    starts = {datetime.strptime(period[2], "%B %d, %Y").date()
-              for period in periods if period and period[1].lower() == "starting"}
-    come = [start for start in starts if start <= today]
-    with suppress(ValueError):  # A page that leaves the old rate up beside an undated one states no such price.
-        return _scan(html, as_of=max(come) - timedelta(days=1))[0] if come else {}
-    return {}
+    starts: set[date] = set()
+    for row in BeautifulSoup(html, "html.parser").find_all("tr"):
+        label = row.find(["th", "td"])
+        for period in _DATE.finditer(label.get_text(" ", strip=True) if label else ""):
+            with suppress(ValueError):  # Other tables may write a date in another way.
+                if period[1].lower() == "starting":
+                    starts.add(datetime.strptime(period[2], "%B %d, %Y").date())
+    before: dict[str, tuple[ModelPrice, ...]] = {}
+    for start in sorted(starts):
+        if start <= today:
+            with suppress(ValueError):  # An old rate beside an undated one: no one price for that day.
+                for model_id, price in _scan(html, as_of=start - timedelta(days=1))[0].items():
+                    before[model_id] = (*before.get(model_id, ()), price)
+    return before
 
 
 def cache_write_held(html: str, *, as_of: date | None = None) -> frozenset[str]:

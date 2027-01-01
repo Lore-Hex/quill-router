@@ -74,9 +74,27 @@ def test_vertex_current_dates_global_standard_only(day: date, expected: int) -> 
     assert price.completion_micro_per_m == expected * 5
     assert price.tiers[0].prompt_cached_micro_per_m == expected // 10
     # From the day of the change on, and for any day after it, the page also states the price before.
-    before = vertex_prices.before_change(html, as_of=day)
-    assert before == ({MODEL: ModelPrice(750_000, 3_750_000, prompt_cached_micro_per_m=75_000)} if day.year == 2027 else {})
-    assert vertex_prices.before_change(html, as_of=date(2027, 3, 1)) == {MODEL: ModelPrice(750_000, 3_750_000, prompt_cached_micro_per_m=75_000)}
+    introductory = ModelPrice(750_000, 3_750_000, prompt_cached_micro_per_m=75_000)
+    assert vertex_prices.before_changes(html, as_of=day) == ({MODEL: (introductory,)} if day.year == 2027 else {})
+    assert vertex_prices.before_changes(html, as_of=date(2027, 3, 1)) == {MODEL: (introductory,)}
+
+
+def _doubling(label: str = "Gemini 3.8 Flash") -> list[list[str]]:
+    return _rates(f"{label}* through December 31, 2026") + _rates(
+        f"{label} Starting January 1, 2027", inp="$1.50", out="$7.50", cached="$0.15")
+
+
+def test_vertex_dates_of_other_things_do_not_hide_a_change() -> None:
+    other = "<table><tr><td>Batch starting Jan 1, 2027</td></tr><tr><td>Tuning starting January 2, 2027</td></tr></table>"
+    before = vertex_prices.before_changes(other + _table(_doubling()), as_of=date(2027, 1, 3))
+    assert [price.prompt_micro_per_m for price in before[MODEL]] == [750_000, 1_500_000]
+
+
+def test_vertex_price_that_has_ended_is_not_current() -> None:
+    week = _rates("Gemini 3.8 Flash starting January 1, 2027 through January 8, 2027", inp="$1.50")
+    html = _table(_rates("Gemini 3.8 Flash through December 31, 2026") + week + _rates("Gemini 3.6 Flash"))
+    assert vertex_prices.parse(html, as_of=date(2027, 1, 8))[MODEL].prompt_micro_per_m == 1_500_000
+    assert MODEL not in vertex_prices.parse(html, as_of=date(2027, 1, 16))
 
 
 def test_vertex_page_with_an_undated_price_beside_the_old_one_announces_nothing() -> None:
@@ -85,7 +103,24 @@ def test_vertex_page_with_an_undated_price_beside_the_old_one_announces_nothing(
         + _rates("Gemini 3.7 Flash starting January 1, 2027"))
     day = date(2027, 1, 2)
     assert vertex_prices.parse(html, as_of=day)[MODEL].prompt_micro_per_m == 1_500_000
-    assert vertex_prices.before_change(html, as_of=day) == {}
+    assert vertex_prices.before_changes(html, as_of=day) == {}
+
+
+def test_vertex_reader_passes_on_what_its_page_announced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = tmp_path / "google-vertex.json"
+    manifest.write_text(json.dumps({"provider": "google-vertex", "models": [{
+        "id": MODEL, "upstream_id": "gemini-3.8-flash", "routable": True,
+        "input_token_price_per_m": 750_000, "output_token_price_per_m": 3_750_000}]}))
+    html = _table(_doubling()).replace("December 31, 2026", "October 31, 2026").replace("January 1, 2027", "November 1, 2026")
+    monkeypatch.setattr(vertex, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(vertex, "_authorization", lambda: ({}, "project"))
+    monkeypatch.setattr(vertex, "_live_model_ids", lambda headers: {"gemini-3.8-flash"})
+    monkeypatch.setattr(vertex, "_metadata", lambda: {MODEL: {"context_length": 1_048_576, "max_output_tokens": 65_536}})
+    monkeypatch.setattr(vertex, "fetch_html", lambda url: html)
+    monkeypatch.setattr(vertex, "_probe", lambda *args: (True, 200))
+    result = vertex.fetch()
+    assert result.prices[MODEL].prompt_micro_per_m == 1_500_000
+    assert [price.prompt_micro_per_m for price in result.announced[MODEL]] == [750_000]
 
 
 def test_vertex_tiers_cached_reads_and_audio_not_blended() -> None:

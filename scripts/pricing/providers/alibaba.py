@@ -9,8 +9,10 @@ intentionally skipped instead of published at a guessed or zero price.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -31,7 +33,7 @@ from scripts.pricing.base import (
     validate,
 )
 from scripts.pricing.catalog_pages import catalog_get
-from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
+from scripts.pricing.manifest import apply_canary_results, models_requiring_canary, published_prices
 from scripts.pricing.model_ids import remember_upstream_id
 from scripts.pricing.openai_catalog import probe_openai_chat
 from trusted_router import refreshed_data
@@ -42,6 +44,8 @@ from trusted_router.provider_lifecycle import (
     ALIBABA_OCTOBER_2026_RETIREMENT_AT,
     provider_model_retired,
 )
+
+log = logging.getLogger("pricing")
 
 SLUG = "alibaba"
 TURBO_ID = "qwen/qwen-image-2.1-turbo"
@@ -291,7 +295,7 @@ def _manifest_row(
     return row
 
 
-def _verify_turbo_tariff(source: str) -> None:
+def _turbo_price(source: str) -> ModelPrice:
     # The billed unit is compiled into the gateway. A different region or
     # unit cannot be substituted by an automatic price refresh.
     section = re.search(r"(?ms)^## Pricing\b(.*?)(?:^## |\Z)", source)
@@ -304,6 +308,7 @@ def _verify_turbo_tariff(source: str) -> None:
     rate = f"{ALIBABA_IMAGES[TURBO_ID][1] / 1_000_000:.6f}"
     if rows != [["Billing Item", "Price (USD)", "Unit"], ["Image Generation", rate, "Per image"]]:
         raise ValueError("alibaba: Frankfurt Turbo tariff differs from gateway")
+    return ModelPrice(0, 0)
 
 
 def _omni_price(source: str) -> ModelPrice:
@@ -340,14 +345,17 @@ _FLASH_PEAK_HOURS = (
 
 def _flash_tariff(source: str) -> ModelPrice:
     """Verify both sides of the runtime schedule; snapshot the off-peak base."""
-    section = re.search(rf"(?ms)^### `{re.escape(FLASH_NATIVE)}`(.*?)(?:^#{{1,3}} |\Z)", source)
-    price = re.search(r"(?ms)^#### Model Price$(.*?)(?:^#### |\Z)", section[1]) if section else None
-    if not price or _FLASH_PEAK_HOURS not in price[1]:
+    sections = [part for part in re.split(r"(?m)^ {0,3}(?=#{1,3} )", source) if part.startswith(f"### `{FLASH_NATIVE}`")]
+    prices = [part for part in re.split(r"(?m)^ {0,3}(?=#### )", "".join(sections)) if part.startswith("#### Model Price")]
+    if len(sections) != 1 or len(prices) != 1:
+        raise ValueError("alibaba: missing or ambiguous Flash 1214 section")
+    # The hours stand once, above the tabs of the regions, so they hold for each.
+    if _FLASH_PEAK_HOURS not in prices[0].partition("<Tab ")[0] or prices[0].casefold().count("peak hours are") != 1:
         raise ValueError("alibaba: unexpected Flash 1214 price schedule")
-    tabs = re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', price[1])
+    tabs = re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', prices[0])
     if len(tabs) != 1 or re.findall(r"Deployment scope: (.*)", tabs[0]) != ["Global"]:
         raise ValueError("alibaba: unexpected Frankfurt Flash 1214 scope")
-    rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in re.findall(r"(?m)^\|.*\|$", tabs[0])]
+    rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in tabs[0].splitlines() if "|" in line]
     peak = ALIBABA_FLASH_1214_PRICES["peak"]
     base = ALIBABA_FLASH_1214_PRICES["off_peak"]
     expected = {
@@ -358,9 +366,9 @@ def _flash_tariff(source: str) -> ModelPrice:
         "Input (cache hit, off-peak)": base.prompt_cached_microdollars_per_million_tokens,
         "Input (cache hit, peak)": peak.prompt_cached_microdollars_per_million_tokens,
     }
-    if rows[:1] != [["Billing item", "Price (USD)", "Unit"]] or rows[2:] != [
-        [item, str(Decimal(rate or 0) / 1_000_000), "per million tokens"] for item, rate in expected.items()
-    ]:
+    if (rows[:1] != [["Billing item", "Price (USD)", "Unit"]]
+            or any(len(row) != 3 or any(set(cell) != {"-"} for cell in row) for row in rows[1:2])
+            or rows[2:] != [[item, str(Decimal(rate or 0) / 1_000_000), "per million tokens"] for item, rate in expected.items()]):
         raise ValueError("alibaba: missing, changed or ambiguous Frankfurt Flash 1214 tariff")
     return ModelPrice(prompt_micro_per_m=base.prompt_microdollars_per_million_tokens,
                       completion_micro_per_m=base.completion_microdollars_per_million_tokens,
@@ -430,21 +438,42 @@ def fetch() -> ProviderPricingResult:
     # The compatible-mode listing omits two directly qualified Frankfurt
     # SKUs. A public price alone must not introduce an unreviewed route.
     known = {r["id"]: r for r in json.loads(MANIFEST_PATH.read_text())["models"]}
+    on_sale = published_prices(MANIFEST_PATH, on_sale=True)
+    holds: dict[str, str] = {}
+
+    def stated(mid: str, url: str, read: Callable[[str], ModelPrice]) -> ModelPrice | None:
+        """The price on a model's own page, which must not stop the other models.
+
+        On 2026-12-31 one page lost one price, and all of Alibaba's stood still.
+        A model on sale keeps its price, another one stays without, and the
+        review list names it.
+        """
+        try:
+            return read(fetch_html(url))
+        except Exception as exc:
+            log.warning("pricing.model_page_unread slug=%s model=%s err=%s message=%r",
+                        SLUG, mid, type(exc).__name__, str(exc)[:300])
+            kept = f"kept the price of {mid}" if mid in on_sale else f"kept {mid} off sale"
+            holds[mid] = f"{kept}: its price page cannot be read, or does not state the price that we bill"
+            return on_sale.get(mid)
+
     for mid in (TURBO_ID, OMNI_ID):
         native = mid.removeprefix("qwen/")
         if mid not in manifest_rows and known.get(mid, {}).get("upstream_id") != native:
             continue
         if provider_model_retired(SLUG, mid, native):
             continue
-        if mid == TURBO_ID:
-            _verify_turbo_tariff(fetch_html(TURBO_URL))
-        else:
-            prices[mid] = _omni_price(fetch_html(OMNI_URL))
+        price = stated(mid, TURBO_URL, _turbo_price) if mid == TURBO_ID else stated(mid, OMNI_URL, _omni_price)
+        if price is None:
+            manifest_rows.pop(mid, None)
+            continue
+        if mid == OMNI_ID:  # An image has no token price to publish.
+            prices[mid] = price
             remember_upstream_id(UPSTREAM_ID_MAP, mid, native)
         manifest_rows.setdefault(mid, _manifest_row(model_id=mid, native_id=native, source_row={}))
-    holds = {}
-    if DEEPSEEK_FLASH_1214 in manifest_rows:
-        prices[DEEPSEEK_FLASH_1214] = _flash_tariff(fetch_html(FLASH_URL))
+    flash = stated(DEEPSEEK_FLASH_1214, FLASH_URL, _flash_tariff) if DEEPSEEK_FLASH_1214 in manifest_rows else None
+    if flash is not None:
+        prices[DEEPSEEK_FLASH_1214] = flash
         remember_upstream_id(UPSTREAM_ID_MAP, DEEPSEEK_FLASH_1214, FLASH_NATIVE)
         checked = models_requiring_canary(MANIFEST_PATH, {DEEPSEEK_FLASH_1214})
         if checked:

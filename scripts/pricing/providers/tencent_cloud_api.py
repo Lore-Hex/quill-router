@@ -50,7 +50,10 @@ PAGE_LIMIT = 100
 MAX_PAGES = 20
 # Tencent notice 101622: from Nov 24, billing tiers (not model limits) use SI units.
 PRICE_TIER_K = 1_000
-_FROM_ZERO = re.compile(r"[\[(]\s*0\s*[kK]?\s*,")
+# The bound itself belongs to the short prompts, and nothing else may be in the
+# name: a second range there (of the output, say) is a tariff we do not know.
+_SHORT_PROMPTS = re.compile(r"Input length\s*(?:[\[(]\s*0k?\s*,\s*\d+[km]\s*\]|(?:\u2264|<=)\s*\d+[km])", re.I)
+_LONG_PROMPTS = re.compile(r"Input length\s*(?:\d+[km]\s*\+|>\s*\d+[km]|\(\s*\d+[km]\s*,\s*\+?\u221e\s*\))", re.I)
 
 # Byte-for-byte the official tencentcloud-sdk-python-common signing.
 _SIGNED_HEADERS = "content-type;host"
@@ -350,19 +353,16 @@ def model_price(model: Mapping[str, Any], *, scheduled: bool) -> ModelPrice | No
         tier = _tier(infos[0], scheduled=scheduled, max_prompt_tokens=None)
         return None if tier is None else ModelPrice(tiers=[tier])
     if len(infos) == 2 and all(info.get("Type") == "Tiered" for info in infos) and not scheduled:
-        # "Input length (0, 512k]" and "Input length 512k+", in either order:
-        # the one from 0 is for short prompts, and its upper bound must be the
-        # only size the other names.
-        log.info("pricing.tiers slug=tencent model=%s names=%s", model.get("ModelId"), [i.get("Name") for i in infos])
-        short = [info for info in infos if _FROM_ZERO.search(str(info.get("Name") or ""))]
-        if len(short) != 1:
+        # "Input length (0, 512k]" and "Input length 512k+", in either order.
+        names = [str(info.get("Name") or "").strip() for info in infos]
+        log.info("pricing.tiers slug=tencent model=%s names=%s", model.get("ModelId"), names)
+        if _LONG_PROMPTS.fullmatch(names[0]):
+            infos, names = infos[::-1], names[::-1]
+        short, long = _SHORT_PROMPTS.fullmatch(names[0]), _LONG_PROMPTS.fullmatch(names[1])
+        if not short or not long or _tier_bounds(names[0])[-1:] != _tier_bounds(names[1]):
             return None
-        long = infos[1 - infos.index(short[0])]
-        low_bounds, high_bounds = _tier_bounds(short[0].get("Name")), _tier_bounds(long.get("Name"))
-        if not low_bounds or set(high_bounds) != {max(low_bounds)}:
-            return None
-        low = _tier(short[0], scheduled=False, max_prompt_tokens=max(low_bounds))
-        high = _tier(long, scheduled=False, max_prompt_tokens=None)
+        low = _tier(infos[0], scheduled=False, max_prompt_tokens=_tier_bounds(names[0])[-1])
+        high = _tier(infos[1], scheduled=False, max_prompt_tokens=None)
         return None if low is None or high is None else ModelPrice(tiers=[low, high])
     return None
 

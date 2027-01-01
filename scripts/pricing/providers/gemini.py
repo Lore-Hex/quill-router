@@ -41,7 +41,7 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.gemini_prices import (
     current_price_source,
-    price_source_before_change,
+    price_sources_before_changes,
     pricing_document,
 )
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
@@ -410,7 +410,7 @@ def fetch() -> ProviderPricingResult:
         expected_models=EXPECTED_MODELS,
         required_models=required_price_ids,
         source_transform=current_price_source,
-        source_before_change=price_source_before_change,
+        sources_before_changes=price_sources_before_changes,
     )
     result.prices = {
         model_id: price for model_id, price in result.prices.items()

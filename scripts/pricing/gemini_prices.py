@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 # A rate may name the input modalities it covers, "$1.00 (text / image / video /
 # audio) through ...", and Markdoc may end the first line with a "\\" hard break
 # (Gemini Robotics ER 2 Preview uses both).
-_MODALITIES = r"(?:\s*\([^()\n]*\))?"
+_MODALITIES = r"(?:\s*\(([^()\n]*)\))?"
 _SCHEDULE = re.compile(
     r"\$(\d+(?:\.\d+)?)" + _MODALITIES + r"\s+through\s+([A-Za-z]+ \d{1,2}, \d{4})\.\s*"
     r"(?:\\\\\s*)?"
@@ -64,23 +64,35 @@ def standard_document(source: str) -> str:
     return pricing_document(source)
 
 
-def price_source_before_change(source: str, *, today: date | None = None) -> str | None:
-    """The page as it read on the day before its last dated change that has come, if it states one."""
+def price_sources_before_changes(source: str, *, today: date | None = None) -> list[str]:
+    """The page as it read on the day before each of its dated changes that has come.
+
+    The parser takes a cell's first amount for the text price. Where that is a
+    dated rate that does not cover text (audio, say), the page says nothing about
+    a change of the text price, and $0 stands for that.
+    """
     today = today or datetime.now(UTC).date()
-    starts = {datetime.strptime(match[4], "%B %d, %Y").date() for match in _SCHEDULE.finditer(standard_document(source))}
-    come = [start for start in starts if start <= today]
-    return current_price_source(source, today=max(come) - timedelta(days=1)) if come else None
+    document = standard_document(source)
+    starts = {_day(match[6]) for match in _SCHEDULE.finditer(document)}
+    return [_resolve(document, start - timedelta(days=1), text_only=True) for start in sorted(starts) if start <= today]
 
 
 def current_price_source(source: str, *, today: date | None = None) -> str:
     """Resolve adjacent dated rates; malformed schedules remain rejected by the parser."""
-    today = today or datetime.now(UTC).date()
+    return _resolve(standard_document(source), today or datetime.now(UTC).date())
 
+
+def _day(text: str) -> date:
+    return datetime.strptime(text, "%B %d, %Y").date()
+
+
+def _resolve(document: str, day: date, *, text_only: bool = False) -> str:
     def select(match: re.Match[str]) -> str:
-        through = datetime.strptime(match[2], "%B %d, %Y").date()
-        starting = datetime.strptime(match[4], "%B %d, %Y").date()
+        through, starting = _day(match[3]), _day(match[6])
         if starting != through + timedelta(days=1):
             raise ValueError("gemini: overlapping or discontinuous price schedule")
-        return "$" + (match[1] if today <= through else match[3])
+        if text_only and any(covers is not None and "text" not in covers.casefold() for covers in (match[2], match[5])):
+            return "$0"
+        return "$" + (match[1] if day <= through else match[4])
 
-    return _SCHEDULE.sub(select, standard_document(source))
+    return _SCHEDULE.sub(select, document)

@@ -281,31 +281,46 @@ GEMINI_RISES = tuple((route, dim, Decimal(old), Decimal(new)) for route, dim, ol
 INTRODUCTORY, STANDARD = ModelPrice(750_000, 3_750_000, prompt_cached_micro_per_m=75_000), ModelPrice(1_500_000, 7_500_000, prompt_cached_micro_per_m=150_000)
 
 
-def _announced(before: ModelPrice | None, now: ModelPrice = STANDARD) -> ProviderPricingResult:
-    return _read(now, slug="gemini", source="deterministic", model=GEMINI, announced={GEMINI: before} if before else {})
+def _announced(*before: ModelPrice, now: ModelPrice = STANDARD) -> ProviderPricingResult:
+    return _read(now, slug="gemini", source="deterministic", model=GEMINI, announced={GEMINI: before})
 
 
-def test_a_page_that_states_the_old_price_and_the_new_one_confirms_the_rise_at_once(tmp_path: Path) -> None:
-    rises = PriceRises([], tmp_path, START)
-    assert rises.waits("gemini", _announced(INTRODUCTORY), SpikingRoute(GEMINI_ROUTE, ("a",), GEMINI_RISES)) is None
+@pytest.mark.parametrize("before", [
+    (INTRODUCTORY,),
+    (INTRODUCTORY, STANDARD),  # Another change came after this one.
+    (ModelPrice(750_000, 3_750_000, prompt_cached_micro_per_m=150_000), ModelPrice(1_500_000, 7_500_000, prompt_cached_micro_per_m=75_000)),
+])
+def test_a_page_that_states_the_old_price_and_the_new_one_confirms_the_rise_at_once(
+    tmp_path: Path, before: tuple[ModelPrice, ...],
+) -> None:
+    openrouter = [{"id": GEMINI, "endpoints": [{"provider": "google-ai-studio", "pricing": {"prompt": "0.00000075"}}]}]
+    rises = PriceRises(openrouter, tmp_path, START)
+    assert rises.waits("gemini", _announced(*before), SpikingRoute(GEMINI_ROUTE, ("a",), GEMINI_RISES)) is None
     assert set(rises.confirmed) == set(GEMINI_RISES)
 
 
-@pytest.mark.parametrize(("before", "now"), [
-    (None, STANDARD),  # It announced nothing.
-    (STANDARD, STANDARD),  # The change it announced is not this model's.
-    (ModelPrice(700_000, 3_750_000, prompt_cached_micro_per_m=75_000), STANDARD),  # It gives another old price than the published one.
-    (ModelPrice(750_000, 3_750_000), STANDARD),  # It leaves the old price of cached input out.
-    (INTRODUCTORY, ModelPrice(3_000_000, 7_500_000, prompt_cached_micro_per_m=150_000)),  # What this run read is not the rise in question.
-    (ModelPrice(tiers=[PriceTier(200_000, 750_000, 3_750_000, 75_000), PriceTier(None, 1, 1, 1)]), STANDARD),
+PROMPT_RISE, COMPLETION_RISE, CACHED_RISE = GEMINI_RISES
+
+
+@pytest.mark.parametrize(("before", "now", "confirmed"), [
+    ((), STANDARD, ()),  # It announced nothing.
+    ((STANDARD,), STANDARD, ()),  # The change it announced is not this model's.
+    # It gives another old price than the published one.
+    ((ModelPrice(700_000, 3_750_000, prompt_cached_micro_per_m=75_000),), STANDARD, (COMPLETION_RISE, CACHED_RISE)),
+    ((ModelPrice(750_000, 3_000_000, prompt_cached_micro_per_m=75_000),), STANDARD, (PROMPT_RISE, CACHED_RISE)),
+    ((ModelPrice(750_000, 3_750_000),), STANDARD, (PROMPT_RISE, COMPLETION_RISE)),
+    # What this run read is not the rise in question.
+    ((INTRODUCTORY,), ModelPrice(3_000_000, 7_500_000, prompt_cached_micro_per_m=150_000), (COMPLETION_RISE, CACHED_RISE)),
+    # The price depends on the prompt's length.
+    ((ModelPrice(tiers=[PriceTier(200_000, 750_000, 3_750_000, 75_000), PriceTier(None, 1, 1, 1)]),), STANDARD, ()),
 ])
-def test_a_page_that_does_not_state_both_prices_confirms_nothing(
-    tmp_path: Path, before: ModelPrice | None, now: ModelPrice,
+def test_a_page_that_does_not_state_both_prices_does_not_confirm_that_rise(
+    tmp_path: Path, before: tuple[ModelPrice, ...], now: ModelPrice, confirmed: tuple[tuple[str, str, Decimal, Decimal], ...],
 ) -> None:
     rises = PriceRises([], tmp_path, START)
-    waiting = rises.waits("gemini", _announced(before, now), SpikingRoute(GEMINI_ROUTE, ("a",), GEMINI_RISES))
+    waiting = rises.waits("gemini", _announced(*before, now=now), SpikingRoute(GEMINI_ROUTE, ("a",), GEMINI_RISES))
     assert waiting is not None and "waits for an approval: no price API confirms it" in " ".join(waiting.reasons)
-    assert set(rises.confirmed) < set(GEMINI_RISES)
+    assert set(rises.confirmed) == set(confirmed)
 
 
 def test_every_rise_of_a_route_has_to_be_confirmed_and_other_failures_never_are(tmp_path: Path) -> None:

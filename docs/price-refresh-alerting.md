@@ -47,7 +47,7 @@ the requested model ID, visible text, and consistent metered token counts.
   list publishes when nothing
   else in it is held, and the refresh's log and commit message name each such
   rise. A rise that the provider's price page announced needs neither an approval
-  nor a wait: the page states the published price up to a day that has come, and
+  nor a wait, whatever OpenRouter shows: the page states the published price up to a day that has come, and
   the new one from then on (`ProviderPricingResult.announced`, which the two
   Google readers fill in). A person still approves the rest in
   `APPROVED_ENDPOINT_PRICE_TRANSITIONS`: another rise read from a web page (also when
