@@ -10,7 +10,7 @@ constraints.
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -20,6 +20,7 @@ from pydantic import (
     Field,
     HttpUrl,
     StrictBool,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -600,6 +601,15 @@ class GatewayContractRejection(_Strict):
         return value
 
 
+class GatewayFault(_Strict):
+    """Where in the gateway's own code a request ended in an internal error."""
+
+    request_id: str = Field(pattern=r"^rlog_[0-9a-f]{32}$")
+    where: str = Field(pattern=r"^[a-z_]{1,40}$")
+    kind: str = Field(pattern=r"^[ -~]{1,200}$")
+    frames: list[Annotated[str, Field(pattern=r"^[!-~]{1,200}$")]] = Field(max_length=16)
+
+
 class GatewayValidateRequest(_Lenient):
     api_key_hash: str | None = Field(default=None, min_length=1)
     api_key_lookup_hash: str | None = Field(default=None, min_length=1)
@@ -608,6 +618,15 @@ class GatewayValidateRequest(_Lenient):
     # The gateway asking whether the key is lenient before it drops a
     # parameter, not a request that already failed.
     lenience_probe: bool = False
+    gateway_fault: GatewayFault | None = None
+
+    @field_validator("gateway_fault", mode="wrap")
+    @classmethod
+    def ignore_a_malformed_fault(cls, value: Any, parse: Any) -> Any:
+        try:
+            return parse(value)
+        except ValidationError:
+            return None  # the lookup is worth more than the report
 
     @model_validator(mode="after")
     def key_identifier_required(self) -> GatewayValidateRequest:
