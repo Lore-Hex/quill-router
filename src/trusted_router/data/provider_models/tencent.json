@@ -173,7 +173,7 @@
       "id": "minimax/minimax-m3",
       "upstream_id": "minimax-m3",
       "context_length": 1048576,
-      "created": 1780243200,
+      "created": 1780272000,
       "routable": true,
       "supported_features": [
         "function-calling",
@@ -216,7 +216,7 @@
       "id": "moonshotai/kimi-k2.6",
       "upstream_id": "kimi-k2.6",
       "context_length": 262144,
-      "created": 1776614400,
+      "created": 1776643200,
       "routable": false,
       "routable_reason": "provider-canary-failed",
       "supported_features": [
@@ -249,7 +249,7 @@
       "id": "moonshotai/kimi-k2.7-code",
       "upstream_id": "kimi-k2.7-code",
       "context_length": 262144,
-      "created": 1781193600,
+      "created": 1781222400,
       "routable": true,
       "supported_features": [
         "function-calling",
@@ -280,8 +280,8 @@
       "status": 1,
       "id": "moonshotai/kimi-k2.7-code-highspeed",
       "upstream_id": "kimi-k2.7-code-highspeed",
-      "context_length": 1024000,
-      "created": 1782230400,
+      "context_length": 262144,
+      "created": 1782259200,
       "routable": true,
       "supported_features": [
         "function-calling",
@@ -1088,7 +1088,8 @@
       "context_length": 32768,
       "routable": true,
       "input_token_price_per_m": 70000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "missing_since": "2027-01-01"
     },
     {
       "display_name": "Kinfra Text Embedding 4B",
@@ -1109,7 +1110,8 @@
       "context_length": 32768,
       "routable": true,
       "input_token_price_per_m": 84000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "missing_since": "2027-01-01"
     },
     {
       "display_name": "Kinfra VL Embedding 2B",
@@ -1859,7 +1861,7 @@
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
   "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
-  "generated_at": "2026-12-31T10:46:46Z",
+  "generated_at": "2027-01-01T17:46:10Z",
   "price_scale": "microdollars_per_million",
   "model_count": 68
 }
