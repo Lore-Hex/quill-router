@@ -894,7 +894,26 @@ locals {
   #   time with the other serving, then the load generator ("Taking a pinned release").
   #   The way back is 633d096a6, in the same order, while the policy has neither member
   #   and step 15's percent was never above 0.
-  fastpath_release        = "6f6359a7bd4a9cbc9ea6b0699031e29f12a728b9"
+  # df06759dc (#4289): a workspace that goes off keeps what is open. The owner renewed
+  #   no lease of one that was off, so its open streams ended at the next expiry, also
+  #   when the enabler took it off for its low balance alone. Now each
+  #   lease of it is closed to admission and renewed until its last hold ends, at
+  #   most a hold's longest life and the grace. A lease that was revoked is refused
+  #   its renewal and serves until its cutoff at most.
+  #   An async settle may have an activity: the request's app, client, attribution
+  #   and times (#4278), and the edge accepts a full record with the gateway's
+  #   request id or without one (#4272). The router's ticket says whether a settle may
+  #   have an activity, which no router says while TR_ASYNC_SETTLE_ACTIVITY is off. A
+  #   leased request that freezes no prices writes candidate_tariffs, a fingerprint of
+  #   them, so a settle after one of its routes left sale can still be priced (#4250).
+  #   Four older model IDs of Decision Models go to its EU endpoints, as in Python
+  #   (#4206).
+  #   No flag of the unit, permission or startup attribute is new. The nodes, one at a
+  #   time with the other serving, then the load generator ("Taking a pinned release").
+  #   The way back is 6f6359a7b, in the same order, once TR_ASYNC_SETTLE_ACTIVITY has
+  #   been off in every region for as long as a ticket lasts: that release refuses a
+  #   ticket that allows an activity, and leaves a settle that has one to Python.
+  fastpath_release        = "df06759dce5b1dcce1e2f78447f01e5b91b37eb4"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -919,6 +938,10 @@ locals {
     "f04ded16c3af9befee6cd6bf6823b1fb250b6c77" = {
       fastpath   = "698c2f71686a42eca282b7da625ecc1d1ebfe227e176cc96c6c2afa82a4ba249"
       sha256sums = "0b7b72822bbdc6a623c34736321dbd9323ae81b52c963efed5b6747bc345d1b1"
+    }
+    "df06759dce5b1dcce1e2f78447f01e5b91b37eb4" = {
+      fastpath   = "eb126b689e2b6bd97ea31983f6b9fd468c9cbaf96b3144431e10d61cffa1302b"
+      sha256sums = "7de1c761358b4a544a2a60dcd3ef9f314c376bd221d8688c2dcb33cca7e8bb8d"
     }
     "6f6359a7bd4a9cbc9ea6b0699031e29f12a728b9" = {
       fastpath   = "e5013f2a399aa90c9dd3a40526b6bc708a36be29d505386652c1b39253064f17"
