@@ -2316,6 +2316,13 @@ release has no entry, or a digest that is not 64 lowercase hex characters,
 fails the plan (the precondition on the nodes and the load generator) and
 `tests/test_fastpath_release_integrity.py`.
 
+An older release, as the way back from a newer one, is pinned only above every
+floor: 6 of "Stopping heartbeat marks, and going back", and "The releases do not go
+back" of "Requests that do not stream". And while the routers let an async settle
+have an activity (`TR_ASYNC_SETTLE_ACTIVITY`), it is one that reads it, or the
+setting goes off first: the command, the way back and the wait after it are in "The
+order" of `docs/design/async-settle-activity.md`.
+
 The nodes and the load generator take the digests as the instance
 attributes `fastpath-release-sha256` and `fastpath-release-sums-sha256`,
 metadata applied in place like the pin. Since the change that added them,
