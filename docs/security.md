@@ -129,17 +129,20 @@ socket peer, which is one address for everybody. Forwarded-for is never used.
 The application always ignores `X-Forwarded-For`, `CF-Connecting-IP`,
 `X-TrustedRouter-User`, and Host when deriving limiter identity. In
 `edge_header` mode, a missing, duplicated, or malformed trusted header also
-collapses into `untrusted_lb`; it never falls back to caller-controlled headers
-or, apart from those forms on the combined service, the deployed socket peer. Only explicit `local` and `test` environments use
-the direct ASGI peer, so canary and staging retain deployed trust semantics.
+collapses into `untrusted_lb`; it never falls back to caller-controlled headers.
+Two cases use the socket peer: explicit `local` and `test` environments, and
+the combined service's forms and token exchange described above. Canary and
+staging retain deployed trust semantics.
 
-All HTTP limiter counters are bounded and process-local so request admission
-cannot create a Spanner read-modify-write hotspot. (The public forms that
-send email add one stored count per visitor and clock hour. It is asked only
-after the local one has admitted the form, and in a deployed service only when
-the edge supplied the visitor's address.) The ingress bucket is keyed
-only by trusted source and uses the IP allowance even when a caller supplies a
-Bearer value or cookie. Only a correctly matched internal gateway secret earns
+The ingress and credential counters below are bounded and process-local so
+request admission cannot create a Spanner read-modify-write hotspot. The public
+forms that send email have a process-local count too, and then one stored count
+per visitor and clock hour that all instances share. It is asked only after the
+local one has admitted the form, and in a deployed service only when the edge
+supplied the visitor's address.
+
+The ingress bucket is keyed only by trusted source and uses the IP allowance
+even when a caller supplies a Bearer value or cookie. Only a correctly matched internal gateway secret earns
 the higher internal allowance before route authentication. The dedicated
 federation directory, settlement, and credit secrets earn that allowance only
 on their exact inbound routes; they are never treated as generic internal
@@ -165,8 +168,8 @@ the exempt paths: on GCP the public edge's per-source ceiling covers them; the
 AWS and Azure control planes have no limiter in front of the application, so
 there they are unmetered.
 
-These counters are defense-in-depth, not a fleet-wide quota: each application
-instance has its own allowance. Fleet-wide coarse source limiting and
+The ingress and credential counters are defense-in-depth, not a fleet-wide
+quota: each application instance has its own allowance. Fleet-wide coarse source limiting and
 volumetric protection are supplied by the front door (Cloud Armor or the cloud
 equivalent). This split keeps the limiter off storage and billing hot paths
 while preserving a bounded local backstop on every instance.
