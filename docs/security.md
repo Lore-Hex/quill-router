@@ -131,15 +131,16 @@ The application always ignores `X-Forwarded-For`, `CF-Connecting-IP`,
 `X-TrustedRouter-User`, and Host when deriving limiter identity. In
 `edge_header` mode, a missing, duplicated, or malformed trusted header also
 collapses into `untrusted_lb`; it never falls back to caller-controlled
-headers. Two cases use the socket peer: explicit `local` and `test`
-environments, and the combined service's fallback described above. Canary and
-staging retain deployed trust semantics.
+headers. Three cases use the socket peer: explicit `local` and `test`
+environments, the combined service's fallback described above, and the OAuth
+code exchange wherever the edge names no visitor. Canary and staging retain
+deployed trust semantics.
 
 The ingress and credential counters below are bounded and process-local so
 request admission cannot create a Spanner read-modify-write hotspot. The public
 forms that send email have a process-local count too, and then one stored count
-per visitor and clock hour, which all instances with a shared store have in
-common. It is asked only after the local one has admitted the form, and in a
+per form, visitor and clock hour, which all instances with a shared store have
+in common. It is asked only after the local one has admitted the form, and in a
 deployed service only when the edge supplied the visitor's address.
 
 The ingress bucket is keyed only by trusted source and uses the IP allowance

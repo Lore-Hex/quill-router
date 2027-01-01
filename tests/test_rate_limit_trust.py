@@ -1376,10 +1376,10 @@ def test_one_visitor_has_one_form_allowance_on_all_instances_together(
         monkeypatch.setattr(storage_rate_limits, "utcnow", lambda: now)
 
     client_for, sent = contact_forms
-    client = client_for("ingress_edge_header")
+    client, second_instance = client_for("ingress_edge_header"), client_for("ingress_edge_header")
     first = {"x-trustedrouter-client-ip": "198.51.100.10"}
     for _ in range(5):
-        assert client.post(path, json=payload, headers=first).status_code == 200
+        assert second_instance.post(path, json=payload, headers=first).status_code == 200
         _forget_this_process_s_forms()
     at(12, 59)  # The allowance is for the whole clock hour.
     assert client.post(path, json=payload, headers=first).status_code == 429
@@ -1503,3 +1503,20 @@ def test_one_visitor_cannot_use_up_another_ones_sign_in_exchanges(
     assert answers[3] == 429
     other = {"x-trustedrouter-client-ip": "203.0.113.20"}
     assert client.post(path, headers=other, **body).status_code == answers[0]
+
+
+def test_exchanges_without_a_named_visitor_still_count_by_socket_peer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(oauth_keys, "OAUTH_TOKEN_RATE_LIMIT", 1)
+    app = create_app(
+        _production_settings(rate_limit_client_ip_mode="untrusted"),
+        configure_store_arg=False,
+        init_observability=False,
+    )
+    written = {"x-trustedrouter-client-ip": "192.0.2.1"}
+    answers = [
+        TestClient(app, client=(peer, 50000))
+        .post("/v1/oauth/token", data={"grant_type": "invalid"}, headers=written)
+        .status_code
+        for peer in ("198.51.100.10", "203.0.113.20", "198.51.100.10")
+    ]
+    assert answers == [400, 400, 429]
