@@ -432,10 +432,10 @@
       "context_length": 262144,
       "routable": true,
       "unserved_hold_count": 1,
+      "unserved_lifted_at": "2027-01-01T20:46:25Z",
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 4000000,
-      "cached_input_token_price_per_m": 190000,
-      "unserved_lifted_at": "2027-01-01T20:46:25Z"
+      "cached_input_token_price_per_m": 190000
     },
     {
       "display_name": "Qwen3-235B-A22B-Instruct-2507",
@@ -1018,7 +1018,7 @@
       "cached_input_token_price_per_m": 200000
     }
   ],
-  "generated_at": "2027-01-01T20:46:24Z",
+  "generated_at": "2027-01-01T21:45:38Z",
   "model_count": 43,
   "pricing_source": "https://www.streamlake.ai/document/DOC/mgrnm4xm362hvp5wyce"
 }
