@@ -3029,9 +3029,11 @@ key for it, and do not use the load test's workspace, which must have none, nor
 the workspaces of the probes, which the fast path leaves out.
 
 Name models that answer on every route that is named. The script leaves out what
-a model's catalog entry doesn't take (pictures, tools), but the catalog doesn't
-say which routes a model answers on, and a request that the gateway refuses
-costs nothing and adds nothing. The script names each request without a whole
+a model's catalog entry doesn't take (pictures, tools, a long request), but the
+compact catalog, which it reads, doesn't say which routes a model answers on, and
+a request that the gateway refuses costs nothing and adds nothing. It takes no
+model of ours (`trustedrouter/…`): some of them run in stages with a charge each,
+and a later one can be refused after an earlier one was paid. The script names each request without a whole
 answer and says every hundred requests how it goes. When the gateway asks it to
 wait (`Retry-After`), it waits so long before the next one, or until its time is
 over. It stops at the time, or once

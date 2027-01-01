@@ -37,7 +37,7 @@ SCHEMA = {"type": "object", "properties": {"city": {"type": "string"}}, "require
 
 
 def model(name: str, modalities: tuple[str, ...] = ("text", "image"), parameters: tuple[str, ...] = ("tools",)) -> dict[str, Any]:
-    return {"id": name, "architecture": {"input_modalities": list(modalities)}, "supported_parameters": list(parameters)}
+    return {"id": name, "context_length": 131_072, "architecture": {"input_modalities": list(modalities)}, "supported_parameters": list(parameters)}
 
 
 def test_a_picture_is_a_red_png() -> None:
@@ -121,6 +121,28 @@ def test_only_what_a_model_takes_is_asked_of_it() -> None:
         "short", "cut_off", "long", "turns", "picture"}
     assert {shape for _, _, shape, _ in bake.kinds(["messages"], [model("a/all")], ["picture", "tool"])} == {
         "short", "cut_off", "long", "turns", "tool_result", "picture_result"}
+
+
+@pytest.mark.parametrize(("context", "long"), [(2048, False), (4095, False), (4096, True), (None, False), ("none", False)])
+def test_the_long_one_goes_where_it_fits(context: Any, long: bool) -> None:
+    row = {**model("a/b"), "context_length": context}
+    if context == "none":
+        del row["context_length"]
+    rest = set(bake.SHAPES) - {"long"}
+    for route in ("chat", "responses", "messages"):
+        asked = {shape for _, _, shape, _ in bake.kinds([route], [row])}
+        assert asked == (rest if route == "messages" else rest - {"picture_result"}) | ({"long"} if long else set())
+        for stream in (False, True):
+            # Plain words and the JSON around them have more than two and a half characters a token.
+            request = bake.body(route, "a/b", "long", stream, 3)
+            assert len(json.dumps(request)) / 2.5 + 400 < bake.LONG_CONTEXT
+
+
+def test_no_answer_can_be_long() -> None:
+    for route, limit in (("chat", "max_tokens"), ("responses", "max_output_tokens"), ("messages", "max_tokens")):
+        for shape, stream in itertools.product(bake.SHAPES, (False, True)):
+            if shape != "picture_result" or route == "messages":
+                assert bake.body(route, "a/b", shape, stream, 0)[limit] == (24 if shape == "cut_off" else 400)
 
 
 def test_each_kind_is_what_it_is_called() -> None:
@@ -273,7 +295,7 @@ def test_an_error_by_its_name_alone_is_one(route: str) -> None:
     events = ENDS[route].split("\n\n")[:-1]
     for data in ('{"message": "failed"}', '{"type": "ping"}', "failed", "[DONE]"):
         for at in range(len(events) + 1):
-            for error in (f"event: error\ndata: {data}", f"data: {data}\nevent:error", "event: error", "event: error\ndata", "event: response.failed\ndata: {}"):
+            for error in (f"event: error\ndata: {data}", f"data: {data}\nevent:error", "event: error", "event: error\ndata", "event: response.failed\ndata: {}", "event: response.failed"):
                 text = "\n\n".join([*events[:at], error, *events[at:], ""])
                 assert bake.read(route, True, 200, text) == bake.Reply(200, False, 12), text
                 assert bake.read(route, True, 200, text.replace("\n", "\r\n")) == bake.Reply(200, False, 12), text
@@ -437,6 +459,10 @@ def test_the_next_one_waits_as_long_as_the_gateway_asks() -> None:
     assert service.starts == [0, 61, 66, 71, 76] and well and counts["sent"] == 5
     assert service.lines == ["not answered: messages short whole a/b status 429 rate_limited (wait 60 seconds)",
                              "not answered: messages short whole a/b status 503 (wait 2 seconds)"]
+    # One that was answered can ask for it too.
+    answered = Service(replies=iter([bake.Reply(200, True, 10, wait=30), fine, fine]))
+    counts, _ = answered.run(seconds=40.0)
+    assert answered.starts == [0, 31, 36] and counts["answered"] == 3 and not answered.lines
     long = Service(replies=itertools.repeat(bake.Reply(429, False, None, wait=86_400)))
     counts, well = long.run(seconds=80.0)
     assert long.starts == [0] and long.now == 180 and well and counts["sent"] == 1
@@ -461,6 +487,19 @@ def test_what_it_takes_to_choose_a_request_moves_no_start() -> None:
 
     late.run(slower(), seconds=11.0)
     assert late.starts == [0]
+
+
+def test_nor_does_what_it_takes_to_make_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Also not past the end."""
+    service, made = Service(takes=0.0), bake.body
+
+    def slow(*of: Any) -> Any:
+        service.now += 4.0
+        return made(*of)
+
+    monkeypatch.setattr(bake, "body", slow)
+    service.run(seconds=23.0)
+    assert service.starts == [4, 9, 14, 19]
 
 
 @pytest.mark.parametrize("most", [1200, 1000])
@@ -716,6 +755,7 @@ def test_how_long_the_gateway_asks_to_wait(send: Callable[..., Any], status: int
     # What follows the headers can be lost, and they have said it.
     assert send(Wire(answer(b"", status, f"Retry-After: {said}", "Content-Length: 9", length=False), ConnectionResetError())).wait == wait
     assert send(Wire(answer(refusal, status))) == bake.Reply(status, False, None, "rate_limited", 0)
+    assert send(Wire(answer(ENDS["messages"].encode(), 200, f"Retry-After: {said}")), stream=True) == bake.Reply(200, True, 12, "", wait)
 
 
 def test_one_too_deep_to_read_keeps_what_was_said_of_the_cost(send: Callable[..., Any]) -> None:
@@ -802,6 +842,7 @@ class Main:
         rows = {name: model(name) for name in ("a/b", "c/d", "e/f", "g/h")}
         for name, row in rows.items():
             row["architecture"]["output_modalities"] = {"e/f": ["embeddings"], "g/h": ["text", "image"]}.get(name, ["text"])
+        rows["trustedrouter/one"] = {**rows["a/b"], "id": "trustedrouter/one"}
         rows["i/j"] = {**model("i/j", ("text",), ()), "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}}
         monkeypatch.setattr(bake, "catalog", lambda: rows)
         monkeypatch.setattr(bake, "sender", lambda key: ("sends with", key))
@@ -836,6 +877,8 @@ def test_the_command_line(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsy
     assert list(itertools.islice(main.calls[-1]["turns"], 60)) == list(itertools.islice(bake.in_turn(of, 1), 60))
     assert {route for route, _, _, _ in of} == {"chat", "responses", "messages"}
     assert {shape for _, name, shape, _ in of if name == "i/j"} == {"short", "cut_off", "long", "turns"}
+    for dollars, microdollars in (("0.000249", 249), ("0.000001", 1), ("0.29", 290_000)):
+        assert main(most_dollars=dollars) == 0 and main.calls[-1]["most_microdollars"] == microdollars
     short = Main(monkeypatch, tmp_path, well=False)
     assert short() == 1 and (short.calls[0]["every"], short.calls[0]["most_microdollars"]) == (5.0, 1_000_000)
 
@@ -913,7 +956,7 @@ def test_the_script_ends_with_what_came_of_it(
 @pytest.mark.parametrize("wrong", [
     {"hours": "0"}, {"hours": "-1"}, {"hours": "inf"}, {"hours": "nan"}, {"every": "0"}, {"every": "-5"}, {"most_dollars": "nan"},
     {"most_dollars": "0.0000001"}, {"most_dollars": "1000001"}, {"most_dollars": "1e308"}, {"hours": "1e308"}, {"models": "a/b,g/h"},
-    {"most_dollars": "0"}, {"routes": "batch"}, {"routes": ""}, {"without": "pictures"}, {"models": "no/such"}, {"models": "a/b,e/f"}, {"models": ""},
+    {"models": "a/b,trustedrouter/one"}, {"most_dollars": "0"}, {"routes": "batch"}, {"routes": ""}, {"without": "pictures"}, {"models": "no/such"}, {"models": "a/b,e/f"}, {"models": ""},
 ])
 def test_a_wrong_command_line_sends_nothing(
     wrong: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]

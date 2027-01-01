@@ -9,16 +9,20 @@ which is never printed, and neither is a word of any reply but the type of a
 refusal ("rate_limited"). They take turns through every pair of a route and a
 model, streamed and not, and the kinds in SHAPES, as far as the model's catalog
 entry takes them, in an order that --seed gives. One starts EVERY seconds after
-the last one did, or when that one is over if it takes longer.
+the last one did, or when that one is over if it takes longer, or as long after
+that as the gateway asks to wait (Retry-After).
 
 None starts once the time is over, which counts from when the first is made
 ready. One that is under way then may take the rest of its ANSWER_SECONDS, after
-which an alarm ends it, whatever it waits for. None starts either once what the
-replies say that they cost reaches the limit, so the last one can pass it. Two
+which an alarm ends it, whatever it waits for but the system's search for the
+host's address. None starts either once what the replies say that they cost
+reaches the limit, so the last one can pass it. Two
 things more end it, with exit code 1, because something is wrong then:
 REFUSED_IN_A_ROW requests in a row without a whole answer, and UNTOLD in all that
-don't say what they cost, a refusal with a 4xx aside, which costs nothing. Those
-are not in the sum.
+don't say what they cost, a refusal with a 4xx aside. Those are not in the sum.
+Such a refusal costs nothing, as the models asked have one stage each: of ours
+(trustedrouter/...) some have several, each with its own charge, so none of them
+is taken.
 """
 
 from __future__ import annotations
@@ -55,6 +59,7 @@ _THINGS = ("tree", "river", "metal", "bird", "city", "spice", "planet", "tool", 
 _WEATHER = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
 _KEY = re.compile(r"[\x21-\x7e]{8,512}")
 _ERROR_TYPE = re.compile(r"[a-z_]{1,60}")
+LONG_CONTEXT = 4096  # tokens, which the long request and its answer fit into well
 _SECONDS = re.compile("[0-9]{1,7}")  # the one form of Retry-After that the gateway sends
 
 
@@ -172,6 +177,8 @@ def kinds(routes: Iterable[str], models: Iterable[dict[str, Any]], without: Iter
         if shape in left_out or (shape == "picture_result" and route != "messages"):
             continue  # only a Claude-style tool result holds a picture
         if shape.startswith("picture") and "image" not in model["architecture"]["input_modalities"]:
+            continue
+        if shape == "long" and (model.get("context_length") or 0) < LONG_CONTEXT:
             continue
         if shape in ("tool", "tool_result", "picture_result") and "tools" not in model["supported_parameters"]:
             continue
@@ -396,6 +403,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     key = args.key_file.read_text().strip()
     if not _KEY.fullmatch(key):
         parser.error("the key file must hold one key and nothing else")
+    if ours := [name for name in wanted if name.startswith("trustedrouter/")]:
+        parser.error(f"a model of ours can charge for a stage before one that is refused: {', '.join(ours)}")
     listed = catalog()
     if missing := sorted(name for name in wanted if listed.get(name, {}).get("architecture", {}).get("output_modalities") != ["text"]):
         parser.error(f"not in the catalog, or not for text: {', '.join(missing)}")
