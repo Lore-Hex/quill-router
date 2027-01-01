@@ -1505,18 +1505,33 @@ def test_one_visitor_cannot_use_up_another_ones_sign_in_exchanges(
     assert client.post(path, headers=other, **body).status_code == answers[0]
 
 
-def test_exchanges_without_a_named_visitor_still_count_by_socket_peer(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("surface", ("split", "combined"))
+def test_exchanges_without_a_named_visitor_still_count_by_socket_peer(
+    surface: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(oauth_keys, "OAUTH_TOKEN_RATE_LIMIT", 1)
-    app = create_app(
-        _production_settings(rate_limit_client_ip_mode="untrusted"),
-        configure_store_arg=False,
-        init_observability=False,
+    settings = (
+        _production_settings(rate_limit_client_ip_mode="untrusted")
+        if surface == "split"
+        else Settings.model_construct(
+            environment="production",
+            service_surface="combined",
+            allow_deployed_combined_surface=True,
+            rate_limit_enabled=False,
+            rate_limit_client_ip_mode="untrusted",
+        )
     )
+    app = create_app(settings, configure_store_arg=False, init_observability=False)
     written = {"x-trustedrouter-client-ip": "192.0.2.1"}
-    answers = [
-        TestClient(app, client=(peer, 50000))
-        .post("/v1/oauth/token", data={"grant_type": "invalid"}, headers=written)
-        .status_code
-        for peer in ("198.51.100.10", "203.0.113.20", "198.51.100.10")
-    ]
-    assert answers == [400, 400, 429]
+
+    def answers(path: str, **body: dict[str, str]) -> list[int]:
+        return [
+            TestClient(app, client=(peer, 50000)).post(path, headers=written, **body).status_code
+            for peer in ("198.51.100.10", "203.0.113.20", "198.51.100.10")
+        ]
+
+    assert answers("/v1/oauth/token", data={"grant_type": "invalid"}) == [400, 400, 429]
+    # Agents that wait share one count instead: they ask all the time.
+    first, *others = answers("/v1/auth/keys", json={"code_verifier": "v" * 43})
+    assert first != 429
+    assert others == [429, 429]

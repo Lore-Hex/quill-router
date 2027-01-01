@@ -123,8 +123,9 @@ the limits of the OAuth code exchange and its polling, of the public forms
 quotes, checkout and holder actions). The partner form also names the address
 in the email that it sends us. Other consumers still see the untrusted
 identity. A missing, duplicate, or invalid header shares the conservative
-fallback bucket; on the combined service, in every mode, all of them but the
-ingress limiter then use the socket peer, which is one address for everybody.
+fallback bucket; on the combined service, in every mode, the public forms, the
+token exchange and the OAuth code exchange then use the socket peer, which is
+one address for everybody. The ingress limiter and the polling never do.
 Forwarded-for is never used.
 
 The application always ignores `X-Forwarded-For`, `CF-Connecting-IP`,

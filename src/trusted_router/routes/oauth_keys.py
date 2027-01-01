@@ -31,7 +31,10 @@ from trusted_router.money import (
     microdollars_to_decimal,
 )
 from trusted_router.oauth_app_policy import oauth_app_can_authorize, oauth_app_owner_is_blocked
-from trusted_router.request_limits import UNTRUSTED_LOAD_BALANCER_SUBJECT, visitor_identity
+from trusted_router.request_limits import (
+    UNTRUSTED_LOAD_BALANCER_SUBJECT,
+    normalized_client_identity,
+)
 from trusted_router.routes.helpers import enforce_rate_limit, json_body
 from trusted_router.schemas import CheckoutRequest
 from trusted_router.scopes import (
@@ -1115,7 +1118,7 @@ def _rate_limit_exchange(
     polling: bool = False,
 ) -> JSONResponse | None:
     namespace = "oauth_agent_poll" if polling else "oauth_token"
-    visitor = visitor_identity(request, settings)
+    visitor = normalized_client_identity(request, settings, ingress=True)
     if visitor == UNTRUSTED_LOAD_BALANCER_SUBJECT and not polling and request.client:
         visitor = request.client.host  # No edge names the visitor here: the socket peer may.
     # App identity keeps independently-created TestClient applications from

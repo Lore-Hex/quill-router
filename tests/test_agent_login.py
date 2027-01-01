@@ -28,7 +28,6 @@ from tests.patience import HANG, until
 from trusted_router import (
     brand_theme,
     catalog,
-    request_limits,
     storage_gcp,  # noqa: F401 - bind real utcnow before any test patches storage_models.utcnow
     storage_models,
     storage_rate_limits,
@@ -383,9 +382,9 @@ def test_agent_polling_uses_separate_rate_limit_from_ordinary_exchange(
     # Two people behind the same load balancer do not share the polling budget.
     route_helpers._CLIENT_EVENT_RATE_LIMITS.reset()
     monkeypatch.setattr(
-        request_limits,
+        oauth_keys_routes,
         "normalized_client_identity",
-        lambda request, settings, *, ingress=False: request.headers["x-test-client"] if ingress else "shared",
+        lambda request, settings, *, ingress: request.headers["x-test-client"] if ingress else "shared",
     )
     answers = [
         client.post("/v1/auth/keys", headers={"x-test-client": who}, json={"code_verifier": verifier}).status_code
