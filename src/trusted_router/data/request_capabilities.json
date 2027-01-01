@@ -640,15 +640,37 @@
         "google-ai-studio"
       ],
       "models": [
-        "google/gemini-2.5-flash",
+        "google/gemini-2.5-flash"
+      ],
+      "source": "https://ai.google.dev/gemini-api/docs/models/<model> (Function calling: Supported); checked 2026-10-07",
+      "tools": true
+    },
+    {
+      "providers": [
+        "google-ai-studio"
+      ],
+      "models": [
         "google/gemini-3-flash-preview",
         "google/gemini-3.1-flash-lite",
         "google/gemini-3.1-pro-preview",
         "google/gemini-3.5-flash-lite",
         "google/gemini-3.6-flash"
       ],
-      "source": "https://ai.google.dev/gemini-api/docs/models/<model> (Function calling: Supported); checked 2026-10-07",
-      "tools": true
+      "source": "https://ai.google.dev/gemini-api/docs/models/<model> (Function calling: Supported); checked 2026-10-07; https://aistudio.google.com/docs/models/<model> (Inputs: Text, Image, Video, Audio, and PDF; checked 2027-01-01)",
+      "tools": true,
+      "vision": true
+    },
+    {
+      "providers": [
+        "google-ai-studio"
+      ],
+      "models": [
+        "google/gemini-4-hydrogen",
+        "google/gemini-4-neon",
+        "google/gemini-helium"
+      ],
+      "source": "https://aistudio.google.com/docs/models/<model> (Inputs: Text, Image, Video, Audio, and Documents); checked 2027-01-01",
+      "vision": true
     },
     {
       "providers": [
@@ -853,11 +875,31 @@
         "z-ai/glm-4.6",
         "z-ai/glm-4.7",
         "z-ai/glm-5",
-        "z-ai/glm-5.1",
-        "z-ai/glm-5.3-flashx"
+        "z-ai/glm-5.1"
       ],
       "source": "https://docs.z.ai/guides/llm/<model> and https://docs.z.ai/openapi.json (Function Call capability); checked 2026-10-07",
       "tools": true
+    },
+    {
+      "providers": [
+        "zai"
+      ],
+      "models": [
+        "z-ai/glm-5.3-flashx"
+      ],
+      "source": "https://docs.z.ai/guides/llm/<model> and https://docs.z.ai/openapi.json (Function Call capability); checked 2026-10-07; https://docs.z.ai/guides/vlm/ (GLM-5.3-Flash and FlashX; Input modality: Video / Image / Text / File; content block image_url); checked 2027-01-01",
+      "tools": true,
+      "vision": true
+    },
+    {
+      "providers": [
+        "zai"
+      ],
+      "models": [
+        "z-ai/glm-5.3-flashx-legal"
+      ],
+      "source": "https://docs.z.ai/guides/vlm/ (GLM-5.3-Flash and FlashX; Input modality: Video / Image / Text / File; content block image_url); checked 2027-01-01; the page's model codes include glm-5.3-flashx-legal",
+      "vision": true
     },
     {
       "providers": [
@@ -909,8 +951,19 @@
         "google/gemini-3.1-flash-lite",
         "google/gemini-3.5-flash-lite"
       ],
-      "source": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-1-flash-lite and /3-5-flash-lite (Function calling: Supported); checked 2026-10-07",
-      "tools": true
+      "source": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-1-flash-lite and /3-5-flash-lite (Function calling: Supported); checked 2026-10-07; the same pages (Modalities: Image, input only); checked 2027-01-01",
+      "tools": true,
+      "vision": true
+    },
+    {
+      "providers": [
+        "google-vertex"
+      ],
+      "models": [
+        "google/gemini-4-argon"
+      ],
+      "source": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-argon (Modalities: Image, input only); checked 2027-01-01",
+      "vision": true
     },
     {
       "providers": [
@@ -976,14 +1029,34 @@
       "models": [
         "openai/chat-latest",
         "openai/gpt-4-turbo",
-        "openai/gpt-4.1",
-        "openai/gpt-4.1-mini",
-        "openai/gpt-4.1-nano",
-        "openai/gpt-4o",
-        "openai/gpt-4o-mini"
+        "openai/gpt-4.1-nano"
       ],
       "source": "https://developers.openai.com/api/docs/models/<model> (Features: Function calling supported; Chat Completions enabled); checked 2026-10-07",
       "tools": true
+    },
+    {
+      "providers": [
+        "openai"
+      ],
+      "models": [
+        "openai/gpt-4.1",
+        "openai/gpt-4.1-mini",
+        "openai/gpt-4o",
+        "openai/gpt-4o-mini"
+      ],
+      "source": "https://developers.openai.com/api/docs/models/<model> (Features: Function calling supported; Chat Completions enabled); checked 2026-10-07; the same pages (Input modalities: text, image); checked 2027-01-01",
+      "tools": true,
+      "vision": true
+    },
+    {
+      "providers": [
+        "openai"
+      ],
+      "models": [
+        "openai/gpt-6.1-terra"
+      ],
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra (Input modalities: text, image; Chat Completions and Responses supported); checked 2027-01-01",
+      "vision": true
     },
     {
       "providers": [
