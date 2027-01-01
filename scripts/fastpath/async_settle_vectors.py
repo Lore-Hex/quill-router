@@ -629,7 +629,7 @@ def _activity_cases(good_body: dict[str, Any], rules: dict[str, Any]) -> list[di
     case("activity_finish_reason_longest", {**LEAST_ACTIVITY, "finish_reason": "!" * 32 + "~" * 32})
     for name, reason in (
         ("empty", ""), ("too_long", "a" * 65), ("space", "tool calls"), ("not_ascii", "arr\u00eat"),
-        ("line_end", "stop\n"), ("number", 1),
+        ("number", 1),
     ):
         case(f"refuse_activity_finish_reason_{name}", {**LEAST_ACTIVITY, "finish_reason": reason}, "parse")
     for member in ("elapsed_ms", "first_token_ms"):
@@ -648,14 +648,14 @@ def _activity_cases(good_body: dict[str, Any], rules: dict[str, Any]) -> list[di
         case(f"refuse_activity_synthetic_{name}", {**LEAST_ACTIVITY, "synthetic": value}, "parse")
     for name, value in (
         ("short", "rlog_" + "0" * 31), ("long", "rlog_" + "0" * 33), ("upper", "rlog_" + "A" * 32),
-        ("other", "req_" + "0" * 32), ("empty", ""), ("line_end", "rlog_" + "0" * 32 + "\n"),
+        ("other", "req_" + "0" * 32), ("empty", ""),
     ):
         case(f"refuse_activity_gateway_request_id_{name}", {**LEAST_ACTIVITY, "gateway_request_id": value}, "parse")
     case("activity_app_categories_none", {**LEAST_ACTIVITY, "app_categories": []})
     case("activity_app_categories_longest", {**LEAST_ACTIVITY, "app_categories": ["a" * 30, "b-" * 14 + "9c"]})
     for name, value in (
         ("three", ["a", "b", "c"]), ("too_long", ["a" * 31]), ("upper", ["Chat"]), ("empty", [""]), ("dash", ["a-"]),
-        ("number", [7]), ("text", "chat"), ("null", None), ("line_end", ["chat\n"]),
+        ("number", [7]), ("text", "chat"), ("null", None),
     ):
         case(f"refuse_activity_app_categories_{name}", {**LEAST_ACTIVITY, "app_categories": value}, "parse")
     case("refuse_activity_unknown_member", {**LEAST_ACTIVITY, "prompt": "hello"}, "parse")

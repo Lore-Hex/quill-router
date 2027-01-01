@@ -49,7 +49,8 @@ out when there is nothing to say. The limits are those of the older wire's
 fields, and the rules are in `services/settle_activity.py`. A time is a whole
 number of milliseconds and at most a day. An `http_referer` must be a web
 address (`http` or `https`, with a host), because the header can hold any text:
-the gateway leaves out one that isn't, as the older wire does.
+the gateway leaves out one that isn't, as the older wire does. Space at a text's
+ends is taken off before the text is looked at, on both wires.
 
 These are the same facts, under the same limits, that the gateway sends with a
 settle on the older wire. No word of a prompt or an answer is among them.

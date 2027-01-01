@@ -233,7 +233,7 @@ ACTIVITY_CASES = frozenset(
         refuse_activity_app_empty
         activity_finish_reason_longest refuse_activity_finish_reason_empty
         refuse_activity_finish_reason_too_long refuse_activity_finish_reason_space
-        refuse_activity_finish_reason_not_ascii refuse_activity_finish_reason_line_end
+        refuse_activity_finish_reason_not_ascii
         refuse_activity_finish_reason_number activity_elapsed_ms_least activity_elapsed_ms_most
         refuse_activity_elapsed_ms_zero refuse_activity_elapsed_ms_negative
         refuse_activity_elapsed_ms_too_much refuse_activity_elapsed_ms_float refuse_activity_elapsed_ms_text
@@ -248,12 +248,12 @@ ACTIVITY_CASES = frozenset(
         refuse_activity_synthetic_text refuse_activity_synthetic_null
         refuse_activity_gateway_request_id_short refuse_activity_gateway_request_id_long
         refuse_activity_gateway_request_id_upper refuse_activity_gateway_request_id_other
-        refuse_activity_gateway_request_id_empty refuse_activity_gateway_request_id_line_end
+        refuse_activity_gateway_request_id_empty
         activity_app_categories_none activity_app_categories_longest refuse_activity_app_categories_three
         refuse_activity_app_categories_too_long refuse_activity_app_categories_upper
         refuse_activity_app_categories_empty refuse_activity_app_categories_dash
         refuse_activity_app_categories_number refuse_activity_app_categories_text
-        refuse_activity_app_categories_null refuse_activity_app_categories_line_end
+        refuse_activity_app_categories_null
         refuse_activity_unknown_member refuse_activity_null refuse_activity_list refuse_activity_text
         refuse_activity_empty activity_client_empty refuse_activity_client_unknown_member
         refuse_activity_client_v_two refuse_activity_client_v_float refuse_activity_client_v_bool refuse_activity_client_list refuse_activity_client_text

@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -2785,11 +2786,16 @@ func TestSettleHasOneEndInEveryWayARequestEnds(t *testing.T) {
 	t.Run("logs contain nothing that a settle says of its request", func(t *testing.T) {
 		says := settleVectorNamed(t, "activity_whole")
 		private := []string{"Example App", "tool_calls", "user-7", "session-7", "app.example", "cli-agent",
-			"openai-python", "cpython", "read_timeout"}
+			"openai-python", "cpython", "read_timeout", "rlog_0123456789abcdef0123456789abcdef"}
 		for _, word := range private {
 			if !strings.Contains(says.Body, word) {
 				t.Fatalf("the case doesn't say %q", word)
 			}
+		}
+		// Its times, as numbers that stand alone: an id may hold the same digits.
+		times := regexp.MustCompile(`(^|[^\w.])(1234|1\.234|321|0\.321)($|[^\w.])`)
+		if found := times.FindAllString(says.Body, -1); len(found) != 2 {
+			t.Fatalf("the case says the times %q", found)
 		}
 		// One that the edge takes, and one that it doesn't, which goes to the router.
 		wrong := strings.Replace(says.Body, "https://app.example", "a line of app.example", 1)
@@ -2810,6 +2816,9 @@ func TestSettleHasOneEndInEveryWayARequestEnds(t *testing.T) {
 				if strings.Contains(all, word) {
 					t.Errorf("%q appeared in logs: %s", word, all)
 				}
+			}
+			if found := times.FindString(all); found != "" {
+				t.Errorf("%q appeared in logs: %s", found, all)
 			}
 		})
 	})
@@ -3402,6 +3411,41 @@ func TestSettleRecordsMayDifferInTheRequestID(t *testing.T) {
 				ended, lines := h.assertPairs(t), h.linesWith(settleDiffPrefix)
 				if ended[0]["end"] != tc.end || (len(lines) > 0) != (tc.end == "differs") {
 					t.Fatalf("ended %+v with the lines %v, want %s", ended, lines, tc.end)
+				}
+			})
+		})
+	}
+}
+
+// A settle that says its activity has one record: a reader of that member writes
+// the id. So one without it, or with it where the settle's own is another, differs.
+func TestARecordWithAnActivityHasOneRequestID(t *testing.T) {
+	whole := settleVectorNamed(t, "activity_whole")
+	const id = "rlog_0123456789abcdef0123456789abcdef" // the one that the case says
+	if !strings.Contains(whole.Body, id) {
+		t.Fatal("the case says another id")
+	}
+	for name, end := range map[string]string{"with": "same", "without": "differs"} {
+		t.Run(name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				c := withRequestID(t, whole, id)
+				row, _, ours, _ := withSealedEnvelope(t, c, "lease-request-id")
+				without, with := requestIDForms(t, ours, id)
+				if string(ours) != with {
+					t.Fatal("the edge's record doesn't have it in both rows")
+				}
+				digest := sha256.Sum256([]byte(map[string]string{"with": with, "without": without}[name]))
+				h := newSettleHarness(t, c, nil, nil, nil)
+				h.rows.by[row.AuthorizationID] = row
+				h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+					return frontdoor.DispositionAnswer{Status: frontdoor.Settled, Outcome: "settled",
+						Cost: c.Expect.Ask.Charge, CostKnown: true, Digest: digest[:]}
+				}
+				h.post(t, c.Body, nil)
+				h.waitInflight()
+				ended, lines := h.assertPairs(t), h.linesWith(settleDiffPrefix)
+				if ended[0]["end"] != end || (len(lines) > 0) != (end == "differs") {
+					t.Fatalf("ended %+v with the lines %v, want %s", ended, lines, end)
 				}
 			})
 		})

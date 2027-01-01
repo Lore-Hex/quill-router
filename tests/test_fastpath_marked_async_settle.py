@@ -273,7 +273,7 @@ def test_a_marked_settle_that_says_something_else_waits_for_the_firsts_record(
     first = {**held.sent, "activity": SAID}
     other = {**held.sent, "activity": again} if again is not None else held.sent
     for _ in range(2):  # The gateway sends the same bytes on every try.
-        assert held.ask("async_v1", first)[0] == 200
+        assert held.ask("async_v1", first) == _won(held, "async_v1")
     assert held.ask("async_v1", other) == _golden("async_v1", "sync_required")
     assert held.ask("sync", other) == _golden("sync", "unavailable")
     assert not held.written()

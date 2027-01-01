@@ -35,7 +35,9 @@ Milliseconds = Annotated[int, Field(ge=1, le=MOST_MILLISECONDS)]
 
 
 class SettleActivity(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    # The older wire takes the space off a text's ends before it looks at it, and
+    # an address can be one with that space and none without.
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
 
     v: int = Field(ge=1, le=1)
     app: str = Field(min_length=1, max_length=MAX_APP_CHARS)

@@ -412,7 +412,7 @@ func (s *settles) compare(job *settleJob) {
 				job.req.finish(authID, "differs")
 				return
 			}
-			s.compareWinner(job, authID, a.status, ask)
+			s.compareWinner(job, parsed, a.status, ask)
 			return
 		}
 		if ok && accStatus == "sync_required" {
@@ -451,7 +451,8 @@ func (s *settles) waitAnswer(job *settleJob) settleAnswer {
 	}
 }
 
-func (s *settles) compareWinner(job *settleJob, authID string, pyStatus int, ask *asyncsettle.Ask) {
+func (s *settles) compareWinner(job *settleJob, settle *asyncsettle.Settle, pyStatus int, ask *asyncsettle.Ask) {
+	authID := settle.AuthorizationID
 	dispCtx, cancel := context.WithTimeout(context.Background(), s.dispositionWait)
 	disp := job.admitter.Disposition(dispCtx, frontdoor.DispositionOf{
 		Envelope: ask.Settle.Envelope,
@@ -474,7 +475,8 @@ func (s *settles) compareWinner(job *settleJob, authID string, pyStatus int, ask
 		job.req.finish(authID, "no_verdict")
 	default:
 		want := sha256.Sum256(ask.Settle.Full)
-		if bytes.Equal(disp.Digest, want[:]) || bytes.Equal(disp.Digest, otherRequestIDDigest(ask.Settle.Full)) {
+		if bytes.Equal(disp.Digest, want[:]) ||
+			settle.Activity == nil && bytes.Equal(disp.Digest, otherRequestIDDigest(ask.Settle.Full)) {
 			job.req.finish(authID, "same")
 			return
 		}
@@ -492,8 +494,9 @@ func (s *settles) compareWinner(job *settleJob, authID string, pyStatus int, ask
 // full's do not, or do not where full's do. An async-v1 settle has no id of its
 // own, so both used to be written without the one that the authorization has.
 // Python and the edge do not learn to write it in the same moment, and which of
-// the two a record says decides nothing. Nil if the authorization has none, or if
-// full's two rows don't both name that one or both name none.
+// the two a record says decides nothing. (Of a settle with an activity there is
+// one record alone: who reads that member writes the id.) Nil if the authorization
+// has none, or if full's two rows don't both name that one or both name none.
 func otherRequestIDDigest(full []byte) []byte {
 	tree, err := pyjson.Decode(full)
 	top, _ := tree.(pyjson.Object)

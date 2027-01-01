@@ -398,6 +398,7 @@ def test_the_answer_with_a_ticket_says_that_the_settle_may_have_an_activity(tick
     assert ('settlement_ticket' in off) is ticketed and 'settlement_activity' not in off
     assert off['async_eligible'] is (ticketed and eligible)
     assert on == {**off, **({'settlement_activity': True} if ticketed else {})} and list(on)[:len(off)] == list(off)
+    assert not ticketed or on['settlement_activity'] is True  # and not a 1, which is equal to it
 
 
 @pytest.mark.parametrize('allowlist', ['', 'ws-v1', 'other,ws-v1'])

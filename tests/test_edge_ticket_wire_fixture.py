@@ -15,6 +15,7 @@ from pathlib import Path
 
 from tests.test_fastpath_edge_async_ticket import NOW, TOKEN, client, facts, settings  # noqa: F401
 from trusted_router.billing_snapshot import canonical_hash
+from trusted_router.config import Settings
 from trusted_router.routes.internal import fastpath_async_ticket as route
 from trusted_router.services import async_settle as service
 
@@ -59,11 +60,16 @@ def test_an_answer_says_that_the_settle_may_have_an_activity_only_when_it_may(fa
     assert list(on) == list(WIRE["issued_activity"]) == [*WIRE["issued"], "settlement_activity"] and list(off) == list(WIRE["issued"])
     assert on["settlement_activity"] is WIRE["issued_activity"]["settlement_activity"] is True
     assert on["settlement_ticket"] == off["settlement_ticket"]  # it is no part of the ticket
+    # Without word of how the drain does, the ticket isn't eligible, and permits it too.
+    facts.runtime.admission.health = None
+    on, off = answer(async_settle_activity=True), answer(async_settle_activity=False)
+    assert on == {**off, "settlement_activity": True} and on["settlement_activity"] is True and list(on) == list(WIRE["issued_activity"])
+    assert off["async_eligible"] is False and list(off) == list(WIRE["issued"])
     assert answer(async_settle_activity=True, fastpath_edge_async_ticket_workspaces="ws_other") == WIRE["declined"]
     monkeypatch.setenv("TR_ASYNC_SETTLE_ACTIVITY", "true")
-    assert settings().async_settle_activity is True
+    assert Settings(_env_file=None, environment="test").async_settle_activity is True
     monkeypatch.delenv("TR_ASYNC_SETTLE_ACTIVITY")
-    assert settings().async_settle_activity is False
+    assert Settings(_env_file=None, environment="test").async_settle_activity is False
 
 
 def test_a_refusal_is_the_declined_answer(facts):

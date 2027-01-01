@@ -86,6 +86,8 @@ func TestActivityThatGoesToTheRouter(t *testing.T) {
 		"a client's number is -0":     `,"client":{"attempt":-0}`,
 		"a client's v is 1.0":         `,"client":{"v":1.0}`,
 		"space around a client's own": `,"client":{"runtime":" node/20 "}`,
+		"a line behind a category":    `,"app_categories":["chat\n"]`,
+		"a line behind a request id":  `,"gateway_request_id":"rlog_00000000000000000000000000000000\n"`,
 		"an address with a name":      `,"http_referer":"https://user:word@app.example/"`,
 		"an address in capitals":      `,"http_referer":"HTTPS://app.example/"`,
 		"an address in numbers":       `,"http_referer":"https://[2001:db8::1]/"`,
@@ -107,6 +109,11 @@ func TestActivityThatGoesToTheRouter(t *testing.T) {
 	} {
 		if _, ok := readActivity([]byte(strings.Replace(least, "Example App", app, 1) + `}`)); ok {
 			t.Errorf("an app, %s: taken", name)
+		}
+	}
+	for _, reason := range []string{`stop\n`, ` stop`} {
+		if _, ok := readActivity([]byte(strings.Replace(least, `"stop"`, `"`+reason+`"`, 1) + `}`)); ok {
+			t.Errorf("an end of %q: taken", reason)
 		}
 	}
 	for _, port := range []string{"1", "9999", "10000", "65535"} {

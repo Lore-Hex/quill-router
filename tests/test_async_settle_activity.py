@@ -9,6 +9,7 @@ import copy
 import dataclasses
 import json
 import logging
+import re
 from typing import Any
 
 import pytest
@@ -109,7 +110,10 @@ def test_a_settle_that_comes_again_is_the_first(env: Any) -> None:
 
 def test_a_refund_takes_none_of_it(env: Any) -> None:
     body, _, _ = prepare(env, kind="refund")
-    assert row_for(env, {**body, "activity": ACTIVITY}) == row_for(env, body)
+    said, bare = (dataclasses.asdict(row_for(env, sent)) for sent in ({**body, "activity": ACTIVITY}, body))
+    for each_ones_own in ("next_attempt_at", "created_at"):  # by the clock
+        assert said.pop(each_ones_own) and bare.pop(each_ones_own)
+    assert said == bare
 
 
 @pytest.mark.parametrize("wrong", [
@@ -136,21 +140,43 @@ def _older(**said: Any) -> dict[str, Any]:
     ("https://app.example/chat", True), ("HTTPS://App.Example", True), ("http://app.example:8443?a=b#c", True),
     ("https://user:word@app.example/", True), ("https://[2001:db8::1]:8443/", True),
     ("https://b\u00fccher.example/\u00e9", True), ("https://app.example/a line", True),
+    (" https://app.example/ ", True), ("https://app.example/\u3000\n", True),
+    # A host of space alone, which is none once that is taken off.
+    ("https://a-private-text@ ", False), ("https:// ", False), ("https://\u00a0", False),
     ("a line of a letter", False), ("", False), ("app.example/chat", False), ("ftp://app.example/", False),
     ("javascript:alert(1)", False), ("https:///chat", False), ("https://", False), ("https://[2001:db8::1/", False),
     ("https://app.example:65536/", False), ("https://app.example:port/", False),
 ])
 def test_an_address_is_kept_as_the_older_wire_keeps_it(env: Any, address: str, kept: bool) -> None:
-    assert _older(http_referer=address).get("http_referer") == (address if kept else None)
+    assert _older(http_referer=address).get("http_referer") == (address.strip() if kept else None)
 
     body, _, _ = prepare(env)
     said = {**body, "activity": {**ACTIVITY, "http_referer": address}}
     if kept:
-        assert json.loads(row_for(env, said).settle_body)["http_referer"] == address
+        assert json.loads(row_for(env, said).settle_body)["http_referer"] == address.strip()
     else:
         with pytest.raises(HTTPException) as refused:
             handler.parse(json.dumps(said).encode())
         assert refused.value.status_code == 400
+
+
+def test_space_at_the_ends_is_taken_off_as_the_older_wire_does(env: Any) -> None:
+    def spaced(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {name: spaced(each) for name, each in value.items()}
+        if isinstance(value, list):
+            return [spaced(each) for each in value]
+        return f"\u2003{value} \n" if isinstance(value, str) else value
+
+    body, _, _ = prepare(env)
+    kept = json.loads(row_for(env, {**body, "activity": {**spaced(ACTIVITY), "client": CLIENT}}).settle_body)
+    assert kept == json.loads(row_for(env, {**body, "activity": ACTIVITY}).settle_body)
+    names = ("user", "session_id", "http_referer", "gateway_request_id")
+    older = _older(**{name: spaced(OLDER[name]) for name in names})
+    assert [kept[name] for name in names] == [older[name] for name in names] == [OLDER[name] for name in names]
+    with pytest.raises(HTTPException) as refused:  # a name of space alone is none
+        handler.parse(json.dumps({**body, "activity": {**ACTIVITY, "app": " \t"}}).encode())
+    assert refused.value.status_code == 400
 
 
 def test_the_older_wire_keeps_the_same_client() -> None:
@@ -188,31 +214,41 @@ def test_our_monitors_rows_are_marked_when_its_settle_says_something(env: Any, p
 
 
 def test_no_log_has_a_word_of_it(env: Any, caplog: pytest.LogCaptureFixture) -> None:
-    mark = "zebra-7431"
+    # Words that no id has, and numbers that stand alone nowhere else.
+    mark = "zebra-heron"
     private: dict[str, Any] = {
-        "v": 1, "app": f"{mark} app", "finish_reason": f"{mark}-reason", "elapsed_ms": 1_234,
+        "v": 1, "app": f"{mark} app", "finish_reason": f"{mark}-reason", "elapsed_ms": 7_431_907, "first_token_ms": 6_052_813,
         "user": f"{mark} user", "session_id": f"{mark} session", "http_referer": f"https://{mark}.example/",
         "app_categories": [mark], "gateway_request_id": "rlog_" + "7431" * 8,
         "client": {"sdk": "openai-python", "sdk_version": "7431.7431.7431", "runtime": f"node/{mark}"},
     }
     wrong = [
-        *({**private, name: [mark, 7431]} for name in private),
+        *({**private, name: [mark, 7_431_907]} for name in private),
         {**private, "http_referer": f"{mark} said"}, {**private, mark: 1},
         {**private, "client": {"sdk": mark}}, {**private, "client": {mark: 1}},
     ]
+    words = re.compile("|".join([
+        mark, "openai-python", re.escape("7431.7431.7431"), "rlog_" + "7431" * 8,
+        r"(?<![\w.])(?:7431907|7431\.907|6052813|6052\.813)(?![\w.])"]))
+    for each in (*private.values(), *private["client"].values(), 7431.907, 6052.813):
+        assert each == 1 or words.search(str(each)), each
+    ordinary = set(logging.makeLogRecord({}).__dict__) | {"message", "asctime"}
     body, _, _ = prepare(env)
     with caplog.at_level(logging.DEBUG):
         for activity in wrong:
             with pytest.raises(HTTPException) as refused:
                 call(env, {**body, "activity": activity})
             assert refused.value.status_code == 400
-            assert mark not in str(refused.value.detail) and "7431" not in str(refused.value.detail)
+            assert not words.search(str(refused.value.detail))
         assert call(env, {**body, "activity": private}).status_code == 202
         assert call(env, {**body, "activity": private}, synchronous=True).status_code == 200
         _drain_async()
-    said = "\n".join(record.getMessage() + str(record.__dict__) for record in caplog.records)
+    # A line as it is written, with its error, and what it was given beside that.
+    said = "\n".join(
+        f"{logging.Formatter().format(record)} { {name: value for name, value in record.__dict__.items() if name not in ordinary} }"
+        for record in caplog.records)
     assert "async_settle" in said, "nothing was logged at all"
-    assert mark not in said and "7431" not in said
+    assert not words.search(said)
 
 
 def test_the_wire_without_it_is_as_it_was(env: Any) -> None:

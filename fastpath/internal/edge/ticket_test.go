@@ -802,6 +802,21 @@ func TestEdgeTicketWireFixture(t *testing.T) {
 			t.Errorf("%s %v: ticket %+v stage %q", other.name, other.value, ticket, stage)
 		}
 	}
+	// A ticket that isn't eligible, as one is given while nothing is known of the
+	// drain, permits it as well.
+	var ineligible map[string]any
+	if err := json.Unmarshal(fixture.IssuedActivity, &ineligible); err != nil {
+		t.Fatal(err)
+	}
+	ineligible["async_eligible"] = false
+	unready, err := json.Marshal(ineligible)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permitted.Eligible = false
+	if ticket, stage := parseTicket(unready, ticketStatusURL(body.AuthorizationID)); ticket == nil || *ticket != permitted || stage != "" {
+		t.Fatalf("ineligible answer that permits an activity: ticket %+v stage %q", ticket, stage)
+	}
 	if ticket, stage := parseTicket([]byte(`{"async_eligible":false,"settlement_activity":true}`), "x"); ticket != nil || stage != "parse" {
 		t.Errorf("a permission without a ticket: ticket %+v stage %q", ticket, stage)
 	}
