@@ -6,7 +6,7 @@
     "fish-audio/s2.1-pro": 15000000,
     "fish-audio/s3-pro": 15000000
   },
-  "checked_on": "2026-12-31",
+  "checked_on": "2027-01-01",
   "prices": {
     "canopylabs/orpheus-3b-0.1-ft": 7000000,
     "elevenlabs/eleven-flash-v2": 40000000,
@@ -36,15 +36,15 @@
     "qwen/qwen3-tts": 10000
   },
   "source_checked_at": {
-    "deepinfra": "2026-12-31T23:42:16+00:00",
-    "elevenlabs": "2026-12-31T23:42:16+00:00",
-    "fish-audio": "2026-12-31T23:42:16+00:00",
-    "gemini": "2026-12-31T23:42:16+00:00",
-    "microsoft": "2026-12-31T23:42:16+00:00",
-    "minimax": "2026-12-31T23:42:16+00:00",
-    "mistral": "2026-12-31T23:42:16+00:00",
-    "tinfoil": "2026-12-31T23:42:16+00:00",
-    "xai": "2026-12-31T23:42:16+00:00"
+    "deepinfra": "2027-01-01T00:54:29+00:00",
+    "elevenlabs": "2027-01-01T00:54:29+00:00",
+    "fish-audio": "2027-01-01T00:54:29+00:00",
+    "gemini": "2027-01-01T00:54:29+00:00",
+    "microsoft": "2027-01-01T00:54:29+00:00",
+    "minimax": "2027-01-01T00:54:29+00:00",
+    "mistral": "2027-01-01T00:54:29+00:00",
+    "tinfoil": "2027-01-01T00:54:29+00:00",
+    "xai": "2027-01-01T00:54:29+00:00"
   },
   "token_prices": {
     "google/gemini-2.5-flash-tts": {
@@ -60,12 +60,12 @@
       "output": 20000000
     },
     "google/gemini-3.8-flash-lite-tts": {
-      "input": 500000,
-      "output": 6000000
+      "input": 1000000,
+      "output": 12000000
     },
     "google/gemini-3.8-flash-tts": {
-      "input": 500000,
-      "output": 9000000
+      "input": 1000000,
+      "output": 18000000
     }
   },
   "unit": "microdollars_per_million_input_characters"

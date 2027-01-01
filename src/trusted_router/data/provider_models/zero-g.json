@@ -172,8 +172,7 @@
       "output_token_price_per_m": 3216000,
       "cached_input_token_price_per_m": 178667,
       "limits_source": "api",
-      "routable": true,
-      "canary_failures": 1
+      "routable": true
     },
     {
       "display_name": "GLM-5.3",
@@ -229,8 +228,7 @@
       "output_token_price_per_m": 4400000,
       "cached_input_token_price_per_m": 233333,
       "limits_source": "api",
-      "routable": true,
-      "canary_failures": 1
+      "routable": true
     },
     {
       "display_name": "GLM-5.3-Flash",
@@ -287,8 +285,7 @@
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 500000,
       "cached_input_token_price_per_m": 30000,
-      "routable": true,
-      "canary_failures": 1
+      "routable": true
     },
     {
       "display_name": "0GM-1.0",
@@ -346,10 +343,9 @@
       "input_token_price_per_m": 80000,
       "output_token_price_per_m": 480000,
       "cached_input_token_price_per_m": 26667,
-      "routable": true,
-      "canary_failures": 1
+      "routable": true
     }
   ],
   "model_count": 6,
-  "generated_at": "2026-12-31T23:45:59Z"
+  "generated_at": "2027-01-01T00:58:33Z"
 }

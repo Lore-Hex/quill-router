@@ -2,7 +2,7 @@
   "provider": "nvidia-nim",
   "source": "https://integrate.api.nvidia.com/v1/models",
   "pricing_source": "https://docs.api.nvidia.com/nim/docs/run-anywhere",
-  "generated_at": "2026-12-31T23:45:59Z",
+  "generated_at": "2027-01-01T00:58:33Z",
   "model_count": 137,
   "models": [
     {
@@ -2204,8 +2204,7 @@
       "upstream_id": "z-ai/glm-5.3-flash",
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "routable": false,
-      "routable_reason": "provider-canary-failed"
+      "routable": true
     },
     {
       "display_name": "z-ai/glm-5.3",
@@ -2508,8 +2507,8 @@
       "upstream_id": "qwen/qwen4-35b-a3b",
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "routable": true,
-      "canary_failures": 1
+      "canary_failures": 2,
+      "routable": true
     },
     {
       "display_name": "nvidia/nemotron-3.5-decision-8b",

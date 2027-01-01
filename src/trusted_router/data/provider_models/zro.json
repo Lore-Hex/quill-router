@@ -282,10 +282,10 @@
         "prompt_caching"
       ],
       "routable": true,
-      "input_token_price_per_m": 300000,
-      "output_token_price_per_m": 1100000,
-      "cached_input_token_price_per_m": 10000,
-      "pricing_valid_until": "2027-01-01T00:00:00+00:00"
+      "input_token_price_per_m": 900000,
+      "output_token_price_per_m": 3300000,
+      "cached_input_token_price_per_m": 30000,
+      "pricing_valid_until": null
     },
     {
       "display_name": "Ergo",
@@ -315,7 +315,8 @@
       "routable": true,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 30000
+      "cached_input_token_price_per_m": 30000,
+      "missing_since": "2027-01-01"
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1214",
@@ -375,12 +376,13 @@
       "routable": true,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 30000
+      "cached_input_token_price_per_m": 30000,
+      "missing_since": "2027-01-01"
     }
   ],
   "source": "https://zro.moonmath.ai/v1/models",
   "pricing_source": "https://zro.moonmath.ai/docs/models",
-  "generated_at": "2026-12-31T21:45:29Z",
+  "generated_at": "2027-01-01T00:58:33Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }

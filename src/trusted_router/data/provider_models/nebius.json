@@ -1,8 +1,8 @@
 {
   "provider": "nebius",
   "source": "https://api.tokenfactory.nebius.com/v1/models?verbose=true",
-  "generated_at": "2026-12-31T23:45:59Z",
-  "model_count": 58,
+  "generated_at": "2027-01-01T00:58:33Z",
+  "model_count": 59,
   "models": [
     {
       "id": "meta-llama/Meta-Llama-3.1-8B-Instruct",
@@ -1557,6 +1557,35 @@
       "limits_source": "placeholder",
       "input_token_price_per_m": 600000,
       "output_token_price_per_m": 2400000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "routable": true
+    },
+    {
+      "id": "moonshotai/kimi-k3.2-flash",
+      "upstream_id": "moonshotai/Kimi-K3.2-Flash",
+      "display_name": "Kimi-K3.2-Flash",
+      "title": "moonshotai/kimi-k3.2-flash",
+      "created": 1798421518,
+      "context_length": 1048576,
+      "max_output_tokens": 65536,
+      "limits_source": "placeholder",
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
       "model_type": "chat",
       "features": [
         "serverless",
