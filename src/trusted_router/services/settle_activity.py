@@ -8,7 +8,7 @@ nor the terminal's hash covers it: a settle that comes again is the same settle
 whatever it says here, and the first one's is kept.
 
 It is refused whole when any of it is not as below, like the rest of the body,
-and the gateway then settles on the older wire. The edge reads the same rules
+and the gateway then sends it again without this. The edge reads the same rules
 (fastpath/internal/asyncsettle/activity.go).
 """
 

@@ -92,8 +92,8 @@ writes these, and the edge passes them on (`monitors`). A settle of the monitor
 without `activity` is written as before, by either.
 
 Any fault in it refuses the whole settle with 400, like a fault anywhere else in
-the body. The gateway then settles on the older wire, which has all of this
-anyway.
+the body. The gateway then sends the settle again without it, once for all its
+further tries: the facts are lost, and the settle is not.
 
 ## The order
 
@@ -110,7 +110,8 @@ know. So:
    takes no ticket from a router that says it, and its requests settle on the
    older wire.
 4. The gateway sends it when the answer to that request's own authorize said so.
-   It builds the settle once and sends the same bytes on every try.
+   It builds the settle once and sends the same bytes on every try, but for one
+   that was refused with it.
 
 While 3 is on, no router and no node from before 1 and 2 may serve.
 
