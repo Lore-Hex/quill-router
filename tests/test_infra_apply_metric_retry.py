@@ -1,8 +1,9 @@
-"""infra-apply.yml applies once more after a new log-based metric's 404, and on nothing else.
+"""infra-apply.yml applies once more after a new log-based metric's refusal, and on nothing else.
 
 An alert policy over a log-based metric created in the same apply is refused
 with a 404 until the metric reaches Cloud Monitoring, up to ten minutes later
-(the apply of #3203). infra/tools/check_metric_propagation_failure.py tells
+(the apply of #3203), and with a 400 where its condition is PromQL (the apply
+of #4268). infra/tools/check_metric_propagation_failure.py tells
 that failure from every other; the workflow's apply step then waits, plans
 again, runs every guard on the new plan and applies once more.
 
@@ -60,6 +61,12 @@ def not_found(metric: str, operation: str = CREATING, metric_type: str | None = 
     )
 
 
+def not_in_promql(series: str, operation: str = CREATING) -> str:
+    """The refusal of a PromQL condition, with the two spaces that it has."""
+    return (f"{operation}: googleapi: Error 400: The following PromQL metric(s) are invalid:  "
+            f"logging_googleapis_com:user_{series}")
+
+
 def diagnostic(summary: str, *, severity: str = "Error", colour: bool = True) -> str:
     """One diagnostic as Terraform prints it, boxed with colour, plain with -no-color."""
     if not colour:
@@ -101,6 +108,13 @@ APPLY_3203 = (
     + diagnostic(not_found("dns_reconciler_fatal"))
     + diagnostic(not_found("dns_reconciler_pass_completed"))
 )
+# The apply of #4268: two distributions, and a policy in PromQL over each one's sum.
+APPLY_4268 = (
+    created("fastpath_settle_answered", address='fastpath_answered["settle"]')
+    + created("fastpath_heartbeat_answered", address='fastpath_answered["heartbeat"]')
+    + diagnostic(not_in_promql("fastpath_heartbeat_answered_sum"))
+    + diagnostic(not_in_promql("fastpath_settle_answered_sum"))
+)
 OTHER_ERROR = diagnostic('Error creating Service: googleapi: Error 403: Permission denied on resource "example"')
 
 
@@ -118,8 +132,16 @@ def classify(output: str) -> subprocess.CompletedProcess[str]:
     # A metric name may hold "/"; the 404 names it whole.
     pytest.param(created("nginx/requests", address="nginx_requests") + diagnostic(not_found("nginx/requests")),
                  id="a-metric-whose-name-holds-a-slash"),
+    pytest.param(APPLY_4268, id="the-apply-of-4268"),
+    pytest.param(APPLY_3203 + APPLY_4268, id="both-refusals-in-one-apply"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m", UPDATING), colour=False),
+                 id="a-promql-policy-updated-onto-a-new-metric"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m_count")), id="a-distributions-count"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m_bucket")), id="a-distributions-buckets"),
+    pytest.param(created("nginx/requests-5xx", address="nginx") + diagnostic(not_in_promql("nginx_requests_5xx")),
+                 id="a-name-that-promql-writes-otherwise"),
 ])
-def test_a_new_metrics_404_alone_is_retried(output: str) -> None:
+def test_a_new_metrics_refusal_alone_is_retried(output: str) -> None:
     result = classify(output)
     assert result.returncode == 0, result.stderr
     assert "Applying once more" in result.stdout
@@ -138,6 +160,20 @@ def test_a_new_metrics_404_alone_is_retried(output: str) -> None:
     pytest.param(created("m") + diagnostic(not_found("m").replace("Error 404", "Error 400")), id="not-a-404"),
     pytest.param(created("m") + diagnostic("Error creating Metric: " + not_found("m")), id="not-an-alert-policy"),
     pytest.param(created("m") + diagnostic(not_found("m") + " Quota exceeded."), id="the-404-and-more-after-it"),
+    pytest.param(APPLY_4268 + OTHER_ERROR, id="the-promql-400-beside-another-error"),
+    pytest.param(diagnostic(not_in_promql("m_sum")), id="a-promql-metric-this-apply-did-not-create"),
+    pytest.param(created("m") + diagnostic(not_in_promql("n_sum")), id="another-promql-metric-than-the-one-created"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m_mean")), id="a-series-that-no-distribution-has"),
+    pytest.param(created("requests") + diagnostic(not_in_promql("nginx_requests_sum")),
+                 id="a-promql-metric-that-only-ends-like-the-one-created"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m_sum").replace("logging_", "compute_")),
+                 id="a-promql-metric-that-is-not-log-based"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m_sum").replace("Error 400", "Error 403")),
+                 id="the-promql-words-with-another-status"),
+    pytest.param(created("m") + diagnostic(not_in_promql("m_sum") + ", compute_googleapis_com:n"),
+                 id="a-second-promql-metric-beside-the-one-created"),
+    pytest.param(created("m") + diagnostic("Error creating Metric: " + not_in_promql("m_sum")),
+                 id="a-promql-400-of-no-alert-policy"),
     # Distinct metrics that share a suffix are distinct.
     pytest.param(created("nginx/requests", address="nginx_requests") + diagnostic(not_found("requests")),
                  id="a-404-for-requests-after-creating-nginx-requests"),

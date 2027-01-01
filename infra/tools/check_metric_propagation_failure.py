@@ -8,14 +8,20 @@ until it does an alert policy that names it is refused:
     metric was created recently, it could take up to 10 minutes to become
     available. Please try again soon.
 
+A policy whose condition is PromQL is refused in other words (the apply of
+#4268), with the metric under its PromQL name:
+
+    Error: Error creating AlertPolicy: googleapi: Error 400: The following
+    PromQL metric(s) are invalid:  logging_googleapis_com:user_<name>_sum
+
 So a change that adds a metric and a policy over it fails its first apply
 (the apply of #3203 did; the same job rerun ten minutes later passed).
 infra-apply.yml waits and applies once more, from a fresh plan, on exactly
 that failure. This script decides it: it reads the failed apply's output on
 stdin and exits 0 only if every diagnostic box in it is whole, the output
-reports at least one error, every error is that 404, word for word, for a
-metric under logging.googleapis.com/user/, and every metric so named was
-created earlier in the same apply, under exactly that name. Anything else
+reports at least one error, every error is one of those two, word for word,
+for one metric under logging.googleapis.com/user/, and every metric so named
+was created earlier in the same apply, under exactly that name. Anything else
 exits 1, and the job fails as it did before the retry existed. A capture cut
 short must never pass: the error that forbids the retry may be the part that
 is missing.
@@ -40,6 +46,14 @@ PROPAGATING = re.compile(
     r' that match type = "logging\.googleapis\.com/user/([^"]+)"\. If a metric was created recently, it could'
     r" take up to 10 minutes to become available\. Please try again soon\."
 )
+# The same refusal of a PromQL condition, for one metric. PromQL writes each
+# character of a metric's name that it does not take as "_", and adds the
+# series of a distribution that the query reads.
+PROMQL_PROPAGATING = re.compile(
+    r'Error (?:creating AlertPolicy|updating AlertPolicy "[^"]+"): googleapi: Error 400: The following PromQL'
+    r" metric\(s\) are invalid:\s+logging_googleapis_com:user_([A-Za-z0-9_]+)"
+)
+PROMQL_SERIES = ("", "_sum", "_count", "_bucket")
 # google_logging_metric's id is the metric's name, kept whole: a name may hold
 # "/" (nginx/requests), and the 404 names the metric by its whole name too.
 CREATED = re.compile(r"^google_logging_metric\.\S+: Creation complete after \S+ \[id=([^\]]+)\]$")
@@ -70,9 +84,15 @@ def metric_propagation_only(output: str) -> bool:
     if not summaries:
         return False
     created = {match.group(1) for line in lines if (match := CREATED.match(line))}
+    in_promql = {re.sub(r"[^A-Za-z0-9_]", "_", name) + series for name in created for series in PROMQL_SERIES}
     for summary in summaries:
-        match = PROPAGATING.fullmatch(summary)
-        if match is None or match.group(1) not in created:
+        if match := PROPAGATING.fullmatch(summary):
+            known = match.group(1) in created
+        elif match := PROMQL_PROPAGATING.fullmatch(summary):
+            known = match.group(1) in in_promql
+        else:
+            return False
+        if not known:
             return False
     return True
 

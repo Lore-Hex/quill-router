@@ -180,8 +180,9 @@ jobs:
           fi
           if (( codes[0] != 0 )); then
             # An alert policy over a log-based metric created in the same
-            # apply is refused with a 404 until the metric reaches Cloud
-            # Monitoring, up to ten minutes later (the apply of #3203). On
+            # apply is refused, with a 404 or, for a condition in PromQL, a
+            # 400, until the metric reaches Cloud Monitoring, up to ten
+            # minutes later (the applies of #3203 and #4268). On
             # that failure alone: wait, plan again (a saved plan is stale once
             # part of it is applied), guard the new plan and apply it, once.
             # Any other failure fails the job here, as it always did
