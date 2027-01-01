@@ -475,6 +475,7 @@ def open_edition_model(slug: str, native: str | None = None) -> str:
 
 
 RIVER_MODELS = {
+    "river/River-1-Base": "river/river-1-base",
     "GLM-5.3": "z-ai/glm-5.3",
     "zai-org/GLM-5.3-Flash": "z-ai/glm-5.3-flash",
     "zai-org/GLM-5.4": "z-ai/glm-5.4",

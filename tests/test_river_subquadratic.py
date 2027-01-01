@@ -172,7 +172,7 @@ def _subq_inventory_rows() -> list[dict]:
 
 def test_river_and_subquadratic_managed_inventories_and_contracts() -> None:
     river_manifest = json.loads(river.MANIFEST_PATH.read_text())
-    assert river_manifest["model_count"] == len(river_manifest["models"]) == 13
+    assert river_manifest["model_count"] == len(river_manifest["models"]) == 14
     river_routable = [r for r in river_manifest["models"] if r.get("routable") is True]
     river_held = [r for r in river_manifest["models"] if r.get("routable") is False]
     assert {r["upstream_id"]: r["id"] for r in river_routable} == RIVER_MODELS
@@ -252,6 +252,13 @@ def test_river_capabilities_limits_quantization_and_privacy() -> None:
             assert not endpoint_meets_privacy_requirement(ep, floor)
         assert endpoint_quantization(ep) == expected_quant.get(model_id)
         caps = endpoint_capabilities(MODELS[model_id], ep)
+        if model_id == river.BASE_ID:
+            assert not caps["tools"] and not caps["vision"] and not caps["reasoning_effort"]
+            assert ep.context_length == 1_048_576 and ep.max_completion_tokens == 131_072
+            assert ep.prompt_price_microdollars_per_million_tokens == 6_330_000
+            assert ep.completion_price_microdollars_per_million_tokens == 31_650_000
+            assert MODELS[model_id].documentation is not None
+            continue
         assert caps["tools"] is True
         assert caps["vision"] is (model_id != "z-ai/glm-5.3")
         assert caps["reasoning_effort"] == expected_efforts[model_id]
@@ -269,7 +276,7 @@ def test_river_capabilities_limits_quantization_and_privacy() -> None:
 def test_river_pricing_validation_fails_closed() -> None:
     base = _river_pricing_payload()
     prices, unknown = river.parse_prices(base)
-    assert set(prices) == set(RIVER_MODELS.values())
+    assert set(prices) == set(RIVER_MODELS.values()) - {river.BASE_ID}
     assert unknown == set()
     assert prices["z-ai/glm-5.3"] == ModelPrice(1_120_000, 3_520_000, prompt_cached_micro_per_m=130_000)
     assert prices["deepseek/deepseek-v4.1-flash"] == ModelPrice(120_000, 480_000, prompt_cached_micro_per_m=2_400)
@@ -294,6 +301,78 @@ def test_river_pricing_validation_fails_closed() -> None:
     for bad in bad_payloads:
         with pytest.raises(ValueError):
             river.parse_prices(bad)
+
+
+def test_river_base_price_source_transition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.routes.helpers import cost_microdollars
+
+    model = MODELS[river.BASE_ID]
+    assert cost_microdollars(model, 10_000, 1_000, cached_input_tokens=5_000) == 66_465
+    path = tmp_path / "river.json"
+    shutil.copyfile(river.MANIFEST_PATH, path)
+    cat = river.RiverCatalog(river.CATALOG.spec, manifest_path=path)
+    pricing = _river_pricing_payload()
+    monkeypatch.setenv("RIVER_API_KEY", "fixture")
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": _river_inventory_rows()})
+    monkeypatch.setattr(river, "fetch_json", lambda url: pricing)
+    # The launch basis is fixed to twice each maximum in the Jan 1 fixture,
+    # not derived from future changes to unrelated models at refresh time.
+    def twice_max(key: str) -> int:
+        return 2 * max(river._json_usd_per_million(row[key]) for row in pricing["inference"])
+
+    assert river.BASE_ESTIMATE == ModelPrice(
+        twice_max("input"), twice_max("output"), prompt_cached_micro_per_m=twice_max("cached_input"),
+    )
+    assert cat.fetch().prices[river.BASE_ID] == river.BASE_ESTIMATE
+    pricing["inference"].append({"model": river.BASE_NATIVE, "input": 3, "cached_input": 1, "output": 8})
+    result = cat.fetch()
+    assert result.prices[river.BASE_ID] == ModelPrice(3_000_000, 8_000_000, prompt_cached_micro_per_m=1_000_000)
+    cat.write_provider_manifest(result)
+    row = next(r for r in json.loads(path.read_text())["models"] if r["id"] == river.BASE_ID)
+    assert row["pricing_source"] == river.PRICING_URL
+    assert "estimate" not in row["documentation"]["description"]
+    pricing["inference"].pop()
+    with pytest.raises(ValueError, match="previously published"):
+        cat.fetch()
+
+
+def test_river_base_qualifies_only_exact_metered_completions(monkeypatch: pytest.MonkeyPatch) -> None:
+    event = {"id": "one", "model": river.BASE_NATIVE, "object": "text_completion"}
+    choice = {"text": "answer", "index": 0, "finish_reason": "length"}
+    usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5, "prompt_tokens_details": {"cached_tokens": 1}}
+    first = {**event, "choices": [choice]}
+    last = {**event, "choices": [], "usage": usage}
+    calls = []
+
+    def sse(*events: dict, done: bool = True) -> httpx.Response:
+        text = "".join(f"data: {json.dumps(e)}\n\n" for e in events)
+        return httpx.Response(200, text=text + ("data: [DONE]\n\n" if done else ""))
+
+    def post(url: str, **kw: object) -> httpx.Response:
+        assert url == river.BASE_URL + "/completions" and not kw["follow_redirects"]
+        wire = kw["json"]
+        assert isinstance(wire, dict) and wire["model"] == river.BASE_NATIVE and wire["max_tokens"] == 8
+        assert wire["prompt"] and "messages" not in wire
+        calls.append(wire["stream"])
+        if wire["stream"]:
+            assert wire["stream_options"] == {"include_usage": True}
+            return sse(first, last)
+        return httpx.Response(200, json={**first, "usage": usage})
+
+    monkeypatch.setattr(river.httpx, "post", post)
+    assert river._probe_base("fixture")
+    assert calls == [False, True]
+    for bad in (
+        sse(first, last, done=False), sse(first), sse(first, last, last),
+        sse(first, {**last, "model": "GLM-5.3"}), sse(first, {**last, "id": "another"}),
+        sse(first, {**last, "usage": {**usage, "total_tokens": 6}}),
+        sse(first, {**last, "usage": {**usage, "prompt_tokens_details": {"cached_tokens": 4}}}),
+        sse({**first, "choices": [{**choice, "text": ""}]}, last),
+        sse({**first, "choices": [{**choice, "index": 1}]}, last),
+    ):
+        assert not river._base_response(bad, stream=True)
+    with pytest.raises(river.ProviderCanaryRateLimited):
+        river._base_response(httpx.Response(429), stream=True)
 
 
 def test_river_refresh_holds_unpriced_priced_unreviewed_unknown_and_failed_canary(
@@ -333,12 +412,19 @@ def test_river_refresh_holds_unpriced_priced_unreviewed_unknown_and_failed_canar
     )
     monkeypatch.setattr(_direct_openai, "probe_openai_chat", fake_probe)
     monkeypatch.setattr(river, "stream_check", fake_stream)
+    def fake_base(key: str) -> bool:
+        probed.append(river.BASE_NATIVE)
+        streamed.append(river.BASE_NATIVE)
+        return True
+
+    monkeypatch.setattr(river, "_probe_base", fake_base)
     result = cat.fetch()
 
     assert len(probed) == 8
     assert streamed == probed
     assert "GLM-5.3" in streamed
     assert set(result.prices) == set(RIVER_MODELS.values())
+    assert result.prices[river.BASE_ID] == river.BASE_ESTIMATE
     assert "qwen/qwen3.5-9b" not in result.prices
     assert "river/river-code-reviewer-v1" not in result.prices
     assert "new-org/future-model" not in result.prices

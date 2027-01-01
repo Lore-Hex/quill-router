@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import math
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_json
+import httpx
+
+from scripts.pricing.base import (
+    PROVIDER_FETCH_TIMEOUT,
+    ModelPrice,
+    ProviderPricingResult,
+    fetch_json,
+)
+from scripts.pricing.openai_catalog import ProviderCanaryRateLimited
 from scripts.pricing.providers._direct_openai import DirectOpenAIProviderSpec
 from scripts.pricing.providers._metered_chat import stream_check
 from scripts.pricing.providers._reviewed_catalog import ReviewedCatalog
@@ -20,6 +29,12 @@ URL = BASE_URL + "/models"
 PRICING_URL = "https://console.river.ai/api/public/pricing"
 MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "river.json"
 MODELS = dict(RIVER_MODELS)
+BASE_NATIVE = "river/River-1-Base"
+BASE_ID = MODELS[BASE_NATIVE]
+# Operator-set basis, not a quote from River. Twice the highest published
+# River input, output and cache rates as of 2027-01-01, before normal markup.
+BASE_ESTIMATE = ModelPrice(6_000_000, 30_000_000, prompt_cached_micro_per_m=600_000)
+BASE_ESTIMATE_SOURCE = "https://github.com/Lore-Hex/quill-router/blob/main/docs/providers/river.md#river-1-base"
 
 _CANARY_PROMPT = "Reply with only PONG."
 _INFERENCE_FIELDS = frozenset({"model", "input", "cached_input", "output"})
@@ -30,6 +45,13 @@ _UNIT_KEYS = frozenset({"unit", "units", "currency", "price_unit", "scale"})
 # (for GLM-5.4 the docs do not say; its API named the colour of test pictures on
 # 2026-12-27).
 _MODEL_SPECS: dict[str, dict[str, Any]] = {
+    BASE_NATIVE: {
+        "display_name": "River-1-Base",
+        "context_length": 1_048_576,
+        "max_output_tokens": 131_072,
+        "input_modalities": ["text"],
+        "has_effort": False,
+    },
     "GLM-5.3": {
         "display_name": "GLM-5.3",
         "context_length": 1_048_576,
@@ -183,18 +205,111 @@ def parse_prices(payload: object) -> tuple[dict[str, ModelPrice], set[str]]:
     return prices, priced_unknown
 
 
+def _metered_base(usage: Any) -> bool:
+    if not isinstance(usage, dict) or usage.get("usage_estimated"):
+        return False
+    prompt, output, total = (usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
+    details = usage.get("prompt_tokens_details", {})
+    cached = details.get("cached_tokens", 0) if isinstance(details, dict) else None
+    return (
+        all(type(v) is int for v in (prompt, output, total, cached))
+        and prompt > 0 and 0 < output <= 8 and total == prompt + output and 0 <= cached <= prompt
+    )
+
+
+def _base_response(response: httpx.Response, *, stream: bool) -> bool:
+    if response.status_code == 429:
+        raise ProviderCanaryRateLimited()
+    if response.status_code != 200:
+        return False
+    lines = response.text.splitlines() if stream else [response.text]
+    identifier = None
+    finished = visible = metered = False
+    for line in lines:
+        if stream:
+            if not line or line.startswith(":"):
+                continue
+            if not line.startswith("data:"):
+                return False
+            line = line[5:].strip()
+            if line == "[DONE]":
+                return finished and visible and metered
+        event = json.loads(line)
+        if (not isinstance(event, dict) or event.get("model") != BASE_NATIVE
+                or event.get("object") != "text_completion" or event.get("error")
+                or event.get("usage_estimated") or not isinstance(event.get("id"), str)
+                or not event["id"] or (identifier is not None and identifier != event["id"])):
+            return False
+        identifier = event["id"]
+        choices = event.get("choices")
+        if finished:
+            if metered or choices != [] or not _metered_base(event.get("usage")):
+                return False
+            metered = True
+            continue
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            return False
+        choice = choices[0]
+        text, reason = choice.get("text"), choice.get("finish_reason")
+        if (type(choice.get("index")) is not int or choice["index"] != 0 or not isinstance(text, str)
+                or reason not in (None, "stop", "length") or choice.get("delta") is not None):
+            return False
+        visible |= bool(text.strip())
+        finished = reason is not None
+        if not stream:
+            return finished and visible and _metered_base(event.get("usage"))
+        if event.get("usage") is not None:
+            return False
+    return False
+
+
+def _probe_base(api_key: str) -> bool:
+    # A pretrained model continues a prefix. It cannot be tested by asking
+    # for a chat reply of PONG. Check exact identity, visible text and usage.
+    for stream in (False, True):
+        try:
+            response = httpx.post(
+                BASE_URL + "/completions", headers={"Authorization": f"Bearer {api_key}"},
+                json={"model": BASE_NATIVE, "prompt": "def square(x):\n    return", "temperature": 0,
+                      "max_tokens": 8, "stream": stream,
+                      **({"stream_options": {"include_usage": True}} if stream else {})},
+                timeout=PROVIDER_FETCH_TIMEOUT, follow_redirects=False,
+            )
+            if not _base_response(response, stream=stream):
+                return False
+        except (httpx.HTTPError, TypeError, ValueError):
+            return False
+    return True
+
+
 class RiverCatalog(ReviewedCatalog):
     def __init__(self, spec: DirectOpenAIProviderSpec, *, manifest_path: Any) -> None:
         super().__init__(spec, manifest_path=manifest_path)
         self._priced_unknown: set[str] = set()
         self._pending_holds: dict[str, str] = {}
         self._reviewed_ids: set[str] = set()
+        self._estimated = False
+
+    def _probe_model(self, model_id: str, api_key: str) -> bool:
+        if model_id == BASE_ID:
+            return _probe_base(api_key)
+        return super()._probe_model(model_id, api_key)
 
     def _operator_holds(self, prices: dict[str, ModelPrice]) -> dict[str, str]:
         return {**self._pending_holds, **super()._operator_holds(prices)}
 
     def _joined_prices(self) -> dict[str, ModelPrice]:
         prices, self._priced_unknown = parse_prices(fetch_json(PRICING_URL))
+        self._estimated = BASE_ID in self._reviewed_ids and BASE_ID not in prices
+        if self._estimated:
+            # Do not fall back to the launch estimate after an official price
+            # has been published and subsequently disappears.
+            if self.manifest_path.exists():
+                previous = json.loads(self.manifest_path.read_text())["models"]
+                if any(row.get("id") == BASE_ID and row.get("input_token_price_per_m") is not None
+                       and row.get("pricing_source") != BASE_ESTIMATE_SOURCE for row in previous):
+                    raise ValueError("river: missing previously published River-1-Base price")
+            prices[BASE_ID] = BASE_ESTIMATE
         missing = sorted(self._reviewed_ids - prices.keys())
         if missing:
             raise ValueError(f"river: missing inference price for {', '.join(missing)}")
@@ -243,6 +358,24 @@ class RiverCatalog(ReviewedCatalog):
             if row_out is None:
                 continue
             spec = _MODEL_SPECS[native]
+            if native == BASE_NATIVE:
+                note = " Pricing uses a provisional TrustedRouter estimate, not a published River rate." if self._estimated else ""
+                row_out.update(
+                    endpoints=["chat/completions"], supports_reasoning=False, supported_features=[],
+                    supported_parameters=["max_tokens", "max_completion_tokens", "temperature", "top_p",
+                                          "top_k", "stop", "presence_penalty"],
+                    pricing_source=BASE_ESTIMATE_SOURCE if self._estimated else PRICING_URL,
+                    documentation={
+                        "description": "Pretrained base model for raw text and code continuation, not instruction-tuned." + note,
+                        "input_format": "Send one user text message as a prompt. No system message, chat history or tools.",
+                        "output_format": "Text continuing the prompt. Streaming is supported.",
+                        "example_input": "def square(x):\n    return",
+                        "example_output": " x * x",
+                    },
+                )
+                if self._estimated:
+                    result.notes.append("River-1-Base uses the TrustedRouter provisional tariff")
+                continue
             row_out["supported_parameters"] = list(
                 _EFFORT_PARAMETERS if spec["has_effort"] else _BASE_PARAMETERS
             )

@@ -521,18 +521,46 @@
       "cached_input_token_price_per_m": 208000
     },
     {
-      "display_name": "river/river-1-base",
+      "display_name": "River-1-Base",
       "title": "river/River-1-Base",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "river/river-1-base",
       "upstream_id": "river/River-1-Base",
-      "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2027-01-01"
+      "routable": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supports_reasoning": false,
+      "supported_features": [],
+      "supported_parameters": [
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop",
+        "presence_penalty"
+      ],
+      "pricing_source": "https://github.com/Lore-Hex/quill-router/blob/main/docs/providers/river.md#river-1-base",
+      "documentation": {
+        "description": "Pretrained base model for raw text and code continuation, not instruction-tuned. Pricing uses a provisional TrustedRouter estimate, not a published River rate.",
+        "input_format": "Send one user text message as a prompt. No system message, chat history or tools.",
+        "output_format": "Text continuing the prompt. Streaming is supported.",
+        "example_input": "def square(x):\n    return",
+        "example_output": " x * x"
+      },
+      "input_token_price_per_m": 6000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 600000
     }
   ],
   "source": "https://api.river.ai/v1/models",
