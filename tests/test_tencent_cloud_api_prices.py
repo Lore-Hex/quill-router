@@ -440,7 +440,7 @@ def test_api_reads_the_two_tiers_in_either_order(short: str, long: str) -> None:
                 for t in prices["minimax-m3"].tiers] == [(512_000, 300_000, 1_200_000, 60_000), (None, 600_000, 2_400_000, 120_000)]
         infos.reverse()
     # Names that do not say where a prompt of exactly 512k belongs stay as they came.
-    for first, second in ((long, "Input length < 512k"), ("Input>=512k", short)):
+    for first, second in ((long, "Input length < 512k"), (long, "0 ≤ Input length < 512k"), ("Input>=512k", short)):
         infos[:] = [{**infos[1], "Name": first}, {**infos[0], "Name": second}]
         _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
         assert prices["minimax-m3"].tiers[0].prompt_micro_per_m == 600_000

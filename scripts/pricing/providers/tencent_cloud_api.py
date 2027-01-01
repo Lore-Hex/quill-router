@@ -50,6 +50,10 @@ PAGE_LIMIT = 100
 MAX_PAGES = 20
 # Tencent notice 101622: from Nov 24, billing tiers (not model limits) use SI units.
 PRICE_TIER_K = 1_000
+# The names that the API has had for the two price levels of a model. Both pairs
+# say that a prompt of exactly 512k is a short one.
+_LONG_PROMPTS = re.compile(r"Input length [0-9.]+[kKmM]\+|Input>[0-9.]+[kKmM]")
+_SHORT_PROMPTS = re.compile(r"Input length \(0, [0-9.]+[kKmM]\]|Input≤[0-9.]+[kKmM]")
 
 # Byte-for-byte the official tencentcloud-sdk-python-common signing.
 _SIGNED_HEADERS = "content-type;host"
@@ -351,11 +355,10 @@ def model_price(model: Mapping[str, Any], *, scheduled: bool) -> ModelPrice | No
     if len(infos) == 2 and all(info.get("Type") == "Tiered" for info in infos) and not scheduled:
         # e.g. "Input length (0, 512k]" then "Input length 512k+": the first
         # block's upper bound must be the only size the second names. Since
-        # 2026-12-31 the API sends "Input>512k" and then "Input≤512k". Both
-        # pairs of names say that a prompt of exactly 512k is a short one.
+        # 2026-12-31 the API sends "Input>512k" and then "Input≤512k".
         names = [str(info.get("Name") or "") for info in infos]
         log.info("pricing.tiers slug=tencent model=%s names=%s", model.get("ModelId"), names)
-        if re.search(r"\+$|>(?!=)", names[0]) and re.search(r"\]$|≤", names[1]):
+        if _LONG_PROMPTS.fullmatch(names[0]) and _SHORT_PROMPTS.fullmatch(names[1]):
             infos = infos[::-1]
         low_bounds, high_bounds = _tier_bounds(infos[0].get("Name")), _tier_bounds(infos[1].get("Name"))
         if not low_bounds or set(high_bounds) != {max(low_bounds)}:
