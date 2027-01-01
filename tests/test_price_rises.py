@@ -29,10 +29,11 @@ CACHED = ROUTE + check_price_spike.CACHED_SUFFIX
 OLD, NEW = Decimal("3.1E-8"), Decimal("7.7E-8")
 
 
-def _listed(*endpoints: dict[str, Any], model: str = MODEL, provider: str = "together",
-            tag: str = "together") -> list[dict[str, Any]]:
+def _listed(*endpoints: dict[str, Any], model: str = MODEL, provider: str = "together", tag: str = "together",
+            max_prompt_tokens: int | None = None) -> list[dict[str, Any]]:
     return [{"id": model, "endpoints": [
-        {"tr_provider_slug": provider, "tag": tag, "pricing": pricing} for pricing in endpoints]}]
+        {"tr_provider_slug": provider, "tag": tag, "pricing": pricing, "context_length": 1_000_000,
+         "max_prompt_tokens": max_prompt_tokens} for pricing in endpoints]}]
 
 
 def _spike(new: Decimal = NEW, *, route: str = ROUTE, dim: str = "prompt", old: Decimal = OLD) -> SpikingRoute:
@@ -156,6 +157,9 @@ def test_a_price_page_is_confirmed_by_the_same_price_on_openrouter(
     (_listed({"prompt": str(NEW)}) + _listed({"prompt": str(NEW * 2)}, tag="together/fast"), False),
     # The price of long prompts, which the reader may have taken for that of all.
     (_listed({"overrides": [{"min_prompt_tokens": 200_001, "prompt": str(NEW)}]}), False),
+    (_listed({"long": {"prompt": str(NEW)}}), False),
+    (_listed({"prompt": str(NEW)}, max_prompt_tokens=200_000), False),
+    (_listed({"prompt": str(NEW)}, max_prompt_tokens=1_000_000), True),
     (_listed({"prompt": str(NEW), "overrides": [{"min_prompt_tokens": 200_001, "prompt": str(NEW * 2)}]}), False),
 ])
 def test_only_the_standard_price_at_every_length_confirms_a_price_page(

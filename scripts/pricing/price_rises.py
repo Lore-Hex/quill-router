@@ -19,20 +19,19 @@ publish only while a real rise is being confirmed, and only below 2x the lowest
 price read for it. A lower price of that
 provider for the model on OpenRouter stops it, if the refresh got one from there.
 
-A price read from a web page needs a second source for those three hours: the
-price of that provider for the model on OpenRouter has to be exactly the same,
-in its standard variant, at every prompt length, and the only one there. Hours
-in which the price API stated the rise do not count for it. A reader that takes the wrong column takes it every
-hour, but OpenRouter does not take it with us. Google's Gemini Flash models
-doubled on 2027-01-01, as its pages had announced for weeks, and two whole lists
-waited for a person.
+A price of another reader, most of them of web pages, needs a second source for
+those three hours: the price of that provider for the model on OpenRouter has to
+be exactly the same, in its standard variant, at every prompt length, and the
+only one there. Hours in which the price API stated the rise do not count for it.
+A reader that takes the wrong column takes it every hour, but OpenRouter does not
+take it with us. Google's Gemini Flash models doubled on 2027-01-01, as its pages
+had announced for weeks, and two whole lists waited for a person.
 
-Everything else waits for a person as before: a price that only a web page
-states, one that depends on
-the prompt's length, one that the reader did not just read (kept from the last
-refresh, guessed, or filled in from OpenRouter), larger rises, falls of 100x or
-more, and two prices that go to 0. The provider keeps its committed prices
-meanwhile.
+Everything else waits for a person as before: a price that only such a reader
+states, one that depends on the prompt's length, one that the reader did not
+just read (kept from the last refresh, guessed, or filled in from OpenRouter),
+larger rises, falls of 100x or more, and two prices that go to 0. The provider
+keeps its committed prices meanwhile.
 
 The refresh runs once an hour in a new job, so what it has read so far travels
 in a file, beside the quarantine state in the ``price-quarantine`` workflow
@@ -82,8 +81,8 @@ MICRODOLLARS_PER_M = Decimal(10**12)
 # in a price from its own source code, does not belong here. One that fills some
 # in from a page has to name those models in ProviderPricingResult.page_priced.
 PRICE_FEEDS = frozenset({
-    "abliteration", "aion_labs", "akashml", "atlas_cloud", "baseten", "cerebras", "chutes", "coralbricks", "crusoe",
-    "deepinfra", "doubleword", "engy", "friendli", "gmi", "greenference", "hetzner", "inceptron", "io_net", "jina", "lyber",
+    "abliteration", "aion_labs", "akashml", "baseten", "cerebras", "chutes", "coralbricks", "crusoe", "deepinfra",
+    "doubleword", "engy", "friendli", "gmi", "greenference", "hetzner", "inceptron", "io_net", "jina", "lyber",
     "makora", "morph", "muna", "nebius", "neurometric", "nextbit", "nextbit_eu", "novita", "onton", "particle",
     "pearl", "primalabs", "river", "sail_research", "sambanova", "telnyx", "tinfoil", "together", "venice", "wafer",
     "zero_g",
@@ -213,9 +212,12 @@ def _listed_rates(pricing: object, plain: bool) -> Iterator[tuple[str, Decimal, 
                     yield name, rate, plain
 
 
-def _standard(tag: object) -> bool:
-    """Whether OpenRouter's name of an endpoint ("fireworks/ultrafast") has no region or variant."""
-    return isinstance(tag, str) and ("/" not in tag or tag == "google-vertex/global")
+def _standard(endpoint: dict[str, object]) -> bool:
+    """Whether an endpoint has no region or variant ("fireworks/ultrafast"), and
+    takes prompts of every length."""
+    tag = endpoint.get("tag")
+    return (isinstance(tag, str) and ("/" not in tag or tag == "google-vertex/global")
+            and endpoint.get("max_prompt_tokens") in (None, endpoint.get("context_length")))
 
 
 def _listed_by_route(models: Iterable[object]) -> dict[tuple[str, str | None, str], set[tuple[Decimal, bool]]]:
@@ -228,7 +230,7 @@ def _listed_by_route(models: Iterable[object]) -> dict[tuple[str, str | None, st
             continue
         for endpoint in model.get("endpoints") or []:
             if isinstance(endpoint, dict):
-                for dim, rate, plain in _listed_rates(endpoint.get("pricing"), _standard(endpoint.get("tag"))):
+                for dim, rate, plain in _listed_rates(endpoint.get("pricing"), _standard(endpoint)):
                     key = (_model(model["id"]), str(endpoint.get("tr_provider_slug")), dim)
                     listed.setdefault(key, set()).add((rate, plain))
     return listed

@@ -338,7 +338,11 @@ _FLASH_PEAK_HOURS = (
     "Peak hours are 9:00\u201312:00 and 14:00\u201318:00, Monday to Friday (UTC+8); all other times are off-peak "
     "hours. Weekends (including makeup workdays) and Chinese public holidays are off-peak all day."
 )
-_FLASH_NO_PROMOTIONS = "This topic shows only the original model invocation prices, excluding limited-time offers"
+# All that the section of its prices says outside the tabs of the regions.
+_FLASH_TERMS = re.compile(
+    r"#### Model Price\s+This topic shows only the original model invocation prices, excluding limited-time offers and "
+    r"other promotional information\. Go to \[Model Studio console\]\(\S+\) to view promotional offers\.\s+"
+    + re.escape(_FLASH_PEAK_HOURS) + r"\s+<Tabs>\s*</Tabs>\s*")
 
 
 def _flash_tariff(source: str) -> ModelPrice:
@@ -347,9 +351,7 @@ def _flash_tariff(source: str) -> ModelPrice:
     prices = [part for part in re.split(r"(?m)^ {0,3}(?=#### )", "".join(sections)) if part.startswith("#### Model Price")]
     if len(sections) != 1 or len(prices) != 1:
         raise ValueError("alibaba: missing or ambiguous Flash 1214 section")
-    # The hours stand above the tabs of the regions, so they hold for each.
-    intro = [line.strip() for line in prices[0].partition("<Tab ")[0].splitlines()[1:] if line.strip()]
-    if [line for line in intro if not line.startswith(_FLASH_NO_PROMOTIONS)] != [_FLASH_PEAK_HOURS, "<Tabs>"]:
+    if not _FLASH_TERMS.fullmatch(re.sub(r"(?s)<Tab title=.*?</Tab>", "", prices[0])):
         raise ValueError("alibaba: unexpected Flash 1214 price schedule")
     tabs = re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', prices[0])
     lines = [line.strip() for line in "\n".join(tabs).splitlines() if line.strip()]

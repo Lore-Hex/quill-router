@@ -46,7 +46,8 @@ the requested model ID, visible text, and consistent metered token counts.
   highest is less than 2x the lowest; the latest is published. The provider's
   list publishes when nothing
   else in it is held, and the refresh's log and commit message name each such
-  rise. A rise read from a web page ends its wait the same way while OpenRouter
+  rise. A rise that another reader states, most of them of web pages, ends
+  its wait the same way while OpenRouter
   lists exactly that price for the provider's standard endpoint, and no other. A person still
   approves the rest in `APPROVED_ENDPOINT_PRICE_TRANSITIONS`: a rise that only a
   web page states (also when the provider's other prices come from its API), one

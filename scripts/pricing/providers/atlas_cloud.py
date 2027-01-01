@@ -91,8 +91,7 @@ _BASE_CACHE_FIELDS = ("input_cache_read", "input_cache_reads", "cache_read")
 def atlas_model_price(row: dict[str, Any]) -> ModelPrice | None:
     """The row's flat rate, plus its long-context tier when Atlas publishes one.
 
-    Fails closed (RuntimeError, which holds the provider) on two rates for the
-    same tokens, which nothing here could choose between, and on any override shape
+    Fails closed (RuntimeError, which holds the provider) on any override shape
     not seen and reviewed: more than one override, an unknown field, a missing
     or non-positive threshold, a missing price, cached input on only one tier,
     or a long-context rate below the base rate.
@@ -100,24 +99,10 @@ def atlas_model_price(row: dict[str, Any]) -> ModelPrice | None:
 
     base = openai_model_price(row)
     pricing = row.get("pricing")
-    model = row.get("id")
-    stated = pricing if isinstance(pricing, dict) else {}
-    for kind, fields in (("prompt", ("prompt", "input")), ("completion", ("completion", "output")),
-                         ("cache", _BASE_CACHE_FIELDS)):
-        named = [field for field in fields if stated.get(field) is not None]
-        if len(named) > 1:
-            raise RuntimeError(f"atlas-cloud: {model}: more than one base {kind} rate {named}")
-    # Read the base cache rate from the same fields the shared parser accepts,
-    # but strictly: its fallback chain turns an invalid value, or a numeric 0,
-    # into "absent".
-    cache_field = next((field for field in _BASE_CACHE_FIELDS if stated.get(field) is not None), None)
-    base_cached = None if cache_field is None else dollars_per_token_to_micro_per_m(stated[cache_field])
-    if base is not None and cache_field is not None and base_cached is None:
-        raise RuntimeError(f"atlas-cloud: {model}: invalid cached-input base rate")
-    overrides = stated.get("overrides")
+    overrides = pricing.get("overrides") if isinstance(pricing, dict) else None
     if overrides in (None, []):
-        return None if base is None else ModelPrice(
-            base.tiers[0].prompt_micro_per_m, base.tiers[0].completion_micro_per_m, prompt_cached_micro_per_m=base_cached)
+        return base
+    model = row.get("id")
     if base is None:
         # Returning None would drop a still-listed model and, on the next
         # refresh, tombstone it; a tiered row with no valid base is unreviewed.
@@ -141,6 +126,17 @@ def atlas_model_price(row: dict[str, Any]) -> ModelPrice | None:
         # refuses a tier with a zero token price, so either would silently
         # remove a route whose long-context tier is paid.
         raise RuntimeError(f"atlas-cloud: {model}: zero base rate with a paid override")
+    # Read the base cache rate from the same fields the shared parser accepts,
+    # but strictly: its fallback chain turns an invalid value, or a numeric 0,
+    # into "absent". More than one of them is ambiguous.
+    cache_fields = [field for field in _BASE_CACHE_FIELDS if pricing.get(field) is not None]
+    if len(cache_fields) > 1:
+        raise RuntimeError(f"atlas-cloud: {model}: more than one base cache rate {cache_fields}")
+    base_cached: int | None = None
+    if cache_fields:
+        base_cached = dollars_per_token_to_micro_per_m(pricing[cache_fields[0]])
+        if base_cached is None:
+            raise RuntimeError(f"atlas-cloud: {model}: invalid cached-input base rate")
     if has_cached and cached is None:
         raise RuntimeError(f"atlas-cloud: {model}: invalid cached-input override")
     if (cached is None) != (base_cached is None):
