@@ -3,7 +3,7 @@
   "provider": "google-vertex",
   "source": "https://aiplatform.googleapis.com/v1beta1/publishers/google/models",
   "pricing_source": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
-  "generated_at": "2026-12-31T23:45:59Z",
+  "generated_at": "2027-01-01T16:03:02Z",
   "model_count": 55,
   "models": [
     {
@@ -521,9 +521,9 @@
       "canary_status_code": 200,
       "canary_verified_at": "2026-09-20T03:14:26.665789+00:00",
       "routable": true,
-      "input_token_price_per_m": 750000,
-      "output_token_price_per_m": 3750000,
-      "cached_input_token_price_per_m": 75000
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 7500000,
+      "cached_input_token_price_per_m": 150000
     },
     {
       "display_name": "Gemini 3.8 Flash",
@@ -547,9 +547,9 @@
       "canary_status_code": 200,
       "canary_verified_at": "2026-09-20T03:14:27.424244+00:00",
       "routable": true,
-      "input_token_price_per_m": 750000,
-      "output_token_price_per_m": 3750000,
-      "cached_input_token_price_per_m": 75000
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 7500000,
+      "cached_input_token_price_per_m": 150000
     },
     {
       "display_name": "google/gemini-embedding-2",
@@ -1386,7 +1386,7 @@
   ],
   "price_scale": "microdollars_per_million",
   "retirement_page": {
-    "read_at": "2026-12-31T23:42:39+00:00",
+    "read_at": "2027-01-01T15:58:49+00:00",
     "models": {
       "chat-bison": {
         "on": "2025-04-21",
