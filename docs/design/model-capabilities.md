@@ -89,6 +89,12 @@ running the tool, using the clock calculation in CI's `test-post-cutover` job.
 This is a reviewer tool, not a CI or hourly refresh gate: routine refreshes
 and retirements can legitimately leave contracts with no route.
 
+Neither Google's nor OpenAI's model feed states modalities, so a new model of
+theirs comes in as text only, and a request with a picture is refused, until
+its page is read and a `vision` entry is added here. The daily "Provider
+catalog health" run names every model on sale that lists image input without a
+route that takes it.
+
 Gateway review: quill-cloud-proxy `2f3a86c1bfb6f105184d1bf3b4548fa6c9ad688c`:
 
 - `internal/llm/byok.go` and `reasoning_control.go`: effort forwarding;

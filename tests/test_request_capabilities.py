@@ -18,7 +18,7 @@ from tests.provider_holds import (
     row_taken_down_by_refresh,
 )
 from trusted_router import catalog, catalog_ingest, provider_lifecycle, request_capabilities
-from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL, Model, ModelEndpoint
+from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL, Model, ModelEndpoint, offers_chat
 from trusted_router.request_capabilities import (
     EFFORT_ORDER,
     endpoint_capabilities,
@@ -358,6 +358,108 @@ def test_gpt_55_endpoint_effort_stays_provider_scoped(monkeypatch, provider, eff
         reasoning_effort=efforts, tools=tools, seed=False,
         vision=provider == "openai", confidential=False,
     )
+
+
+# The maker's own page of each says that it takes pictures. Its row in the
+# provider file says "text", because neither price feed states modalities, so
+# without an entry here a request with a picture finds no route.
+_MAKERS_PICTURE_ROUTES = [
+    ("google-ai-studio", "google/gemini-3-flash-preview"),
+    ("google-ai-studio", "google/gemini-3.1-flash-lite"),
+    ("google-ai-studio", "google/gemini-3.1-pro-preview"),
+    ("google-ai-studio", "google/gemini-3.5-flash-lite"),
+    ("google-ai-studio", "google/gemini-3.6-flash"),
+    ("google-ai-studio", "google/gemini-4-hydrogen"),
+    ("google-ai-studio", "google/gemini-4-neon"),
+    ("google-ai-studio", "google/gemini-helium"),
+    ("google-vertex", "google/gemini-3.1-flash-lite"),
+    ("google-vertex", "google/gemini-3.5-flash-lite"),
+    ("google-vertex", "google/gemini-4-argon"),
+    ("openai", "openai/gpt-4.1"),
+    ("openai", "openai/gpt-4.1-mini"),
+    ("openai", "openai/gpt-4o"),
+    ("openai", "openai/gpt-4o-mini"),
+    ("openai", "openai/gpt-6.1-terra"),
+    ("zai", "z-ai/glm-5.3-flashx"),
+    ("zai", "z-ai/glm-5.3-flashx-legal"),
+]
+
+
+@pytest.mark.parametrize(("provider", "model_id"), _MAKERS_PICTURE_ROUTES)
+def test_a_makers_route_takes_the_pictures_its_page_lists(monkeypatch, provider, model_id):
+    model = _model(monkeypatch, model_id, provider, modalities=("text", "image"))
+    _route(monkeypatch, model, provider, input_modalities=("text",))
+    # A host whose page nobody read stays as its own row says.
+    _route(monkeypatch, model, "novita", input_modalities=("text",))
+    wanted = RoutePreferences(input_modalities=frozenset({"image"}))
+    assert [e.provider for _, e in catalog_endpoint_candidates(catalog.MODELS[model_id], wanted)] == [provider]
+
+
+# Models whose only hosts do not say whether they take pictures: Together lists
+# Glimpse outside its vision models, Parasail states no modalities, and Google's
+# page for the custom tools variant gives it no inputs of its own.
+_PICTURES_NOT_STATED = {
+    "bytedance/ui-tars-1.5-7b", "elorian/glimpse", "google/gemini-3.1-pro-preview-customtools",
+}
+
+
+def _pictures_listed_but_refused(models, endpoints):
+    """Chat models on sale that list image input while every route of theirs is
+    text only. One that draws is left out: its edits have a route of their own."""
+    routes: dict[str, list[ModelEndpoint]] = {}
+    for endpoint in endpoints:
+        if endpoint.usage_type == "Credits":
+            routes.setdefault(endpoint.model_id, []).append(endpoint)
+    return sorted(
+        model.id for model in models
+        if offers_chat(model) and "image" in model.input_modalities
+        and "image" not in model.output_modalities and model.id in routes
+        and not any("image" in (e.input_modalities or ()) for e in routes[model.id])
+    )
+
+
+@pytest.mark.provider_health
+def test_a_model_that_lists_pictures_has_a_route_that_takes_them() -> None:
+    """A new model of Google's or OpenAI's comes in as text only until its page
+    is read and entered in data/request_capabilities.json. Until then a request
+    with a picture is refused although the catalog lists image input.
+
+    Live provider state: any refresh may bring such a model."""
+    refused = _pictures_listed_but_refused(
+        catalog.MODELS.values(), catalog.MODEL_ENDPOINTS.values(),
+    )
+    assert [model_id for model_id in refused if model_id not in _PICTURES_NOT_STATED] == []
+
+
+def test_pictures_listed_but_refused_names_only_models_without_a_picture_route():
+    def model(name, **kwargs):
+        return Model(**{
+            "id": f"fixture/{name}", "name": name, "provider": "openai", "context_length": 8192,
+            "input_modalities": ("text", "image"), **kwargs,
+        })
+
+    def route(name, provider, modalities, usage_type="Credits"):
+        return ModelEndpoint(
+            id=f"fixture/{name}@{provider}/{usage_type}", model_id=f"fixture/{name}",
+            provider=provider, usage_type=usage_type, input_modalities=modalities,
+        )
+
+    models = [
+        model("refused"), model("undeclared"), model("one-of-two"), model("not-sold"),
+        model("text-only", input_modalities=("text",)),
+        model("draws", output_modalities=("image", "text")),
+        model("embeds", supports_chat=False, supports_embeddings=True),
+    ]
+    endpoints = [
+        route("refused", "openai", ("text",)), route("refused", "novita", ("text",)),
+        route("refused", "openai", ("text", "image"), "BYOK"),
+        route("undeclared", "openai", None),
+        route("one-of-two", "openai", ("text",)), route("one-of-two", "novita", ("text", "image")),
+        route("not-sold", "openai", ("text",), "BYOK"),
+        route("text-only", "openai", ("text",)), route("draws", "openai", ("text",)),
+        route("embeds", "openai", ("text",)),
+    ]
+    assert _pictures_listed_but_refused(models, endpoints) == ["fixture/refused", "fixture/undeclared"]
 
 
 def test_unknown_endpoint_effort_is_json_null_on_both_catalog_routes(client, monkeypatch):
