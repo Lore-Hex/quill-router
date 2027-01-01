@@ -237,17 +237,20 @@ def test_a_mass_of_workspaces_let_go_is_stopped_under_the_guard() -> None:
 
 def test_let_go_is_counted_over_the_run_and_up_to_a_failed_write() -> None:
     """Each workspace let go counts once, one found off already by its write
-    does not, and a run that fails at a later write reports those before it."""
+    does not, and a run that fails at a later write reports those before it,
+    with the one let go before that it stopped."""
     db = _armed()
+    _seed(db, "ws-synthetic-debt", enabled=False, in_debt=True)
+    db.open_leases["ws-synthetic-debt"] = 2
     names = [f"ws-synthetic-{n}" for n in range(4)]
     for name in names:
         _seed(db, name, enabled=True, credits=39_999_999)
 
     def meanwhile(db: FakeDatabase) -> None:
-        if db.transactions == 1:
+        if db.transactions == 2:
             # Let go by another run meanwhile: off, its lease not revoked.
             db.switch[names[1]], db.open_leases[names[1]] = (False, T0), 1
-        if db.transactions == 3:
+        if db.transactions == 4:
             raise RuntimeError("deadline exceeded")
 
     db.before_transaction.append(meanwhile)
@@ -261,8 +264,8 @@ def test_let_go_is_counted_over_the_run_and_up_to_a_failed_write() -> None:
     finally:
         fe.logger.removeHandler(handler)
     [failed] = [json.loads(line.split(" ", 1)[1]) for line in lines if line.startswith("fastpath_enabler.write_failed ")]
-    assert failed["writes"] == {"already": 1, "disabled": 2} and failed["let_go"] == 2
-    assert len(failed["commit_times"]) == 2
+    assert failed["writes"] == {"already": 1, "disabled": 2, "revoked": 1}
+    assert (failed["let_go"], failed["revoked_leases"], len(failed["commit_times"])) == (2, 2, 3)
     assert db.switch[names[1]] == (False, T0) and db.open_leases[names[1]] == 1
     db.before_transaction.clear()
     report = _run(db).report

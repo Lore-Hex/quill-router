@@ -69,7 +69,7 @@ func (o *Owner) every(ctx context.Context, f func()) {
 // for each lease the owner holds and still renews. A lease takes its new
 // expiry from Spanner's answer, and only while the owner holds it; one that
 // takes no renewal is draining, revoked, another process's or 25 days old
-// (§4.8), and the owner
+// (§4.8), and while its workspace is on the owner
 // stops using it at once, as LeaseLifecycle's OwnerDrops does: it lets it
 // go, and answers what names it as an owner past its cutoff does. With each
 // round every lease publishes a checkpoint record. A lease of a workspace the
@@ -128,8 +128,9 @@ func (o *Owner) Renew(ctx context.Context) error {
 		if len(results) != len(refs) {
 			return errors.New("owner: a renewal answered for other leases than it renewed")
 		}
-		// Every refused lease is released before any is waited for, so a
-		// slow finish of one keeps no other in use.
+		// Every refused lease that is dropped is released before any is
+		// waited for, so a slow finish of one keeps no other in use. One whose
+		// workspace is off is kept until its cutoff.
 		var dropped []<-chan struct{}
 		for i, r := range results {
 			if r.Renewed {

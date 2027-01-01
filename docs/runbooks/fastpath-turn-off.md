@@ -206,7 +206,8 @@ Once every enabled workspace has been turned off, and every workspace that has
 a row in `tr_fastpath_workspace` has been checked done, also one that was off
 already, the nodes may stop: one that the enabler let go for its balance or
 its rank can still have a lease, and with it a reservation, that only running
-nodes end. If the check of such a one names an open lease, `disable` it too.
+nodes end. If `status` of such a one counts an open lease, `disable` it too,
+though its switch is off.
 They may stop only after the enclave's authorize route no longer sends
 through them. A workspace's switch does not move that route: at
 `fastpath_edge_route_weight` 100 (`infra/fastpath_edge_backend.tf`) every

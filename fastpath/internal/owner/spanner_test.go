@@ -781,15 +781,29 @@ func TestAWorkspaceOffsRevokedLeaseServesToItsCutoff(t *testing.T) {
 // one that is on is dropped.
 func TestEachRefusedLeaseGoesByItsOwnWorkspace(t *testing.T) {
 	for _, off := range []string{"ws-1", "ws-2"} {
-		f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Enabled = func(ws string) bool { return ws != off } })
-		if _, err := f.owner.Take("lease-2", "ws-2", 100, start.Add(time.Minute)); err != nil {
+		var gone atomic.Bool
+		f, sp := spannerFixture(t, 1000, nil, func(c *Config) {
+			c.Enabled = func(ws string) bool { return ws != off || !gone.Load() }
+		})
+		other, err := f.owner.Take("lease-2", "ws-2", 1000, start.Add(time.Minute))
+		if err != nil {
 			t.Fatal(err)
 		}
+		// A hold under each: closed, a lease without one ends by itself.
+		f.admit(t, 100, false)
+		if _, err := other.Admit(Admission{Estimate: 100, Boot: boot}); err != nil {
+			t.Fatal(err)
+		}
+		gone.Store(true)
 		sp.mu.Lock()
 		sp.refuse["lease-1"], sp.refuse["lease-2"] = true, true
 		sp.mu.Unlock()
 		if err := f.owner.Renew(context.Background()); err != nil {
 			t.Fatal(err)
+		}
+		rounds, _, _, _ := sp.state()
+		if len(rounds) != 1 || !slices.Equal(slices.Sorted(slices.Values(rounds[0])), []string{"lease-1", "lease-2"}) {
+			t.Fatalf("%s off: refused %v", off, rounds)
 		}
 		_, first := f.owner.Lease("lease-1")
 		_, second := f.owner.Lease("lease-2")

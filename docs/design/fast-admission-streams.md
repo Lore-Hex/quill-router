@@ -643,7 +643,9 @@ enclave's retries run out inside 5 s and the stream stops at its next
 heartbeat, then settles into the drain log (`recorded`, answered
 `intent_durable`; the drain asks again). The auditor reaps open holds at
 ticks. Batched settlement §4.5 accepts this cost (`:770-775`): a Python
-crash cuts no stream today. A revoked or draining lease answers the same.
+crash cuts no stream today. A revoked or draining lease answers the same,
+but for one whose workspace its owner sees off, which is served until its
+cutoff (§6.7).
 
 ### 6.7 Switches
 
