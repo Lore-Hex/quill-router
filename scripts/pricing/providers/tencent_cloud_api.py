@@ -52,8 +52,8 @@ MAX_PAGES = 20
 PRICE_TIER_K = 1_000
 # The bound itself belongs to the short prompts, and nothing else may be in the
 # name: a second range there (of the output, say) is a tariff we do not know.
-_SHORT_PROMPTS = re.compile(r"Input length\s*(?:[\[(]\s*0k?\s*,\s*\d+[km]\s*\]|(?:\u2264|<=)\s*\d+[km])", re.I)
-_LONG_PROMPTS = re.compile(r"Input length\s*(?:\d+[km]\s*\+|>\s*\d+[km]|\(\s*\d+[km]\s*,\s*\+?\u221e\s*\))", re.I)
+_SHORT_PROMPTS = re.compile(r"Input length\s*(?:[\[(]\s*0k?\s*,\s*\d+[km]\s*\]|(?:\u2264|<=)\s*\d+[km])", re.I | re.A)
+_LONG_PROMPTS = re.compile(r"Input length\s*(?:\d+[km]\s*\+|>\s*\d+[km]|\(\s*\d+[km]\s*,\s*\+?\u221e\s*\))", re.I | re.A)
 
 # Byte-for-byte the official tencentcloud-sdk-python-common signing.
 _SIGNED_HEADERS = "content-type;host"

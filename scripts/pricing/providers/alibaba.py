@@ -349,13 +349,14 @@ def _flash_tariff(source: str) -> ModelPrice:
     prices = [part for part in re.split(r"(?m)^ {0,3}(?=#### )", "".join(sections)) if part.startswith("#### Model Price")]
     if len(sections) != 1 or len(prices) != 1:
         raise ValueError("alibaba: missing or ambiguous Flash 1214 section")
-    # The hours stand once, above the tabs of the regions, so they hold for each.
-    if _FLASH_PEAK_HOURS not in prices[0].partition("<Tab ")[0] or prices[0].casefold().count("peak hours are") != 1:
+    # The hours stand above the tabs of the regions, so they hold for each.
+    if _FLASH_PEAK_HOURS not in prices[0].partition("<Tab ")[0]:
         raise ValueError("alibaba: unexpected Flash 1214 price schedule")
     tabs = re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', prices[0])
-    if len(tabs) != 1 or re.findall(r"Deployment scope: (.*)", tabs[0]) != ["Global"]:
-        raise ValueError("alibaba: unexpected Frankfurt Flash 1214 scope")
-    rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in tabs[0].splitlines() if "|" in line]
+    lines = [line.strip() for line in "\n".join(tabs).splitlines() if line.strip()]
+    if len(tabs) != 1 or [line for line in lines if "|" not in line] != ["Deployment scope: Global"]:
+        raise ValueError("alibaba: unexpected Frankfurt Flash 1214 scope or terms")
+    rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in lines if "|" in line]
     peak = ALIBABA_FLASH_1214_PRICES["peak"]
     base = ALIBABA_FLASH_1214_PRICES["off_peak"]
     expected = {
@@ -445,8 +446,8 @@ def fetch() -> ProviderPricingResult:
         """The price on a model's own page, which must not stop the other models.
 
         On 2026-12-31 one page lost one price, and all of Alibaba's stood still.
-        A model on sale keeps its price, another one stays without, and the
-        review list names it.
+        A model on sale keeps its price, another one counts as not listed, and
+        the review list names it.
         """
         try:
             return read(fetch_html(url))
@@ -455,6 +456,8 @@ def fetch() -> ProviderPricingResult:
                         SLUG, mid, type(exc).__name__, str(exc)[:300])
             kept = f"kept the price of {mid}" if mid in on_sale else f"kept {mid} off sale"
             holds[mid] = f"{kept}: its price page cannot be read, or does not state the price that we bill"
+            if mid not in on_sale:
+                manifest_rows.pop(mid, None)
             return on_sale.get(mid)
 
     for mid in (TURBO_ID, OMNI_ID):
@@ -465,7 +468,6 @@ def fetch() -> ProviderPricingResult:
             continue
         price = stated(mid, TURBO_URL, _turbo_price) if mid == TURBO_ID else stated(mid, OMNI_URL, _omni_price)
         if price is None:
-            manifest_rows.pop(mid, None)
             continue
         if mid == OMNI_ID:  # An image has no token price to publish.
             prices[mid] = price
@@ -474,6 +476,8 @@ def fetch() -> ProviderPricingResult:
     flash = stated(DEEPSEEK_FLASH_1214, FLASH_URL, _flash_tariff) if DEEPSEEK_FLASH_1214 in manifest_rows else None
     if flash is not None:
         prices[DEEPSEEK_FLASH_1214] = flash
+        if DEEPSEEK_FLASH_1214 not in holds:
+            manifest_rows[DEEPSEEK_FLASH_1214]["pricing_source"] = FLASH_URL
         remember_upstream_id(UPSTREAM_ID_MAP, DEEPSEEK_FLASH_1214, FLASH_NATIVE)
         checked = models_requiring_canary(MANIFEST_PATH, {DEEPSEEK_FLASH_1214})
         if checked:
@@ -563,8 +567,10 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
                        input_token_price_per_m=0, output_token_price_per_m=0)
         if model_id == DEEPSEEK_FLASH_1214:
             row.update(context_length=1_000_000, max_output_tokens=384_000, input_modalities=["text"],
-                       output_modalities=["text"], pricing_source=FLASH_URL)
-            row.pop("cache_pricing_source", None)
+                       output_modalities=["text"])
+            if "pricing_source" in discovered:
+                row["pricing_source"] = discovered["pricing_source"]
+                row.pop("cache_pricing_source", None)
             if "routable" in discovered:
                 row.pop("routable_reason", None)
                 row.pop("unresolved_since", None)

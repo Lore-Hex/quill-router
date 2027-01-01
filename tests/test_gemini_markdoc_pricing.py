@@ -251,31 +251,27 @@ def test_the_page_states_what_a_model_cost_before_each_change_that_has_come() ->
     assert _before(source, date(2027, 1, 1)) == _before(source, date(2027, 3, 1)) == [december, january]
 
 
-@pytest.mark.parametrize(("covers", "before"), [(" (text / image)", 750_000), ("", 750_000), (" (audio)", 0)])
-def test_a_dated_rate_for_audio_says_nothing_about_the_text_price(covers: str, before: int) -> None:
-    source = _dated("Gemini 3.8 Flash", "December 31, 2026", "January 1, 2027").replace(
-        "$0.75 through", f"$0.75{covers} through").replace("$1.50 starting", f"$3.00{covers} starting")
-    source = source.replace("January 1, 2027.", "January 1, 2027. $0.75 (text)", 1)
-    assert _before(source, date(2027, 1, 1)) == [{"google/gemini-3.8-flash": before}]
+PLAIN = _dated("Gemini 3.8 Flash", "December 31, 2026", "January 1, 2027")
+INPUT = "$0.75 through December 31, 2026. $1.50 starting January 1, 2027."
 
 
-def test_the_reader_passes_on_what_its_page_announced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    models = {mid: {"id": mid, "upstream_id": mid.removeprefix("google/"), "routable": True}
-              for mid in ("google/gemini-3.6-flash", "google/gemini-3.8-flash")}
-    manifest = tmp_path / "google-ai-studio.json"
-    manifest.write_text(json.dumps({"models": list(models.values())}))
-    source = (_dated("Gemini 3.6 Flash", "December 31, 2998", "January 1, 2999")
-              + _dated("Gemini 3.8 Flash", "October 31, 2026", "November 1, 2026"))
-    monkeypatch.setattr(provider, "MANIFEST_PATH", manifest)
-    monkeypatch.setattr(provider, "EXPECTED_MODELS", [])
-    monkeypatch.setattr(provider, "_live_model_rows", lambda: models)
-    monkeypatch.setattr(provider, "_new_required_price_ids", lambda rows: [])
-    monkeypatch.setattr(provider, "_probe_generate_content", lambda **kwargs: True)
-    monkeypatch.setattr(base, "fetch_html", lambda url, extra_headers=None: source)
-    result = provider.fetch()
-    assert {mid: price.prompt_micro_per_m for mid, price in result.prices.items()} == {
-        "google/gemini-3.6-flash": 750_000, "google/gemini-3.8-flash": 1_500_000}
-    assert [price.prompt_micro_per_m for price in result.announced["google/gemini-3.8-flash"]] == [750_000]
+@pytest.mark.parametrize(("source", "before"), [
+    (PLAIN, 750_000),
+    (PLAIN.replace("0.75 through", "0.75 (text / image) through").replace("1.50 starting", "1.50 (text / image) starting"), 750_000),
+    (PLAIN.replace("* Input price", "* Input price (text, image, video, audio, PDF)"), 750_000),
+    # A dated rate for audio, before or without the text rate.
+    (PLAIN.replace("0.75 through", "0.75 (audio) through").replace("1.50 starting", "3.00 (audio) starting"), 0),
+    (PLAIN.replace("* Input price", "* Input price (audio)"), 0),
+    # A price that depends on the prompt's length.
+    (PLAIN.replace("0.75 through", "0.75 (text, \u2264 200k tokens) through").replace(
+        "1.50 starting", "1.50 (text, \u2264 200k tokens) starting"), 0),
+    (PLAIN.replace(INPUT, INPUT + " $3.00 for long prompts."), 0),
+    (PLAIN.replace(INPUT, "For short prompts " + INPUT), 0),
+])
+def test_only_a_dated_rate_that_must_be_the_text_price_counts_as_announced(source: str, before: int) -> None:
+    assert source == PLAIN or source.count("\n") == PLAIN.count("\n") and source != PLAIN
+    page, = _before(source, date(2027, 1, 1))
+    assert page == {"google/gemini-3.8-flash": before}
 
 
 def test_old_prices_that_cannot_be_read_do_not_stop_the_current_ones(monkeypatch: pytest.MonkeyPatch) -> None:

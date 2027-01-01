@@ -439,6 +439,7 @@ def test_api_reads_the_tiers_by_their_labels_in_either_order() -> None:
     ("Input length 512k+", "Input length 512k+"), ("Input length (0, 512k]", "Input length (0, 512k]"), ("512k", "512k+"),
     ("Input length \u2264 512k", "Input length 512k+, output length (0, 64k]"),
     ("Input length (0, 512k]", "Input length 512k+, output length (0, 64k]"),
+    ("Input length (0, \uff15\uff11\uff12k]", "Input length \uff15\uff11\uff12k+"),
     ("Input length (0, 512k)", "Input length [512k, \u221e)"),  # Exactly 512k costs the long price there.
 ])
 def test_api_tiers_that_do_not_say_which_prompts_are_short_leave_the_model_unpriced(names: tuple[str, str]) -> None:

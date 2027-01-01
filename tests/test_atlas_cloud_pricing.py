@@ -140,6 +140,14 @@ def test_a_flat_row_with_two_rates_for_the_same_tokens_holds_the_provider(twice)
         atlas_cloud.atlas_model_price({"id": "x", "pricing": pricing | twice})
 
 
+def test_a_flat_row_keeps_a_free_cache_rate_and_refuses_one_it_cannot_read():
+    pricing = {"prompt": "0.0000002", "completion": "0.0000004"}
+    for stated, cached in ({}, None), ({"input_cache_read": 0}, 0), ({"cache_read": "0.00000002"}, 20_000):
+        assert atlas_cloud.atlas_model_price({"id": "x", "pricing": pricing | stated}).tiers[0].prompt_cached_micro_per_m == cached
+    with pytest.raises(RuntimeError, match="invalid cached-input base rate"):
+        atlas_cloud.atlas_model_price({"id": "x", "pricing": pricing | {"input_cache_read": "free"}})
+
+
 def test_empty_overrides_is_flat():
     row = _row("openai/gpt-6-sol-codex")
     row["pricing"]["overrides"] = []

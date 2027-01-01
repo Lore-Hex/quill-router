@@ -19,18 +19,27 @@ from scripts.pricing.base import ModelPrice, PriceTier
 _MODEL = re.compile(
     r"^Gemini (\d+(?:\.\d+)?) (Pro|Flash(?:[ -]Lite)?|Argon|Carbon)( Preview| Cyber)?$", re.I
 )
+# A label may go on after its dates with a second model of the same price:
+# "Gemini 4 Carbon (Starting December 1, 2026), Gemini 4 Carbon Cyber Permissive".
+_AFTER_DATES = re.compile(r"[\s()*]*(?:, Gemini [\w. -]+)?")
 _DATE = re.compile(r"\b(through|starting) ([A-Za-z]+ \d{1,2}, \d{4})\b", re.I)
 
 
 def _model(label: str, today: date) -> str | None:
     periods = list(_DATE.finditer(label))
     for period in periods:
-        boundary = datetime.strptime(period[2], "%B %d, %Y").date()
+        try:
+            boundary = datetime.strptime(period[2], "%B %d, %Y").date()
+        except ValueError:
+            return None
         if (period[1].lower() == "through" and today > boundary) or (
             period[1].lower() == "starting" and today < boundary
         ):
             return None
     if periods:
+        # Words that we do not know may end the price ("until January 8, 2027").
+        if not _AFTER_DATES.fullmatch(_DATE.sub("", label[periods[0].start():])):
+            return None
         label = label[: periods[0].start()].rstrip(" (")
     label = label.replace("*", "").strip()
     if label == "Gemini Helium":
@@ -81,8 +90,8 @@ def before_changes(html: str, *, as_of: date | None = None) -> dict[str, tuple[M
     before: dict[str, tuple[ModelPrice, ...]] = {}
     for start in sorted(starts):
         if start <= today:
-            with suppress(ValueError):  # An old rate beside an undated one: no one price for that day.
-                for model_id, price in _scan(html, as_of=start - timedelta(days=1))[0].items():
+            with suppress(ValueError):
+                for model_id, price in _scan(html, as_of=start - timedelta(days=1), past=True)[0].items():
                     before[model_id] = (*before.get(model_id, ()), price)
     return before
 
@@ -93,7 +102,7 @@ def cache_write_held(html: str, *, as_of: date | None = None) -> frozenset[str]:
 
 
 def _scan(
-    html: str, *, as_of: date | None = None
+    html: str, *, as_of: date | None = None, past: bool = False
 ) -> tuple[dict[str, ModelPrice], frozenset[str]]:
     today = as_of or datetime.now(UTC).date()
     parts: dict[str, dict[str, tuple[int, int, int | None, int | None]]] = {}
@@ -169,6 +178,9 @@ def _scan(
             )
             previous = parts.setdefault(model_id, {}).get(direction)
             if previous is not None and previous != rate:
+                if past:  # An old rate beside an undated one: no one price for that day.
+                    unbillable.add(model_id)
+                    continue
                 raise ValueError(f"vertex: conflicting current {direction} rates for {model_id}")
             parts[model_id][direction] = rate
     prices: dict[str, ModelPrice] = {}

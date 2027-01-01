@@ -107,9 +107,17 @@ def atlas_model_price(row: dict[str, Any]) -> ModelPrice | None:
         named = [field for field in fields if stated.get(field) is not None]
         if len(named) > 1:
             raise RuntimeError(f"atlas-cloud: {model}: more than one base {kind} rate {named}")
-    overrides = pricing.get("overrides") if isinstance(pricing, dict) else None
+    # Read the base cache rate from the same fields the shared parser accepts,
+    # but strictly: its fallback chain turns an invalid value, or a numeric 0,
+    # into "absent".
+    cache_field = next((field for field in _BASE_CACHE_FIELDS if stated.get(field) is not None), None)
+    base_cached = None if cache_field is None else dollars_per_token_to_micro_per_m(stated[cache_field])
+    if base is not None and cache_field is not None and base_cached is None:
+        raise RuntimeError(f"atlas-cloud: {model}: invalid cached-input base rate")
+    overrides = stated.get("overrides")
     if overrides in (None, []):
-        return base
+        return None if base is None else ModelPrice(
+            base.tiers[0].prompt_micro_per_m, base.tiers[0].completion_micro_per_m, prompt_cached_micro_per_m=base_cached)
     if base is None:
         # Returning None would drop a still-listed model and, on the next
         # refresh, tombstone it; a tiered row with no valid base is unreviewed.
@@ -133,15 +141,6 @@ def atlas_model_price(row: dict[str, Any]) -> ModelPrice | None:
         # refuses a tier with a zero token price, so either would silently
         # remove a route whose long-context tier is paid.
         raise RuntimeError(f"atlas-cloud: {model}: zero base rate with a paid override")
-    # Read the base cache rate from the same fields the shared parser accepts,
-    # but strictly: its fallback chain turns an invalid value, or a numeric 0,
-    # into "absent".
-    cache_fields = [field for field in _BASE_CACHE_FIELDS if pricing.get(field) is not None]
-    base_cached: int | None = None
-    if cache_fields:
-        base_cached = dollars_per_token_to_micro_per_m(pricing[cache_fields[0]])
-        if base_cached is None:
-            raise RuntimeError(f"atlas-cloud: {model}: invalid cached-input base rate")
     if has_cached and cached is None:
         raise RuntimeError(f"atlas-cloud: {model}: invalid cached-input override")
     if (cached is None) != (base_cached is None):

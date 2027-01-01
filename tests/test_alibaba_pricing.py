@@ -432,7 +432,7 @@ def test_frankfurt_price_is_read_from_the_section_and_the_region_of_our_route():
     # Ours has no prices, and the next one starts with an indented heading.
     "### `deepseek-v4.1-flash-1214`\n" + FLASH_1214.replace("###", " ###", 1).replace("1214", "1017"),
     # Frankfurt states other hours than the ones above the tabs, or the hours stand in Singapore's tab only.
-    FLASH_1214.replace("    Deployment scope: Global", "    Peak hours are 10:00 to 12:00.\n    Deployment scope: Global"),
+    FLASH_1214.replace("    Deployment scope: Global", "    Deployment scope: Global\n\n    Peak hours: 10:00 to 12:00 only."),
     FLASH_1214.replace(FLASH_HOURS, "").replace("    Deployment scope: International", FLASH_HOURS),
     # A second price of the same item, with the separator in another Markdown form.
     FLASH_1214.replace("| --- | --- | --- |\n", "--- | --- | ---\n| Input (off-peak) | 0.001 | per thousand tokens |\n"),
@@ -496,7 +496,8 @@ def test_a_price_page_we_cannot_read_holds_its_own_model_only(tmp_path, monkeypa
     path = tmp_path / "alibaba.json"
     path.write_text(json.dumps({"models": [
         {"id": mid, "upstream_id": mid.split("/")[1], "input_token_price_per_m": prompt, "output_token_price_per_m": completion,
-         **({} if on_sale or mid != changed else {"routable": False, "routable_reason": "awaiting-price"})}
+         "pricing_source": "before",
+         **({} if on_sale or mid != changed else {"routable": False, "routable_reason": "delisted-upstream"})}
         for mid, (prompt, completion) in last.items()]}))
     pages = {alibaba.TURBO_URL: TURBO_PRICE, alibaba.OMNI_URL: OMNI_PRICE, alibaba.FLASH_URL: FLASH_PAGE, url: "# Moved"}
     monkeypatch.setattr(alibaba, "MANIFEST_PATH", path)
@@ -516,6 +517,9 @@ def test_a_price_page_we_cannot_read_holds_its_own_model_only(tmp_path, monkeypa
         row = rows[mid]
         assert (row["input_token_price_per_m"], row["output_token_price_per_m"]) == (last[mid] if mid == changed else price)
         assert row.get("routable", True) is (on_sale or mid != changed)
+        if not on_sale and mid == changed:  # It comes back through its test request, as any model that left the list.
+            assert row["routable_reason"] == "delisted-upstream"
+    assert rows[DEEPSEEK_FLASH_1214]["pricing_source"] == ("before" if url == alibaba.FLASH_URL else alibaba.FLASH_URL)
     assert list(result.price_holds) == [changed]
     assert result.price_holds[changed].startswith(f"kept the price of {changed}:" if on_sale else f"kept {changed} off sale:")
     assert alibaba.EXPECTED_MODELS[0] in result.prices
