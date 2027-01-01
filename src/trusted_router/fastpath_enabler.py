@@ -267,9 +267,10 @@ def disable_unheld(transaction: Any, workspace_id: str, operations: Mapping[str,
 
 def let_go(transaction: Any, workspace_id: str, operations: Mapping[str, Any], *, param_types: Any,
            commit_timestamp: Any) -> dict[str, int]:
-    """The switch off and nothing else. The owner of an open lease closes it
-    to admission once its copy of the switch says off, and serves and renews it
-    until its last hold ends (owner.Renew). An owner from before that renewed
+    """The switch off and nothing else. The owner of an open lease admits
+    nothing under it while its copy of the switch says off, closes it for good
+    at the first renewal round that finds it so, and serves and renews it until
+    its last hold ends (owner.Renew). An owner from before that renewed
     no lease of a workspace off, whether it was revoked or not."""
     return _apply(transaction, operations["let_go"], {"workspace": workspace_id}, param_types=param_types,
                   commit_timestamp=commit_timestamp)

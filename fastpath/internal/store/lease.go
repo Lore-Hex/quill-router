@@ -83,8 +83,7 @@ func (l *Lease) scan(row *spanner.Row) error {
 var ErrNoLease = errors.New("store: no such lease")
 
 // ReadLease reads a lease's row in a strong read, and returns the read's
-// timestamp: the owner's re-read of a lease a renewal did not take, and a
-// front door's look at a lease it may append to.
+// timestamp.
 func (s *Store) ReadLease(ctx context.Context, ref LeaseRef) (Lease, time.Time, error) {
 	ro := s.client.Single()
 	defer ro.Close()
