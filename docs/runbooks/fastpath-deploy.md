@@ -693,10 +693,11 @@ step at a time: `0 -> 1 -> 5 -> 50 -> 100`. Each step is a one-line change
 merged and applied through `.github/workflows/infra-apply.yml`, whose plan is
 `0 to add, 1 to change, 0 to destroy` on `google_compute_url_map.control`
 with the 24 s route timeout untouched. A step to 100, or away from it, changes
-one more thing in place: it switches the policy **TR Fast path: no settle
-compared** on or off (`infra/fastpath_alerts.tf`). After a step to 100, confirm
+two more things in place: it switches the policies **TR Fast path: no settle
+compared** and **TR Fast path: settles answered and none compared** on or off
+(`infra/fastpath_alerts.tf`). After a step to 100, confirm
 that `logging.googleapis.com/user/fastpath_settle_compared` has a point later
-than the apply: until then the policy watches nothing.
+than the apply: until then the absence policy watches nothing.
 
 Before each step:
 
@@ -1819,9 +1820,10 @@ To stop routing settles through the edge at any point:
    the edge, and one that it had won is won for Python's retry too.
 2. Set `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`,
    merge, and let `.github/workflows/infra-apply.yml` apply (`0 to add, 1 to
-   change, 0 to destroy` on `google_compute_url_map.control`; from 100 it is `2
-   to change`, the second being the policy **TR Fast path: no settle compared**,
-   which it switches off). Because
+   change, 0 to destroy` on `google_compute_url_map.control`; from 100 it is `3
+   to change`, the other two being the policies **TR Fast path: no settle
+   compared** and **TR Fast path: settles answered and none compared**, which
+   it switches off). Because
    `trusted-router-control-terminal-c1-backend` remains in the weighted rule
    at weight `0` even when the edge is at `100`, setting
    `fastpath_edge_settle_weight = 0` sends 100% of `/internal/gateway/settle`
@@ -1935,9 +1937,11 @@ That is all that is done in a hurry, and it leaves two things as they were:
   `fastpath_edge_settle_weight` in `infra/fastpath_edge_backend.tf`) must be
   accompanied in the same change by `on = false` for `settle` in
   `fastpath_compared` (`infra/fastpath_alerts.tf`), which reads the weight and
-  keeps its entry, as the apply refuses to delete a policy, and in its test
+  keeps its entry, as the apply refuses to delete a policy, and in its tests
   (`tests/test_fastpath_standing_comparison.py`,
-  `test_a_minute_in_which_one_was_compared_is_counted`); and by reversing the route assertions that pin
+  `test_a_minute_in_which_one_was_compared_is_counted` and
+  `test_answered_without_comparison_pages_per_region_while_the_route_carries_everything`,
+  which sets that weight); and by reversing the route assertions that pin
   that weighted rule: `tests/test_control_lb_deadlines.py`
   (`test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices`,
   `test_each_weight_accepts_every_runbook_step_and_rejects_other_weights`),

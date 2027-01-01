@@ -77,6 +77,34 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # 2027-01-01: Google's half price for these ended on December 31, as its
+        # price pages for Gemini and Vertex AI had announced. OpenRouter lists the
+        # same new prices for Google, and api.atlascloud.ai states them for Atlas.
+        # USD/M: $1.50 input, $7.50 output, $0.15 cached.
+        *((route + cached, dim, Decimal(old), Decimal(new))
+          for route in (
+              "google/gemini-3.6-flash [google-ai-studio:google-ai-studio:google/gemini-3.6-flash]",
+              "google/gemini-3.6-flash [google-ai-studio:google-ai-studio:gemini-3.6-flash]",
+              "google/gemini-3.8-flash [google-ai-studio:google-ai-studio:google/gemini-3.8-flash]",
+              "google/gemini-3.8-flash [google-ai-studio:google-ai-studio:gemini-3.8-flash]",
+              "google/gemini-3.7-flash [google-vertex:google-vertex/global:google/gemini-3.7-flash]",
+              "google/gemini-3.7-flash [google-vertex:google-vertex:gemini-3.7-flash]",
+              "google/gemini-3.8-flash [google-vertex:google-vertex/global:google/gemini-3.8-flash]",
+              "google/gemini-3.8-flash [google-vertex:google-vertex:gemini-3.8-flash]",
+              "google/gemini-3.6-flash [atlas-cloud:atlas-cloud:google/gemini-3.6-flash]",
+              "google/gemini-3.7-flash [atlas-cloud:atlas-cloud:google/gemini-3.7-flash]",
+              "google/gemini-3.8-flash [atlas-cloud:atlas-cloud:google/gemini-3.8-flash]",
+          )
+          for cached, dim, old, new in (
+              ("", "prompt", "7.5e-7", "1.5e-6"),
+              ("", "completion", "3.75e-6", "7.5e-6"),
+              (" cached-input", "prompt", "7.5e-8", "1.5e-7"),
+          )),
+        # 2027-01-01: api.atlascloud.ai, USD/M: $0.834 input, $2.501 output, $0.042
+        # cached. The half-price sale that ended at Novita on 2026-12-30.
+        ("tencent/hy4 [atlas-cloud:atlas-cloud:tencent/hy4]", "prompt", Decimal("4.17e-7"), Decimal("8.34e-7")),
+        ("tencent/hy4 [atlas-cloud:atlas-cloud:tencent/hy4]", "completion", Decimal("1.2505e-6"), Decimal("2.501e-6")),
+        ("tencent/hy4 [atlas-cloud:atlas-cloud:tencent/hy4] cached-input", "prompt", Decimal("2.1e-8"), Decimal("4.2e-8")),
         # 2026-12-30: authenticated api.novita.ai/openai/v1/models, USD/M: $0.834
         # input, $2.501 output, $0.042 cached. A half-price sale ended.
         ("tencent/hy4 [novita:novita:tencent/hy4]", "prompt", Decimal("4.17e-7"), Decimal("8.34e-7")),

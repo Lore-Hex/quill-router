@@ -1118,12 +1118,14 @@ def test_the_workflow_asks_after_each_plan_and_before_each_apply() -> None:
     assert not any(re.search(r"\bgit\b", str(s.get("run", ""))) for s in steps)
     # Every command of Terraform's in the workflow, job by job, with a line that is continued
     # read as one. In the apply job each is one of these, in this order, but for the guards'
-    # own reading of the saved plan: nothing else makes, saves or applies a plan.
+    # own readings of the saved plan: nothing else makes, saves or applies a plan.
     reading = READING
     assert [line for line in _terraform(jobs["apply"]) if not line.startswith(reading)] == [
         "terraform -chdir=src/infra init",
         "terraform -chdir=src/infra plan -out=tfplan",
         'terraform -chdir=src/infra apply tfplan 2>&1 | tee "$RUNNER_TEMP/terraform-apply.log" || codes=("${PIPESTATUS[@]}")',
+        # The plan whose apply failed, read for what decides the one retry.
+        'terraform -chdir=src/infra show -json tfplan > "$RUNNER_TEMP/terraform-applied-plan.json"',
         "terraform -chdir=src/infra plan -out=tfplan",
         "terraform -chdir=src/infra apply tfplan",
     ]
@@ -1229,7 +1231,7 @@ def test_the_commands_of_the_workflow_are_the_ones_that_were_read() -> None:
     assert isinstance(jobs, dict) and sorted(jobs) == ["apply", "release-coordinator", "validate"]
     commands = _commands(workflow)
     assert hashlib.sha256(json.dumps(commands).encode("utf-8")).hexdigest() == (
-        "68260dfc3cbabbd9ecad4f30a9fc06952c70d0edba07391eced88b9665379f94")
+        "34167a7ff90ffdfcca2cf137e98a583737b3282f87bd05d90fc2d832a2278f0e")
     # The control: one more line in a step, a comment too, is another digest.
     more = [[job, name, run + ("# a note\n" if name == "Apply reviewed plan" else "")] for job, name, run in commands]
     assert more != commands and json.dumps(more) != json.dumps(commands)
