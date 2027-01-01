@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import threading
 
 import pytest
@@ -1400,6 +1401,9 @@ def test_the_two_forms_have_separate_allowances_and_name_the_real_visitor(contac
     assert client.post(support, json=support_payload, headers=headers).status_code == 429
     assert client.post(partner, json=partner_payload, headers=headers).status_code == 200
     assert "IP:      198.51.100.10" in sent[-1].text_body
+    # The same process, which remembers the first visitor, takes a second one's form.
+    other = {"x-trustedrouter-client-ip": "203.0.113.20"}
+    assert client.post(support, json=support_payload, headers=other).status_code == 200
 
 
 @pytest.mark.parametrize(("path", "payload"), _FORMS)
@@ -1410,10 +1414,30 @@ def test_visitors_nobody_vouches_for_share_no_stored_form_count(
     asked: list[object] = []
     monkeypatch.setattr(InMemoryStore, "hit_rate_limit", lambda _self, **kwargs: asked.append(kwargs))
     client_for, sent = contact_forms
-    headers = {"x-trustedrouter-client-ip": "198.51.100.10"} if mode == "untrusted" else {}
-    assert client_for(mode).post(path, json=payload, headers=headers).status_code == 200
+    client = client_for(mode)
+    # In untrusted mode the caller wrote this header, so it must not name a new visitor.
+    written = [{"x-trustedrouter-client-ip": f"198.51.100.{n}"} if mode == "untrusted" else {} for n in range(6)]
+    answers = [client.post(path, json=payload, headers=headers).status_code for headers in written]
+    assert answers == [200] * 5 + [429]
     assert asked == []
-    assert len(sent) == 1
+    assert len(sent) == 5
+
+
+@pytest.mark.parametrize(("path", "payload"), _FORMS)
+def test_another_site_cannot_use_up_a_visitors_form_allowance(
+    path: str, payload: dict[str, str], contact_forms
+) -> None:
+    client_for, sent = contact_forms
+    client = client_for("ingress_edge_header")
+    visitor = {"x-trustedrouter-client-ip": "198.51.100.10"}
+    for _ in range(6):
+        plain = {**visitor, "content-type": "text/plain"}
+        assert client.post(path, content=json.dumps(payload), headers=plain).status_code == 415
+        foreign = {**visitor, "origin": "https://other.example", "sec-fetch-site": "cross-site"}
+        assert client.post(path, json=payload, headers=foreign).status_code == 403
+    assert sent == []
+    own = {**visitor, "origin": "http://testserver", "sec-fetch-site": "same-origin"}
+    assert client.post(path, json=payload, headers=own).status_code == 200
 
 
 @pytest.mark.parametrize(("path", "payload"), _FORMS)

@@ -639,6 +639,17 @@ def _inquiry_client_identity(request: Request, settings: Settings) -> str:
     return identity
 
 
+def _refuse_foreign_form(request: Request) -> JSONResponse | None:
+    """Our pages send these forms as JSON to their own origin. Another site may
+    not send one from a visitor's browser: it would use up that visitor's
+    allowance. A plain-text body is how such a page avoids a CORS preflight."""
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        return JSONResponse({"ok": False, "error": "invalid_origin"}, status_code=403)
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        return JSONResponse({"ok": False, "error": "invalid_request"}, status_code=415)
+    return None
+
+
 async def _inquiry_admitted(request: Request, settings: Settings, *, prefix: str = "") -> bool:
     """Whether this visitor may send one more form.
 
@@ -677,6 +688,8 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     configured recipient. Returns an opaque {"ok": true} on accept so the
     endpoint never leaks whether email delivery or suppression happened."""
     ok = JSONResponse({"ok": True})
+    if (refused := _refuse_foreign_form(request)) is not None:
+        return refused
 
     try:
         payload = await request.json()
@@ -769,6 +782,8 @@ async def _handle_support_inquiry(
     settings: Settings, request: Request, *, verified_account_email: str | None = None,
 ) -> JSONResponse:
     """Send support mail without logging submitted free text or identity fields."""
+    if (refused := _refuse_foreign_form(request)) is not None:
+        return refused
     try:
         payload = await request.json()
     except (json.JSONDecodeError, ValueError):

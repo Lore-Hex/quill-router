@@ -135,8 +135,9 @@ the direct ASGI peer, so canary and staging retain deployed trust semantics.
 
 All HTTP limiter counters are bounded and process-local so request admission
 cannot create a Spanner read-modify-write hotspot. (The public forms that
-send email add one stored count per visitor and clock hour, asked only after the
-local one has admitted the form.) The ingress bucket is keyed
+send email add one stored count per visitor and clock hour. It is asked only
+after the local one has admitted the form, and only when the edge supplied the
+visitor's address.) The ingress bucket is keyed
 only by trusted source and uses the IP allowance even when a caller supplies a
 Bearer value or cookie. Only a correctly matched internal gateway secret earns
 the higher internal allowance before route authentication. The dedicated

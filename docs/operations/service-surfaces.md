@@ -207,9 +207,9 @@ explicit bridge; split `internal` and `observer` services remain restricted to
 their dedicated observer token. The bridge also preserves the legacy
 session-aware `/bedrock-group-buy` page and its form return URLs; split
 `public` remains anonymous/cache-safe and split `control` owns the private
-`/bedrock-group-buy/manage` page. The two bounded inquiry/support form limiters
-likewise retain their pre-#714 socket-client identity only on the bridge;
-split `actions` continues to require the edge-overwritten identity contract.
+`/bedrock-group-buy/manage` page. The public form limiters use the
+client address that the edge writes, and only on the bridge fall back to the
+pre-#714 socket-client identity when that address is missing; split `actions` continues to require the edge-overwritten identity contract.
 Remove the flag, rate-limit exception, legacy credential, form-identity and
 group-buy selections, and workflow wiring when #712 installs the split edge
 identity, services, and callers together. This is not an alternative
