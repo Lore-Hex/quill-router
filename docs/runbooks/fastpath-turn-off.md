@@ -79,9 +79,9 @@ enabler to manage again (`fastpath-deploy.md`, "Holds"). From then:
 - each node's copy of the switch drops it within three seconds, since a
   copy older than that enables nothing, and the front door answers `off`,
   the gateway taking today's path;
-- an owner learns its lease is revoked at its next renewal round, every
-  five seconds by default and later if a round stalls, and admits nothing
-  more under it; whatever the delay, a revoked lease takes no renewal, so
+- an owner finds the workspace off, or its lease revoked, at its next renewal
+  round, every five seconds by default and later if a round stalls, and admits
+  nothing more under it; whatever the delay, a revoked lease takes no renewal, so
   nothing is admitted under it past its cutoff, the expiry less the skew
   allowance, within the renewal window, 30 seconds, of its last renewal;
 - what the leases admitted still settles, is reaped or released.

@@ -789,7 +789,8 @@ func TestAWorkspaceOffsRevokedLeaseServesToItsCutoff(t *testing.T) {
 // off and revokes the lease, and Spanner refuses the renewal only past the
 // cutoff, when nothing more can be published. What the lease had free has been
 // returned before, all but its hold's 100. A lease without a hold ends by its
-// final checkpoint, with no renewal asked for it.
+// final checkpoint, and the round asks for no renewal, though the checkpoint is
+// not acknowledged yet.
 func TestAWorkspaceOffsFreeRoomIsReturnedBeforeTheRenewal(t *testing.T) {
 	for _, held := range []int64{0, 100} {
 		var off atomic.Bool
@@ -802,8 +803,14 @@ func TestAWorkspaceOffsFreeRoomIsReturnedBeforeTheRenewal(t *testing.T) {
 		sp.refuse["lease-1"] = true
 		sp.onRenew = func() { f.clock.advance(time.Hour) }
 		sp.mu.Unlock()
+		if held == 0 {
+			f.log.hold()
+		}
 		if err := f.owner.Renew(context.Background()); err != nil {
 			t.Fatal(err)
+		}
+		if held == 0 {
+			f.log.letGo()
 		}
 		records := f.log.records(t, "lease-1")
 		if len(records) != 1 || records[0].Checkpoint == nil || records[0].Checkpoint.Return != 1000-held ||
@@ -861,7 +868,9 @@ func TestEachRefusedLeaseGoesByItsOwnWorkspace(t *testing.T) {
 // TestAStopDuringARenewalClosesTheLease: a stop that turns the switch off and
 // revokes the lease while a renewal is on its way, after the round looked at
 // the switch, closes the lease as well: on again before the next round, the
-// workspace is admitted nothing more under it, and its hold is still served.
+// workspace is admitted nothing more under it, and its hold is still served. The
+// free room is returned by that round's checkpoint, and the next round, which
+// finds the workspace off, publishes one checkpoint like any.
 func TestAStopDuringARenewalClosesTheLease(t *testing.T) {
 	var off atomic.Bool
 	f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Enabled = func(string) bool { return !off.Load() } })
@@ -880,6 +889,17 @@ func TestAStopDuringARenewalClosesTheLease(t *testing.T) {
 	off.Store(false)
 	if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
 		t.Fatalf("a lease revoked during its renewal admits: %v", err)
+	}
+	off.Store(true)
+	if err := f.owner.Renew(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var returned []int64
+	for _, r := range f.log.records(t, "lease-1") {
+		returned = append(returned, r.Checkpoint.Return)
+	}
+	if !slices.Equal(returned, []int64{900, 0}) {
+		t.Fatalf("what the two rounds' checkpoints return: %v", returned)
 	}
 	if _, err := f.lease.Settle(ctx, a, 10, sum("a")); err != nil {
 		t.Fatalf("a settle before the cutoff: %v", err)

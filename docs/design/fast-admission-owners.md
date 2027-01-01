@@ -93,12 +93,10 @@ in their envelope.
   they do with one owner.
 - **Debt.** A workspace that is marked in debt gets no new lease, by the grant's own
   read, and the edge stops within its cache's 15 seconds. Python does not look at the
-  mark for a request that a lease admits, so the leases that exist can be used on. The
-  enabler, every quarter of an hour, turns the workspace off, and its owners stop within
-  seconds of that. If the enabler is paused or fails, a lease in use lasts up to its
-  hour. In that time requests can come to more than the lease holds, each by what it
-  runs over its estimate. The design wants owners to stop within the cache's age (4.7).
-  This is a gap today, with one owner, and it is mended by itself and not here.
+  mark for a request that a lease admits. Each owner asks for the marks of its open
+  leases' workspaces at every renewal interval, five seconds by default, and closes the
+  leases of one that is marked (4.7), whether the enabler runs or not. The enabler, every
+  quarter of an hour, turns the workspace off as well.
 
 ## 4. The steps, when they are wanted
 

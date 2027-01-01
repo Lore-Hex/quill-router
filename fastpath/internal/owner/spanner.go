@@ -75,7 +75,8 @@ func (o *Owner) every(ctx context.Context, f func()) {
 // round every lease publishes a checkpoint record. A lease of a workspace the
 // round finds off by the switch (W1) is closed, admitting nothing more even
 // once the switch is on again, returns its free room before the first renewal
-// that follows, and serves its holds. With none open it ends at once. It is
+// that follows, and serves its holds. With none open, that checkpoint is its
+// final one: the round asks for no renewal and begins its finish. Else it is
 // renewed like any
 // other, so that a stream open under it runs to its end, until every hold it
 // admitted has had its time (abandoned): a stop revokes the workspace's leases
@@ -141,7 +142,7 @@ func (o *Owner) Renew(ctx context.Context) error {
 			if r.Renewed {
 				renewing[i].Renewed(r.Expiry)
 			} else if !o.cfg.Enabled(renewing[i].workspace) {
-				renewing[i].renewNoMore()
+				renewing[i].renewNoMore(now)
 			} else if stopped := o.release(renewing[i].id); stopped != nil {
 				dropped = append(dropped, stopped)
 			}
@@ -182,8 +183,8 @@ func (o *Owner) abandoned(l *Lease, now time.Time) bool {
 	return over(retired) || over(l.offAt)
 }
 
-// closeOff closes the lease as its workspace is found off, and says whether it
-// is the first round that finds it so.
+// closeOff closes the lease as its workspace is found off, and says whether that
+// is the first time.
 func (l *Lease) closeOff(now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -217,11 +218,13 @@ func (l *Lease) renewable(now time.Time) bool {
 
 // renewNoMore keeps the lease to its cutoff without another renewal. It admits
 // nothing more: the switch may have turned off with the renewal on its way,
-// after the round looked at it, and may be on again before the next round.
-func (l *Lease) renewNoMore() {
+// after the round looked at it, and may be on again before the next round. This
+// round found it off then, and its checkpoint returns the free room.
+func (l *Lease) renewNoMore(now time.Time) {
+	l.closeOff(now)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.closing, l.unrenewed = true, true
+	l.unrenewed = true
 }
 
 func (l *Lease) failingTooLong(now time.Time) bool {
