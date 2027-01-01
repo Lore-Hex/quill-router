@@ -558,9 +558,9 @@
         "example_input": "def square(x):\n    return",
         "example_output": " x * x"
       },
-      "input_token_price_per_m": 4000000,
-      "output_token_price_per_m": 20000000,
-      "cached_input_token_price_per_m": 1200000
+      "input_token_price_per_m": 6000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 600000
     }
   ],
   "source": "https://api.river.ai/v1/models",

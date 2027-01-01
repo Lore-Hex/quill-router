@@ -52,10 +52,10 @@ No system message, conversation history, images, tools or reasoning. The
 ```
 
 At launch River did not publish an inference price for this ID. The provisional
-TrustedRouter rates are **$4.22 input, $1.266 cached input and $21.10 output**
+TrustedRouter rates are **$6.33 input, $0.633 cached input and $31.65 output**
 per million tokens, including the usual 5.5% markup. The operator-set basis is
 twice the highest rate in each column of River's January 1, 2027 inference
-list ($4/$1.20/$20 after doubling), not a statement of River's charge.
+list ($6/$0.60/$30 after doubling), not a statement of River's charge.
 The refresh prefers a published rate for the exact ID, subject to normal
 validation and change controls. If a published price then disappears, refresh
 fails instead of silently reverting to the estimate. New or returning base

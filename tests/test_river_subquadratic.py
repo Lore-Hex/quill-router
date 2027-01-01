@@ -255,8 +255,8 @@ def test_river_capabilities_limits_quantization_and_privacy() -> None:
         if model_id == river.BASE_ID:
             assert not caps["tools"] and not caps["vision"] and not caps["reasoning_effort"]
             assert ep.context_length == 1_048_576 and ep.max_completion_tokens == 131_072
-            assert ep.prompt_price_microdollars_per_million_tokens == 4_220_000
-            assert ep.completion_price_microdollars_per_million_tokens == 21_100_000
+            assert ep.prompt_price_microdollars_per_million_tokens == 6_330_000
+            assert ep.completion_price_microdollars_per_million_tokens == 31_650_000
             assert MODELS[model_id].documentation is not None
             continue
         assert caps["tools"] is True
@@ -307,7 +307,7 @@ def test_river_base_price_source_transition(tmp_path: Path, monkeypatch: pytest.
     from trusted_router.routes.helpers import cost_microdollars
 
     model = MODELS[river.BASE_ID]
-    assert cost_microdollars(model, 10_000, 1_000, cached_input_tokens=5_000) == 48_530
+    assert cost_microdollars(model, 10_000, 1_000, cached_input_tokens=5_000) == 66_465
     path = tmp_path / "river.json"
     shutil.copyfile(river.MANIFEST_PATH, path)
     cat = river.RiverCatalog(river.CATALOG.spec, manifest_path=path)
@@ -315,6 +315,14 @@ def test_river_base_price_source_transition(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setenv("RIVER_API_KEY", "fixture")
     monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": _river_inventory_rows()})
     monkeypatch.setattr(river, "fetch_json", lambda url: pricing)
+    # The launch basis is fixed to twice each maximum in the Jan 1 fixture,
+    # not derived from future changes to unrelated models at refresh time.
+    def twice_max(key: str) -> int:
+        return 2 * max(river._json_usd_per_million(row[key]) for row in pricing["inference"])
+
+    assert river.BASE_ESTIMATE == ModelPrice(
+        twice_max("input"), twice_max("output"), prompt_cached_micro_per_m=twice_max("cached_input"),
+    )
     assert cat.fetch().prices[river.BASE_ID] == river.BASE_ESTIMATE
     pricing["inference"].append({"model": river.BASE_NATIVE, "input": 3, "cached_input": 1, "output": 8})
     result = cat.fetch()

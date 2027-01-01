@@ -33,7 +33,7 @@ BASE_NATIVE = "river/River-1-Base"
 BASE_ID = MODELS[BASE_NATIVE]
 # Operator-set basis, not a quote from River. Twice the highest published
 # River input, output and cache rates as of 2027-01-01, before normal markup.
-BASE_ESTIMATE = ModelPrice(4_000_000, 20_000_000, prompt_cached_micro_per_m=1_200_000)
+BASE_ESTIMATE = ModelPrice(6_000_000, 30_000_000, prompt_cached_micro_per_m=600_000)
 BASE_ESTIMATE_SOURCE = "https://github.com/Lore-Hex/quill-router/blob/main/docs/providers/river.md#river-1-base"
 
 _CANARY_PROMPT = "Reply with only PONG."
