@@ -130,6 +130,7 @@ SHORT_LINES: dict[str, str] = {
     "docs/herdr": "Install the add-on, paste a key, then start an agent.",
     "docs/capy": "One custom endpoint, then add any model by ID.",
     "docs/cline": "Built in: paste a key, then pick a model.",
+    "docs/omnara": "One custom endpoint, then name the model in your agent config.",
     "docs/strix": "Three environment variables, then start a scan.",
     "docs/coder": "One provider for every agent on your deployment.",
     "docs/sonarqube": "One custom provider, then a model for each agent.",

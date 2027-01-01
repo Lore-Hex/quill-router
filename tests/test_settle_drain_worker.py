@@ -256,6 +256,7 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/strix", "strix_docs"),
                           ("/docs/coder", "coder_docs"),
                           ("/docs/sonarqube", "sonarqube_docs"),
+                          ("/docs/omnara", "omnara_docs"),
                           ("/docs/claude-desktop", "claude_desktop_docs"),
                           ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
                           ("/llm-gateway-pricing", "llm_gateway_pricing"),

@@ -371,6 +371,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/strix",
     "/docs/coder",
     "/docs/sonarqube",
+    "/docs/omnara",
     "/docs/claude-desktop",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
@@ -1937,6 +1938,20 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Why does Cline show $0 for TrustedRouter models?",
              "Cline doesn't have their prices. You are still charged the price of the model that "
              "answers. TrustedRouter's Observability page shows what each request cost."),
+        ),
+    ),
+    "docs/omnara": PublicPage(
+        template="public/omnara_docs.html",
+        title="Omnara with TrustedRouter: agent setup",
+        description="Add TrustedRouter to Omnara as a custom endpoint, choose a low-cost or confidential model, and use it in an agent config.",
+        faq_items=(
+            ("How do I use TrustedRouter with Omnara?",
+             "In Models, add a provider with Custom endpoint, the OpenAI Chat Completions format, base URL "
+             "https://api.trustedrouter.com/v1 and your TrustedRouter key. Then add a model and name both "
+             "in the agent config."),
+            ("Why does Omnara show $0 for TrustedRouter models?",
+             "In our test Omnara had no price for the model. You are still charged. Set a spend limit on "
+             "your TrustedRouter key, or add prices to the model in Omnara so its budgets count them."),
         ),
     ),
     "docs/strix": PublicPage(
@@ -4408,6 +4423,7 @@ SETUP_GUIDE_PAGES = frozenset({
     "docs/freefall",
     "docs/gomodel",
     "docs/herdr",
+    "docs/omnara",
     "docs/open-multi-agent",
     "docs/opencode",
     "docs/opencode-deepseek",
@@ -7856,6 +7872,8 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "OpenAI Compatible provider setup for self-hosted coding agents.",
         f"- [SonarQube Server with TrustedRouter](https://{domain}/docs/sonarqube): "
         "Custom LLM provider setup, with a model per agent.",
+        f"- [Omnara with TrustedRouter](https://{domain}/docs/omnara): "
+        "custom endpoint setup for the open-source agent platform, with a low-cost and a confidential model.",
         f"- [Claude Desktop with TrustedRouter](https://{domain}/docs/claude-desktop): "
         "gateway setup for Chat, Cowork and Code sessions, Claude models and the 1M context window.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
