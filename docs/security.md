@@ -120,7 +120,8 @@ policy before staging, and checks restricted Cloud Run ingress before traffic.
 These limiters use the header in this mode: the in-process ingress limiter, the
 sign-in poll limiter, and the limits of the public forms (support, partner and
 enterprise brief) and of the token exchange (site events, quotes, checkout and
-holder links). Other consumers still see the untrusted identity. A missing,
+holder links). The partner form also names the address in the email that it
+sends us. Other consumers still see the untrusted identity. A missing,
 duplicate, or invalid header shares the conservative fallback bucket; on the
 combined service the forms and the token exchange then use the socket peer,
 which is one address for everybody. Forwarded-for is never used.

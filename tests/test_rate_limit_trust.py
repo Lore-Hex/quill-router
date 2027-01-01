@@ -1367,19 +1367,27 @@ def contact_forms(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize(("path", "payload"), _FORMS)
 def test_one_visitor_has_one_form_allowance_on_all_instances_together(
-    path: str, payload: dict[str, str], contact_forms
+    path: str, payload: dict[str, str], contact_forms, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def at(hour: int, minute: int) -> None:
+        now = dt.datetime(2026, 8, 19, hour, minute, 30, tzinfo=dt.UTC)
+        monkeypatch.setattr(storage_rate_limits, "utcnow", lambda: now)
+
     client_for, sent = contact_forms
     client = client_for("ingress_edge_header")
     first = {"x-trustedrouter-client-ip": "198.51.100.10"}
     for _ in range(5):
         assert client.post(path, json=payload, headers=first).status_code == 200
         _forget_this_process_s_forms()
+    at(12, 59)  # The allowance is for the whole clock hour.
     assert client.post(path, json=payload, headers=first).status_code == 429
     assert len(sent) == 5
     # The visitor who used up an allowance used up only their own.
     other = {"x-trustedrouter-client-ip": "203.0.113.20"}
     assert client.post(path, json=payload, headers=other).status_code == 200
+    at(13, 0)
+    _forget_this_process_s_forms()
+    assert client.post(path, json=payload, headers=first).status_code == 200
 
 
 def test_the_two_forms_have_separate_allowances_and_name_the_real_visitor(contact_forms) -> None:
