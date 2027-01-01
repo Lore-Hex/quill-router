@@ -198,10 +198,11 @@ and URL map exist. Until the full cutover in #712 lands, the guarded GCP
 workflow therefore explicitly sets
 `TR_SERVICE_SURFACE=combined` together with the temporary
 `TR_ALLOW_DEPLOYED_COMBINED_SURFACE=true` bridge. The application and rollout
-both reject deployed combined mode without that second opt-in. The bridge also
-requires `TR_RATE_LIMIT_ENABLED=false`: the legacy backend does not yet receive
-the edge-overwritten client identity, so #714's process limiter would otherwise
-collapse all Internet traffic into one bucket. Its existing synthetic and
+both reject deployed combined mode without that second opt-in. The bridge
+requires either `TR_RATE_LIMIT_CLIENT_IP_MODE=ingress_edge_header` with the
+limiter on, which production uses since #3903 because its edge overwrites the
+client address, or `TR_RATE_LIMIT_ENABLED=false`: without that address #714's
+process limiter would collapse all Internet traffic into one bucket. Its existing synthetic and
 Sentry callers continue using the legacy internal gateway token only on this
 explicit bridge; split `internal` and `observer` services remain restricted to
 their dedicated observer token. The bridge also preserves the legacy
