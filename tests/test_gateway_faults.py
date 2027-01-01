@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import sentry_sdk
 from fastapi.testclient import TestClient
+
+from trusted_router.services import gateway_faults
 
 REQUEST_ID = "rlog_" + "a" * 32
 FAULT = {
@@ -97,8 +100,19 @@ def test_a_fault_without_a_known_place_is_reported(client: TestClient, reported:
 def test_a_failed_alert_does_not_break_the_lookup(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fail(*_: Any, **__: Any) -> None:
-        raise RuntimeError("sentry")
-
-    monkeypatch.setattr(sentry_sdk, "capture_message", fail)
+    capture = Mock(side_effect=RuntimeError("sentry"))
+    monkeypatch.setattr(sentry_sdk, "capture_message", capture)
     assert _validate(client, api_key_hash=_key(client), gateway_fault=FAULT) == 200
+    capture.assert_called_once()
+
+
+def test_a_failed_log_breaks_neither_the_alert_nor_the_lookup(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, reported: list[Any]
+) -> None:
+    handler = logging.Handler(logging.WARNING)
+    handler.handle = Mock(side_effect=RuntimeError("log"))  # type: ignore[method-assign]
+    key = _key(client)
+    monkeypatch.setattr(gateway_faults.logger, "handlers", [handler])
+    assert _validate(client, api_key_hash=key, gateway_fault=FAULT) == 200
+    handler.handle.assert_called_once()
+    assert [message for message, _, _ in reported] == [LINE]

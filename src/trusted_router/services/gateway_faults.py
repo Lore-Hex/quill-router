@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 
+from trusted_router.safe_logging import safe_log
 from trusted_router.schemas import GatewayFault
 
 logger = logging.getLogger(__name__)
@@ -22,8 +23,8 @@ def report_gateway_fault(fault: GatewayFault | None, *, route: str | None) -> No
         return
     place = fault.frames[0] if fault.frames else "unknown"
     message = f"gateway.fault where={fault.where} at={place} kind={fault.kind}"
-    logger.error(
-        "%s request_id=%s route=%r stack=%s",
+    safe_log(
+        logger, logging.ERROR, "%s request_id=%s route=%r stack=%s",
         message, fault.request_id, (route or "")[:64], " < ".join(fault.frames),
     )
     try:
@@ -35,4 +36,4 @@ def report_gateway_fault(fault: GatewayFault | None, *, route: str | None) -> No
             scope.set_context("gateway_fault", {"stack": fault.frames, "kind": fault.kind})
             sentry_sdk.capture_message(message, level="error")
     except Exception:  # noqa: BLE001 - see above
-        logger.warning("gateway fault alert failed")
+        safe_log(logger, logging.WARNING, "gateway fault alert failed")
