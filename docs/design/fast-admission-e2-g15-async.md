@@ -80,7 +80,7 @@ when its value changes (`async_settle.py:247`, `257`, `277-280`).
 |---|---|---|
 | A, false only | `async_eligible: false` | any pre-check, exclusion, snapshot, authority or authorization guard fails |
 | B, admission off | `async_eligible: false`, `billing_snapshot`, `billing_snapshot_hash` | every check passes and `async_settle_admission_enabled` is false, or the workspace is outside a non-empty `async_settle_pilot_workspaces` (`async_settle.py:262-265`, §4.1 per workspace), or it is a fast-path pilot workspace outside `async_settle_fastpath_overlap_workspaces` (§4.5); an absent `invocation_nonce` does not prevent it |
-| C, admission on | `async_eligible: <bool>`, `billing_snapshot`, `billing_snapshot_hash`, `settlement_ticket`, `settlement_status_url` | every check passes, admission is on, the pilot set allows the workspace (an empty set allows every one, §4.5 leaves the fast-path workspaces out) and signing succeeds (`async_settle.py:266-286`); `async_eligible` is the admission answer (the cap and drain health), and the ticket is signed even when it is false |
+| C, admission on | `async_eligible: <bool>`, `billing_snapshot`, `billing_snapshot_hash`, `settlement_ticket`, `settlement_status_url`, and `settlement_activity: true` while `TR_ASYNC_SETTLE_ACTIVITY` is on | every check passes, admission is on, the pilot set allows the workspace (an empty set allows every one, §4.5 leaves the fast-path workspaces out) and signing succeeds (`async_settle.py:266-286`); `async_eligible` is the admission answer (the cap and drain health), and the ticket is signed even when it is false |
 
 **`billing_snapshot`** is `BillingSnapshot.model_dump(mode="json")`, in
 field declaration order (`billing_snapshot.py:256-264`), each candidate
@@ -960,7 +960,9 @@ backdated by 60 seconds; expiration is that time plus the configured ticket
 TTL (300 seconds by default, bounded to at most 300).
 
 On signing, the response has exactly `async_eligible`, `settlement_ticket`
-(compact JWS), and `settlement_status_url`. The last is `/v1/settlements/`
+(compact JWS), and `settlement_status_url`, and besides them
+`settlement_activity: true` while `TR_ASYNC_SETTLE_ACTIVITY` is on
+(`async-settle-activity.md`, "The order"). The status URL is `/v1/settlements/`
 plus `quote(authorization_id + '.settle', safe='')`. The eligibility boolean
 comes from `timing.eligible(..., projection=True)` and equals the signed
 claim. A ticket may accompany `async_eligible: false`, as in Python's own
@@ -972,7 +974,8 @@ The edge places async members between `stage_d` and `tags`, in this order:
 
 - Shape B: `async_eligible: false`, `billing_snapshot`, `billing_snapshot_hash`.
 - Shape C: `async_eligible`, `billing_snapshot`, `billing_snapshot_hash`,
-  `settlement_ticket`, `settlement_status_url`.
+  `settlement_ticket`, `settlement_status_url`, and `settlement_activity` when
+  the ticket's answer has it.
 
 An eligible ticket changes one member outside them. Python's 200 carries
 `invocation_nonce`, the authorization's own, right after `idempotent_replay`
@@ -1090,8 +1093,8 @@ Not leased (its switch copy does not enable the workspace, or the owner
 refused it too), its answer is shape C, which differs from Go's only in
 its ticket: Python builds both answers from the same snapshot
 (`snapshot_projection`), and its leased answer is its unleased one less
-`settlement_ticket` and `settlement_status_url`, with `async_eligible`
-false. So the shadow compares Go's decision with exactly that
+`settlement_ticket`, `settlement_status_url` and, where it is there,
+`settlement_activity`, with `async_eligible` false. So the shadow compares Go's decision with exactly that
 (`leasedUnleased`, `shadow_full.go`): the rest of the 200, the estimate,
 the reservation, the candidates and the snapshot among them, byte for
 byte, `agree_full` or a `differ` naming the field. It counts the request

@@ -1770,7 +1770,7 @@ class Generation:
         operator_cost_microdollars: int | None = None,
         rampart_byok_reference_microdollars: int | None = None,
     ) -> Generation:
-        # An async-v1 settle's body carries no timing. Unknown is not a
+        # An async-v1 settle without an activity carries no timing. Unknown is not a
         # millisecond: that would record a thousand times its output tokens
         # as its speed.
         stated = float(body.get("elapsed_seconds") or 0)

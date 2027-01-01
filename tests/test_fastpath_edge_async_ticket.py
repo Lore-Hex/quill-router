@@ -50,6 +50,7 @@ def settings(**changes):
         "environment": "test", "sentry_dsn": None, "storage_backend": "memory",
         "internal_gateway_token": TOKEN, "async_settle_enabled": True,
         "async_settle_protection": True, "fastpath_edge_async_ticket_workspaces": "*",
+        "async_settle_activity": False,
         **changes,
     })
 

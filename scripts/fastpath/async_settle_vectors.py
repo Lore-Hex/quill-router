@@ -19,7 +19,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal, get_args, get_origin
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import HTTPException
@@ -37,7 +37,9 @@ from trusted_router.async_settle_ticket import (  # noqa: E402
     verify_lookup_ticket,
     verify_ticket,
 )
+from trusted_router.schemas import GatewayClientContext  # noqa: E402
 from trusted_router.services import async_settle_handler as handler  # noqa: E402
+from trusted_router.services.settle_activity import SettleActivity  # noqa: E402
 from trusted_router.storage_models import generation_id_for_authorization  # noqa: E402
 
 OUTPUT = ROOT / "fastpath" / "testdata" / "async_settle_bodies_v1.json"
@@ -413,7 +415,16 @@ def run_python(raw: bytes, rules: dict[str, Any], now: int) -> tuple[dict[str, A
         "charge": amount,
         "payload_hash": row.payload_hash,
         "expires": claims.exp,
+        **said_of(value.activity),
     }, ""
+
+
+def said_of(activity: SettleActivity | None) -> dict[str, Any]:
+    """The activity as the vectors hold it: what it says, without what it leaves out."""
+    if activity is None:
+        return {}
+    said = activity.model_dump(mode="json", exclude_none=True, exclude={"v", "synthetic"})
+    return {"activity": {name: value for name, value in said.items() if value != []}}
 
 
 def _record_case(
@@ -549,6 +560,161 @@ def _encode_duplicate_key(
     out = _encode_raw_member(doc, full_path, pair_replacement)
     if out == original:
         raise AssertionError(f"duplicate key mutation at {full_path!r} did not change bytes")
+    return out
+
+
+# What a settle says of its request (docs/design/async-settle-activity.md): the
+# least of it, and each member with one value.
+LEAST_ACTIVITY: dict[str, Any] = {"v": 1, "app": "Example App", "finish_reason": "stop", "elapsed_ms": 1_234}
+WHOLE_CLIENT: dict[str, Any] = {
+    "v": 1, "source": "tr", "sdk": "tr-py", "sdk_version": "1.2.3-rc.1", "lang": "python", "runtime": "cpython/3.12.1",
+    "os": "linux", "arch": "arm64", "timeout_ms": 60_000, "attempt": 2, "prev_outcome": "http_error",
+    "prev_error_class": "read_timeout", "prev_host": "apex", "prev_elapsed_ms": 900, "since_first_ms": 1_500,
+    "stream": True, "failover_used": False,
+}
+WHOLE_ACTIVITY: dict[str, Any] = {
+    **LEAST_ACTIVITY, "first_token_ms": 321, "synthetic": False, "user": "user-7", "session_id": "session-7",
+    "http_referer": "https://app.example/chat", "app_categories": ["cli-agent", "chat"],
+    "gateway_request_id": "rlog_0123456789abcdef0123456789abcdef", "client": WHOLE_CLIENT,
+}
+
+
+def _activity_words() -> dict[str, tuple[str, ...]]:
+    """Every word that a client's member can hold, as the router's schema lists them."""
+    words: dict[str, tuple[str, ...]] = {}
+    for name, field in GatewayClientContext.model_fields.items():
+        choices = next((get_args(part) for part in get_args(field.annotation) if get_origin(part) is Literal), ())
+        if choices and all(isinstance(choice, str) for choice in choices):
+            words[name] = choices
+    return words
+
+
+def _activity_cases(good_body: dict[str, Any], rules: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+
+    def case(name: str, activity: Any, refused: str = "") -> None:
+        out.append(_record_case(
+            name, _encode({**good_body, "activity": activity}), rules, BASE_NOW, expect_refused=refused,
+        ))
+
+    def client(name: str, refused: str = "", **members: Any) -> None:
+        case(name, {**LEAST_ACTIVITY, "client": members}, refused)
+
+    case("activity_least", LEAST_ACTIVITY)
+    case("activity_whole", WHOLE_ACTIVITY)
+    words = _activity_words()
+    for i in range(max(map(len, words.values()))):
+        client(f"activity_client_words_{i}", **{name: known[i % len(known)] for name, known in words.items()})
+    # Each bound, from inside and from outside. A character is one, whatever it takes in bytes.
+    wide = "\U0001f600"
+    for member, least, most in (
+        ("app", 1, 120), ("user", 0, 256), ("session_id", 0, 256),
+    ):
+        case(f"activity_{member}_shortest", {**LEAST_ACTIVITY, member: "a" * least})
+        case(f"activity_{member}_longest", {**LEAST_ACTIVITY, member: wide * most})
+        case(f"refuse_activity_{member}_too_long", {**LEAST_ACTIVITY, member: "a" * (most + 1)}, "parse")
+        case(f"refuse_activity_{member}_number", {**LEAST_ACTIVITY, member: 7}, "parse")
+    page = "https://app.example/"
+    for name, address in (
+        ("shortest", "http://a"), ("longest", page + "~" * (2_048 - len(page))), ("port", "https://app.example:8443/a?b=c#d"),
+    ):
+        case(f"activity_http_referer_{name}", {**LEAST_ACTIVITY, "http_referer": address})
+    for name, address in (
+        ("too_long", page + "~" * (2_049 - len(page))), ("number", 7), ("empty", ""), ("words", "a line of a letter"),
+        ("no_scheme", "app.example/chat"), ("other_scheme", "ftp://app.example/chat"), ("no_host", "https:///chat"),
+        ("high_port", "https://app.example:65536/"),
+    ):
+        case(f"refuse_activity_http_referer_{name}", {**LEAST_ACTIVITY, "http_referer": address}, "parse")
+    case("refuse_activity_app_empty", {**LEAST_ACTIVITY, "app": ""}, "parse")
+    case("activity_finish_reason_longest", {**LEAST_ACTIVITY, "finish_reason": "!" * 32 + "~" * 32})
+    for name, reason in (
+        ("empty", ""), ("too_long", "a" * 65), ("space", "tool calls"), ("not_ascii", "arr\u00eat"),
+        ("number", 1),
+    ):
+        case(f"refuse_activity_finish_reason_{name}", {**LEAST_ACTIVITY, "finish_reason": reason}, "parse")
+    for member in ("elapsed_ms", "first_token_ms"):
+        case(f"activity_{member}_least", {**LEAST_ACTIVITY, member: 1})
+        case(f"activity_{member}_most", {**LEAST_ACTIVITY, member: 86_400_000})
+        for name, value in (
+            ("zero", 0), ("negative", -1), ("too_much", 86_400_001), ("float", 5.0), ("text", "5"), ("bool", True),
+        ):
+            case(f"refuse_activity_{member}_{name}", {**LEAST_ACTIVITY, member: value}, "parse")
+    for member in LEAST_ACTIVITY:
+        case(f"refuse_activity_without_{member}", {k: v for k, v in LEAST_ACTIVITY.items() if k != member}, "parse")
+        case(f"refuse_activity_{member}_null", {**LEAST_ACTIVITY, member: None}, "parse")
+    for name, version in (("two", 2), ("text", "1"), ("float", 1.0), ("bool", True)):
+        case(f"refuse_activity_v_{name}", {**LEAST_ACTIVITY, "v": version}, "parse")
+    for name, value in (("one", 1), ("text", "false"), ("null", None)):
+        case(f"refuse_activity_synthetic_{name}", {**LEAST_ACTIVITY, "synthetic": value}, "parse")
+    for name, value in (
+        ("short", "rlog_" + "0" * 31), ("long", "rlog_" + "0" * 33), ("upper", "rlog_" + "A" * 32),
+        ("other", "req_" + "0" * 32), ("empty", ""),
+    ):
+        case(f"refuse_activity_gateway_request_id_{name}", {**LEAST_ACTIVITY, "gateway_request_id": value}, "parse")
+    case("activity_app_categories_none", {**LEAST_ACTIVITY, "app_categories": []})
+    case("activity_app_categories_longest", {**LEAST_ACTIVITY, "app_categories": ["a" * 30, "b-" * 14 + "9c"]})
+    for name, value in (
+        ("three", ["a", "b", "c"]), ("too_long", ["a" * 31]), ("upper", ["Chat"]), ("empty", [""]), ("dash", ["a-"]),
+        ("number", [7]), ("text", "chat"), ("null", None),
+    ):
+        case(f"refuse_activity_app_categories_{name}", {**LEAST_ACTIVITY, "app_categories": value}, "parse")
+    case("refuse_activity_unknown_member", {**LEAST_ACTIVITY, "prompt": "hello"}, "parse")
+    for name, value in (("null", None), ("list", []), ("text", "{}"), ("empty", {})):
+        case(f"refuse_activity_{name}", value, "parse")
+
+    client("activity_client_empty")
+    client("refuse_activity_client_unknown_member", "parse", ip="203.0.113.9")
+    for name, version in (("two", 2), ("float", 1.0), ("bool", True)):
+        client(f"refuse_activity_client_v_{name}", "parse", v=version)
+    for name, value in (("list", []), ("text", "tr-py")):
+        case(f"refuse_activity_client_{name}", {**LEAST_ACTIVITY, "client": value}, "parse")
+    for member in words:
+        client(f"refuse_activity_client_{member}_unknown", "parse", **{member: "no-such-word"})
+        client(f"refuse_activity_client_{member}_number", "parse", **{member: 1})
+    for member, least, most in (
+        ("timeout_ms", 1, 3_600_000), ("attempt", 0, 99), ("prev_elapsed_ms", 0, 3_600_000),
+        ("since_first_ms", 0, 3_600_000),
+    ):
+        client(f"activity_client_{member}_least", **{member: least})
+        client(f"activity_client_{member}_most", **{member: most})
+        client(f"refuse_activity_client_{member}_too_little", "parse", **{member: least - 1})
+        client(f"refuse_activity_client_{member}_too_much", "parse", **{member: most + 1})
+        client(f"refuse_activity_client_{member}_float", "parse", **{member: float(least + 1)})
+    for member in ("stream", "failover_used"):
+        client(f"activity_client_{member}_yes", **{member: True})
+        client(f"activity_client_{member}_no", **{member: False})
+        client(f"refuse_activity_client_{member}_number", "parse", **{member: 1})
+        client(f"refuse_activity_client_{member}_text", "parse", **{member: "true"})
+    client("activity_client_sdk_version_longest", sdk_version="1234.1234.1234-" + "a" * 17)
+    for name, value in (
+        ("too_long", "1234.1234.1234-" + "a" * 18), ("two_parts", "1.2"), ("wide_part", "12345.1.1"),
+        ("number", 1),
+    ):
+        client(f"refuse_activity_client_sdk_version_{name}", "parse", sdk_version=value)
+    client("activity_client_runtime_longest", runtime="a" * 10 + "/" + "9" * 24)
+    for name, value in (
+        ("wide_name", "a" * 11 + "/1"), ("wide_version", "node/" + "1" * 25), ("no_version", "node/"),
+        ("upper", "Node/1"), ("number", 1),
+    ):
+        client(f"refuse_activity_client_runtime_{name}", "parse", runtime=value)
+
+    whole = {**good_body, "activity": WHOLE_ACTIVITY}
+    for name, path, key in (
+        ("body", (), "activity"), ("activity", ("activity",), "app"), ("client", ("activity", "client"), "sdk"),
+    ):
+        out.append(_record_case(
+            f"refuse_activity_twice_in_{name}", _encode_duplicate_key(whole, path, key), rules, BASE_NOW,
+            expect_refused="parse",
+        ))
+    out.append(_record_case(
+        "refuse_activity_lone_surrogate", _encode_raw_member(whole, ("activity", "app"), b'"\\ud800"'), rules, BASE_NOW,
+        expect_refused="parse",
+    ))
+    # It says nothing of the price: a settle that says it still has to be right.
+    out.append(_record_case(
+        "refuse_activity_wrong_price", _encode(_set_member(whole, ("terminal", "charge_micro"), 1)), rules, BASE_NOW,
+        expect_refused="price",
+    ))
     return out
 
 
@@ -1460,6 +1626,7 @@ def cases() -> list[dict[str, Any]]:
         expect_refused="journal_region",
     ))
 
+    out.extend(_activity_cases(good_body, good_rules))
     return out
 
 

@@ -256,6 +256,39 @@ def test_decided_retry_other_body_async_v1_409_then_sync_final(env: Any, lease: 
     assert len(lease.seen) == asked
 
 
+SAID = {"v": 1, "app": "Example App", "finish_reason": "length", "elapsed_ms": 1_234}
+
+
+@pytest.mark.parametrize("again", [
+    {**SAID, "app": "Another App"}, {**SAID, "elapsed_ms": 1_235}, None,
+], ids=["another_app", "another_time", "nothing"])
+def test_a_marked_settle_that_says_something_else_waits_for_the_firsts_record(
+    env: Any, lease: Lease, again: dict[str, Any] | None,
+) -> None:
+    """The lease knows its winner by the whole record, and the record holds what
+    the settle said of its request. So the same settle with other words is told to
+    come again until the first one's record is on the row, and then has its facts.
+    Nothing is charged twice, and the first one's words stay."""
+    held = Held(env)
+    first = {**held.sent, "activity": SAID}
+    other = {**held.sent, "activity": again} if again is not None else held.sent
+    for _ in range(2):  # The gateway sends the same bytes on every try.
+        assert held.ask("async_v1", first) == _won(held, "async_v1")
+    assert held.ask("async_v1", other) == _golden("async_v1", "sync_required")
+    assert held.ask("sync", other) == _golden("sync", "unavailable")
+    assert not held.written()
+
+    write_winner(held.database, "auth-v1", lease.settles()[0])
+    written = held.held()
+    status, told = held.ask("sync", other)
+    assert status == 200 and told["data"]["already_settled"] is True
+    assert (told["data"]["cost_microdollars"], told["data"]["finalization_outcome"]) == (2, "settled")
+    assert held.held() == written
+    (record,) = held.database.generation_records.values()
+    kept = json.loads(record["payload"])
+    assert (kept["app"], kept["elapsed_milliseconds"]) == ("Example App", 1_234)
+
+
 UNDECIDED = {
     "drain_log": {"Status": "recorded"}, "failed": {"Status": "failed"},
     "closed_lease_with_no_outcome": {"Status": "settled", "Outcome": "pending"}, "no_answer": None,

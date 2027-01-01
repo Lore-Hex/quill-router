@@ -392,6 +392,7 @@ class GatewayAuthorizeData(BaseModel):
     settlement_ticket: str | None = None
     async_eligible: bool | None = None
     settlement_status_url: str | None = None
+    settlement_activity: bool | None = None
 
 
 class GatewayAuthorizeResponse(BaseModel):

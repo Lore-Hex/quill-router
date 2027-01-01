@@ -1404,6 +1404,10 @@ class Settings(BaseSettings):
     # reads it as the policy's async_settle.image_input. Off, any input_modalities
     # keeps one from a request, as before.
     async_settle_image_input: bool = False
+    # An answer with a ticket says that its settle may have an `activity`
+    # (docs/design/async-settle-activity.md, "The order"). Only once every
+    # router and every node that serves reads one.
+    async_settle_activity: bool = False
     async_settle_protection: bool = False
     async_settle_admission_refresh_enabled: bool = False
     async_settle_handoff_mode: Literal["outbox", "memory"] = "outbox"

@@ -19,4 +19,6 @@ type Settle struct {
 	PayloadHash string
 	// Expires is when the ticket ends, in seconds since 1970.
 	Expires int64
+	// Activity is nil when the settle says none.
+	Activity *Activity
 }

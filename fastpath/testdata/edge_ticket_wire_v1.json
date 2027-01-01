@@ -2,8 +2,8 @@
   "_comment": [
     "The edge ticket route's wire, read by both sides: the Go edge (fastpath/internal/edge/ticket_test.go,",
     "TestEdgeTicketWireFixture) and Python (tests/test_edge_ticket_wire_fixture.py). request is the body the edge",
-    "posts to /internal/fastpath/async-ticket; issued and declined are the two answers it accepts. The ticket here",
-    "is shaped like a compact JWS and signs nothing."
+    "posts to /internal/fastpath/async-ticket; issued and declined are the two answers it accepts. issued_activity is",
+    "issued while TR_ASYNC_SETTLE_ACTIVITY is on. The ticket here is shaped like a compact JWS and signs nothing."
   ],
   "request": {
     "v": 1,
@@ -25,6 +25,12 @@
     "async_eligible": true,
     "settlement_ticket": "eyJhbGciOiJFZERTQSIsImtpZCI6IndpcmUtZml4dHVyZSJ9.eyJ2IjoxfQ.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "settlement_status_url": "/v1/settlements/auth_wire_1.settle"
+  },
+  "issued_activity": {
+    "async_eligible": true,
+    "settlement_ticket": "eyJhbGciOiJFZERTQSIsImtpZCI6IndpcmUtZml4dHVyZSJ9.eyJ2IjoxfQ.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "settlement_status_url": "/v1/settlements/auth_wire_1.settle",
+    "settlement_activity": true
   },
   "declined": {
     "async_eligible": false

@@ -218,6 +218,9 @@ func composeWithStats(s *Settle, row store.SettleRow, provider string, stats *re
 	if !letIn(s, open) {
 		return nil, ReasonNotLetIn
 	}
+	if s.Activity != nil && slices.Contains(open.tags, pyjson.Member{Key: "purpose", Value: "synthetic_monitoring"}) {
+		return nil, ReasonMonitors
+	}
 	if provider == "" || !utf8.ValidString(provider) {
 		return nil, ReasonNoProviderName
 	}
@@ -861,10 +864,27 @@ func validUsage(u billingv1.NormalizedUsage) bool {
 	return sum+u.CacheCreationTokens == u.TotalPromptTokens
 }
 
+// endedWith is the row as its settle ended it, and when: finished_at in
+// fastpath_settle.py, the row's time and what the settle says elapsed.
+func endedWith(s *Settle, row store.SettleRow, open openRow) (openRow, string) {
+	at := row.CreatedAt.UTC()
+	if s.Activity != nil {
+		if ended := at.Add(time.Duration(s.Activity.ElapsedMS) * time.Millisecond); ended.Year() <= 9999 {
+			at = ended // Python's times end there, and it then keeps the row's own
+		}
+		// An authorization without a request id takes its generation's.
+		if id := s.Activity.GatewayRequestID; id != nil && !open.hasGatewayRequestID {
+			open.gatewayRequestID, open.hasGatewayRequestID = *id, true
+			open.payload = append(slices.Clip(open.payload), pyjson.Member{Key: "gateway_request_id", Value: *id})
+		}
+	}
+	return open, pyjson.ISOFormat(at)
+}
+
 func buildFullRecordV1(
 	s *Settle, row store.SettleRow, open openRow, provider string, stats *recordBuildStats,
 ) ([]byte, bool, error) {
-	ended := pyjson.ISOFormat(row.CreatedAt.UTC())
+	open, ended := endedWith(s, row, open)
 	generationID := s.GenerationID
 	requestID := "req-" + uuid5Hyphenated(row.AuthorizationID)
 	benchID := "bench-" + uuid5Hex(generationID)
@@ -1284,6 +1304,44 @@ func settledAuthPayloadObject(s *Settle, open openRow, generationID string) pyjs
 	return out
 }
 
+// said is what a settle says of its request in the rows made of it, each as the
+// row holds it: nil where it says nothing.
+type said struct {
+	app, finishReason                   string
+	speed                               float64
+	elapsed, firstToken                 any
+	user, sessionID, referer, requestID any
+	categories                          []any
+	client                              map[string]any
+}
+
+// saidOf is Generation.from_settle_body's reading of it. A settle without an
+// activity says no time, so its speed is 0.0.
+func saidOf(s *Settle) said {
+	out := said{app: defaultGatewayApp, finishReason: "stop", categories: []any{}}
+	a := s.Activity
+	if a == nil {
+		return out
+	}
+	out.app, out.finishReason, out.elapsed, out.client = a.App, a.FinishReason, a.ElapsedMS, a.Client
+	out.speed = float64(s.Usage.OutputTokens) / (float64(a.ElapsedMS) / 1000)
+	if a.FirstTokenMS != nil {
+		out.firstToken = *a.FirstTokenMS
+	}
+	for _, member := range []struct {
+		to   *any
+		from *string
+	}{{&out.user, a.User}, {&out.sessionID, a.SessionID}, {&out.referer, a.HTTPReferer}, {&out.requestID, a.GatewayRequestID}} {
+		if member.from != nil {
+			*member.to = *member.from
+		}
+	}
+	for _, category := range a.AppCategories {
+		out.categories = append(out.categories, category)
+	}
+	return out
+}
+
 func generationPayloadObject(s *Settle, row store.SettleRow, open openRow, provider, generationID, requestID, ended string) pyjson.Object {
 	var region any
 	if open.hasRegion {
@@ -1293,6 +1351,7 @@ func generationPayloadObject(s *Settle, row store.SettleRow, open openRow, provi
 	if tags == nil {
 		tags = pyjson.Object{}
 	}
+	said := saidOf(s)
 	// Matches generation_record_body(Generation) in storage_gcp_generation_records.py:
 	// every field but tool_calls and null rampart_byok_reference_microdollars.
 	return pyjson.Object{
@@ -1303,7 +1362,7 @@ func generationPayloadObject(s *Settle, row store.SettleRow, open openRow, provi
 		{Key: "model", Value: s.Model},
 		{Key: "requested_model", Value: open.requestedModelID},
 		{Key: "provider_name", Value: provider},
-		{Key: "app", Value: defaultGatewayApp},
+		{Key: "app", Value: said.app},
 		{Key: "app_id", Value: open.appID},
 		{Key: "app_markup_microdollars", Value: int64(0)},
 		{Key: "custom_model_markup_microdollars", Value: int64(0)},
@@ -1311,9 +1370,8 @@ func generationPayloadObject(s *Settle, row store.SettleRow, open openRow, provi
 		{Key: "tokens_completion", Value: s.Usage.OutputTokens},
 		{Key: "total_cost_microdollars", Value: s.Charge},
 		{Key: "usage_type", Value: usageCredits},
-		// async-v1 carries no elapsed duration, so speed is 0.0 (a float).
-		{Key: "speed_tokens_per_second", Value: float64(0)},
-		{Key: "finish_reason", Value: "stop"},
+		{Key: "speed_tokens_per_second", Value: said.speed},
+		{Key: "finish_reason", Value: said.finishReason},
 		{Key: "status", Value: "success"},
 		{Key: "streamed", Value: s.Streamed},
 		{Key: "usage_estimated", Value: false},
@@ -1322,33 +1380,33 @@ func generationPayloadObject(s *Settle, row store.SettleRow, open openRow, provi
 		{Key: "reasoning_tokens", Value: s.Usage.ReasoningTokens},
 		{Key: "created_at", Value: ended},
 		{Key: "provider", Value: s.Provider},
-		{Key: "elapsed_milliseconds", Value: nil},
-		{Key: "first_token_milliseconds", Value: nil},
+		{Key: "elapsed_milliseconds", Value: said.elapsed},
+		{Key: "first_token_milliseconds", Value: said.firstToken},
 		{Key: "ttfb_milliseconds", Value: nil},
 		{Key: "region", Value: region},
-		{Key: "user", Value: nil},
-		{Key: "session_id", Value: nil},
-		{Key: "http_referer", Value: nil},
-		{Key: "app_categories", Value: []any{}},
+		{Key: "user", Value: said.user},
+		{Key: "session_id", Value: said.sessionID},
+		{Key: "http_referer", Value: said.referer},
+		{Key: "app_categories", Value: said.categories},
 		{Key: "tags", Value: tags},
-		{Key: "gateway_request_id", Value: nil},
+		{Key: "gateway_request_id", Value: said.requestID},
 		{Key: "synthetic", Value: false},
-		{Key: "client_source", Value: nil},
-		{Key: "client_sdk", Value: nil},
-		{Key: "client_sdk_version", Value: nil},
-		{Key: "client_lang", Value: nil},
-		{Key: "client_runtime", Value: nil},
-		{Key: "client_os", Value: nil},
-		{Key: "client_arch", Value: nil},
-		{Key: "client_timeout_ms", Value: nil},
-		{Key: "client_attempt", Value: nil},
-		{Key: "client_prev_outcome", Value: nil},
-		{Key: "client_prev_error_class", Value: nil},
-		{Key: "client_prev_host", Value: nil},
-		{Key: "client_prev_elapsed_ms", Value: nil},
-		{Key: "client_since_first_ms", Value: nil},
-		{Key: "client_stream", Value: nil},
-		{Key: "client_failover_used", Value: nil},
+		{Key: "client_source", Value: said.client["source"]},
+		{Key: "client_sdk", Value: said.client["sdk"]},
+		{Key: "client_sdk_version", Value: said.client["sdk_version"]},
+		{Key: "client_lang", Value: said.client["lang"]},
+		{Key: "client_runtime", Value: said.client["runtime"]},
+		{Key: "client_os", Value: said.client["os"]},
+		{Key: "client_arch", Value: said.client["arch"]},
+		{Key: "client_timeout_ms", Value: said.client["timeout_ms"]},
+		{Key: "client_attempt", Value: said.client["attempt"]},
+		{Key: "client_prev_outcome", Value: said.client["prev_outcome"]},
+		{Key: "client_prev_error_class", Value: said.client["prev_error_class"]},
+		{Key: "client_prev_host", Value: said.client["prev_host"]},
+		{Key: "client_prev_elapsed_ms", Value: said.client["prev_elapsed_ms"]},
+		{Key: "client_since_first_ms", Value: said.client["since_first_ms"]},
+		{Key: "client_stream", Value: said.client["stream"]},
+		{Key: "client_failover_used", Value: said.client["failover_used"]},
 		{Key: "operator_cost_microdollars", Value: nil},
 		{Key: "custom_model_id", Value: nil},
 		{Key: "route_type", Value: s.RouteType},
@@ -1373,6 +1431,7 @@ func activityPayloadObject(s *Settle, row store.SettleRow, open openRow, provide
 	if tags == nil {
 		tags = pyjson.Object{}
 	}
+	said := saidOf(s)
 	return pyjson.Object{
 		{Key: "generation_id", Value: generationID},
 		{Key: "request_id", Value: requestID},
@@ -1383,7 +1442,7 @@ func activityPayloadObject(s *Settle, row store.SettleRow, open openRow, provide
 		{Key: "requested_model", Value: open.requestedModelID},
 		{Key: "provider", Value: s.Provider},
 		{Key: "provider_name", Value: provider},
-		{Key: "app", Value: defaultGatewayApp},
+		{Key: "app", Value: said.app},
 		{Key: "app_id", Value: appID},
 		{Key: "tokens_prompt", Value: s.Usage.TotalPromptTokens},
 		{Key: "tokens_completion", Value: s.Usage.OutputTokens},
@@ -1393,38 +1452,38 @@ func activityPayloadObject(s *Settle, row store.SettleRow, open openRow, provide
 		{Key: "app_markup_microdollars", Value: int64(0)},
 		{Key: "custom_model_markup_microdollars", Value: int64(0)},
 		{Key: "usage_type", Value: usageCredits},
-		{Key: "speed_tokens_per_second", Value: float64(0)},
-		{Key: "finish_reason", Value: "stop"},
+		{Key: "speed_tokens_per_second", Value: said.speed},
+		{Key: "finish_reason", Value: said.finishReason},
 		{Key: "status", Value: "success"},
 		{Key: "streamed", Value: s.Streamed},
 		{Key: "usage_estimated", Value: false},
-		{Key: "elapsed_milliseconds", Value: nil},
-		{Key: "first_token_milliseconds", Value: nil},
+		{Key: "elapsed_milliseconds", Value: said.elapsed},
+		{Key: "first_token_milliseconds", Value: said.firstToken},
 		{Key: "ttfb_milliseconds", Value: nil},
 		{Key: "region", Value: region},
-		{Key: "user", Value: nil},
-		{Key: "session_id", Value: nil},
-		{Key: "http_referer", Value: nil},
-		{Key: "app_categories", Value: []any{}},
+		{Key: "user", Value: said.user},
+		{Key: "session_id", Value: said.sessionID},
+		{Key: "http_referer", Value: said.referer},
+		{Key: "app_categories", Value: said.categories},
 		{Key: "tags", Value: tags},
-		{Key: "gateway_request_id", Value: nil},
+		{Key: "gateway_request_id", Value: said.requestID},
 		{Key: "synthetic", Value: false},
-		{Key: "client_source", Value: nil},
-		{Key: "client_sdk", Value: nil},
-		{Key: "client_sdk_version", Value: nil},
-		{Key: "client_lang", Value: nil},
-		{Key: "client_runtime", Value: nil},
-		{Key: "client_os", Value: nil},
-		{Key: "client_arch", Value: nil},
-		{Key: "client_timeout_ms", Value: nil},
-		{Key: "client_attempt", Value: nil},
-		{Key: "client_prev_outcome", Value: nil},
-		{Key: "client_prev_error_class", Value: nil},
-		{Key: "client_prev_host", Value: nil},
-		{Key: "client_prev_elapsed_ms", Value: nil},
-		{Key: "client_since_first_ms", Value: nil},
-		{Key: "client_stream", Value: nil},
-		{Key: "client_failover_used", Value: nil},
+		{Key: "client_source", Value: said.client["source"]},
+		{Key: "client_sdk", Value: said.client["sdk"]},
+		{Key: "client_sdk_version", Value: said.client["sdk_version"]},
+		{Key: "client_lang", Value: said.client["lang"]},
+		{Key: "client_runtime", Value: said.client["runtime"]},
+		{Key: "client_os", Value: said.client["os"]},
+		{Key: "client_arch", Value: said.client["arch"]},
+		{Key: "client_timeout_ms", Value: said.client["timeout_ms"]},
+		{Key: "client_attempt", Value: said.client["attempt"]},
+		{Key: "client_prev_outcome", Value: said.client["prev_outcome"]},
+		{Key: "client_prev_error_class", Value: said.client["prev_error_class"]},
+		{Key: "client_prev_host", Value: said.client["prev_host"]},
+		{Key: "client_prev_elapsed_ms", Value: said.client["prev_elapsed_ms"]},
+		{Key: "client_since_first_ms", Value: said.client["since_first_ms"]},
+		{Key: "client_stream", Value: said.client["stream"]},
+		{Key: "client_failover_used", Value: said.client["failover_used"]},
 		{Key: "created_at", Value: ended},
 	}
 }
@@ -1432,6 +1491,7 @@ func activityPayloadObject(s *Settle, row store.SettleRow, open openRow, provide
 func benchmarkPayloadObject(s *Settle, row store.SettleRow, open openRow, provider, benchID, ended string) pyjson.Object {
 	// json_body(ProviderBenchmarkSample) omits every field whose value is None
 	// with a None default (including speed_tokens_per_second when elapsed is None).
+	said := saidOf(s)
 	obj := pyjson.Object{
 		{Key: "id", Value: benchID},
 		{Key: "model", Value: s.Model},
@@ -1444,14 +1504,22 @@ func benchmarkPayloadObject(s *Settle, row store.SettleRow, open openRow, provid
 		{Key: "input_tokens", Value: s.Usage.TotalPromptTokens},
 		{Key: "output_tokens", Value: s.Usage.OutputTokens},
 		{Key: "total_cost_microdollars", Value: s.Charge},
-		{Key: "finish_reason", Value: "stop"},
+		{Key: "finish_reason", Value: said.finishReason},
 		{Key: "source", Value: "organic"},
-		{Key: "app", Value: defaultGatewayApp},
+		{Key: "app", Value: said.app},
 		{Key: "route_type", Value: s.RouteType},
 		{Key: "created_at", Value: ended},
 	}
 	if open.hasRegion {
 		obj = append(obj, pyjson.Member{Key: "region", Value: open.region})
+	}
+	if s.Activity != nil {
+		obj = append(obj,
+			pyjson.Member{Key: "speed_tokens_per_second", Value: said.speed},
+			pyjson.Member{Key: "elapsed_milliseconds", Value: said.elapsed})
+		if said.firstToken != nil {
+			obj = append(obj, pyjson.Member{Key: "first_token_milliseconds", Value: said.firstToken})
+		}
 	}
 	return obj
 }

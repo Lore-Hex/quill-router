@@ -56,11 +56,13 @@ from trusted_router.storage_gcp_settle_outbox import (
     frozen_intent_inputs,
 )
 from trusted_router.storage_models import (
+    SYNTHETIC_APP_NAME,
     AppMarkupPayout,
     CustomModelMarkupPayout,
     GatewayAuthorization,
     SettleOutboxRow,
     UserModelPayout,
+    authorization_is_synthetic,
 )
 from trusted_router.types import SettleOrigin, UsageType
 
@@ -578,6 +580,11 @@ def _frozen_generation(
     provider_slug, provider_name = _frozen_provider(row.model_id, row.selected_endpoint_id)
     if frozen_provider_name is not None:
         provider_name = frozen_provider_name
+    if "elapsed_seconds" in body_dict and authorization_is_synthetic(auth):
+        # As the settle's route has it on the older wire. An async settle that
+        # says nothing of its request (docs/design/async-settle-activity.md) says
+        # nothing of this either, as every node that answers one writes it.
+        body_dict = {**body_dict, "app": SYNTHETIC_APP_NAME}
     _uncached_input, total_input, _cache_read, _cache_creation = normalized_prompt_accounting(
         provider_slug, body, model_id=row.model_id
     )

@@ -295,8 +295,14 @@ The integration must populate requested facts at authorize and observed facts
 from attested adapter execution. No prompt, response text, credentials or
 arbitrary metadata enters this body or the outbox.
 
+One more member may stand beside these five since then: `activity`, which says
+which app and client sent the request, how long it took and how it ended. It
+prices nothing and neither the ticket nor the terminal's hash covers it. Its
+fields, their limits and who may send it are in `async-settle-activity.md`.
+
 Strictly decode the whole outer body (BOM-free UTF-8, no duplicate keys at any
-depth, no floats/bools/strings for integers, no unknown fields). Use #1390's
+depth, no floats/bools/strings for integers, no unknown fields but `activity`,
+which is read as strictly by its own rules). Use #1390's
 supported parsing APIs for each DTO; do not pass the outer object through an
 unsupported Pydantic JSON nesting path that bypasses `strict_json_loads`.
 Verify ticket signature/purpose/issuer/audience/expiry/authority and every
@@ -1155,6 +1161,7 @@ admission rollback, through the same frozen-money apply and resolution helpers.
 |---|---:|---|
 | `async_settle_decide_route` | false | Permit ordinary `decide` ticket issuance and async acceptance; never gates frozen apply. |
 | `async_settle_image_input` | false | Give a chat or responses request a ticket when its `input_modalities` name nothing but text and images; off, any `input_modalities` keep one from it. Read at authorize, and by the edge in its policy. |
+| `async_settle_activity` | false | An answer with a ticket has `settlement_activity: true`, which lets the gateway send `activity` with that settle (`async-settle-activity.md`, "The order"). Read at authorize and at the edge's own request for a ticket. |
 | `settle_outbox_fast_drain_enabled` | false | Select fast pass at the drain entry; required by the callable warm loop. |
 | `settle_outbox_poll_interval_seconds` | 300 | Warm-loop interruptible start-to-start poll interval; unused in legacy mode. |
 | `settle_outbox_health_publish_interval_seconds` | 2 | Fleet publisher cadence; validated positive and at most `CACHE_SECONDS=5`. Fast mode only. |

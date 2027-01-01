@@ -39,6 +39,9 @@ const (
 	// ReasonNotLetIn: the selected endpoint, model or provider was not let in
 	// by the row.
 	ReasonNotLetIn Reason = "not_let_in"
+	// ReasonMonitors: the settle says something of its request, and the row's
+	// tags say that our own monitor made it, whose records are Python's.
+	ReasonMonitors Reason = "monitors"
 	// ReasonNoProviderName: the routing snapshot gave no provider display name.
 	ReasonNoProviderName Reason = "no_provider_name"
 	// ReasonUnrecordable: the settle's charge, usage, route or payload cannot

@@ -894,6 +894,7 @@ def _signed_settle_request(
     streamed: bool,
     rt: Runtime,
     cfg: Settings,
+    activity: dict[str, Any] | None = None,
 ) -> bytes:
     observed = billing.Eligibility(route_type=route_type, streamed=streamed)
     snapshot_hash = billing.canonical_hash(snapshot)
@@ -938,7 +939,17 @@ def _signed_settle_request(
         "observed": observed.model_dump(),
         "terminal": terminal_dict,
     }
+    if activity is not None:
+        body["activity"] = activity
     return json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _said_of(parsed: async_settle_handler.Input) -> dict[str, Any]:
+    """The settle's activity, without what it leaves out."""
+    if parsed.activity is None:
+        return {}
+    said = parsed.activity.model_dump(mode="json", exclude_none=True, exclude={"v", "synthetic"})
+    return {"activity": {member: value for member, value in said.items() if value != []}}
 
 
 def _observed_settle(name: str, trace: dict[str, Any]) -> dict[str, Any]:
@@ -1000,6 +1011,7 @@ def _observed_settle(name: str, trace: dict[str, Any]) -> dict[str, Any]:
         "charge": int(intent_row.actual_cost_micro),
         "payload_hash": intent_row.payload_hash,
         "expires": int(claims.exp),
+        **_said_of(parsed_input),
     }
 
 
@@ -1183,6 +1195,7 @@ def _run_case(
     raw_usage: dict[str, int] | None = None,
     route_type: str = "chat.completions",
     streamed: bool = True,
+    activity: dict[str, Any] | None = None,
     provider_names: dict[str, str] | None = None,
     live_models: dict[str, Model] | None = None,
     live_endpoints: dict[str, ModelEndpoint] | None = None,
@@ -1216,6 +1229,7 @@ def _run_case(
             streamed=streamed,
             rt=rt,
             cfg=cfg,
+            activity=activity,
         )
         if selected_provider is None:
             selected_provider = next(
@@ -2244,6 +2258,65 @@ def _good_cases() -> list[dict[str, Any]]:
     return out
 
 
+def _activity_cases() -> list[dict[str, Any]]:
+    """Settles that say of their request what docs/design/async-settle-activity.md
+    lists, and the rows that both make of it."""
+    least = {"v": 1, "app": "Example App", "finish_reason": "length", "elapsed_ms": 1_234}
+    client = {
+        "v": 1, "source": "stainless", "sdk": "openai-python", "sdk_version": "1.99.0", "lang": "python",
+        "runtime": "cpython/3.12.1", "os": "macos", "arch": "arm64", "timeout_ms": 60_000, "attempt": 2,
+        "prev_outcome": "http_error", "prev_error_class": "read_timeout", "prev_host": "apex",
+        "prev_elapsed_ms": 900, "since_first_ms": 1_500, "stream": True, "failover_used": True,
+    }
+    whole = {
+        **least, "finish_reason": "tool_calls", "first_token_ms": 321, "synthetic": False, "user": "user-7",
+        "session_id": "session-7", "http_referer": "https://app.example/chat?a=1&b=2",
+        "app_categories": ["cli-agent", "chat"], "gateway_request_id": "rlog_0123456789abcdef0123456789abcdef",
+        "client": client,
+    }
+    lowest = {
+        **least, "elapsed_ms": 1, "first_token_ms": 1, "user": "", "session_id": "", "http_referer": "http://a",
+        "app_categories": [],
+        "client": {"attempt": 0, "prev_elapsed_ms": 0, "since_first_ms": 0, "timeout_ms": 1, "stream": False, "failover_used": False},
+    }
+    highest = {
+        **least, "app": "\U0001f600\u00e9\n\"\\" * 24, "finish_reason": "~" * 64, "elapsed_ms": 86_400_000,
+        "first_token_ms": 86_400_000, "user": "\U0001f600" * 256, "session_id": "s" + "\u2028" * 254 + "s",
+        "http_referer": "https://app.example/" + "~" * 2_028, "app_categories": ["a" * 30, "b" * 30],
+    }
+    ends_at_midnight = "2026-10-14T23:59:59.999500Z"
+    snapshot = _billing_snapshot([BASE_ENDPOINT])
+    usage = {"input_tokens": 100, "output_tokens": 50}
+    out: list[dict[str, Any]] = []
+    for name, activity, asked, changes in (
+        ("least", least, {}, {}),
+        ("whole", whole, {}, {}),
+        ("lowest", lowest, {}, {}),
+        ("highest", highest, {}, {}),
+        ("nothing_written", whole, {"raw_usage": {"input_tokens": 100, "output_tokens": 0}}, {}),
+        ("past_midnight", {**whole, "elapsed_ms": 1_001}, {}, {"created_at": ends_at_midnight}),
+        # Past the last time that Python holds the row keeps its own.
+        ("past_all_time", {**least, "elapsed_ms": 86_400_000}, {}, {"created_at": "9999-12-31T12:00:00Z"}),
+        ("not_streaming", whole, {"streamed": False}, {}),
+        ("responses", {**least, "finish_reason": "stop"}, {"route_type": "responses"}, {}),
+        # The authorization keeps its own request id, and the settle's rows have the settle's.
+        ("other_request_id", whole, {}, {"gateway_request_id": "rlog_fedcba9876543210fedcba9876543210"}),
+    ):
+        auth = _auth("gwa-edge-activity-" + name.replace("_", "-"), **changes)
+        out.append(_run_case(
+            f"activity_{name}", db_row=_db_row_from_auth(auth), ticket_auth=auth, snapshot=snapshot,
+            selected_endpoint=ENDPOINT_ID, activity=activity, **{"raw_usage": usage, **asked},
+        ))
+    # A speed whose decimal text needs an exponent.
+    fastest = _auth("gwa-edge-activity-fastest", endpoints=[FREE_ENDPOINT])
+    out.append(_run_case(
+        "activity_fastest", db_row=_db_row_from_auth(fastest), ticket_auth=fastest,
+        snapshot=_billing_snapshot([FREE_ENDPOINT]), selected_endpoint=FREE_ENDPOINT.id,
+        activity={**least, "elapsed_ms": 1}, raw_usage={"input_tokens": 0, "output_tokens": 2**63 - 1},
+    ))
+    return out
+
+
 def _refused_cases() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     std_usage = {
@@ -3148,7 +3221,7 @@ def _refused_cases() -> list[dict[str, Any]]:
 
 def cases() -> list[dict[str, Any]]:
     """Every good and refused edge settle case, in a fixed order."""
-    return [*_good_cases(), *_refused_cases()]
+    return [*_good_cases(), *_activity_cases(), *_refused_cases()]
 
 
 def render() -> str:

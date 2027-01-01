@@ -392,10 +392,17 @@ def snapshot_projection(*, authorization: GatewayAuthorization, snapshot: Billin
         result.update(billing_snapshot=snapshot.model_dump(mode="json"),
                       billing_snapshot_hash=digest, settlement_ticket=ticket,
                       async_eligible=eligible,
-                      settlement_status_url=status_url)
+                      settlement_status_url=status_url, **may_say_activity(settings))
     except Exception:
         return {"async_eligible": False}  # Never invalidate a committed hold.
     return result
+
+
+def may_say_activity(settings: Settings) -> dict[str, bool]:
+    """What an answer with a ticket adds when its settle may have an `activity`
+    (settle_activity.py). It is no part of the ticket: it permits a member of the
+    body and changes nothing that is charged."""
+    return {"settlement_activity": True} if settings.async_settle_activity else {}
 
 
 def sign_ticket(*, authorization_id: str, workspace_id: str, key_hash: str,
@@ -486,7 +493,7 @@ def edge_ticket(*, body: EdgeTicketRequest, settings: Settings, runtime: Runtime
         )
         outcome, reason, eligible_label = "issued", "none", "yes" if eligible else "no"
         return {"async_eligible": eligible, "settlement_ticket": ticket,
-                "settlement_status_url": status_url}
+                "settlement_status_url": status_url, **may_say_activity(settings)}
     except Exception:
         reason = "error"
         return refused

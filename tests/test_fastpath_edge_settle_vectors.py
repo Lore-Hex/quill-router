@@ -183,6 +183,17 @@ REQUIRED_CASES: frozenset[str] = frozenset(
         "refuse_model_not_in_candidates",
         "refuse_endpoint_over_128_chars",
         "refuse_model_over_128_chars",
+        # What a settle says of its request, in the rows made of it.
+        "activity_least",
+        "activity_whole",
+        "activity_lowest",
+        "activity_highest",
+        "activity_nothing_written",
+        "activity_past_midnight",
+        "activity_past_all_time",
+        "activity_not_streaming",
+        "activity_responses", "activity_other_request_id",
+        "activity_fastest",
     }
 )
 

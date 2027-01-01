@@ -102,6 +102,7 @@ type caseSettle struct {
 	Charge          int64                     `json:"charge"`
 	PayloadHash     string                    `json:"payload_hash"`
 	Expires         int64                     `json:"expires"`
+	Activity        map[string]any            `json:"activity"`
 }
 
 type caseExpect struct {
@@ -258,6 +259,7 @@ func (v caseSettle) toSettle() Settle {
 		Charge:          v.Charge,
 		PayloadHash:     v.PayloadHash,
 		Expires:         v.Expires,
+		Activity:        activityOf(v.Activity),
 	}
 }
 
@@ -466,7 +468,7 @@ func TestComposeVectors(t *testing.T) {
 						if readReason != ReasonNone || read == nil {
 							t.Fatalf("unlisted sync case %q refused by Read: reason=%q", c.Name, readReason)
 						}
-						if *read != s {
+						if !reflect.DeepEqual(*read, s) {
 							t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
 						}
 					}
@@ -477,7 +479,7 @@ func TestComposeVectors(t *testing.T) {
 					if readReason != ReasonNone || read == nil {
 						t.Fatalf("Read refused good case: reason=%q", readReason)
 					}
-					if *read != s {
+					if !reflect.DeepEqual(*read, s) {
 						t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
 					}
 				}
@@ -724,7 +726,7 @@ func TestComposeVectors(t *testing.T) {
 					ref.Stage, readReason)
 			}
 			s := c.Settle.toSettle()
-			if *read != s {
+			if !reflect.DeepEqual(*read, s) {
 				t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
 			}
 			ask, reason := Compose(read, row, c.ProviderName)
@@ -1453,7 +1455,7 @@ func TestFullRecordSizeEstimatorVectors(t *testing.T) {
 			if reason != ReasonNone {
 				t.Fatalf("parseOpenMarkedRow failed: %q", reason)
 			}
-			ended := pyjson.ISOFormat(row.CreatedAt.UTC())
+			open, ended := endedWith(&s, row, open)
 			requestID := "req-" + uuid5Hyphenated(row.AuthorizationID)
 			benchID := "bench-" + uuid5Hex(s.GenerationID)
 			gotLen, fits := fullRecordV1EncodedLen(
@@ -1905,5 +1907,44 @@ func TestParseOpenMarkedRowLeasedMessages(t *testing.T) {
 				t.Fatalf("route + settle: got ask=%v reason=%q, want %q", gotAsk, gotReason, ReasonNotAsWritten)
 			}
 		})
+	}
+}
+
+// TestOurMonitorsRowsAreTheRouters: a settle that says something of a request
+// with the monitor's tag goes to the router, which marks its records. Without a
+// word of it the row is made here, as before, and so is one with another tag.
+func TestOurMonitorsRowsAreTheRouters(t *testing.T) {
+	compose := func(name string, says bool) Reason {
+		for _, c := range loadSettleCases(t) {
+			if c.Name != name {
+				continue
+			}
+			s := c.Settle.toSettle()
+			if s.Activity != nil {
+				t.Fatalf("%s says something already", name)
+			}
+			if says {
+				s.Activity = &Activity{App: "Example App", FinishReason: "stop", ElapsedMS: 1}
+			}
+			ask, reason := Compose(&s, c.Row.toSettleRow(t), c.ProviderName)
+			if (ask == nil) != (reason != ReasonNone) {
+				t.Fatalf("%s: ask %v, reason %q", name, ask, reason)
+			}
+			return reason
+		}
+		t.Fatalf("no case %s", name)
+		return ""
+	}
+	for _, v := range []struct {
+		name string
+		says bool
+		want Reason
+	}{
+		{"synthetic_monitoring_tag", false, ReasonNone}, {"synthetic_monitoring_tag", true, ReasonMonitors},
+		{"responses_stream_all_optionals", false, ReasonNone}, {"responses_stream_all_optionals", true, ReasonNone},
+	} {
+		if got := compose(v.name, v.says); got != v.want {
+			t.Errorf("%s, says something %v: %q, want %q", v.name, v.says, got, v.want)
+		}
 	}
 }

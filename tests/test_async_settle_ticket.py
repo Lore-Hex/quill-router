@@ -66,7 +66,8 @@ def runtime():
 
 
 def settings(**kwargs):
-    return Settings(environment='test', **{'async_settle_enabled': True, 'async_settle_protection': True, **kwargs})
+    return Settings(environment='test', **{
+        'async_settle_enabled': True, 'async_settle_protection': True, 'async_settle_activity': False, **kwargs})
 
 
 @pytest.mark.parametrize("decide_enabled", [False, True])

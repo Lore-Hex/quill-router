@@ -567,9 +567,13 @@ func TestTheShadowComparesATicketWantedAnswerWithPythonsAnswerLessItsTicket(t *t
 			eligible != strings.Contains(c.Expect.Response, `"invocation_nonce":`) {
 			t.Fatalf("%s: eligible %v, and the nonce member with it", c.Name, eligible)
 		}
-		r := sh.safeCompare(d, pyAnswer{status: http.StatusOK, body: []byte(c.Expect.Response)}, nil, "")
-		if r.class != ClassAgreeFull || len(r.fields) != 0 || !r.async.pythonAdmitted || r.async.compared != "" {
-			t.Errorf("%s: Python's ticketed 200: %s %v %+v", c.Name, r.class, r.fields, r.async)
+		for name, body := range map[string][]byte{
+			"ticketed 200": []byte(c.Expect.Response), "one that permits an activity": permitting(t, []byte(c.Expect.Response)),
+		} {
+			r := sh.safeCompare(d, pyAnswer{status: http.StatusOK, body: body}, nil, "")
+			if r.class != ClassAgreeFull || len(r.fields) != 0 || !r.async.pythonAdmitted || r.async.compared != "" {
+				t.Errorf("%s: Python's %s: %s %v %+v", c.Name, name, r.class, r.fields, r.async)
+			}
 		}
 		for _, v := range []struct {
 			name   string
@@ -611,6 +615,16 @@ func TestLeasedBytesIsTheOnlyChange(t *testing.T) {
 	got, ok := leasedBytes(ticketed(t, c.Expect.Response))
 	if !ok || string(got) != c.Expect.Response {
 		t.Fatalf("leased bytes %v:\n got %s\nwant %s", ok, got, c.Expect.Response)
+	}
+	if got, ok := leasedBytes(permitting(t, ticketed(t, c.Expect.Response))); !ok || string(got) != c.Expect.Response {
+		t.Fatalf("leased bytes of one that permits an activity %v:\n got %s\nwant %s", ok, got, c.Expect.Response)
+	}
+	// Without a ticket the permission is none of Python's shapes.
+	alone := mutated(t, c.Expect.Response, func(o pyjson.Object) pyjson.Object {
+		return append(o, pyjson.Member{Key: "settlement_activity", Value: true})
+	})
+	if was, is := pythonAsyncMembers([]byte(c.Expect.Response)).shape(), pythonAsyncMembers(alone).shape(); was != gwauth.AsyncSnapshot || is != "other" {
+		t.Fatalf("a permission alone: shape %q, and %q without it", is, was)
 	}
 	// Python's own eligible ticket: the nonce goes with the ticket. One that
 	// is not eligible has no nonce member to take, and a nonce beside
