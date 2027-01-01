@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from scripts.check_price_spike import _load_provider_manifests
-from scripts.pricing import refresh
+from scripts.pricing import base, refresh
 from scripts.pricing.base import (
     ModelPrice,
     PriceTier,
@@ -19,7 +19,7 @@ from scripts.pricing.base import (
     _coerce_to_model_prices,
     normalize_parser_input,
 )
-from scripts.pricing.gemini_prices import current_price_source
+from scripts.pricing.gemini_prices import current_price_source, price_source_before_change
 from scripts.pricing.parsers import gemini as parser
 from scripts.pricing.providers import gemini as provider
 
@@ -225,6 +225,47 @@ def test_embedded_standard_table_only_dates_and_cache() -> None:
         }}
     with pytest.raises(ValueError, match="ambiguous Standard"):
         current_price_source(section + "Standard\n" + table)
+
+
+def test_the_page_states_what_a_model_cost_before_the_last_change_that_has_come() -> None:
+    def rate(before: str, now: str, day: str, next_day: str) -> str:
+        return f"${before} through {day}. ${now} starting {next_day}."
+
+    def section(name: str, *days: str) -> str:
+        rows = [rate("0.75", "1.50", *days), rate("3.75", "7.50", *days), rate("0.075", "0.15", *days)]
+        return f'## {name} {{% id="{name.lower().replace(" ", "-")}" %}}\n' + _tab("Standard", _table(*rows))
+
+    source = (section("Gemini 3.6 Flash", "November 30, 2026", "December 1, 2026")
+              + section("Gemini 3.8 Flash", "December 31, 2026", "January 1, 2027"))
+
+    def before(day: date) -> dict[str, int]:
+        page = price_source_before_change(source, today=day)
+        prices = {} if page is None else _coerce_to_model_prices(parser.parse(normalize_parser_input(page)))[0]
+        return {model: price.prompt_micro_per_m for model, price in (prices or {}).items()}
+
+    assert before(date(2026, 11, 30)) == {}
+    assert before(date(2026, 12, 1)) == before(date(2026, 12, 31)) == {
+        "google/gemini-3.6-flash": 750_000, "google/gemini-3.8-flash": 750_000}
+    assert before(date(2027, 1, 1)) == before(date(2027, 3, 1)) == {
+        "google/gemini-3.6-flash": 1_500_000, "google/gemini-3.8-flash": 750_000}
+
+
+@pytest.mark.parametrize(("day", "announced"), [(date(2026, 12, 31), None), (date(2027, 1, 1), 750_000)])
+def test_the_reader_passes_on_what_its_page_announced(
+    monkeypatch: pytest.MonkeyPatch, day: date, announced: int | None,
+) -> None:
+    dates = "through December 31, 2026. ${} starting January 1, 2027."
+    source = '## Gemini 3.8 Flash {% id="gemini-3.8-flash" %}\n' + _tab("Standard", _table(
+        "$0.75 " + dates.format("1.50"), "$3.75 " + dates.format("7.50"), "$0.075 " + dates.format("0.15")))
+    monkeypatch.setattr(base, "fetch_html", lambda url, extra_headers=None: source)
+    result = base.fetch_provider(
+        slug="gemini", url=provider.URL, expected_models=[], require_runtime_models=False,
+        source_transform=lambda page: current_price_source(page, today=day),
+        source_before_change=lambda page: price_source_before_change(page, today=day),
+    )
+    assert result.source == "deterministic"
+    before = result.announced.get("google/gemini-3.8-flash")
+    assert (before and before.prompt_micro_per_m) == announced
 
 
 def test_embedded_image_and_input_only_standard_tables() -> None:

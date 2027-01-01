@@ -426,6 +426,26 @@ def test_api_unknown_tier_labels_leave_the_model_unpriced() -> None:
     assert "minimax-m3" not in prices and "hy3" in prices
 
 
+def test_api_reads_the_tiers_by_their_labels_in_either_order() -> None:
+    rows = models()
+    _, expected = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    model("minimax-m3", rows)["ModelChargingInfo"].reverse()
+    _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    assert prices == expected
+    assert [(t.max_prompt_tokens, t.prompt_micro_per_m) for t in prices["minimax-m3"].tiers] == [(512_000, 300_000), (None, 600_000)]
+
+
+@pytest.mark.parametrize("names", [
+    ("Input length 512k+", "Input length 512k+"), ("Input length (0, 512k]", "Input length (0, 512k]"), ("512k", "512k+"),
+])
+def test_api_tiers_that_do_not_say_which_prompts_are_short_leave_the_model_unpriced(names: tuple[str, str]) -> None:
+    rows = models()
+    for info, name in zip(model("minimax-m3", rows)["ModelChargingInfo"], names, strict=True):
+        info["Name"] = name
+    _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    assert "minimax-m3" not in prices and "hy3" in prices
+
+
 def test_fetch_paginates_and_reports_only_error_codes() -> None:
     rows = models()
     pages = [rows[:7], rows[7:]]

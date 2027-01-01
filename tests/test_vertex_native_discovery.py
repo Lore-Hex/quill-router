@@ -73,6 +73,19 @@ def test_vertex_current_dates_global_standard_only(day: date, expected: int) -> 
     assert price.prompt_micro_per_m == expected
     assert price.completion_micro_per_m == expected * 5
     assert price.tiers[0].prompt_cached_micro_per_m == expected // 10
+    # From the day of the change on, and for any day after it, the page also states the price before.
+    before = vertex_prices.before_change(html, as_of=day)
+    assert before == ({MODEL: ModelPrice(750_000, 3_750_000, prompt_cached_micro_per_m=75_000)} if day.year == 2027 else {})
+    assert vertex_prices.before_change(html, as_of=date(2027, 3, 1)) == {MODEL: ModelPrice(750_000, 3_750_000, prompt_cached_micro_per_m=75_000)}
+
+
+def test_vertex_page_with_an_undated_price_beside_the_old_one_announces_nothing() -> None:
+    html = _table(
+        _rates("Gemini 3.8 Flash* through December 31, 2026") + _rates("Gemini 3.8 Flash", inp="$1.50", out="$7.50")
+        + _rates("Gemini 3.7 Flash starting January 1, 2027"))
+    day = date(2027, 1, 2)
+    assert vertex_prices.parse(html, as_of=day)[MODEL].prompt_micro_per_m == 1_500_000
+    assert vertex_prices.before_change(html, as_of=day) == {}
 
 
 def test_vertex_tiers_cached_reads_and_audio_not_blended() -> None:

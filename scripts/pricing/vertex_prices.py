@@ -8,7 +8,8 @@ priority, batch, audio, images and cache storage. None are interchangeable.
 from __future__ import annotations
 
 import re
-from datetime import UTC, date, datetime
+from contextlib import suppress
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from bs4 import BeautifulSoup, Tag
@@ -64,6 +65,19 @@ def parse(html: str, *, as_of: date | None = None) -> dict[str, ModelPrice]:
     if not prices:
         raise ValueError("vertex: no standard global Gemini text prices found")
     return prices
+
+
+def before_change(html: str, *, as_of: date | None = None) -> dict[str, ModelPrice]:
+    """The prices on the day before the page's last dated change that has come, if it states one."""
+    today = as_of or datetime.now(UTC).date()
+    labels = (row.find(["th", "td"]) for row in BeautifulSoup(html, "html.parser").find_all("tr"))
+    periods = (_DATE.search(label.get_text(" ", strip=True)) for label in labels if label is not None)
+    starts = {datetime.strptime(period[2], "%B %d, %Y").date()
+              for period in periods if period and period[1].lower() == "starting"}
+    come = [start for start in starts if start <= today]
+    with suppress(ValueError):  # A page that leaves the old rate up beside an undated one states no such price.
+        return _scan(html, as_of=max(come) - timedelta(days=1))[0] if come else {}
+    return {}
 
 
 def cache_write_held(html: str, *, as_of: date | None = None) -> frozenset[str]:

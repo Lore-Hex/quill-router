@@ -19,7 +19,13 @@ publish only while a real rise is being confirmed, and only below 2x the lowest
 price read for it. A lower price of that
 provider for the model on OpenRouter stops it, if the refresh got one from there.
 
-Everything else waits for a person as before: a price read from a web page (a
+A web page confirms a rise only by announcing it: it states the published price
+up to a day that has come, and the new one from then on
+(ProviderPricingResult.announced). A reader that took the wrong column would
+not find the published price there. This needs no three hours. Google's Gemini
+Flash models doubled that way on 2027-01-01, and waited for a person.
+
+Everything else waits for a person as before: another price read from a web page (a
 reader that takes the wrong column takes it every hour), one that depends on
 the prompt's length, one that the reader did not just read (kept from the last
 refresh, guessed, or filled in from OpenRouter), larger rises, falls of 100x or
@@ -56,7 +62,7 @@ from scripts.check_price_spike import (
     rise_ratio,
     route_provider,
 )
-from scripts.pricing.base import ProviderPricingResult
+from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from trusted_router.model_aliases import _OPENROUTER_MODEL_ID_ALIASES, _ROUTER_MODEL_ID_ALIASES
 
 # Refreshes start about an hour apart, some of them early: the fourth reading.
@@ -74,8 +80,8 @@ MICRODOLLARS_PER_M = Decimal(10**12)
 # in a price from its own source code, does not belong here. One that fills some
 # in from a page has to name those models in ProviderPricingResult.page_priced.
 PRICE_FEEDS = frozenset({
-    "abliteration", "aion_labs", "akashml", "baseten", "cerebras", "chutes", "coralbricks", "crusoe", "deepinfra",
-    "doubleword", "engy", "friendli", "gmi", "greenference", "hetzner", "inceptron", "io_net", "jina", "lyber",
+    "abliteration", "aion_labs", "akashml", "atlas_cloud", "baseten", "cerebras", "chutes", "coralbricks", "crusoe",
+    "deepinfra", "doubleword", "engy", "friendli", "gmi", "greenference", "hetzner", "inceptron", "io_net", "jina", "lyber",
     "makora", "morph", "muna", "nebius", "neurometric", "nextbit", "nextbit_eu", "novita", "onton", "particle",
     "pearl", "primalabs", "river", "sail_research", "sambanova", "telnyx", "tinfoil", "together", "venice", "wafer",
     "zero_g",
@@ -125,6 +131,9 @@ class PriceRises:
         base = route.removesuffix(CACHED_SUFFIX)
         model_id = base.partition(" [")[0]
         dim = "input_cache_read" if base != route else dim
+        if (_rates(result.announced.get(model_id)).get(dim), _rates(result.prices.get(model_id)).get(dim)) == (old, new):
+            self.confirmed[change] = "its price page announced the change"
+            return None
         if slug not in PRICE_FEEDS or _just_read(result, model_id).get(dim) != new:
             return "waits for an approval: no price API confirms it"
         listed = self._listed.get((_model(model_id), route_provider(base), dim))
@@ -159,9 +168,14 @@ class PriceRises:
 
 def _just_read(result: ProviderPricingResult, model_id: str) -> dict[str, Decimal]:
     """The rates per token that the provider's API just stated for a model."""
-    price = result.prices.get(model_id)
-    if (result.source != "api" or model_id in result.price_holds or model_id in result.page_priced
-            or price is None or len(price.tiers) != 1):
+    if result.source != "api" or model_id in result.price_holds or model_id in result.page_priced:
+        return {}
+    return _rates(result.prices.get(model_id))
+
+
+def _rates(price: ModelPrice | None) -> dict[str, Decimal]:
+    """A price per token that does not depend on the prompt's length."""
+    if price is None or len(price.tiers) != 1:
         return {}
     tier = price.tiers[0]
     rates = {"prompt": tier.prompt_micro_per_m, "completion": tier.completion_micro_per_m,

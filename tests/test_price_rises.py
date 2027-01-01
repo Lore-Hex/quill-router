@@ -271,6 +271,43 @@ def test_a_kept_a_missing_and_a_tiered_price_were_not_just_read(tmp_path: Path) 
     assert _waits_for_a_person(tmp_path, _read(tiers), _spike())
 
 
+# --- The price page announced it ----------------------------------------------
+
+GEMINI = "google/gemini-3.8-flash"
+GEMINI_ROUTE = f"{GEMINI} [google-ai-studio:google-ai-studio:gemini-3.8-flash]"
+GEMINI_RISES = tuple((route, dim, Decimal(old), Decimal(new)) for route, dim, old, new in (
+    (GEMINI_ROUTE, "prompt", "7.5E-7", "0.0000015"), (GEMINI_ROUTE, "completion", "0.00000375", "0.0000075"),
+    (GEMINI_ROUTE + check_price_spike.CACHED_SUFFIX, "prompt", "7.5E-8", "1.5E-7")))
+INTRODUCTORY, STANDARD = ModelPrice(750_000, 3_750_000, prompt_cached_micro_per_m=75_000), ModelPrice(1_500_000, 7_500_000, prompt_cached_micro_per_m=150_000)
+
+
+def _announced(before: ModelPrice | None, now: ModelPrice = STANDARD) -> ProviderPricingResult:
+    return _read(now, slug="gemini", source="deterministic", model=GEMINI, announced={GEMINI: before} if before else {})
+
+
+def test_a_page_that_states_the_old_price_and_the_new_one_confirms_the_rise_at_once(tmp_path: Path) -> None:
+    rises = PriceRises([], tmp_path, START)
+    assert rises.waits("gemini", _announced(INTRODUCTORY), SpikingRoute(GEMINI_ROUTE, ("a",), GEMINI_RISES)) is None
+    assert set(rises.confirmed) == set(GEMINI_RISES)
+
+
+@pytest.mark.parametrize(("before", "now"), [
+    (None, STANDARD),  # It announced nothing.
+    (STANDARD, STANDARD),  # The change it announced is not this model's.
+    (ModelPrice(700_000, 3_750_000, prompt_cached_micro_per_m=75_000), STANDARD),  # It gives another old price than the published one.
+    (ModelPrice(750_000, 3_750_000), STANDARD),  # It leaves the old price of cached input out.
+    (INTRODUCTORY, ModelPrice(3_000_000, 7_500_000, prompt_cached_micro_per_m=150_000)),  # What this run read is not the rise in question.
+    (ModelPrice(tiers=[PriceTier(200_000, 750_000, 3_750_000, 75_000), PriceTier(None, 1, 1, 1)]), STANDARD),
+])
+def test_a_page_that_does_not_state_both_prices_confirms_nothing(
+    tmp_path: Path, before: ModelPrice | None, now: ModelPrice,
+) -> None:
+    rises = PriceRises([], tmp_path, START)
+    waiting = rises.waits("gemini", _announced(before, now), SpikingRoute(GEMINI_ROUTE, ("a",), GEMINI_RISES))
+    assert waiting is not None and "waits for an approval: no price API confirms it" in " ".join(waiting.reasons)
+    assert set(rises.confirmed) < set(GEMINI_RISES)
+
+
 def test_every_rise_of_a_route_has_to_be_confirmed_and_other_failures_never_are(tmp_path: Path) -> None:
     both = SpikingRoute(ROUTE, ("a", "b"), (*_spike().rises, (ROUTE, "completion", Decimal("1E-7"), Decimal("3E-7"))))
     assert _refreshes(tmp_path, [NEW] * 3) == [False] * 3

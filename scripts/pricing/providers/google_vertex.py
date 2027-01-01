@@ -22,7 +22,7 @@ from scripts.pricing.manifest import (
     models_requiring_canary,
     write_discovered_chat_manifest,
 )
-from scripts.pricing.vertex_prices import cache_write_held, parse
+from scripts.pricing.vertex_prices import before_change, cache_write_held, parse
 from trusted_router import catalog, refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.provider_manifest_policy import RETIREMENT_PAGE
@@ -324,6 +324,7 @@ def fetch() -> ProviderPricingResult:
         prices=priced,
         source="api",
         fetched_url=URL,
+        announced=before_change(html),
         price_index_model_ids=frozenset(
             mid for mid in candidates if rows[mid].get("routable") is not False
         ),

@@ -64,6 +64,14 @@ def standard_document(source: str) -> str:
     return pricing_document(source)
 
 
+def price_source_before_change(source: str, *, today: date | None = None) -> str | None:
+    """The page as it read on the day before its last dated change that has come, if it states one."""
+    today = today or datetime.now(UTC).date()
+    starts = {datetime.strptime(match[4], "%B %d, %Y").date() for match in _SCHEDULE.finditer(standard_document(source))}
+    come = [start for start in starts if start <= today]
+    return current_price_source(source, today=max(come) - timedelta(days=1)) if come else None
+
+
 def current_price_source(source: str, *, today: date | None = None) -> str:
     """Resolve adjacent dated rates; malformed schedules remain rejected by the parser."""
     today = today or datetime.now(UTC).date()

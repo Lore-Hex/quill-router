@@ -50,6 +50,7 @@ PAGE_LIMIT = 100
 MAX_PAGES = 20
 # Tencent notice 101622: from Nov 24, billing tiers (not model limits) use SI units.
 PRICE_TIER_K = 1_000
+_FROM_ZERO = re.compile(r"[\[(]\s*0\s*[kK]?\s*,")
 
 # Byte-for-byte the official tencentcloud-sdk-python-common signing.
 _SIGNED_HEADERS = "content-type;host"
@@ -349,13 +350,19 @@ def model_price(model: Mapping[str, Any], *, scheduled: bool) -> ModelPrice | No
         tier = _tier(infos[0], scheduled=scheduled, max_prompt_tokens=None)
         return None if tier is None else ModelPrice(tiers=[tier])
     if len(infos) == 2 and all(info.get("Type") == "Tiered" for info in infos) and not scheduled:
-        # e.g. "Input length (0, 512k]" then "Input length 512k+": the first
-        # block's upper bound must be the only size the second names.
-        low_bounds, high_bounds = _tier_bounds(infos[0].get("Name")), _tier_bounds(infos[1].get("Name"))
+        # "Input length (0, 512k]" and "Input length 512k+", in either order:
+        # the one from 0 is for short prompts, and its upper bound must be the
+        # only size the other names.
+        log.info("pricing.tiers slug=tencent model=%s names=%s", model.get("ModelId"), [i.get("Name") for i in infos])
+        short = [info for info in infos if _FROM_ZERO.search(str(info.get("Name") or ""))]
+        if len(short) != 1:
+            return None
+        long = infos[1 - infos.index(short[0])]
+        low_bounds, high_bounds = _tier_bounds(short[0].get("Name")), _tier_bounds(long.get("Name"))
         if not low_bounds or set(high_bounds) != {max(low_bounds)}:
             return None
-        low = _tier(infos[0], scheduled=False, max_prompt_tokens=max(low_bounds))
-        high = _tier(infos[1], scheduled=False, max_prompt_tokens=None)
+        low = _tier(short[0], scheduled=False, max_prompt_tokens=max(low_bounds))
+        high = _tier(long, scheduled=False, max_prompt_tokens=None)
         return None if low is None or high is None else ModelPrice(tiers=[low, high])
     return None
 

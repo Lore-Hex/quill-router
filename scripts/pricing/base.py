@@ -282,6 +282,9 @@ class ProviderPricingResult:
     broken_promises: frozenset[str] = frozenset()
     # Models whose price a reader of a price API took from a web page this time.
     page_priced: frozenset[str] = frozenset()
+    # What the same page says each model cost up to the day before its last
+    # announced price change that has come. Empty without one.
+    announced: dict[str, ModelPrice] = field(default_factory=dict)
 
 
 def read_stale_provider_manifest(
@@ -1699,6 +1702,7 @@ def fetch_provider(
     require_runtime_models: bool = True,
     extra_headers: dict[str, str] | None = None,
     source_transform: Callable[[str], str] | None = None,
+    source_before_change: Callable[[str], str | None] | None = None,
 ) -> ProviderPricingResult:
     """Fetch one provider's prices via the deterministic parser, with
     LLM self-heal as fallback.
@@ -1710,6 +1714,9 @@ def fetch_provider(
     ``require_runtime_models=False`` lets an adapter isolate unpriced launch
     hints from third-party discovery. Explicit ``required_models`` and all
     price validation still apply; the adapter must keep unpriced models dark.
+
+    ``source_before_change`` gives the page as it read before its last announced
+    price change, for ``ProviderPricingResult.announced``.
 
     Steps:
       1. fetch_html(url, extra_headers=...)
@@ -1771,11 +1778,14 @@ def fetch_provider(
             required_models=strict_models,
         )
     if not errors:
+        before = source_before_change(raw_html) if source_before_change else None
+        announced = None if before is None else _coerce_to_model_prices(parse_fn(normalize_parser_input(before)))[0]
         return ProviderPricingResult(
             slug=slug,
             prices=prices or {},
             source="deterministic",
             fetched_url=url,
+            announced=announced or {},
             notes=(
                 ["applied approved price aliases: " + ", ".join(applied_price_aliases)]
                 if applied_price_aliases
