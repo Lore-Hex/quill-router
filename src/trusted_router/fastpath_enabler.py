@@ -19,7 +19,10 @@ The enabler never writes the hold table. Its enable writes the switch row
 only (the fixture's ``enable`` less its hold removal, which it never needs: it
 enables only a workspace with no hold, read in the same transaction), and its
 disable is the fixture's ``disable_unheld`` (``disable_unheld`` here, a function
-of its own, never a flag on a common one). The writes are
+of its own, never a flag on a common one). A workspace that leaves for its
+balance or its rank alone is let go (``let_go``): the switch off and no lease
+revoked, so its leases admit nothing more and the streams open under them run
+to their end. The writes are
 ``fastpath/testdata/switch_statements_v1.json``, the fixture Go's
 ``Store.SetWorkspace`` executes, carried in the package as
 ``data/fastpath_switch_statements_v1.json`` (the image holds ``src`` alone);
@@ -93,6 +96,9 @@ GUARDED = ("credit_rows", "debt_rules", "tier", "balance", "bypass", "deleted", 
            "monitor_key")
 PRECEDENCE = UNCAPPED + WHOLE + GUARDED
 RANK = "rank"
+# A workspace that leaves for these alone did nothing wrong, and nothing of
+# what it has open needs stopping: it is let go, its leases not revoked.
+LET_GO = (["balance"], [RANK])
 
 # The snapshot's reads, each at the snapshot's timestamp and LOW priority.
 # The workspaces, the overrides and the entities are read as the tier job
@@ -176,10 +182,11 @@ def _writes_hold_table(op: Mapping[str, Any]) -> bool:
 
 
 def enabler_operations(path: Path = FIXTURE) -> dict[str, dict[str, Any]]:
-    """The enabler's two writes from the fixture: ``enable``, the fixture's
+    """The enabler's three writes from the fixture: ``enable``, the fixture's
     less its statements on the hold table (its hold removal, which deletes
-    nothing for a workspace the transaction found unheld), and
-    ``disable_unheld`` as it is. Refused if either still writes the hold
+    nothing for a workspace the transaction found unheld),
+    ``disable_unheld`` as it is, and ``let_go``, that one's switch row without
+    its statements, which revoke. Refused if any still writes the hold
     table, so a fixture change that would make the enabler hold or unhold
     anything fails here, not in production."""
     operations = load_switch_operations(path)
@@ -190,6 +197,7 @@ def enabler_operations(path: Path = FIXTURE) -> dict[str, dict[str, Any]]:
         "enable": {"mutations": enable["mutations"],
                    "statements": [s for s in enable["statements"] if not _names_hold_table(s["sql"])]},
         "disable_unheld": operations["disable_unheld"],
+        "let_go": {"mutations": operations["disable_unheld"]["mutations"], "statements": []},
     }
     for name, op in ours.items():
         if _writes_hold_table(op):
@@ -247,6 +255,16 @@ def disable_unheld(transaction: Any, workspace_id: str, operations: Mapping[str,
     switch off and the workspace's open leases revoked, with no hold, so a
     workspace that becomes eligible again joins again."""
     return _apply(transaction, operations["disable_unheld"], {"workspace": workspace_id}, param_types=param_types,
+                  commit_timestamp=commit_timestamp)
+
+
+def let_go(transaction: Any, workspace_id: str, operations: Mapping[str, Any], *, param_types: Any,
+           commit_timestamp: Any) -> dict[str, int]:
+    """The switch off and nothing else. The owner of an open lease closes it
+    to admission once its copy of the switch says off, and serves and renews it
+    until its last hold ends (owner.Renew). An owner from before that renewed
+    no lease of a workspace off, whether it was revoked or not."""
+    return _apply(transaction, operations["let_go"], {"workspace": workspace_id}, param_types=param_types,
                   commit_timestamp=commit_timestamp)
 
 
@@ -523,6 +541,7 @@ class Plan:
 
     enables: list[str] = field(default_factory=list)
     disables: list[tuple[str, str]] = field(default_factory=list)  # (workspace, cause)
+    let_go: frozenset[str] = frozenset()  # those of disables whose leases are not revoked
     report: dict[str, Any] = field(default_factory=dict)
     lists: dict[str, list[str]] = field(default_factory=dict)
     mass_disable: bool = False
@@ -667,7 +686,8 @@ def plan(snapshot: Snapshot, config: EnablerConfig, *, now: datetime) -> Plan:
         # them on the exclude list (section 4(c)) from a dry-run's log.
         "probes": [f"{w}:{r}" for w, r in sorted(snapshot.probes.items())],
     }
-    return Plan(enables=enables, disables=disables, report=report, lists=lists,
+    letting = frozenset(w for w, _ in disables if (causes_of[w] or [RANK]) in LET_GO)
+    return Plan(enables=enables, disables=disables, let_go=letting, report=report, lists=lists,
                 mass_disable=mass_disable, trust_stale=trust_stale)
 
 
@@ -755,18 +775,19 @@ def write_enable(database: Any, param_types: Any, workspace_id: str, *, included
     return _run_write(database, tx, "tr_fastpath_enabler_enable")
 
 
-def write_disable(database: Any, param_types: Any, workspace_id: str, *,
+def write_disable(database: Any, param_types: Any, workspace_id: str, *, letting_go: bool,
                   operations: Mapping[str, Any], commit_timestamp: Any) -> Outcome:
     """One disable, its own transaction: the guard rows and the switch row,
-    then the fixture's disable_unheld. No hold is written."""
+    then the fixture's disable_unheld, or let_go. No hold is written."""
     def tx(transaction: Any) -> Outcome:
         stop = _guard_stop(_guard(transaction, param_types, workspace_id))
         if stop is not None:
             return Outcome(stop)
         if not _switch_enabled(transaction, param_types, workspace_id):
             return Outcome("already")
-        counts = disable_unheld(transaction, workspace_id, operations, param_types=param_types,
-                                commit_timestamp=commit_timestamp)
+        write = let_go if letting_go else disable_unheld
+        counts = write(transaction, workspace_id, operations, param_types=param_types,
+                       commit_timestamp=commit_timestamp)
         return Outcome("disabled", revoked=int(counts.get("revoked_leases", 0)))
 
     return _run_write(database, tx, "tr_fastpath_enabler_disable")
@@ -814,14 +835,16 @@ def run(database: Any, param_types: Any, config: EnablerConfig, *, probe_hashes:
     if config.mode == "apply":
         written: Counter[str] = Counter()
         commits: list[str] = []
-        revoked = 0
+        revoked = gone = 0
         stopped = None
         try:
             for workspace, _cause in decided.disables:
-                outcome = write_disable(database, param_types, workspace, operations=ops,
+                letting_go = workspace in decided.let_go
+                outcome = write_disable(database, param_types, workspace, letting_go=letting_go, operations=ops,
                                         commit_timestamp=commit_timestamp)
                 written[outcome.result] += 1
                 revoked += outcome.revoked
+                gone += letting_go and outcome.result == "disabled"
                 if outcome.committed is not None:
                     commits.append(_stamp(outcome.committed))
                 if outcome.result in STOPS:
@@ -846,6 +869,7 @@ def run(database: Any, param_types: Any, config: EnablerConfig, *, probe_hashes:
         finally:
             report["writes"] = dict(sorted(written.items()))
             report["revoked_leases"] = revoked
+            report["let_go"] = gone
             report["stopped"] = stopped
             report["commit_times"] = commits
             if "failed" in report:

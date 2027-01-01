@@ -655,6 +655,22 @@ hold whether or not it knows about holds. The enabler does not wait for a
 disabled workspace to drain: W2's `fastpathctl status` and the fleet audit
 (§7) see that.
 
+**A workspace that leaves for its balance or its rank alone is let go, not
+stopped.** It did nothing wrong, and a lease that takes no renewal ends the
+streams open under it within the expiry window, each charged for what it had
+sent. So for these two causes, with no other beside them, the enabler writes
+the switch row of `disable_unheld` and not its revocation (`let_go`). An
+owner closes each lease of a workspace that is off to admission at once,
+also when the switch comes on again, and goes on renewing it until the last
+hold open under it ends; then the lease ends by its final checkpoint, as at
+the end of its life. The money is the same either way: the lease reserved it
+when it was granted, and a closed lease admits nothing more. Where the lease
+was revoked, its renewal is refused, and the owner serves its holds until its
+cutoff. Every other cause still revokes, and so does every stop that is not
+the enabler's. `let_go` in the report counts these beside `revoked_leases`.
+A node from before this change renews no lease of a workspace that is off,
+revoked or not, so until every node has it the streams still end.
+
 ### 5.6 Holds and pausing
 
 The kill path is robust by construction, not by inference: every stop
@@ -1566,7 +1582,8 @@ step.
    workspace off, and a `pause` committed between the run's read and a
    disable stops that disable; nothing written without `#armed`; no code
    path of the enabler writing the hold table, its disable going through
-   `disable_unheld` and leaving no hold row; `unheld_disabled` counting
+   `disable_unheld`, or `let_go` for a balance or a rank alone (§5.5), and
+   leaving no hold row; `unheld_disabled` counting
    every unheld disabled row whatever its rank; a stale or absent watermark
    freezing that workspace's enable and no disable, an override still
    enabled; dry-run writing nothing; the credit recheck refusing an enable

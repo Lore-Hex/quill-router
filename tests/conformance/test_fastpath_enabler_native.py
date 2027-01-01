@@ -57,13 +57,13 @@ def database(request, native_emulator_resources):
 
 
 def _seed(database: Any, workspace: str, *, enabled: bool | None = None, tier: int = 3,
-          leases: int = 0) -> None:
+          leases: int = 0, credits: int = 1_000_000_000) -> None:
     now = datetime.now(UTC)
     with database.batch() as batch:
         batch.insert("tr_credit_balance",
                      columns=("workspace_id", "shard", "total_credits", "total_usage", "reserved", "trust_tier",
                               "trust_reconciled_through", "in_debt"),
-                     values=[(workspace, 0, 1_000_000_000, 0, 0, tier, now, False)])
+                     values=[(workspace, 0, credits, 0, 0, tier, now, False)])
         batch.insert("tr_entities", columns=("kind", "id", "body", "updated_at"),
                      values=[("workspace", workspace, json.dumps({"id": workspace}), COMMIT_TIMESTAMP)])
         if enabled is not None:
@@ -150,6 +150,13 @@ def test_nothing_is_written_without_the_arm_and_the_writes_hold_nothing(database
     assert _switch(database) == {"ws-synthetic-join": True, "ws-synthetic-leave": False}
     assert _holds(database) == {fe.ARMED_ROW: "armed"}
     assert _rows(database, "SELECT COUNT(*) FROM tr_lease WHERE revoked") == [(2,)]
+    # One that leaves for its balance alone keeps its leases, unrevoked.
+    _seed(database, "ws-synthetic-spent", enabled=True, leases=1, credits=39_999_999)
+    spent = fe.run(database, pt, CONFIG, commit_timestamp=COMMIT_TIMESTAMP).report
+    assert spent["writes"] == {"disabled": 1} and (spent["let_go"], spent["revoked_leases"]) == (1, 0)
+    assert _switch(database)["ws-synthetic-spent"] is False
+    assert _rows(database, "SELECT workspace_id, COUNT(*) FROM tr_lease WHERE NOT revoked GROUP BY workspace_id") == [
+        ("ws-synthetic-spent", 1)]
     # Each row's changed_at is its write's commit timestamp, as the report has it.
     changed = {fe._stamp(at) for _, _, at in _rows(database, fe.ENABLER_SWITCH_SQL)}
     assert set(report["commit_times"]) <= changed and len(report["commit_times"]) == 2

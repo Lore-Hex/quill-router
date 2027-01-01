@@ -63,6 +63,11 @@ Then the switch:
 fastpathctl -database projects/P/instances/I/databases/D disable WORKSPACE
 ```
 
+Run it also for a workspace that `status` already shows off: the enabler lets
+a workspace go for its balance or its rank without revoking its leases, which
+are then renewed until the streams open under them end, and it writes no
+hold.
+
 In one transaction the switch turns off, every open lease of the
 workspace is revoked, and the workspace is held, reason `operator`
 (`docs/design/fast-admission-widening.md` §5.6), so the enabler never

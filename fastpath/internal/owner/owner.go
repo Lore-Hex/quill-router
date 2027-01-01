@@ -64,7 +64,8 @@ type Config struct {
 	// owner admits for a workspace only while it says the workspace is
 	// enabled, asked as the hold is made, so a request that stalls past the
 	// switch turning off makes no hold, and it asks for no lease for one
-	// that is not.
+	// that is not. A lease it has for one is closed to admission and serves
+	// its holds to their end, renewed while Spanner renews it (Renew).
 	Enabled func(workspace string) bool
 
 	// Spanner is the store an owner renews its leases in and writes their
@@ -520,6 +521,10 @@ type Lease struct {
 	closing  bool
 	final    *sent
 	stored   int64
+	// unrenewed is set once Spanner refused the lease a renewal while its
+	// workspace was off: the stop that turned the switch off revoked it. The
+	// owner asks for none again, and serves the lease's holds until its cutoff.
+	unrenewed bool
 	// shard is the shard whose leases it is among, if any; takenAt and
 	// lastAdmit are when it was taken and last admitted a hold.
 	shard     *shard

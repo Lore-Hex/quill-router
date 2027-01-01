@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,6 +78,8 @@ type fakeSpanner struct {
 	debtReturn   chan struct{}
 	debtLate     bool
 	failRenewals bool
+	// onRenew, when set, runs as a renewal arrives, before its answer.
+	onRenew func()
 }
 
 func (f *fakeSpanner) Grant(ctx context.Context, req store.GrantRequest) (store.GrantResult, error) {
@@ -185,6 +188,9 @@ func (f *fakeSpanner) ReadHoldDrainRows(ctx context.Context, ref store.LeaseRef,
 func (f *fakeSpanner) Renew(ctx context.Context, owner store.Owner, refs []store.LeaseRef) ([]store.RenewResult, time.Time, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.onRenew != nil {
+		f.onRenew()
+	}
 	if f.failRenewals {
 		return nil, time.Time{}, errors.New("unavailable")
 	}
@@ -653,47 +659,132 @@ func TestALeaseWhosePublishesFailIsNotRenewed(t *testing.T) {
 	}
 }
 
-// TestAWorkspaceOffsLeaseIsNotRenewed: while the switch does not enable the
-// lease's workspace, as when the node's copy of it has aged out, the owner
-// leaves the lease out of its renewal rounds and closes it, serving its
-// hold; on again, the lease admits nothing, though no renewal has told the
-// owner whether it was revoked meanwhile, and it is renewed again; off past
-// the cutoff, it is let go.
-func TestAWorkspaceOffsLeaseIsNotRenewed(t *testing.T) {
+// TestAWorkspaceOffsLeaseServesItsStreamToTheEnd: once the switch no longer
+// enables the lease's workspace, the lease admits nothing more, even with the
+// workspace on again, and the owner renews it round after round, so a stream
+// open under it beats and settles long after the expiry that the lease had
+// then. With its last hold decided the lease ends by its final checkpoint.
+func TestAWorkspaceOffsLeaseServesItsStreamToTheEnd(t *testing.T) {
 	var off atomic.Bool
 	f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Enabled = func(string) bool { return !off.Load() } })
 	ctx := context.Background()
-	f.admit(t, 100, false) // a hold, so the closed lease is not finished at once
+	s := f.admit(t, 100, true)
+	had := f.lease.expiry
 	off.Store(true)
-	if err := f.owner.Renew(ctx); err != nil {
-		t.Fatal(err)
+	for n := int64(1); n <= 5; n++ {
+		sp.mu.Lock()
+		sp.expiry = f.clock.Now().Add(time.Minute)
+		sp.mu.Unlock()
+		if err := f.owner.Renew(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if rounds, _, _, _ := sp.state(); len(rounds) != int(n) || !slices.Equal(rounds[n-1], []string{"lease-1"}) {
+			t.Fatalf("round %d of a lease whose workspace is off: %v", n, rounds)
+		}
+		f.clock.advance(25 * time.Second)
+		if _, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: n, Hash: sum("h" + strconv.FormatInt(n, 10)), Usage: n,
+			Running: n, Basis: []byte("terms"), EchoGranted: n > 1}); err != nil {
+			t.Fatalf("heartbeat %d of a stream whose workspace is off: %v", n, err)
+		}
 	}
-	if rounds, _, _, _ := sp.state(); len(rounds) != 0 {
-		t.Fatalf("a lease of a workspace off was renewed: %v", rounds)
-	}
-	if _, held := f.owner.Lease("lease-1"); !held {
-		t.Fatal("let go within its cutoff")
+	if !f.clock.Now().After(had) {
+		t.Fatalf("the stream did not outlive the lease's expiry of then, %v", had)
 	}
 	off.Store(false)
 	if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
-		t.Fatalf("a lease seen off admits once the switch is on again, before any renewal: %v", err)
+		t.Fatalf("a lease seen off admits once the switch is on again: %v", err)
+	}
+	off.Store(true)
+	if _, err := f.lease.Settle(ctx, s, 50, sum("s")); err != nil {
+		t.Fatalf("the settle of a stream whose workspace is off: %v", err)
 	}
 	if err := f.owner.Renew(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if rounds, _, _, _ := sp.state(); len(rounds) != 1 || !slices.Equal(rounds[0], []string{"lease-1"}) {
-		t.Fatalf("the lease once on again: %v", rounds)
+	waitFor(t, "the lease's end", func() bool { _, held := f.owner.Lease("lease-1"); return !held })
+	if r := f.lastRecord(t); r.Checkpoint == nil || !r.Checkpoint.Final || r.Checkpoint.Consumed != 50 {
+		t.Fatalf("the lease's last record: %+v", r)
 	}
+	if _, _, _, drained := sp.state(); !slices.Equal(drained, []string{"lease-1"}) {
+		t.Fatalf("leases marked draining: %v", drained)
+	}
+}
+
+// TestAWorkspaceOffsRevokedLeaseServesToItsCutoff: a stop revokes the
+// workspace's leases with its switch, so a lease whose workspace is off is
+// refused its renewal. It is not let go at once: it serves its holds until the
+// cutoff that it has, no renewal is asked for it again, with the workspace on
+// again either, and past the cutoff it is let go.
+func TestAWorkspaceOffsRevokedLeaseServesToItsCutoff(t *testing.T) {
+	var off atomic.Bool
+	f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Enabled = func(string) bool { return !off.Load() } })
+	ctx := context.Background()
+	a, s := f.admit(t, 100, false), f.admit(t, 100, true)
 	off.Store(true)
-	f.clock.advance(10 * time.Minute)
+	sp.mu.Lock()
+	sp.refuse["lease-1"] = true
+	sp.mu.Unlock()
+	round := func(when string, held bool) {
+		t.Helper()
+		if err := f.owner.Renew(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if rounds, _, _, _ := sp.state(); len(rounds) != 1 {
+			t.Fatalf("%s: renewals asked for a lease refused one: %v", when, rounds)
+		}
+		if _, got := f.owner.Lease("lease-1"); got != held {
+			t.Fatalf("%s: held %v, want %v", when, got, held)
+		}
+	}
+	round("refused", true)
+	if _, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
+		Basis: []byte("terms")}); err != nil {
+		t.Fatalf("a heartbeat before the cutoff: %v", err)
+	}
+	if _, err := f.lease.Settle(ctx, a, 10, sum("a")); err != nil {
+		t.Fatalf("a settle before the cutoff: %v", err)
+	}
+	round("still off", true)
+	off.Store(false)
+	round("on again", true)
+	if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
+		t.Fatalf("a revoked lease admits once the switch is on again: %v", err)
+	}
+	f.clock.advance(time.Minute - 2*time.Second - time.Nanosecond) // the fixture's expiry less its skew
+	round("just before its cutoff", true)
+	f.clock.advance(time.Nanosecond)
+	round("at its cutoff", false)
+	if _, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2,
+		EchoGranted: true}); !errors.Is(err, ErrRetry) {
+		t.Fatalf("a heartbeat past the cutoff: %v", err)
+	}
+}
+
+// TestAStopDuringARenewalClosesTheLease: a stop that turns the switch off and
+// revokes the lease while a renewal is on its way, after the round looked at
+// the switch, closes the lease as well: on again before the next round, the
+// workspace is admitted nothing more under it, and its hold is still served.
+func TestAStopDuringARenewalClosesTheLease(t *testing.T) {
+	var off atomic.Bool
+	f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Enabled = func(string) bool { return !off.Load() } })
+	ctx := context.Background()
+	a := f.admit(t, 100, false)
+	sp.mu.Lock()
+	sp.refuse["lease-1"] = true
+	sp.onRenew = func() { off.Store(true) }
+	sp.mu.Unlock()
 	if err := f.owner.Renew(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if rounds, _, _, _ := sp.state(); len(rounds) != 1 {
-		t.Fatalf("a lease of a workspace off was renewed past its cutoff: %v", rounds)
+		t.Fatalf("renewals asked for: %v", rounds)
 	}
-	if _, held := f.owner.Lease("lease-1"); held {
-		t.Fatal("a lease of a workspace off, past its cutoff, is still held")
+	off.Store(false)
+	if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
+		t.Fatalf("a lease revoked during its renewal admits: %v", err)
+	}
+	if _, err := f.lease.Settle(ctx, a, 10, sum("a")); err != nil {
+		t.Fatalf("a settle before the cutoff: %v", err)
 	}
 }
 

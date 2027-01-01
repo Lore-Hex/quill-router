@@ -83,7 +83,9 @@ def test_the_package_carries_the_go_fixture_byte_for_byte() -> None:
 def test_the_enablers_writes_are_the_fixtures_less_any_hold() -> None:
     fixture = fe.load_switch_operations()
     ours = fe.enabler_operations()
+    assert set(ours) == {"enable", "disable_unheld", "let_go"}
     assert ours["disable_unheld"] == fixture["disable_unheld"]
+    assert ours["let_go"] == {"mutations": fixture["disable_unheld"]["mutations"], "statements": []}
     assert ours["enable"]["mutations"] == fixture["enable"]["mutations"]
     removed = [s for s in fixture["enable"]["statements"] if s not in ours["enable"]["statements"]]
     assert [s["counts"] for s in removed] == ["holds_removed"]
@@ -132,6 +134,49 @@ def test_the_writes_execute_the_fixtures_mutations_and_statements() -> None:
     assert ("tr_lease", "ws-synthetic-off") in db.writes and result.report["revoked_leases"] == 3
     # The switch row's changed_at is the transaction's commit timestamp.
     assert db.switch["ws-synthetic-on"][1] in {fe.datetime.fromisoformat(t) for t in result.report["commit_times"]}
+
+
+@pytest.mark.parametrize(("cause", "credit", "override", "let_go"), [
+    ("balance", {"credits": 39_999_999}, None, True),
+    ("rank", {}, None, True),
+    # The balance beside another cause, whichever is named first.
+    ("balance", {"credits": 39_999_999}, (3, True), False),
+    ("tier", {"credits": 39_999_999, "tier": 2}, None, False),
+    ("bypass", {}, (3, True), False),
+    ("latched", {"latched_at": T0}, None, False),
+])
+def test_only_a_workspace_that_leaves_for_its_balance_or_rank_keeps_its_leases(
+    cause: str, credit: dict[str, Any], override: tuple[int, bool] | None, let_go: bool,
+) -> None:
+    """A workspace whose balance fell, or that others outranked, is let go:
+    its switch goes off and no lease of it is revoked, so the streams open
+    under them run to their end. Every other cause revokes them with the
+    switch, also when the balance is low beside it."""
+    db = _armed()
+    config = dataclasses.replace(BASE, max_rank=1)
+    for n in range(8):  # more than the rank's margin above it
+        _seed(db, f"ws-synthetic-larger-{n}", usage=1_000 + n)
+    _seed(db, "ws-synthetic-leaves", enabled=True, override=override, **credit)
+    db.open_leases["ws-synthetic-leaves"] = 2
+    result = _run(db, config)
+    assert result.plan is not None and result.plan.disables == [("ws-synthetic-leaves", cause)]
+    assert db.switch["ws-synthetic-leaves"][0] is False and _hold_writes(db) == []
+    revoked = ("tr_lease", "ws-synthetic-leaves") in db.writes
+    told = {name: result.report[name] for name in ("let_go", "revoked_leases")}
+    assert (revoked, told) == ((False, {"let_go": 1, "revoked_leases": 0}) if let_go
+                               else (True, {"let_go": 0, "revoked_leases": 2}))
+    assert result.report["writes"]["disabled"] == 1
+
+
+def test_a_workspace_not_let_go_after_all_is_not_counted_as_let_go() -> None:
+    """The fleet hold that lands between the snapshot and the write stops the
+    write, and the report says that nothing was let go."""
+    db = _armed()
+    _seed(db, "ws-synthetic-leaves", enabled=True, credits=39_999_999)
+    db.before_transaction.append(lambda db: db.holds.__setitem__(fe.FLEET_HOLD, ("kill", T0)))
+    report = _run(db).report
+    assert report["writes"] == {"fleet": 1} and report["let_go"] == 0
+    assert db.switch["ws-synthetic-leaves"][0] is True
 
 
 def test_the_snapshot_reads_as_the_tier_job_reads() -> None:
