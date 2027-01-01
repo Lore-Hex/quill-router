@@ -93,7 +93,8 @@ allow-list:
 fastpathctl -database projects/P/instances/I/databases/D disable-all
 ```
 
-It turns every enabled workspace off and revokes every open lease, in one
+It turns every enabled workspace off and revokes every open lease, also one
+of a workspace that was off already, in one
 transaction, and in the same one writes the fleet hold `*`, so the enabler
 writes nothing while it stands, and a kill row whose time is the `at` it
 prints, which every row it turned off keeps as its `changed_at`. The rest
@@ -201,8 +202,12 @@ other exit means the check did not finish, and says why.
 
 ## 4. Only then stop nodes
 
-Once every enabled workspace has been turned off and checked done, the nodes
-may stop, but only after the enclave's authorize route no longer sends
+Once every enabled workspace has been turned off, and every workspace that has
+a row in `tr_fastpath_workspace` has been checked done, also one that was off
+already, the nodes may stop: one that the enabler let go for its balance or
+its rank can still have a lease, and with it a reservation, that only running
+nodes end. If the check of such a one names an open lease, `disable` it too.
+They may stop only after the enclave's authorize route no longer sends
 through them. A workspace's switch does not move that route: at
 `fastpath_edge_route_weight` 100 (`infra/fastpath_edge_backend.tf`) every
 authorize, the pilot's and everyone else's, reaches the control plane

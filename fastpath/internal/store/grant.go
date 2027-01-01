@@ -260,7 +260,7 @@ func readGranted(ctx context.Context, txn *spanner.ReadWriteTransaction, req Gra
 		shard != req.WorkspaceShard || ksv != req.KeyStatusVersion {
 		return &GrantResult{Refused: RefusedLeaseID}, nil
 	}
-	// A retry finds its lease revoked, its workspace turned off since, or
+	// A retry finds its lease revoked, by a stop of its workspace since, or
 	// no longer open: the owner must not take it up to admit under, so it is
 	// refused, and the lease expires, drains and closes by itself.
 	if revoked || state != "open" {

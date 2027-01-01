@@ -22,7 +22,9 @@ disable is the fixture's ``disable_unheld`` (``disable_unheld`` here, a function
 of its own, never a flag on a common one). A workspace that leaves for its
 balance or its rank alone is let go (``let_go``): the switch off and no lease
 revoked, so its leases admit nothing more and the streams open under them run
-to their end. The writes are
+to their end. One let go that gets another cause while it still has such a lease
+is disabled like any other: its leases are revoked, and its switch row is left
+as it is. The writes are
 ``fastpath/testdata/switch_statements_v1.json``, the fixture Go's
 ``Store.SetWorkspace`` executes, carried in the package as
 ``data/fastpath_switch_statements_v1.json`` (the image holds ``src`` alone);
@@ -125,6 +127,11 @@ ENABLER_CREDIT_ROWS_SQL = (
     "SELECT shard, trust_tier, trust_latched_at, trust_override_tier, billing_pause_causes, in_debt, "
     "total_credits, total_usage, reserved, trust_reconciled_through FROM tr_credit_balance "
     "WHERE workspace_id = @workspace ORDER BY shard"
+)
+# Of the snapshot too: the workspaces with a lease that still takes renewals, through the index of
+# leases by state: as many rows as the fleet has open leases.
+ENABLER_LEASED_SQL = (
+    "SELECT DISTINCT workspace_id FROM tr_lease@{FORCE_INDEX=tr_lease_by_state} WHERE state = 'open' AND NOT revoked"
 )
 
 FIXTURE = Path(__file__).resolve().parent / "data" / "fastpath_switch_statements_v1.json"
@@ -442,6 +449,7 @@ class Snapshot:
     switch: dict[str, SwitchRow] = field(default_factory=dict)
     holds: dict[str, tuple[str, datetime]] = field(default_factory=dict)
     kills: list[datetime] = field(default_factory=list)
+    leased: set[str] = field(default_factory=set)  # those with an open lease that is not revoked
     # workspace -> the probe reason its key gives ("monitor_key" or "probe")
     probes: dict[str, str] = field(default_factory=dict)
 
@@ -472,6 +480,7 @@ def read_snapshot(database: Any, param_types: Any, *, probe_hashes: Mapping[str,
             for workspace, reason, held_at in snap.execute_sql(ENABLER_HOLDS_SQL, request_options=LOW):
                 out.holds[str(workspace)] = (str(reason), held_at)
             out.kills = [row[0] for row in snap.execute_sql(ENABLER_KILLS_SQL, request_options=LOW)]
+            out.leased = {str(row[0]) for row in snap.execute_sql(ENABLER_LEASED_SQL, request_options=LOW)}
             credit_ids = {str(row[0]) for row in snap.execute_sql(ENABLER_WORKSPACE_IDS_SQL, request_options=LOW)}
             workspace_ids = sorted(credit_ids | set(out.switch))
             for start in range(0, len(workspace_ids), chunk_size):
@@ -607,7 +616,9 @@ def plan(snapshot: Snapshot, config: EnablerConfig, *, now: datetime) -> Plan:
         enabled = workspace in enabled_set
         if causes:
             excluded[causes[0]] += 1
-            if enabled:
+            # One that is off and has a lease to renew was let go, and its
+            # streams run on until a cause to stop it comes.
+            if enabled or (workspace in snapshot.leased and causes not in LET_GO):
                 group = ("uncapped" if causes[0] in UNCAPPED else "whole" if causes[0] in WHOLE else "guarded")
                 disables_by[group].append(workspace)
             continue
@@ -778,13 +789,20 @@ def write_enable(database: Any, param_types: Any, workspace_id: str, *, included
 def write_disable(database: Any, param_types: Any, workspace_id: str, *, letting_go: bool,
                   operations: Mapping[str, Any], commit_timestamp: Any) -> Outcome:
     """One disable, its own transaction: the guard rows and the switch row,
-    then the fixture's disable_unheld, or let_go. No hold is written."""
+    then the fixture's disable_unheld, or let_go. One whose switch is off
+    already, let go before, has its leases revoked and its switch row left, so
+    the row keeps the time it was turned off. No hold is written."""
     def tx(transaction: Any) -> Outcome:
         stop = _guard_stop(_guard(transaction, param_types, workspace_id))
         if stop is not None:
             return Outcome(stop)
         if not _switch_enabled(transaction, param_types, workspace_id):
-            return Outcome("already")
+            if letting_go:
+                return Outcome("already")
+            counts = _apply(transaction, {**operations["disable_unheld"], "mutations": []},
+                            {"workspace": workspace_id}, param_types=param_types, commit_timestamp=commit_timestamp)
+            revoked = int(counts.get("revoked_leases", 0))
+            return Outcome("revoked" if revoked else "already", revoked=revoked)
         write = let_go if letting_go else disable_unheld
         counts = write(transaction, workspace_id, operations, param_types=param_types,
                        commit_timestamp=commit_timestamp)

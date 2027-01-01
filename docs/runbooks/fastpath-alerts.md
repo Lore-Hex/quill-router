@@ -1187,7 +1187,9 @@ while its usage has no `refill`, of the newest release.
    anything else, with FROM the grant and TO now, and keep all that they print:
    its first days are the next that the logs drop. Step 5 then needs only the
    time since.
-2. Turn the workspace off, and wait until `fastpathctl -database "$DB" status
+2. Turn the workspace off with `fastpathctl disable`, also when its switch is
+   off already, since the enabler can turn one off and leave its leases to be
+   renewed (`fastpath-turn-off.md`), and wait until `fastpathctl -database "$DB" status
    WORKSPACE` counts no open lease. It names none, so wait for all of them. The
    ticker drains a lease some minutes after its expiry. An owner that still
    renews it has to be revoked, which turning the workspace off does.

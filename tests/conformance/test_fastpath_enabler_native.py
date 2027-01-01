@@ -73,7 +73,7 @@ def _seed(database: Any, workspace: str, *, enabled: bool | None = None, tier: i
             batch.insert("tr_lease", columns=("workspace_id", "lease_id", "region", "workspace_shard", "owner_node",
                                               "owner_epoch", "state", "granted", "allocation", "expiry",
                                               "key_status_version"),
-                         values=[(workspace, f"lease{i}", "us-central1", 0, "node", 1, "open", 10, 10,
+                         values=[(workspace, f"{workspace}-lease{i}", "us-central1", 0, "node", 1, "open", 10, 10,
                                   now + timedelta(minutes=5), 1)])
 
 
@@ -157,6 +157,14 @@ def test_nothing_is_written_without_the_arm_and_the_writes_hold_nothing(database
     assert _switch(database)["ws-synthetic-spent"] is False
     assert _rows(database, "SELECT workspace_id, COUNT(*) FROM tr_lease WHERE NOT revoked GROUP BY workspace_id") == [
         ("ws-synthetic-spent", 1)]
+    # Held since by an operator's hand in the hold table alone, it is stopped: its leases
+    # are revoked and its switch row stays as it was.
+    went = _rows(database, fe.ENABLER_SWITCH_SQL)
+    _hold_row(database, "ws-synthetic-spent", "operator")
+    stopped = fe.run(database, pt, CONFIG, commit_timestamp=COMMIT_TIMESTAMP).report
+    assert stopped["writes"] == {"revoked": 1} and (stopped["let_go"], stopped["revoked_leases"]) == (0, 1)
+    assert _rows(database, fe.ENABLER_SWITCH_SQL) == went
+    assert _rows(database, "SELECT COUNT(*) FROM tr_lease WHERE NOT revoked") == [(0,)]
     # Each row's changed_at is its write's commit timestamp, as the report has it.
     changed = {fe._stamp(at) for _, _, at in _rows(database, fe.ENABLER_SWITCH_SQL)}
     assert set(report["commit_times"]) <= changed and len(report["commit_times"]) == 2

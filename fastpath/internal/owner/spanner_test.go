@@ -671,6 +671,14 @@ func TestAWorkspaceOffsLeaseServesItsStreamToTheEnd(t *testing.T) {
 	s := f.admit(t, 100, true)
 	had := f.lease.expiry
 	off.Store(true)
+	refused := func(when string) {
+		t.Helper()
+		off.Store(false)
+		if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
+			t.Fatalf("%s: a lease seen off admits once the switch is on again: %v", when, err)
+		}
+		off.Store(true)
+	}
 	for n := int64(1); n <= 5; n++ {
 		sp.mu.Lock()
 		sp.expiry = f.clock.Now().Add(time.Minute)
@@ -681,6 +689,10 @@ func TestAWorkspaceOffsLeaseServesItsStreamToTheEnd(t *testing.T) {
 		if rounds, _, _, _ := sp.state(); len(rounds) != int(n) || !slices.Equal(rounds[n-1], []string{"lease-1"}) {
 			t.Fatalf("round %d of a lease whose workspace is off: %v", n, rounds)
 		}
+		if r := f.log.records(t, "lease-1")[0]; n == 1 && (r.Checkpoint == nil || r.Checkpoint.Return != 900) {
+			t.Fatalf("the first round's record, which returns the free room: %+v", r)
+		}
+		refused("round " + strconv.FormatInt(n, 10))
 		f.clock.advance(25 * time.Second)
 		if _, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: n, Hash: sum("h" + strconv.FormatInt(n, 10)), Usage: n,
 			Running: n, Basis: []byte("terms"), EchoGranted: n > 1}); err != nil {
@@ -691,10 +703,13 @@ func TestAWorkspaceOffsLeaseServesItsStreamToTheEnd(t *testing.T) {
 		t.Fatalf("the stream did not outlive the lease's expiry of then, %v", had)
 	}
 	off.Store(false)
-	if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
-		t.Fatalf("a lease seen off admits once the switch is on again: %v", err)
+	if err := f.owner.Renew(ctx); err != nil {
+		t.Fatal(err)
 	}
-	off.Store(true)
+	if rounds, _, _, _ := sp.state(); len(rounds) != 6 || !slices.Equal(rounds[5], []string{"lease-1"}) {
+		t.Fatalf("a round with the workspace on again: %v", rounds)
+	}
+	refused("on again for a round")
 	if _, err := f.lease.Settle(ctx, s, 50, sum("s")); err != nil {
 		t.Fatalf("the settle of a stream whose workspace is off: %v", err)
 	}
@@ -750,7 +765,8 @@ func TestAWorkspaceOffsRevokedLeaseServesToItsCutoff(t *testing.T) {
 	if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
 		t.Fatalf("a revoked lease admits once the switch is on again: %v", err)
 	}
-	f.clock.advance(time.Minute - 2*time.Second - time.Nanosecond) // the fixture's expiry less its skew
+	cutoff := f.lease.expiry.Add(-f.owner.cfg.Skew)
+	f.clock.advance(cutoff.Sub(f.clock.Now()) - time.Nanosecond)
 	round("just before its cutoff", true)
 	f.clock.advance(time.Nanosecond)
 	round("at its cutoff", false)
@@ -785,6 +801,45 @@ func TestAStopDuringARenewalClosesTheLease(t *testing.T) {
 	}
 	if _, err := f.lease.Settle(ctx, a, 10, sum("a")); err != nil {
 		t.Fatalf("a settle before the cutoff: %v", err)
+	}
+}
+
+// TestAWorkspaceOffsLeaseIsRenewedNoLongerThanAHoldLives: a hold that never
+// ends, its terminal lost and its release undecided, keeps the lease of a
+// workspace that is off no longer than a hold's life and the grace from when it
+// was found off, on again meanwhile or not. Then the lease takes no renewal and
+// is let go past its cutoff, for the auditor to finish.
+func TestAWorkspaceOffsLeaseIsRenewedNoLongerThanAHoldLives(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		var off atomic.Bool
+		f, sp := spannerFixture(t, 1000, nil, func(c *Config) {
+			c.Enabled, c.Grace = func(string) bool { return !off.Load() }, time.Minute
+		})
+		f.admit(t, 100, false)
+		off.Store(true)
+		round := func(when string, renewals int, held bool) {
+			t.Helper()
+			sp.mu.Lock()
+			sp.expiry = f.clock.Now().Add(time.Minute)
+			sp.mu.Unlock()
+			if err := f.owner.Renew(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			rounds, _, _, _ := sp.state()
+			if _, got := f.owner.Lease("lease-1"); len(rounds) != renewals || got != held {
+				t.Fatalf("on again %v, %s: %d renewals, held %v; want %d, %v", again, when, len(rounds), got, renewals, held)
+			}
+		}
+		round("found off", 1, true)
+		off.Store(!again)
+		f.clock.advance(30 * time.Minute)
+		round("half a hold's life on", 2, true)
+		f.clock.advance(31*time.Minute - time.Nanosecond)
+		round("just before a hold's life and the grace", 3, true)
+		f.clock.advance(time.Nanosecond)
+		round("a hold's life and the grace on", 3, true)
+		f.clock.advance(f.lease.expiry.Add(-f.owner.cfg.Skew).Sub(f.clock.Now()))
+		round("at its cutoff", 3, false)
 	}
 }
 

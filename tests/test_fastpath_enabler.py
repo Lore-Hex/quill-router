@@ -168,6 +168,95 @@ def test_only_a_workspace_that_leaves_for_its_balance_or_rank_keeps_its_leases(
     assert result.report["writes"]["disabled"] == 1
 
 
+@pytest.mark.parametrize(("cause", "facts"), [
+    ("latched", {"latched_at": T0}), ("paused", {"causes": ["billing"]}), ("in_debt", {"in_debt": True}),
+    ("held", {}), ("excluded", {}), ("tier", {"tier": 1}), ("deleted", {}),
+])
+@pytest.mark.parametrize("credits", [39_999_999, 1_000_000_000])
+def test_a_workspace_let_go_is_stopped_once_a_cause_to_stop_it_comes(
+    cause: str, facts: dict[str, Any], credits: int,
+) -> None:
+    """Let go for its balance, a workspace keeps its leases run after run.
+    Once it has any other cause, with its balance low still or not, the next run
+    revokes them, as it would have with the switch on. Its switch row keeps the
+    time it was turned off, no hold is written, and the run after writes nothing."""
+    db, config = _armed(), BASE
+    _seed(db, "ws-synthetic-leaves", enabled=True, credits=39_999_999)
+    db.open_leases["ws-synthetic-leaves"] = 2
+    assert _run(db).report["let_go"] == 1
+    went = db.switch["ws-synthetic-leaves"]
+    assert went[0] is False
+    again = _run(db).report
+    assert again["writes"] == {} and again["would_disable"] == {} and db.open_leases["ws-synthetic-leaves"] == 2
+    _seed(db, "ws-synthetic-leaves", credits=credits, entity={"id": "ws-synthetic-leaves", "deleted": cause == "deleted"},
+          **facts)
+    if cause == "held":
+        db.holds["ws-synthetic-leaves"] = ("operator", T0)
+    if cause == "excluded":
+        config = dataclasses.replace(BASE, exclude=frozenset({"ws-synthetic-leaves"}))
+    held = dict(db.holds)
+    # The report names a workspace's first cause, and a low balance comes before "deleted".
+    named = "balance" if cause == "deleted" and credits < 40_000_000 else cause
+    dry = _run(db, dataclasses.replace(config, mode="dry-run")).report
+    assert dry["would_disable"] == {named: 1} and db.open_leases["ws-synthetic-leaves"] == 2
+    report = _run(db, config).report
+    assert report["would_disable"] == {named: 1} and report["writes"] == {"revoked": 1}
+    assert report["revoked_leases"] == 2 and report["let_go"] == 0 and db.open_leases["ws-synthetic-leaves"] == 0
+    assert db.switch["ws-synthetic-leaves"] == went and db.holds == held
+    after = _run(db, config).report
+    assert after["writes"] == {} and after["would_disable"] == {}
+
+
+def test_a_mass_of_workspaces_let_go_is_stopped_under_the_guard() -> None:
+    """Those let go count toward the guard of a change of facts, so a
+    reading gone wrong does not cut all their streams at once either; a cause
+    that the guard does not hold stops them all."""
+    db = _armed()
+    names = [f"ws-synthetic-{n:02d}" for n in range(fe.GUARD_FLOOR + 1)]
+    for name in names:
+        _seed(db, name, enabled=False, tier=1)
+        db.open_leases[name] = 1
+    report = _run(db).report
+    assert report["capped"]["guarded"] == len(names) and report["writes"] == {} and report["revoked_leases"] == 0
+    for name in names:
+        _seed(db, name, in_debt=True)
+    report = _run(db).report
+    assert report["writes"] == {"revoked": len(names)} and report["revoked_leases"] == len(names)
+
+
+def test_let_go_is_counted_over_the_run_and_up_to_a_failed_write() -> None:
+    """Each workspace let go counts once, one found off already by its write
+    does not, and a run that fails at a later write reports those before it."""
+    db = _armed()
+    names = [f"ws-synthetic-{n}" for n in range(4)]
+    for name in names:
+        _seed(db, name, enabled=True, credits=39_999_999)
+
+    def meanwhile(db: FakeDatabase) -> None:
+        if db.transactions == 1:
+            # Let go by another run meanwhile: off, its lease not revoked.
+            db.switch[names[1]], db.open_leases[names[1]] = (False, T0), 1
+        if db.transactions == 3:
+            raise RuntimeError("deadline exceeded")
+
+    db.before_transaction.append(meanwhile)
+    lines: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(record.getMessage())  # type: ignore[method-assign]
+    fe.logger.addHandler(handler)
+    try:
+        with pytest.raises(RuntimeError, match="deadline exceeded"):
+            _run(db)
+    finally:
+        fe.logger.removeHandler(handler)
+    [failed] = [json.loads(line.split(" ", 1)[1]) for line in lines if line.startswith("fastpath_enabler.write_failed ")]
+    assert failed["writes"] == {"already": 1, "disabled": 2} and failed["let_go"] == 2
+    assert db.switch[names[1]] == (False, T0) and db.open_leases[names[1]] == 1
+    db.before_transaction.clear()
+    report = _run(db).report
+    assert report["writes"] == {"disabled": 1} and report["let_go"] == 1
+
+
 def test_a_workspace_not_let_go_after_all_is_not_counted_as_let_go() -> None:
     """The fleet hold that lands between the snapshot and the write stops the
     write, and the report says that nothing was let go."""

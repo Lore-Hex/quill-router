@@ -566,7 +566,7 @@ def builder_cases() -> list[SQLCase]:
         SpannerOperationalAnalyticsOutbox(database, pt).oldest_enqueued_at(floors=floors)
         cases.append(SQLCase(f"oldest-full-shards-{len(floors or {})}", capture.statements))
     # The switch fixture's statements as the enabler executes them (its own
-    # two writes), and the fixture's whole enable and disable, which Go runs.
+    # writes), and the fixture's whole enable and disable, which Go runs.
     from trusted_router import fastpath_enabler
 
     for label, operations in (("enabler", fastpath_enabler.enabler_operations()),

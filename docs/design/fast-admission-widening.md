@@ -546,7 +546,7 @@ past `max_rank` itself when `max_rank` is 0: at 0 nobody off the include
 list belongs, so there are no near-ties to absorb.
 Lifetime usage moves slowly and workspaces near the boundary trade places
 on small differences, so without a margin the enabler would enable and
-disable them in turn, each disable revoking leases. A margin of a tenth,
+disable them in turn, each disable closing leases. A margin of a tenth,
 at least five, absorbs those near-ties, while a real fall in rank still
 leaves at the next run. It needs no memory of earlier runs, which a rule
 of N runs out of rank would.
@@ -663,11 +663,21 @@ the switch row of `disable_unheld` and not its revocation (`let_go`). An
 owner closes each lease of a workspace that is off to admission at once,
 also when the switch comes on again, and goes on renewing it until the last
 hold open under it ends; then the lease ends by its final checkpoint, as at
-the end of its life. The money is the same either way: the lease reserved it
-when it was granted, and a closed lease admits nothing more. Where the lease
-was revoked, its renewal is refused, and the owner serves its holds until its
-cutoff. Every other cause still revokes, and so does every stop that is not
-the enabler's. `let_go` in the report counts these beside `revoked_leases`.
+the end of its life. A hold that never ends keeps it no longer than a hold's
+longest life and the grace: after that the owner renews it no more, lets it go
+past its cutoff, and the auditor finishes it. The money is the same either
+way: the lease reserved it when it was granted, and a closed lease admits
+nothing more. Where the lease was revoked, its renewal is refused, and the
+owner serves its holds until its cutoff. Every other cause still revokes, and
+so does every stop that is not the enabler's. `let_go` in the report counts
+these beside `revoked_leases`.
+
+A workspace let go can get another cause while a lease of it is still renewed.
+So the enabler also reads which workspaces have an open lease that is not
+revoked, and one that is off, has such a lease and has any cause beside or in
+place of its balance is stopped by the next run like one that is on, under the
+same caps: its leases are revoked and its switch row is left as it is (`writes`
+counts it as `revoked`).
 A node from before this change renews no lease of a workspace that is off,
 revoked or not, so until every node has it the streams still end.
 

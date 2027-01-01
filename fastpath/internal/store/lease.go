@@ -228,7 +228,7 @@ type RenewResult struct {
 // than it was, so a renewal applied twice, or after a later one, extends
 // nothing, and a renewal changes nothing else. A lease that takes none is
 // draining, closed, revoked, too old or another process's; its owner stops
-// using it. The expiries returned are Spanner's, read in the transaction, for
+// using it, at once or by its cutoff. The expiries returned are Spanner's, read in the transaction, for
 // the owner to take rather than its own clock. It returns the commit timestamp
 // too.
 func (s *Store) Renew(ctx context.Context, owner Owner, refs []LeaseRef) ([]RenewResult, time.Time, error) {

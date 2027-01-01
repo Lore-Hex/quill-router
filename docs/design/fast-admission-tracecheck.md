@@ -262,7 +262,7 @@ state counts updated, and its shadow and the shadow's comparisons with it
     the lease go is discarded (`AnswerDiscarded`); and an answer that
     refuses the renewal, the lease revoked or no longer the owner's,
     carries no expiry, and the owner drops the lease on it (`OwnerDrops`),
-    or, the answer lost, keeps it to its known cutoff.
+    or, the answer lost or its workspace off, keeps it to its known cutoff.
   - Grants. A lease begins with a grant's statement, which reads Spanner's
     clock as a renewal's does, its commit, and the owner's receipt of its
     answer, three steps, not an initial state at true time zero: an answer
