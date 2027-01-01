@@ -496,6 +496,7 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
     stage_d = policy["stage_d"]
     facts = async_settle_of(policy)
     return Settings(
+        _env_file=None,
         # Every async-settle setting, pinned (the environment and a .env must
         # not change what an async-v1 authorize answers): admission is the
         # pair below; ticket authority is a mounted TEST key and epoch 1, or
@@ -503,6 +504,7 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         async_settle_enabled=facts["admission_enabled"],
         async_settle_decide_route=facts.get("decide_route", False),
         async_settle_image_input=facts.get("image_input", False),
+        async_settle_activity=False,
         fastpath_edge_hosted_decide="on" if policy.get("fastpath_edge_hosted_decide", False) else "off",
         async_settle_negotiation_regions=facts.get("negotiation_regions", ""),
         async_settle_protection=facts["admission_enabled"],

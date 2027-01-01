@@ -57,9 +57,11 @@ def test_an_answer_says_that_the_settle_may_have_an_activity_only_when_it_may(fa
         return service.edge_ticket(body=body, settings=settings(**changes), runtime=facts.runtime, typed=True, now=NOW)
 
     on, off = answer(async_settle_activity=True), answer(async_settle_activity=False)
-    assert list(on) == list(WIRE["issued_activity"]) == [*WIRE["issued"], "settlement_activity"] and list(off) == list(WIRE["issued"])
-    assert on["settlement_activity"] is WIRE["issued_activity"]["settlement_activity"] is True
-    assert on["settlement_ticket"] == off["settlement_ticket"]  # it is no part of the ticket
+    # It is the one member that is added, and no part of the ticket.
+    assert WIRE["issued_activity"] == {**WIRE["issued"], "settlement_activity": True}
+    assert off == {**WIRE["issued"], "settlement_ticket": off["settlement_ticket"]}
+    assert on == {**off, "settlement_activity": True} and on["settlement_activity"] is WIRE["issued_activity"]["settlement_activity"] is True
+    assert list(on) == list(WIRE["issued_activity"]) and list(off) == list(WIRE["issued"])
     # Without word of how the drain does, the ticket isn't eligible, and permits it too.
     facts.runtime.admission.health = None
     on, off = answer(async_settle_activity=True), answer(async_settle_activity=False)

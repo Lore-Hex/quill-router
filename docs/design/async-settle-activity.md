@@ -50,7 +50,9 @@ fields, and the rules are in `services/settle_activity.py`. A time is a whole
 number of milliseconds and at most a day. An `http_referer` must be a web
 address (`http` or `https`, with a host), because the header can hold any text:
 the gateway leaves out one that isn't, as the older wire does. Space at a text's
-ends is taken off before the text is looked at, on both wires.
+ends is taken off before the text is looked at, on both wires. The client's
+words of a fixed list (its `source`, `sdk` and the like) are the exception: one
+with space at its ends is not of the list, and the settle is refused.
 
 These are the same facts, under the same limits, that the gateway sends with a
 settle on the older wire. No word of a prompt or an answer is among them.

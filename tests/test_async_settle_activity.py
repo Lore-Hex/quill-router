@@ -241,8 +241,9 @@ def test_no_log_has_a_word_of_it(env: Any, caplog: pytest.LogCaptureFixture) -> 
             assert refused.value.status_code == 400
             assert not words.search(str(refused.value.detail))
         assert call(env, {**body, "activity": private}).status_code == 202
-        assert call(env, {**body, "activity": private}, synchronous=True).status_code == 200
-        _drain_async()
+        assert _drain_async()["outcomes"] == {"settled_now": 1}  # by the worker
+        another, _, _ = prepare(env)  # and by the request itself
+        assert call(env, {**another, "activity": private}, synchronous=True).status_code == 200
     # A line as it is written, with its error, and what it was given beside that.
     said = "\n".join(
         f"{logging.Formatter().format(record)} { {name: value for name, value in record.__dict__.items() if name not in ordinary} }"
