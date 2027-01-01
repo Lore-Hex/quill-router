@@ -18,6 +18,7 @@ from trusted_router.config import Settings
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = [ROOT / "scripts" / "deploy", ROOT / ".github"]
 IMAGES = "TR_ASYNC_SETTLE_IMAGE_INPUT"
+ACTIVITY = "TR_ASYNC_SETTLE_ACTIVITY"
 
 # The pinned-source check may fetch into the same shallow checkout.
 pytestmark = pytest.mark.xdist_group("fastpath-pinned-source")
@@ -54,7 +55,7 @@ def test_a_setting_is_found_in_whatever_file_names_it(tmp_path: Path) -> None:
     assert _named_in([tmp_path], name) == sorted(tmp_path / file for file in named)
 
 
-@pytest.mark.parametrize("name", ["fastpath_strict_streams", "async_settle_image_input"])
+@pytest.mark.parametrize("name", ["fastpath_strict_streams", "async_settle_image_input", "async_settle_activity"])
 def test_a_member_that_older_nodes_refuse_is_off_by_default(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     monkeypatch.delenv(f"TR_{name.upper()}", raising=False)
     assert getattr(Settings(_env_file=None, environment="test", sentry_dsn=None), name) is False  # type: ignore[call-arg]
@@ -67,6 +68,44 @@ def test_no_deploy_has_the_strict_streams() -> None:
     deploy may carry it before every node reads it."""
     assert ROOT / "scripts" / "deploy" / "rollout.sh" in _named_in(DEPLOY, "fastpath_edge_settles")
     assert _named_in(DEPLOY, "fastpath_strict_streams") == []
+
+
+def _activity_wrong(rollout: str, ticket: str, body: str) -> list[str]:
+    """What is wrong with a deploy that lets a settle have an activity, by
+    rollout.sh and by the sources with which the nodes read a router's ticket
+    and the body of a settle."""
+    given = [value for name, value in env_vars_of(rollout) if name == ACTIVITY]
+    if len(re.findall(ACTIVITY, code_of(rollout), re.I)) != len(given) or len(given) > 1 or not set(given) <= {"true", "false"}:
+        return ["it is not one element of ENV_VARS, true or false"]
+    if given != ["true"]:
+        return []
+    return ["the nodes take no ticket that allows one"] * ('fields["settlement_activity"]' not in ticket) + [
+        "the nodes refuse a settle with one"] * ('case "activity":' not in body)
+
+
+def test_a_deploy_lets_a_settle_have_an_activity_only_once_the_nodes_read_one() -> None:
+    """Step 3 of "The order" in docs/design/async-settle-activity.md."""
+    rollout = ROOT / "scripts" / "deploy" / "rollout.sh"
+    text = rollout.read_text(encoding="utf-8")
+    [pinned] = re.findall(r'^\s*fastpath_release\s*=\s*"([0-9a-f]{40})"', (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"), re.M)
+    assert _named_in(DEPLOY, ACTIVITY) == [rollout] * any(name == ACTIVITY for name, _ in env_vars_of(text))
+    assert _activity_wrong(text, _source_at(pinned, "fastpath/internal/edge/ticket.go"),
+                           _source_at(pinned, "fastpath/internal/asyncsettle/price.go")) == []
+
+    beside = '  "TR_ASYNC_SETTLE_DECIDE_ROUTE=true"\n'
+    bare = "".join(line for line in text.splitlines(keepends=True) if ACTIVITY not in line)
+    assert bare.count(beside) == 1
+    on, off = f'  "{ACTIVITY}=true"\n', f'  "{ACTIVITY}=false"\n'
+    ticket, body = 'fields["settlement_activity"]', 'case "activity":'
+
+    def wrong(added: str, ticket: str = ticket, body: str = body) -> list[str]:
+        return _activity_wrong(bare.replace(beside, beside + added), ticket, body)
+
+    assert wrong(on) == wrong(off, "", "") == wrong("", "", "") == wrong(f"  # {on}", "", "") == []
+    assert wrong(on, ticket="") == ["the nodes take no ticket that allows one"]
+    assert wrong(on, body="") == ["the nodes refuse a settle with one"]
+    for other in (on + off, on + on, on.replace("true", "yes"), on.replace("TR_", "tr_")):
+        assert wrong(other) == ["it is not one element of ENV_VARS, true or false"], other
 
 
 PERCENT = "TR_FASTPATH_NOT_STREAMING_PERCENT"
