@@ -74,7 +74,9 @@ func (o *Owner) every(ctx context.Context, f func()) {
 // go, and answers what names it as an owner past its cutoff does. With each
 // round every lease publishes a checkpoint record. A lease of a workspace the
 // round finds off by the switch (W1) is closed, admitting nothing more even
-// once the switch is on again, and serves its holds. It is renewed like any
+// once the switch is on again, returns its free room before the first renewal
+// that follows, and serves its holds. With none open it ends at once. It is
+// renewed like any
 // other, so that a stream open under it runs to its end, until every hold it
 // admitted has had its time (abandoned): a stop revokes the workspace's leases
 // with the switch, and the enabler's letting go of a workspace for its balance
@@ -113,8 +115,11 @@ func (o *Owner) Renew(ctx context.Context) error {
 	var refs []store.LeaseRef
 	var renewing []*Lease
 	for _, l := range leases {
-		if !o.cfg.Enabled(l.workspace) {
-			l.closeOff(now)
+		// What a lease found off has free is returned before the renewal is
+		// asked for, not after it: of a lease that was revoked with the switch,
+		// the refusal may come past the cutoff, when nothing can be returned.
+		if !o.cfg.Enabled(l.workspace) && l.closeOff(now) && o.checkpoint(l) {
+			continue // that was its final checkpoint, so there is nothing to renew it for
 		}
 		if !o.abandoned(l, now) && l.renewable(now) {
 			refs, renewing = append(refs, l.ref()), append(renewing, l)
@@ -149,9 +154,7 @@ func (o *Owner) Renew(ctx context.Context) error {
 	for _, l := range leases {
 		o.adoptDrain(ctx, l)
 		l.closeIfDone(now, o.cfg.TopUps)
-		if final := l.checkpoint(); final != nil {
-			go o.finish(l, final)
-		}
+		o.checkpoint(l)
 		if l.letIfAbandoned(now, o.abandoned(l, now)) {
 			o.Let(l.id)
 		}
@@ -179,14 +182,27 @@ func (o *Owner) abandoned(l *Lease, now time.Time) bool {
 	return over(retired) || over(l.offAt)
 }
 
-// closeOff closes the lease as its workspace is found off.
-func (l *Lease) closeOff(now time.Time) {
+// closeOff closes the lease as its workspace is found off, and says whether it
+// is the first round that finds it so.
+func (l *Lease) closeOff(now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.closing = true
-	if l.offAt.IsZero() {
-		l.offAt = now
+	if !l.offAt.IsZero() {
+		return false
 	}
+	l.offAt = now
+	return true
+}
+
+// checkpoint publishes the lease's checkpoint, and says whether it was the
+// final one, with which the lease's finish begins.
+func (o *Owner) checkpoint(l *Lease) bool {
+	final := l.checkpoint()
+	if final != nil {
+		go o.finish(l, final)
+	}
+	return final != nil
 }
 
 // renewable: the owner renews a lease it holds, unless its publishes have

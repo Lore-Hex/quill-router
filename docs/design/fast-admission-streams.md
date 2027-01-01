@@ -644,8 +644,8 @@ heartbeat, then settles into the drain log (`recorded`, answered
 `intent_durable`; the drain asks again). The auditor reaps open holds at
 ticks. Batched settlement §4.5 accepts this cost (`:770-775`): a Python
 crash cuts no stream today. A revoked or draining lease answers the same,
-but for one whose workspace its owner sees off, which is served until its
-cutoff (§6.7).
+but for a revoked one whose workspace its owner sees off: unless it was
+handed off, the owner serves it until its cutoff (§6.7).
 
 ### 6.7 Switches
 

@@ -486,9 +486,9 @@ func TestAFinalCheckpointWaitsForItsAcknowledgement(t *testing.T) {
 
 // TestARefusedRenewalDropsTheLease: a lease that takes no renewal is
 // draining, revoked or another process's, and the owner stops using it at
-// once (LeaseLifecycle's OwnerDrops): it holds it no more, publishes nothing
-// for it, renews it no more, and answers a terminal under it past_cutoff and
-// a heartbeat retry.
+// once (LeaseLifecycle's OwnerDrops) while its workspace is on: it holds it no
+// more, publishes nothing for it, renews it no more, and answers a terminal
+// under it past_cutoff and a heartbeat retry.
 func TestARefusedRenewalDropsTheLease(t *testing.T) {
 	f, sp := spannerFixture(t, 1000, nil)
 	ctx := context.Background()
@@ -692,6 +692,15 @@ func TestAWorkspaceOffsLeaseServesItsStreamToTheEnd(t *testing.T) {
 		if r := f.log.records(t, "lease-1")[0]; n == 1 && (r.Checkpoint == nil || r.Checkpoint.Return != 900) {
 			t.Fatalf("the first round's record, which returns the free room: %+v", r)
 		}
+		checkpoints := 0
+		for _, r := range f.log.records(t, "lease-1") {
+			if r.Checkpoint != nil {
+				checkpoints++
+			}
+		}
+		if want := int(n) + 1; checkpoints != want { // one each round, and one before the first renewal
+			t.Fatalf("round %d: %d checkpoints, want %d", n, checkpoints, want)
+		}
 		refused("round " + strconv.FormatInt(n, 10))
 		f.clock.advance(25 * time.Second)
 		if _, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: n, Hash: sum("h" + strconv.FormatInt(n, 10)), Usage: n,
@@ -773,6 +782,42 @@ func TestAWorkspaceOffsRevokedLeaseServesToItsCutoff(t *testing.T) {
 	if _, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2,
 		EchoGranted: true}); !errors.Is(err, ErrRetry) {
 		t.Fatalf("a heartbeat past the cutoff: %v", err)
+	}
+}
+
+// TestAWorkspaceOffsFreeRoomIsReturnedBeforeTheRenewal: a stop turns the switch
+// off and revokes the lease, and Spanner refuses the renewal only past the
+// cutoff, when nothing more can be published. What the lease had free has been
+// returned before, all but its hold's 100. A lease without a hold ends by its
+// final checkpoint, with no renewal asked for it.
+func TestAWorkspaceOffsFreeRoomIsReturnedBeforeTheRenewal(t *testing.T) {
+	for _, held := range []int64{0, 100} {
+		var off atomic.Bool
+		f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Enabled = func(string) bool { return !off.Load() } })
+		if held > 0 {
+			f.admit(t, held, false)
+		}
+		off.Store(true)
+		sp.mu.Lock()
+		sp.refuse["lease-1"] = true
+		sp.onRenew = func() { f.clock.advance(time.Hour) }
+		sp.mu.Unlock()
+		if err := f.owner.Renew(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		records := f.log.records(t, "lease-1")
+		if len(records) != 1 || records[0].Checkpoint == nil || records[0].Checkpoint.Return != 1000-held ||
+			records[0].Checkpoint.Final != (held == 0) {
+			t.Fatalf("holding %d: the records %+v", held, records)
+		}
+		waitFor(t, "the lease's end", func() bool { _, has := f.owner.Lease("lease-1"); return !has })
+		rounds, _, _, drained := sp.state()
+		if held == 0 && (len(rounds) != 0 || !slices.Equal(drained, []string{"lease-1"})) {
+			t.Fatalf("without a hold: renewals %v, marked draining %v", rounds, drained)
+		}
+		if held > 0 && (len(rounds) != 1 || len(drained) != 0) {
+			t.Fatalf("with a hold: renewals %v, marked draining %v", rounds, drained)
+		}
 	}
 }
 
@@ -1056,8 +1101,9 @@ func TestTheFinalCheckpointIsTheLast(t *testing.T) {
 	f.log.letGo()
 }
 
-// TestARefusedBatchDropsEveryLeaseAtOnce: a lease whose finish is slow to
-// end does not keep another refused in the same batch in use meanwhile.
+// TestARefusedBatchDropsEveryLeaseAtOnce: of leases whose workspace is on, one
+// whose finish is slow to end does not keep another refused in the same batch
+// in use meanwhile.
 func TestARefusedBatchDropsEveryLeaseAtOnce(t *testing.T) {
 	f, sp := spannerFixture(t, 1000, nil)
 	ctx := context.Background()

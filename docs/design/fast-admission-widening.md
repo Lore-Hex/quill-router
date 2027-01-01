@@ -663,9 +663,9 @@ streams open under it within the expiry window, each charged for what it had
 sent. So for these two causes, with no other beside them, the enabler writes
 the switch row of `disable_unheld` and not its revocation (`let_go`). An
 owner closes each lease of a workspace that a renewal round finds off to
-admission, also when the switch comes on again later, and goes on renewing it until the last
-hold open under it ends; then the lease ends by its final checkpoint, as at
-the end of its life. A hold that never ends keeps it no longer than a hold's
+admission, also when the switch comes on again later, returns what it has
+free, and goes on renewing it until the last hold open under it ends; then the
+lease ends by its final checkpoint, as at the end of its life. A hold that never ends keeps it no longer than a hold's
 longest life and the grace: after that the owner renews it no more, lets it go
 past its cutoff, and the auditor finishes it. The money is the same either
 way: the lease reserved it when it was granted, and a closed lease admits
@@ -682,7 +682,8 @@ place of its balance is stopped by the next run like one that is on, under the
 same caps: its leases are revoked and its switch row is left as it is (`writes`
 counts it as `revoked`).
 A node from before this change renews no lease of a workspace that is off,
-revoked or not, so until every node has it the streams still end.
+revoked or not, so the streams under that node's leases still end, and those
+under the leases of a node that has it do not.
 
 ### 5.6 Holds and pausing
 
