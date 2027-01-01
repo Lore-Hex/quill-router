@@ -29,8 +29,10 @@ CACHED = ROUTE + check_price_spike.CACHED_SUFFIX
 OLD, NEW = Decimal("3.1E-8"), Decimal("7.7E-8")
 
 
-def _listed(*endpoints: dict[str, Any], model: str = MODEL, provider: str = "together") -> list[dict[str, Any]]:
-    return [{"id": model, "endpoints": [{"tr_provider_slug": provider, "pricing": pricing} for pricing in endpoints]}]
+def _listed(*endpoints: dict[str, Any], model: str = MODEL, provider: str = "together",
+            tag: str = "together") -> list[dict[str, Any]]:
+    return [{"id": model, "endpoints": [
+        {"tr_provider_slug": provider, "tag": tag, "pricing": pricing} for pricing in endpoints]}]
 
 
 def _spike(new: Decimal = NEW, *, route: str = ROUTE, dim: str = "prompt", old: Decimal = OLD) -> SpikingRoute:
@@ -144,6 +146,30 @@ def test_a_price_page_is_confirmed_by_the_same_price_on_openrouter(
     same = _listed({"prompt": str(NEW)})
     confirmed = _refreshes(tmp_path, [NEW] * 4, slug=slug, source=source, listed=same)
     assert confirmed == [False, False, False, published]
+
+
+@pytest.mark.parametrize(("listed", "published"), [
+    (_listed({"prompt": str(NEW)}, tag="google-vertex/global"), True),
+    (_listed({"prompt": str(NEW), "completion_tiers": [{"completion": "1"}]}), True),  # Of another price.
+    # A dearer variant, whose column the reader may have taken, beside the standard one or not.
+    (_listed({"prompt": str(NEW)}, tag="together/ultrafast"), False),
+    (_listed({"prompt": str(NEW)}) + _listed({"prompt": str(NEW * 2)}, tag="together/fast"), False),
+    # The price of long prompts, which the reader may have taken for that of all.
+    (_listed({"overrides": [{"min_prompt_tokens": 200_001, "prompt": str(NEW)}]}), False),
+    (_listed({"prompt": str(NEW), "overrides": [{"min_prompt_tokens": 200_001, "prompt": str(NEW * 2)}]}), False),
+])
+def test_only_the_standard_price_at_every_length_confirms_a_price_page(
+    tmp_path: Path, listed: list[dict[str, Any]], published: bool,
+) -> None:
+    assert _refreshes(tmp_path, [NEW] * 4, source="deterministic", listed=listed) == [False, False, False, published]
+
+
+def test_hours_of_the_price_api_do_not_count_for_a_price_page(tmp_path: Path) -> None:
+    same = _listed({"prompt": str(NEW)})
+    assert _refreshes(tmp_path, [NEW] * 3, listed=same) == [False] * 3
+    page = {"source": "deterministic", "listed": same}
+    assert _refreshes(tmp_path, [NEW] * 4, hours=[3, 4, 5, 6], **page) == [False, False, False, True]
+    assert _refreshes(tmp_path, [NEW] * 4, hours=[7, 8, 9, 10], listed=same) == [False, False, False, True]
 
 
 def test_openrouter_has_to_confirm_a_price_page_in_every_refresh(tmp_path: Path) -> None:

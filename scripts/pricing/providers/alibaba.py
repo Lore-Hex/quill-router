@@ -338,6 +338,7 @@ _FLASH_PEAK_HOURS = (
     "Peak hours are 9:00\u201312:00 and 14:00\u201318:00, Monday to Friday (UTC+8); all other times are off-peak "
     "hours. Weekends (including makeup workdays) and Chinese public holidays are off-peak all day."
 )
+_FLASH_NO_PROMOTIONS = "This topic shows only the original model invocation prices, excluding limited-time offers"
 
 
 def _flash_tariff(source: str) -> ModelPrice:
@@ -347,7 +348,8 @@ def _flash_tariff(source: str) -> ModelPrice:
     if len(sections) != 1 or len(prices) != 1:
         raise ValueError("alibaba: missing or ambiguous Flash 1214 section")
     # The hours stand above the tabs of the regions, so they hold for each.
-    if _FLASH_PEAK_HOURS not in prices[0].partition("<Tab ")[0]:
+    intro = [line.strip() for line in prices[0].partition("<Tab ")[0].splitlines()[1:] if line.strip()]
+    if [line for line in intro if not line.startswith(_FLASH_NO_PROMOTIONS)] != [_FLASH_PEAK_HOURS, "<Tabs>"]:
         raise ValueError("alibaba: unexpected Flash 1214 price schedule")
     tabs = re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', prices[0])
     lines = [line.strip() for line in "\n".join(tabs).splitlines() if line.strip()]

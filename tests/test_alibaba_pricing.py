@@ -327,6 +327,9 @@ def _flash_section(native: str, *tabs: str) -> str:
 | Maximum input | 1M |
 </Tab>
 #### Model Price
+
+This topic shows only the original model invocation prices, excluding limited-time offers and other promotional information.
+
 {FLASH_HOURS}<Tabs>
 {"".join(tabs)}</Tabs>
 #### Rate limits
@@ -433,6 +436,7 @@ def test_frankfurt_price_is_read_from_the_section_and_the_region_of_our_route():
     "### `deepseek-v4.1-flash-1214`\n" + FLASH_1214.replace("###", " ###", 1).replace("1214", "1017"),
     # Frankfurt states other hours than the ones above the tabs, or the hours stand in Singapore's tab only.
     FLASH_1214.replace("    Deployment scope: Global", "    Deployment scope: Global\n\n    Peak hours: 10:00 to 12:00 only."),
+    FLASH_1214.replace("<Tabs>", "Exception: in Germany (Frankfurt), only 10:00 to 12:00 is peak.\n<Tabs>"),
     FLASH_1214.replace(FLASH_HOURS, "").replace("    Deployment scope: International", FLASH_HOURS),
     # A second price of the same item, with the separator in another Markdown form.
     FLASH_1214.replace("| --- | --- | --- |\n", "--- | --- | ---\n| Input (off-peak) | 0.001 | per thousand tokens |\n"),

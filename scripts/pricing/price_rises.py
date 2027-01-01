@@ -21,7 +21,8 @@ provider for the model on OpenRouter stops it, if the refresh got one from there
 
 A price read from a web page needs a second source for those three hours: the
 price of that provider for the model on OpenRouter has to be exactly the same,
-and the only one there. A reader that takes the wrong column takes it every
+in its standard variant, at every prompt length, and the only one there. Hours
+in which the price API stated the rise do not count for it. A reader that takes the wrong column takes it every
 hour, but OpenRouter does not take it with us. Google's Gemini Flash models
 doubled on 2027-01-01, as its pages had announced for weeks, and two whole lists
 waited for a person.
@@ -133,12 +134,15 @@ class PriceRises:
         model_id = base.partition(" [")[0]
         dim = "input_cache_read" if base != route else dim
         listed = self._listed.get((_model(model_id), route_provider(base), dim), set())
+        rates = sorted({rate for rate, _ in listed})
         by_api = slug in PRICE_FEEDS and result.source == "api" and model_id not in result.page_priced
-        if _just_read(result, model_id).get(dim) != new or not (by_api or listed == {new}):
+        if _just_read(result, model_id).get(dim) != new or not (by_api or listed == {(new, True)}):
             return "waits for an approval: no price API confirms it" + (
-                f", and OpenRouter lists {' and '.join(str(rate) for rate in sorted(listed))}" if listed else "")
-        if listed and min(listed) < new:
-            return f"waits for an approval: OpenRouter lists {min(listed)}"
+                f", and OpenRouter lists {' and '.join(map(str, rates))}" if rates else "")
+        if rates and rates[0] < new:
+            return f"waits for an approval: OpenRouter lists {rates[0]}"
+        if not by_api:
+            rise = route, f"{rise[1]} on its page", old
 
         lowest, highest, since, last = self._before.get(rise, (new, new, self._now, self._now))
         lowest, highest = min(lowest, new), max(highest, new)
@@ -193,33 +197,40 @@ def _model(model_id: str) -> str:
     return _ALIASES.get(name, name)
 
 
-def _listed_rates(pricing: object) -> Iterator[tuple[str, Decimal]]:
-    """Every rate in OpenRouter's price of an endpoint: of any length, discount and override."""
+def _listed_rates(pricing: object, plain: bool) -> Iterator[tuple[str, Decimal, bool]]:
+    """Every rate in OpenRouter's price of an endpoint: of any length, discount
+    and override. Those within another one are not PLAIN: they have a condition."""
     if isinstance(pricing, list):
         for part in pricing:
-            yield from _listed_rates(part)
+            yield from _listed_rates(part, False)
     for name, value in pricing.items() if isinstance(pricing, dict) else ():
         if isinstance(value, (dict, list)):
-            yield from _listed_rates(value)
+            yield from _listed_rates(value, False)
         elif name in ("prompt", "completion", "input_cache_read"):
             with suppress(ArithmeticError):
                 rate = Decimal(str(value))
                 if rate.is_finite() and rate >= 0:
-                    yield name, rate
+                    yield name, rate, plain
 
 
-def _listed_by_route(models: Iterable[object]) -> dict[tuple[str, str | None, str], set[Decimal]]:
-    """Every rate that OpenRouter lists for a model at a provider, in any region
-    or variant (the ingest keeps only the standard one of Google's). One that is
-    not for our route costs an approval at most."""
-    listed: dict[tuple[str, str | None, str], set[Decimal]] = {}
+def _standard(tag: object) -> bool:
+    """Whether OpenRouter's name of an endpoint ("fireworks/ultrafast") has no region or variant."""
+    return isinstance(tag, str) and ("/" not in tag or tag == "google-vertex/global")
+
+
+def _listed_by_route(models: Iterable[object]) -> dict[tuple[str, str | None, str], set[tuple[Decimal, bool]]]:
+    """Every rate that OpenRouter lists for a model at a provider, and whether it
+    is the standard one. Each can stop a rise, as one that is not for our route
+    costs an approval at most. Only the standard one can confirm a rise."""
+    listed: dict[tuple[str, str | None, str], set[tuple[Decimal, bool]]] = {}
     for model in models:
         if not isinstance(model, dict) or not isinstance(model.get("id"), str):
             continue
         for endpoint in model.get("endpoints") or []:
             if isinstance(endpoint, dict):
-                for dim, rate in _listed_rates(endpoint.get("pricing")):
-                    listed.setdefault((_model(model["id"]), str(endpoint.get("tr_provider_slug")), dim), set()).add(rate)
+                for dim, rate, plain in _listed_rates(endpoint.get("pricing"), _standard(endpoint.get("tag"))):
+                    key = (_model(model["id"]), str(endpoint.get("tr_provider_slug")), dim)
+                    listed.setdefault(key, set()).add((rate, plain))
     return listed
 
 

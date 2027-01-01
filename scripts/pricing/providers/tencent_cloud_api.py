@@ -50,7 +50,7 @@ PAGE_LIMIT = 100
 MAX_PAGES = 20
 # Tencent notice 101622: from Nov 24, billing tiers (not model limits) use SI units.
 PRICE_TIER_K = 1_000
-_OPEN_ENDED = re.compile(r"[0-9]\s*[kKmM]\s*\+|>")
+_OPEN_ENDED = re.compile(r"[0-9]\s*[kKmM]\s*\+\s*$")
 
 # Byte-for-byte the official tencentcloud-sdk-python-common signing.
 _SIGNED_HEADERS = "content-type;host"

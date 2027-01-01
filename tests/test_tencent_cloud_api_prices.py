@@ -426,14 +426,10 @@ def test_api_unknown_tier_labels_leave_the_model_unpriced() -> None:
     assert "minimax-m3" not in prices and "hy3" in prices
 
 
-@pytest.mark.parametrize("names", [
-    ("Input length (0, 512k]", "Input length 512k+"), ("Input length (0, 512k]", "Input length > 512k"),
-])
-def test_api_reads_the_two_tiers_in_either_order(names: tuple[str, str]) -> None:
+def test_api_reads_the_two_tiers_in_either_order() -> None:
     rows = models()
     infos = model("minimax-m3", rows)["ModelChargingInfo"]
-    for info, name in zip(infos, names, strict=True):
-        info["Name"] = name
+    assert [info["Name"] for info in infos] == ["Input length (0, 512k]", "Input length 512k+"]
     for _ in range(2):
         _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
         assert [(t.max_prompt_tokens, t.prompt_micro_per_m, t.completion_micro_per_m, t.prompt_cached_micro_per_m)
