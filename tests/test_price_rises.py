@@ -20,7 +20,7 @@ from scripts import check_price_spike
 from scripts.check_price_spike import SpikingRoute
 from scripts.pricing import refresh
 from scripts.pricing.base import ModelPrice, PriceTier, ProviderPricingResult
-from scripts.pricing.price_rises import PRICE_FEEDS, PriceRises
+from scripts.pricing.price_rises import PRICE_FEEDS, PRICE_PAGES, PriceRises
 
 START = datetime(2026, 12, 29, 12, 40, tzinfo=UTC)
 MODEL = "z-ai/glm-5.3-flash"
@@ -29,8 +29,11 @@ CACHED = ROUTE + check_price_spike.CACHED_SUFFIX
 OLD, NEW = Decimal("3.1E-8"), Decimal("7.7E-8")
 
 
-def _listed(*endpoints: dict[str, Any], model: str = MODEL, provider: str = "together") -> list[dict[str, Any]]:
-    return [{"id": model, "endpoints": [{"tr_provider_slug": provider, "pricing": pricing} for pricing in endpoints]}]
+def _listed(*endpoints: dict[str, Any], model: str = MODEL, provider: str = "together", tag: str = "together",
+            max_prompt_tokens: int | None = None) -> list[dict[str, Any]]:
+    return [{"id": model, "endpoints": [
+        {"tr_provider_slug": provider, "tag": tag, "pricing": pricing, "context_length": 1_000_000,
+         "max_prompt_tokens": max_prompt_tokens} for pricing in endpoints]}]
 
 
 def _spike(new: Decimal = NEW, *, route: str = ROUTE, dim: str = "prompt", old: Decimal = OLD) -> SpikingRoute:
@@ -125,8 +128,40 @@ def test_nothing_changes_without_the_state_between_runs() -> None:
 ])
 def test_time_confirms_no_price_that_a_page_or_our_own_code_states(tmp_path: Path, slug: str, source: str) -> None:
     assert _refreshes(tmp_path, [NEW] * 8, slug=slug, source=source) == [False] * 8
+    # OpenRouter's word does not help: some of these readers state an old price from our code.
+    same = _listed({"prompt": str(NEW)})
+    assert _refreshes(tmp_path / "listed", [NEW] * 4, slug=slug, source=source, listed=same) == [False] * 4
     # Those readings do not count for the API either.
     assert _refreshes(tmp_path, [NEW], hours=[8]) == [False]
+
+
+@pytest.mark.parametrize("slug", sorted(PRICE_PAGES))
+@pytest.mark.parametrize(("listed", "published"), [
+    (_listed({"prompt": str(NEW)}), True),
+    (_listed({"prompt": str(NEW)}, tag="google-vertex/global"), True),
+    (_listed({"prompt": str(NEW)}, max_prompt_tokens=1_000_000), True),
+    (_listed({"prompt": str(NEW), "completion_tiers": [{"completion": "1"}]}), True),  # Of another price.
+    ([], False),
+    (_listed({"prompt": str(NEW * 2)}), False),
+    (_listed({"prompt": str(NEW)}, {"prompt": str(NEW * 2)}), False),
+    # A dearer variant, whose column the reader may have taken.
+    (_listed({"prompt": str(NEW)}, tag="google-vertex/priority"), False),
+    # The price of short or long prompts, which the reader may have taken for that of all.
+    (_listed({"prompt": str(NEW)}, max_prompt_tokens=200_000), False),
+    (_listed({"long": {"prompt": str(NEW)}}), False),
+    (_listed({"overrides": [{"min_prompt_tokens": 200_001, "prompt": str(NEW)}]}), False),
+    (_listed({"prompt": str(NEW), "overrides": [{"min_prompt_tokens": 200_001, "prompt": str(NEW * 2)}]}), False),
+])
+def test_googles_price_page_needs_the_same_standard_price_on_openrouter(
+    tmp_path: Path, slug: str, listed: list[dict[str, Any]], published: bool,
+) -> None:
+    assert _refreshes(tmp_path, [NEW] * 4, slug=slug, listed=listed) == [False, False, False, published]
+
+
+def test_openrouter_has_to_confirm_a_price_page_in_every_refresh(tmp_path: Path) -> None:
+    for hour, price in enumerate([NEW, NEW, OLD, NEW, NEW, NEW, NEW]):
+        listed = _listed({"prompt": str(price)})
+        assert _refreshes(tmp_path, [NEW], slug="gemini", listed=listed, hours=[hour]) == [hour == 6]
 
 
 def _state(lowest: str = str(NEW), highest: str = str(NEW), *, since: str = "2026-12-29T09:00:00+00:00",
@@ -286,7 +321,7 @@ def test_every_rise_of_a_route_has_to_be_confirmed_and_other_failures_never_are(
 
 def test_every_price_feed_is_a_reader_that_reads_no_page_or_names_what_it_read_there() -> None:
     providers = Path(refresh.__file__).parent / "providers"
-    assert PRICE_FEEDS <= set(refresh.PROVIDER_SLUGS)
+    assert PRICE_FEEDS | PRICE_PAGES <= set(refresh.PROVIDER_SLUGS) and not PRICE_FEEDS & PRICE_PAGES
     for slug in PRICE_FEEDS:
         tree = ast.parse((providers / f"{slug}.py").read_text())
         names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}

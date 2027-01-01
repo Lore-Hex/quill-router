@@ -315,16 +315,45 @@ OMNI_PRICE = """<Tab title="Germany (Frankfurt)">
 </Tab>"""
 
 
-FLASH_PRICE = """### DeepSeek
-Some models are billed by peak and off-peak pricing: Peak hours are 9:00\u201312:00 and 14:00\u201318:00, Monday to Friday (UTC+8); all other times are off-peak hours. Weekends (including makeup workdays) and Chinese public holidays are off-peak all day.
+FLASH_HOURS = (
+    "Peak hours are 9:00\u201312:00 and 14:00\u201318:00, Monday to Friday (UTC+8); all other times are off-peak hours. "
+    "Weekends (including makeup workdays) and Chinese public holidays are off-peak all day.\n")
+
+
+def _flash_section(native: str, *tabs: str) -> str:
+    return f"""### `{native}` <span id="x" />
+#### Context limits
 <Tab title="Germany (Frankfurt)">
-<table><tr><th>Model ID</th><th>Service Deployment Scope</th>
-<th>Input unit price (per million tokens)</th><th>Output unit price (per million tokens)</th></tr>
-<tr><td>deepseek-v4.1-flash-1214 > Context cache</td><td>Global</td>
-<td>Peak $0.283 Off-peak $0.141</td><td>Peak $1.131 Off-peak $0.565</td></tr></table>
-</Tab>"""
-FLASH_CACHE = r"""- Models other than qwen, deepseek-v4.1-flash-1214: cache discount
-- deepseek-v4.1-flash, deepseek-v4.1-flash-1214: `cached_token` is billed at a fixed unit price, which is \$0.003 (off-peak) and \$0.006 (peak) per million tokens in all regions."""
+| Maximum input | 1M |
+</Tab>
+#### Model Price
+
+This topic shows only the original model invocation prices, excluding limited-time offers and other promotional information. \
+Go to [Model Studio console](https://modelstudio.console.alibabacloud.com/model/market) to view promotional offers.
+
+{FLASH_HOURS}<Tabs>
+{"".join(tabs)}</Tabs>
+#### Rate limits
+<Tab title="Germany (Frankfurt)">
+| RPM | 600 |
+</Tab>
+"""
+
+
+def _flash_tab(title: str, scope: str, *rates: str) -> str:
+    items = ("Input (off-peak)", "Input (peak)", "Output (off-peak)", "Output (peak)",
+             "Input (cache hit, off-peak)", "Input (cache hit, peak)")
+    rows = "".join(f"| {item:27} | {rate:11} | per million tokens |\n" for item, rate in zip(items, rates, strict=True))
+    return (f'  <Tab title="{title}">\n    Deployment scope: {scope}\n\n'
+            f"| Billing item | Price (USD) | Unit |\n| --- | --- | --- |\n{rows}  </Tab>\n")
+
+
+# deepseek-v4-1-flash.md on 2027-01-01: one section for each snapshot.
+FLASH_SINGAPORE = _flash_tab("Singapore", "International", "0.15", "0.3", "0.6", "1.2", "0.003", "0.006")
+FLASH_FRANKFURT = _flash_tab("Germany (Frankfurt)", "Global", "0.141", "0.283", "0.565", "1.131", "0.003", "0.006")
+FLASH_1214 = _flash_section("deepseek-v4.1-flash-1214", FLASH_SINGAPORE, FLASH_FRANKFURT)
+FLASH_PAGE = "# deepseek-v4.1-flash\n" + _flash_section(
+    "deepseek-v4.1-flash-1017", FLASH_SINGAPORE, FLASH_FRANKFURT.replace("0.141", "0.1")) + FLASH_1214
 
 
 @pytest.mark.parametrize(("at", "period", "retail"), [
@@ -387,15 +416,38 @@ def test_the_pricing_page_gives_the_beijing_hours(provider, client, monkeypatch)
     ), row
 
 
-@pytest.mark.parametrize("change", ["9:00", "14:00", "Friday", "Weekends", "holidays", "Germany", "Global", "million", "1214", "0.283", "0.565", "0.006", "0.003"])
+@pytest.mark.parametrize("change", ["9:00", "14:00", "Friday", "Weekends", "holidays", "Germany", "Global", "million", "USD", "1214", "0.141", "0.283", "0.565", "1.131", "0.006", "0.003", "cache hit, peak"])
 def test_frankfurt_rejects_tariff_drift(change):
     with pytest.raises(ValueError):
-        alibaba._flash_tariff(FLASH_PRICE.replace(change, "?"), FLASH_CACHE.replace(change, "?"))
+        alibaba._flash_tariff(FLASH_PAGE.replace(change, "?"))
 
 
-def test_frankfurt_duplicate_rate_is_ambiguous():
+def test_frankfurt_price_is_read_from_the_section_and_the_region_of_our_route():
+    tier, = alibaba._flash_tariff(FLASH_PAGE).tiers
+    assert (tier.prompt_micro_per_m, tier.completion_micro_per_m, tier.prompt_cached_micro_per_m) == (141000, 565000, 3000)
+
+
+@pytest.mark.parametrize("page", [
+    _flash_section("deepseek-v4.1-flash-1214", FLASH_SINGAPORE, FLASH_FRANKFURT, FLASH_FRANKFURT),
+    _flash_section("deepseek-v4.1-flash-1214", FLASH_SINGAPORE),
+    _flash_section("deepseek-v4.1-flash-1017", FLASH_FRANKFURT),
+    FLASH_PAGE.replace("  </Tab>", "| Input (long) | 1 | per million tokens |\n  </Tab>"),
+    FLASH_PAGE + FLASH_1214.replace("0.141", "0.2"),  # Two sections for our model.
+    # Ours has no prices, and the next one starts with an indented heading.
+    "### `deepseek-v4.1-flash-1214`\n" + FLASH_1214.replace("###", " ###", 1).replace("1214", "1017"),
+    # Frankfurt states other hours than the ones above the tabs, or the hours stand in Singapore's tab only.
+    FLASH_1214.replace("    Deployment scope: Global", "    Deployment scope: Global\n\n    Peak hours: 10:00 to 12:00 only."),
+    FLASH_1214.replace("#### Model Price", "#### Model Price (Batch)"),
+    FLASH_1214.replace("</Tabs>", "</Tabs>\nIn Germany (Frankfurt), only 10:00 to 12:00 is peak."),
+    FLASH_1214.replace("promotional offers.", "promotional offers. In Germany (Frankfurt), only 10:00 to 12:00 is peak."),
+    FLASH_1214.replace("<Tabs>", "Exception: in Germany (Frankfurt), only 10:00 to 12:00 is peak.\n<Tabs>"),
+    FLASH_1214.replace(FLASH_HOURS, "").replace("    Deployment scope: International", FLASH_HOURS),
+    # A second price of the same item, with the separator in another Markdown form.
+    FLASH_1214.replace("| --- | --- | --- |\n", "--- | --- | ---\n| Input (off-peak) | 0.001 | per thousand tokens |\n"),
+])
+def test_frankfurt_rejects_a_missing_second_or_longer_price_table(page):
     with pytest.raises(ValueError):
-        alibaba._flash_tariff(FLASH_PRICE + FLASH_PRICE.split("\n", 1)[1], FLASH_CACHE)
+        alibaba._flash_tariff(page)
 
 
 def test_frankfurt_exact_sku_canary_recovery_and_no_operator_override(tmp_path, monkeypatch):
@@ -440,9 +492,45 @@ def test_frankfurt_exact_sku_canary_recovery_and_no_operator_override(tmp_path, 
 
 @pytest.fixture(autouse=True)
 def offline_rates(monkeypatch):
-    rates = {alibaba.TURBO_URL: TURBO_PRICE, alibaba.OMNI_URL: OMNI_PRICE + "\n" + FLASH_PRICE,
-             alibaba.CACHE_URL: FLASH_CACHE}
+    rates = {alibaba.TURBO_URL: TURBO_PRICE, alibaba.OMNI_URL: OMNI_PRICE, alibaba.FLASH_URL: FLASH_PAGE}
     monkeypatch.setattr(alibaba, "fetch_html", rates.__getitem__)
+
+
+@pytest.mark.parametrize(("url", "changed"), [
+    (alibaba.FLASH_URL, DEEPSEEK_FLASH_1214), (alibaba.OMNI_URL, alibaba.OMNI_ID),
+])
+def test_a_price_page_we_cannot_read_holds_only_its_model_on_sale(tmp_path, monkeypatch, url, changed):
+    last = {DEEPSEEK_FLASH_1214: (140_000, 560_000), alibaba.OMNI_ID: (110_000, 380_000)}
+    path = tmp_path / "alibaba.json"
+    models = [{"id": mid, "upstream_id": mid.split("/")[1], "input_token_price_per_m": prompt,
+               "output_token_price_per_m": completion, "pricing_source": "before"} for mid, (prompt, completion) in last.items()]
+    path.write_text(json.dumps({"models": models}))
+    pages = {alibaba.TURBO_URL: TURBO_PRICE, alibaba.OMNI_URL: OMNI_PRICE, alibaba.FLASH_URL: FLASH_PAGE, url: "# Moved"}
+    monkeypatch.setattr(alibaba, "MANIFEST_PATH", path)
+    monkeypatch.setattr(alibaba, "URL", alibaba.FRANKFURT + "/models")
+    monkeypatch.setattr(alibaba, "UPSTREAM_ID_MAP", {})
+    monkeypatch.setattr(alibaba, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(alibaba, "fetch_html", pages.__getitem__)
+    monkeypatch.setattr(alibaba, "catalog_get", lambda *a, **kw: FakeResponse(
+        {"data": [*_expected_model_rows(), {"id": alibaba.FLASH_NATIVE}]}))
+
+    result = alibaba.fetch()
+    alibaba.write_provider_manifest(result)
+    rows = {row["id"]: row for row in json.loads(path.read_text())["models"]}
+    stated = {DEEPSEEK_FLASH_1214: (141_000, 565_000), alibaba.OMNI_ID: (113_000, 382_000)}
+    for mid, price in stated.items():
+        assert (rows[mid]["input_token_price_per_m"], rows[mid]["output_token_price_per_m"]) == (
+            last[mid] if mid == changed else price)
+        assert rows[mid].get("routable", True)
+    assert rows[DEEPSEEK_FLASH_1214]["pricing_source"] == ("before" if url == alibaba.FLASH_URL else alibaba.FLASH_URL)
+    assert list(result.price_holds) == [changed]
+    assert alibaba.EXPECTED_MODELS[0] in result.prices
+    # One that is off sale has no price to keep, and none may be made up for it.
+    for model in models:
+        model.update({"routable": False, "routable_reason": "provider-canary-failed"} if model["id"] == changed else {})
+    path.write_text(json.dumps({"models": models}))
+    with pytest.raises(ValueError, match="missing"):
+        alibaba.fetch()
 
 
 def test_omni_rates_require_exact_scope_and_units():

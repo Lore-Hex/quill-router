@@ -9,8 +9,10 @@ intentionally skipped instead of published at a guessed or zero price.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -31,7 +33,7 @@ from scripts.pricing.base import (
     validate,
 )
 from scripts.pricing.catalog_pages import catalog_get
-from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
+from scripts.pricing.manifest import apply_canary_results, models_requiring_canary, published_prices
 from scripts.pricing.model_ids import remember_upstream_id
 from scripts.pricing.openai_catalog import probe_openai_chat
 from trusted_router import refreshed_data
@@ -43,12 +45,14 @@ from trusted_router.provider_lifecycle import (
     provider_model_retired,
 )
 
+log = logging.getLogger(__name__)
+
 SLUG = "alibaba"
 TURBO_ID = "qwen/qwen-image-2.1-turbo"
 TURBO_URL = "https://www.alibabacloud.com/help/en/model-studio/qwen-image-2-1-turbo.md"
 OMNI_ID = "qwen/qwen3.8-omni-flash"
 OMNI_URL = "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md"
-CACHE_URL = "https://www.alibabacloud.com/help/en/model-studio/context-cache.md"
+FLASH_URL = "https://www.alibabacloud.com/help/en/model-studio/deepseek-v4-1-flash.md"
 FLASH_NATIVE = DEEPSEEK_FLASH_1214.removeprefix("deepseek/")
 FRANKFURT = "https://ws-el6e4bpnggpx7g88.eu-central-1.maas.aliyuncs.com/compatible-mode/v1"
 URL = (os.environ.get("ALIBABA_BASE_URL") or FRANKFURT) + "/models"
@@ -334,46 +338,43 @@ _FLASH_PEAK_HOURS = (
     "Peak hours are 9:00\u201312:00 and 14:00\u201318:00, Monday to Friday (UTC+8); all other times are off-peak "
     "hours. Weekends (including makeup workdays) and Chinese public holidays are off-peak all day."
 )
+# All that the section of its prices says outside the tabs of the regions.
+_FLASH_TERMS = re.compile(
+    r"#### Model Price\s+This topic shows only the original model invocation prices, excluding limited-time offers and "
+    r"other promotional information\. Go to \[Model Studio console\]\(\S+\) to view promotional offers\.\s+"
+    + re.escape(_FLASH_PEAK_HOURS) + r"\s+<Tabs>\s*</Tabs>\s*")
 
 
-def _flash_tariff(source: str, cache: str) -> ModelPrice:
+def _flash_tariff(source: str) -> ModelPrice:
     """Verify both sides of the runtime schedule; snapshot the off-peak base."""
-    section = re.search(r"(?ms)^### DeepSeek\b(.*?)(?:^#{1,3} |\Z)", source)
-    if not section or _FLASH_PEAK_HOURS not in section[1]:
+    sections = [part for part in re.split(r"(?m)^ {0,3}(?=#{1,3} )", source) if part.startswith(f"### `{FLASH_NATIVE}`")]
+    prices = [part for part in re.split(r"(?m)^ {0,3}(?=#### )", "".join(sections)) if part.startswith("#### Model Price")]
+    if len(sections) != 1 or len(prices) != 1:
+        raise ValueError("alibaba: missing or ambiguous Flash 1214 section")
+    if not _FLASH_TERMS.fullmatch(re.sub(r"(?s)<Tab title=.*?</Tab>", "", prices[0])):
         raise ValueError("alibaba: unexpected Flash 1214 price schedule")
-    header = ["Model ID", "Service Deployment Scope", "Input unit price (per million tokens)",
-              "Output unit price (per million tokens)"]
-    matches = []
-    for tab in re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', section[1]):
-        for table in BeautifulSoup(tab, "html.parser").select("table"):
-            rows = [[" ".join(c.get_text(" ", strip=True).split()).replace(r"\$", "$")
-                     for c in tr.select("td, th")] for tr in table.select("tr")]
-            for cells in rows:
-                if cells and cells[0].split(" >", 1)[0] == FLASH_NATIVE:
-                    if rows[0] != header or len(cells) != 4 or cells[1] != "Global":
-                        raise ValueError("alibaba: unexpected Frankfurt Flash 1214 scope or units")
-                    matches.append(cells[2:])
+    tabs = re.findall(r'(?s)<Tab title="Germany \(Frankfurt\)">(.*?)</Tab>', prices[0])
+    lines = [line.strip() for line in "\n".join(tabs).splitlines() if line.strip()]
+    if len(tabs) != 1 or [line for line in lines if "|" not in line] != ["Deployment scope: Global"]:
+        raise ValueError("alibaba: unexpected Frankfurt Flash 1214 scope or terms")
+    rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in lines if "|" in line]
     peak = ALIBABA_FLASH_1214_PRICES["peak"]
     base = ALIBABA_FLASH_1214_PRICES["off_peak"]
-
-    def rates(high: int, low: int) -> str:
-        return f"Peak ${Decimal(high) / 1_000_000} Off-peak ${Decimal(low) / 1_000_000}"
-
-    if matches != [[rates(peak.prompt_microdollars_per_million_tokens, base.prompt_microdollars_per_million_tokens),
-                    rates(peak.completion_microdollars_per_million_tokens, base.completion_microdollars_per_million_tokens)]]:
+    expected = {
+        "Input (off-peak)": base.prompt_microdollars_per_million_tokens,
+        "Input (peak)": peak.prompt_microdollars_per_million_tokens,
+        "Output (off-peak)": base.completion_microdollars_per_million_tokens,
+        "Output (peak)": peak.completion_microdollars_per_million_tokens,
+        "Input (cache hit, off-peak)": base.prompt_cached_microdollars_per_million_tokens,
+        "Input (cache hit, peak)": peak.prompt_cached_microdollars_per_million_tokens,
+    }
+    if (rows[:1] != [["Billing item", "Price (USD)", "Unit"]]
+            or any(len(row) != 3 or any(set(cell) != {"-"} for cell in row) for row in rows[1:2])
+            or rows[2:] != [[item, str(Decimal(rate or 0) / 1_000_000), "per million tokens"] for item, rate in expected.items()]):
         raise ValueError("alibaba: missing, changed or ambiguous Frankfurt Flash 1214 tariff")
-    hits = [rate.replace(r"\$", "$") for models, rate in re.findall(
-        r"(?m)^\s*- ([\w.-]+(?:, [\w.-]+)*): (.*)$", cache,
-    ) if FLASH_NATIVE in models.split(", ")]
-    low, high = base.prompt_cached_microdollars_per_million_tokens, peak.prompt_cached_microdollars_per_million_tokens
-    if low is None or high is None or hits != [
-        f"`cached_token` is billed at a fixed unit price, which is ${Decimal(low) / 1_000_000} (off-peak) "
-        f"and ${Decimal(high) / 1_000_000} (peak) per million tokens in all regions."
-    ]:
-        raise ValueError("alibaba: unexpected Flash 1214 cache tariff")
     return ModelPrice(prompt_micro_per_m=base.prompt_microdollars_per_million_tokens,
                       completion_micro_per_m=base.completion_microdollars_per_million_tokens,
-                      prompt_cached_micro_per_m=low)
+                      prompt_cached_micro_per_m=base.prompt_cached_microdollars_per_million_tokens)
 
 
 def fetch() -> ProviderPricingResult:
@@ -439,7 +440,23 @@ def fetch() -> ProviderPricingResult:
     # The compatible-mode listing omits two directly qualified Frankfurt
     # SKUs. A public price alone must not introduce an unreviewed route.
     known = {r["id"]: r for r in json.loads(MANIFEST_PATH.read_text())["models"]}
-    pricing_doc = None
+    on_sale = published_prices(MANIFEST_PATH, on_sale=True)
+    holds: dict[str, str] = {}
+
+    def stated(mid: str, url: str, read: Callable[[str], ModelPrice]) -> ModelPrice:
+        """The price on a model's page. One that we cannot read must not stop the
+        others, as on 2026-12-31: a model on sale keeps its price, and the
+        review list names it."""
+        try:
+            return read(fetch_html(url))
+        except Exception as exc:
+            if mid not in on_sale:
+                raise
+            log.warning("pricing.model_page_unread slug=%s model=%s err=%s message=%r",
+                        SLUG, mid, type(exc).__name__, str(exc)[:300])
+            holds[mid] = f"kept the price of {mid}: its price page cannot be read, or does not state the price that we bill"
+            return on_sale[mid]
+
     for mid in (TURBO_ID, OMNI_ID):
         native = mid.removeprefix("qwen/")
         if mid not in manifest_rows and known.get(mid, {}).get("upstream_id") != native:
@@ -449,13 +466,11 @@ def fetch() -> ProviderPricingResult:
         if mid == TURBO_ID:
             _verify_turbo_tariff(fetch_html(TURBO_URL))
         else:
-            pricing_doc = fetch_html(OMNI_URL)
-            prices[mid] = _omni_price(pricing_doc)
+            prices[mid] = stated(mid, OMNI_URL, _omni_price)
             remember_upstream_id(UPSTREAM_ID_MAP, mid, native)
         manifest_rows.setdefault(mid, _manifest_row(model_id=mid, native_id=native, source_row={}))
-    holds = {}
     if DEEPSEEK_FLASH_1214 in manifest_rows:
-        prices[DEEPSEEK_FLASH_1214] = _flash_tariff(pricing_doc or fetch_html(OMNI_URL), fetch_html(CACHE_URL))
+        prices[DEEPSEEK_FLASH_1214] = stated(DEEPSEEK_FLASH_1214, FLASH_URL, _flash_tariff)
         remember_upstream_id(UPSTREAM_ID_MAP, DEEPSEEK_FLASH_1214, FLASH_NATIVE)
         checked = models_requiring_canary(MANIFEST_PATH, {DEEPSEEK_FLASH_1214})
         if checked:
@@ -545,7 +560,10 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
                        input_token_price_per_m=0, output_token_price_per_m=0)
         if model_id == DEEPSEEK_FLASH_1214:
             row.update(context_length=1_000_000, max_output_tokens=384_000, input_modalities=["text"],
-                       output_modalities=["text"], pricing_source=OMNI_URL, cache_pricing_source=CACHE_URL)
+                       output_modalities=["text"])
+            if model_id not in result.price_holds:
+                row["pricing_source"] = FLASH_URL
+                row.pop("cache_pricing_source", None)
             if "routable" in discovered:
                 row.pop("routable_reason", None)
                 row.pop("unresolved_since", None)

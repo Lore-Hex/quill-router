@@ -350,7 +350,13 @@ def model_price(model: Mapping[str, Any], *, scheduled: bool) -> ModelPrice | No
         return None if tier is None else ModelPrice(tiers=[tier])
     if len(infos) == 2 and all(info.get("Type") == "Tiered" for info in infos) and not scheduled:
         # e.g. "Input length (0, 512k]" then "Input length 512k+": the first
-        # block's upper bound must be the only size the second names.
+        # block's upper bound must be the only size the second names. Put those
+        # two in order: on 2026-12-31 the short prompts of MiniMax M3 seemed to
+        # cost just what the long ones did.
+        names = [str(info.get("Name") or "") for info in infos]
+        log.info("pricing.tiers slug=tencent model=%s names=%s", model.get("ModelId"), names)
+        if names[0].endswith("+") and names[1].endswith("]"):
+            infos = infos[::-1]
         low_bounds, high_bounds = _tier_bounds(infos[0].get("Name")), _tier_bounds(infos[1].get("Name"))
         if not low_bounds or set(high_bounds) != {max(low_bounds)}:
             return None

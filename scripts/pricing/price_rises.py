@@ -19,8 +19,15 @@ publish only while a real rise is being confirmed, and only below 2x the lowest
 price read for it. A lower price of that
 provider for the model on OpenRouter stops it, if the refresh got one from there.
 
-Everything else waits for a person as before: a price read from a web page (a
-reader that takes the wrong column takes it every hour), one that depends on
+A reader of a web page that takes the wrong column takes it every hour. So a
+price from a page (PRICE_PAGES) needs a second source in every one of those
+refreshes: OpenRouter's price of that provider for the model has to be exactly
+the same, and the only one that the refresh got from there. Google's Gemini
+Flash models doubled on 2027-01-01, as its pages had announced for weeks, and
+two whole lists waited for a person.
+
+Everything else waits for a person as before: a price read from any other web
+page, one that depends on
 the prompt's length, one that the reader did not just read (kept from the last
 refresh, guessed, or filled in from OpenRouter), larger rises, falls of 100x or
 more, and two prices that go to 0. The provider keeps its committed prices
@@ -81,6 +88,11 @@ PRICE_FEEDS = frozenset({
     "zero_g",
 })
 
+# The readers that take every token price from the provider's own price page.
+# One that fills in a price from its own source code does not belong here:
+# OpenRouter would confirm an old one.
+PRICE_PAGES = frozenset({"gemini", "google_vertex"})
+
 # A route's price and the published one that it rose from.
 Rise = tuple[str, str, Decimal]
 # The lowest and highest price read for it, since when, and when last.
@@ -89,7 +101,7 @@ Readings = tuple[Decimal, Decimal, datetime, datetime]
 
 class PriceRises:
     def __init__(self, listed_models: Iterable[object], directory: Path | None, now: datetime) -> None:
-        self._listed = _lowest_listed(listed_models)
+        self._listed = _listed_by_route(listed_models)
         self._directory = directory
         self._now = now
         # What every refresh has read for a rise, up to the last one.
@@ -125,18 +137,21 @@ class PriceRises:
         base = route.removesuffix(CACHED_SUFFIX)
         model_id = base.partition(" [")[0]
         dim = "input_cache_read" if base != route else dim
-        if slug not in PRICE_FEEDS or _just_read(result, model_id).get(dim) != new:
+        listed = self._listed.get((_model(model_id), route_provider(base), dim), set())
+        rates = sorted({rate for rate, _ in listed})
+        if slug not in PRICE_FEEDS | PRICE_PAGES or _just_read(result, model_id).get(dim) != new:
             return "waits for an approval: no price API confirms it"
-        listed = self._listed.get((_model(model_id), route_provider(base), dim))
-        if listed is not None and listed < new:
-            return f"waits for an approval: OpenRouter lists {listed}"
+        if slug in PRICE_PAGES and listed != {(new, True)}:
+            return f"waits for an approval: OpenRouter lists {' and '.join(map(str, rates)) or 'no price'}"
+        if rates and rates[0] < new:
+            return f"waits for an approval: OpenRouter lists {rates[0]}"
 
         lowest, highest, since, last = self._before.get(rise, (new, new, self._now, self._now))
         lowest, highest = min(lowest, new), max(highest, new)
         if not timedelta(0) <= self._now - last <= MAX_GAP or highest >= AGREE_BELOW * lowest:
             lowest, highest, since = new, new, self._now
         self._pending[rise] = lowest, highest, since, self._now
-        said = f"its price API has said so since {since:%Y-%m-%dT%H:%MZ}"
+        said = f"its price {'API has' if slug in PRICE_FEEDS else 'page and OpenRouter have'} said so since {since:%Y-%m-%dT%H:%MZ}"
         if lowest != highest:
             said += f", from {lowest} to {highest}"
         if self._now - since < CONFIRM_AFTER:
@@ -158,7 +173,7 @@ class PriceRises:
 
 
 def _just_read(result: ProviderPricingResult, model_id: str) -> dict[str, Decimal]:
-    """The rates per token that the provider's API just stated for a model."""
+    """The rates per token that the provider just stated for a model."""
     price = result.prices.get(model_id)
     if (result.source != "api" or model_id in result.price_holds or model_id in result.page_priced
             or price is None or len(price.tiers) != 1):
@@ -184,35 +199,45 @@ def _model(model_id: str) -> str:
     return _ALIASES.get(name, name)
 
 
-def _listed_rates(pricing: object) -> Iterator[tuple[str, Decimal]]:
-    """Every rate in OpenRouter's price of an endpoint: of any length, discount and override."""
+def _listed_rates(pricing: object, plain: bool) -> Iterator[tuple[str, Decimal, bool]]:
+    """Every rate in OpenRouter's price of an endpoint: of any length, discount
+    and override. Those within another one are not PLAIN: they have a condition."""
     if isinstance(pricing, list):
         for part in pricing:
-            yield from _listed_rates(part)
+            yield from _listed_rates(part, False)
     for name, value in pricing.items() if isinstance(pricing, dict) else ():
         if isinstance(value, (dict, list)):
-            yield from _listed_rates(value)
+            yield from _listed_rates(value, False)
         elif name in ("prompt", "completion", "input_cache_read"):
             with suppress(ArithmeticError):
                 rate = Decimal(str(value))
                 if rate.is_finite() and rate >= 0:
-                    yield name, rate
+                    yield name, rate, plain
 
 
-def _lowest_listed(models: Iterable[object]) -> dict[tuple[str, str | None, str], Decimal]:
-    """The lowest rate that OpenRouter lists for a model at a provider, in any
-    region or variant. It can only stop a rise, so one that is not for our
-    route costs an approval at most."""
-    lowest: dict[tuple[str, str | None, str], Decimal] = {}
+def _standard(endpoint: dict[str, object]) -> bool:
+    """Whether an endpoint is no region or variant, such as "fireworks/ultrafast",
+    and takes prompts as long as its context."""
+    tag = endpoint.get("tag")
+    return (isinstance(tag, str) and ("/" not in tag or tag == "google-vertex/global")
+            and endpoint.get("max_prompt_tokens") in (None, endpoint.get("context_length")))
+
+
+def _listed_by_route(models: Iterable[object]) -> dict[tuple[str, str | None, str], set[tuple[Decimal, bool]]]:
+    """Every rate that OpenRouter lists for a model at a provider, and whether it
+    is the standard one. Each can stop a rise, as one that is not for our route
+    costs an approval at most. Only the standard one can confirm a rise. (Of
+    Google's endpoints the refresh takes one each, never flex or priority.)"""
+    listed: dict[tuple[str, str | None, str], set[tuple[Decimal, bool]]] = {}
     for model in models:
         if not isinstance(model, dict) or not isinstance(model.get("id"), str):
             continue
         for endpoint in model.get("endpoints") or []:
             if isinstance(endpoint, dict):
-                for dim, rate in _listed_rates(endpoint.get("pricing")):
+                for dim, rate, plain in _listed_rates(endpoint.get("pricing"), _standard(endpoint)):
                     key = (_model(model["id"]), str(endpoint.get("tr_provider_slug")), dim)
-                    lowest[key] = min(rate, lowest.get(key, rate))
-    return lowest
+                    listed.setdefault(key, set()).add((rate, plain))
+    return listed
 
 
 def _load(path: Path) -> dict[Rise, Readings]:

@@ -46,8 +46,10 @@ the requested model ID, visible text, and consistent metered token counts.
   highest is less than 2x the lowest; the latest is published. The provider's
   list publishes when nothing
   else in it is held, and the refresh's log and commit message name each such
-  rise. A person still approves the rest in
-  `APPROVED_ENDPOINT_PRICE_TRANSITIONS`: a rise read from a web page (also when
+  rise. A rise on Google's price pages (`PRICE_PAGES`) ends its wait the same
+  way while OpenRouter's standard price for Google is exactly the same. A person
+  still approves the rest in `APPROVED_ENDPOINT_PRICE_TRANSITIONS`: a rise read
+  from any other web page (also when
   the provider's other prices come from its API), one of a
   price that depends on the prompt's length, a rise or fall of 100x or more,
   and a rise that OpenRouter contradicts. The held-prices issue says which of
