@@ -159,12 +159,21 @@ def test_nothing_is_written_without_the_arm_and_the_writes_hold_nothing(database
         ("ws-synthetic-spent", 1)]
     # Held since by an operator's hand in the hold table alone, it is stopped: its leases
     # are revoked and its switch row stays as it was.
-    went = _rows(database, fe.ENABLER_SWITCH_SQL)
+    def rows() -> dict[str, tuple[Any, ...]]:
+        return {workspace: rest for workspace, *rest in _rows(database, fe.ENABLER_SWITCH_SQL)}
+
+    went = rows()
     _hold_row(database, "ws-synthetic-spent", "operator")
     stopped = fe.run(database, pt, CONFIG, commit_timestamp=COMMIT_TIMESTAMP).report
     assert stopped["writes"] == {"revoked": 1} and (stopped["let_go"], stopped["revoked_leases"]) == (0, 1)
-    assert _rows(database, fe.ENABLER_SWITCH_SQL) == went
+    assert len(stopped["commit_times"]) == 1 and rows() == went
     assert _rows(database, "SELECT COUNT(*) FROM tr_lease WHERE NOT revoked") == [(0,)]
+    # A lease that is draining takes no renewal, so there is nothing to stop.
+    _seed(database, "ws-synthetic-drains", enabled=False, tier=1, leases=1)
+    database.run_in_transaction(lambda transaction: transaction.execute_update(
+        "UPDATE tr_lease SET state = 'draining' WHERE workspace_id = 'ws-synthetic-drains' AND NOT revoked"))
+    drains = fe.run(database, pt, CONFIG, commit_timestamp=COMMIT_TIMESTAMP).report
+    assert drains["writes"] == {} and drains["would_disable"] == {}
     # Each row's changed_at is its write's commit timestamp, as the report has it.
     changed = {fe._stamp(at) for _, _, at in _rows(database, fe.ENABLER_SWITCH_SQL)}
     assert set(report["commit_times"]) <= changed and len(report["commit_times"]) == 2

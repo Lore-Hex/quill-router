@@ -653,7 +653,7 @@ crash cuts no stream today. A revoked or draining lease answers the same.
 | `stage_d_eligibility_enabled` | `stage_d_disabled`: Python's path | keep heartbeating; the heartbeat route does not read it, as today |
 | `fastpath_pilot_streams`, `fastpath_pilot_enabled` | Python's path on Python's pilot; the edge member is withdrawn too (§5.4) | keep heartbeating: forwarding follows the row (§4.1) |
 | `fastpath_edge_streams` | the edge passes streams within the policy's 60 s | keep heartbeating |
-| the front door's workspace switch | `off`: Python's path | keep heartbeating to their end: the owner asks the switch at admission, and renews the leases of a workspace that is off while streams run under them. A stop revokes the leases with the switch: then until their cutoff, within the expiry window |
+| the front door's workspace switch | `off`: Python's path | keep heartbeating to their end: the owner asks the switch at admission, and renews the leases of a workspace that is off while streams run under them. A stop revokes the leases with the switch: then until their cutoff at most, within the expiry window |
 | `reap_snapshot_booking_enabled` | Python's path (§5.1 item 4) | the lease still reaps at the snapshot: turn the switch off and let leased streams end first |
 
 ## 7. Money safety

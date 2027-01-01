@@ -523,6 +523,8 @@ priority:
   `identity_bypass = true`; no owner read is needed;
 - `tr_fastpath_workspace` and `tr_fastpath_workspace_hold`, whole (one row
   per workspace ever enabled or held);
+- the workspaces that have an open lease not revoked, by the index of leases
+  by state (§5.5);
 - the probe and monitor keys' workspaces, resolved by lookup hash with
   complete-key reads;
 - its settings (§5.7).
@@ -660,15 +662,16 @@ stopped.** It did nothing wrong, and a lease that takes no renewal ends the
 streams open under it within the expiry window, each charged for what it had
 sent. So for these two causes, with no other beside them, the enabler writes
 the switch row of `disable_unheld` and not its revocation (`let_go`). An
-owner closes each lease of a workspace that is off to admission at once,
-also when the switch comes on again, and goes on renewing it until the last
+owner closes each lease of a workspace that a renewal round finds off to
+admission, also when the switch comes on again later, and goes on renewing it until the last
 hold open under it ends; then the lease ends by its final checkpoint, as at
 the end of its life. A hold that never ends keeps it no longer than a hold's
 longest life and the grace: after that the owner renews it no more, lets it go
 past its cutoff, and the auditor finishes it. The money is the same either
 way: the lease reserved it when it was granted, and a closed lease admits
 nothing more. Where the lease was revoked, its renewal is refused, and the
-owner serves its holds until its cutoff. Every other cause still revokes, and
+owner serves its holds until its cutoff, or drops it at once if its copy of
+the switch still has the workspace on. Every other cause still revokes, and
 so does every stop that is not the enabler's. `let_go` in the report counts
 these beside `revoked_leases`.
 

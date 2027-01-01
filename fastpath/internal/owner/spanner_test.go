@@ -739,6 +739,7 @@ func TestAWorkspaceOffsRevokedLeaseServesToItsCutoff(t *testing.T) {
 	sp.mu.Lock()
 	sp.refuse["lease-1"] = true
 	sp.mu.Unlock()
+	cutoff := f.lease.expiry.Add(-f.owner.cfg.Skew) // the one it has before it is refused
 	round := func(when string, held bool) {
 		t.Helper()
 		if err := f.owner.Renew(ctx); err != nil {
@@ -765,7 +766,6 @@ func TestAWorkspaceOffsRevokedLeaseServesToItsCutoff(t *testing.T) {
 	if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
 		t.Fatalf("a revoked lease admits once the switch is on again: %v", err)
 	}
-	cutoff := f.lease.expiry.Add(-f.owner.cfg.Skew)
 	f.clock.advance(cutoff.Sub(f.clock.Now()) - time.Nanosecond)
 	round("just before its cutoff", true)
 	f.clock.advance(time.Nanosecond)
@@ -773,6 +773,29 @@ func TestAWorkspaceOffsRevokedLeaseServesToItsCutoff(t *testing.T) {
 	if _, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2,
 		EchoGranted: true}); !errors.Is(err, ErrRetry) {
 		t.Fatalf("a heartbeat past the cutoff: %v", err)
+	}
+}
+
+// TestEachRefusedLeaseGoesByItsOwnWorkspace: of two leases refused in one
+// round, that of a workspace that is off serves on to its cutoff, and that of
+// one that is on is dropped.
+func TestEachRefusedLeaseGoesByItsOwnWorkspace(t *testing.T) {
+	for _, off := range []string{"ws-1", "ws-2"} {
+		f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Enabled = func(ws string) bool { return ws != off } })
+		if _, err := f.owner.Take("lease-2", "ws-2", 100, start.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		sp.mu.Lock()
+		sp.refuse["lease-1"], sp.refuse["lease-2"] = true, true
+		sp.mu.Unlock()
+		if err := f.owner.Renew(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		_, first := f.owner.Lease("lease-1")
+		_, second := f.owner.Lease("lease-2")
+		if first != (off == "ws-1") || second != (off == "ws-2") {
+			t.Fatalf("%s off: lease-1 held %v, lease-2 held %v", off, first, second)
+		}
 	}
 }
 
@@ -807,16 +830,15 @@ func TestAStopDuringARenewalClosesTheLease(t *testing.T) {
 // TestAWorkspaceOffsLeaseIsRenewedNoLongerThanAHoldLives: a hold that never
 // ends, its terminal lost and its release undecided, keeps the lease of a
 // workspace that is off no longer than a hold's life and the grace from when it
-// was found off, on again meanwhile or not. Then the lease takes no renewal and
-// is let go past its cutoff, for the auditor to finish.
+// was found off, not from when the lease was taken, on again meanwhile or not;
+// or from when its owner retired, if that was before. Then the lease takes no
+// renewal and is let go past its cutoff, for the auditor to finish.
 func TestAWorkspaceOffsLeaseIsRenewedNoLongerThanAHoldLives(t *testing.T) {
-	for _, again := range []bool{false, true} {
+	for _, c := range []struct{ again, retired bool }{{false, false}, {true, false}, {false, true}} {
 		var off atomic.Bool
 		f, sp := spannerFixture(t, 1000, nil, func(c *Config) {
 			c.Enabled, c.Grace = func(string) bool { return !off.Load() }, time.Minute
 		})
-		f.admit(t, 100, false)
-		off.Store(true)
 		round := func(when string, renewals int, held bool) {
 			t.Helper()
 			sp.mu.Lock()
@@ -827,19 +849,30 @@ func TestAWorkspaceOffsLeaseIsRenewedNoLongerThanAHoldLives(t *testing.T) {
 			}
 			rounds, _, _, _ := sp.state()
 			if _, got := f.owner.Lease("lease-1"); len(rounds) != renewals || got != held {
-				t.Fatalf("on again %v, %s: %d renewals, held %v; want %d, %v", again, when, len(rounds), got, renewals, held)
+				t.Fatalf("%+v, %s: %d renewals, held %v; want %d, %v", c, when, len(rounds), got, renewals, held)
 			}
 		}
-		round("found off", 1, true)
-		off.Store(!again)
-		f.clock.advance(30 * time.Minute)
-		round("half a hold's life on", 2, true)
-		f.clock.advance(31*time.Minute - time.Nanosecond)
-		round("just before a hold's life and the grace", 3, true)
-		f.clock.advance(time.Nanosecond)
-		round("a hold's life and the grace on", 3, true)
+		f.clock.advance(20 * time.Minute)
+		round("taken a while ago", 1, true)
+		f.admit(t, 100, false)
+		f.clock.advance(5 * time.Minute)
+		from := f.clock.Now() // what the time counts from
+		if c.retired {
+			f.owner.Retire()
+			f.clock.advance(5 * time.Minute)
+		}
+		off.Store(true)
+		round("found off", 2, true)
+		off.Store(!c.again)
+		after := func(d time.Duration) { f.clock.advance(from.Add(d).Sub(f.clock.Now())) }
+		after(30 * time.Minute)
+		round("half a hold's life on", 3, true)
+		after(time.Hour + time.Minute - time.Nanosecond)
+		round("just before a hold's life and the grace", 4, true)
+		after(time.Hour + time.Minute)
+		round("a hold's life and the grace on", 4, true)
 		f.clock.advance(f.lease.expiry.Add(-f.owner.cfg.Skew).Sub(f.clock.Now()))
-		round("at its cutoff", 3, false)
+		round("at its cutoff", 4, false)
 	}
 }
 

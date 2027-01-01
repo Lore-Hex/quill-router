@@ -285,6 +285,10 @@ func TestDisableAllWritesTheFleetHoldTheSwitchAndTheRevocationsInOneCommit(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Until the kill its lease takes renewals: the switch alone refuses none.
+	if got := renewOne(t, s, req.Owner, LeaseRef{letGo, req.LeaseID}); !got.Renewed {
+		t.Fatalf("a renewal of a workspace let go: %+v", got)
+	}
 	turnedOff, revoked, at, err := s.DisableAll(ctx)
 	if err != nil || turnedOff != 2 || revoked != 3 {
 		t.Fatalf("disable-all: %d, %d, %v", turnedOff, revoked, err)

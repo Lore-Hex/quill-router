@@ -747,7 +747,7 @@ def _run_write(database: Any, func: Callable[[Any], Outcome], tag: str) -> Outco
         return func(transaction)
 
     outcome = run_in_transaction_with_retry(database, wrapped, transaction_tag=tag)
-    if outcome.result in ("enabled", "disabled") and seen:
+    if outcome.result in ("enabled", "disabled", "revoked") and seen:
         outcome.committed = getattr(seen[-1], "committed", None)
     return outcome
 
@@ -791,7 +791,8 @@ def write_disable(database: Any, param_types: Any, workspace_id: str, *, letting
     """One disable, its own transaction: the guard rows and the switch row,
     then the fixture's disable_unheld, or let_go. One whose switch is off
     already, let go before, has its leases revoked and its switch row left, so
-    the row keeps the time it was turned off. No hold is written."""
+    the row keeps the time it was turned off; to be let go, it is left as it
+    is. No hold is written."""
     def tx(transaction: Any) -> Outcome:
         stop = _guard_stop(_guard(transaction, param_types, workspace_id))
         if stop is not None:

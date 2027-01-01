@@ -202,9 +202,20 @@ def test_a_workspace_let_go_is_stopped_once_a_cause_to_stop_it_comes(
     report = _run(db, config).report
     assert report["would_disable"] == {named: 1} and report["writes"] == {"revoked": 1}
     assert report["revoked_leases"] == 2 and report["let_go"] == 0 and db.open_leases["ws-synthetic-leaves"] == 0
+    assert report["commit_times"] == [fe._stamp(db.clock)]
     assert db.switch["ws-synthetic-leaves"] == went and db.holds == held
     after = _run(db, config).report
     assert after["writes"] == {} and after["would_disable"] == {}
+
+
+def test_a_workspace_whose_last_lease_ends_before_its_stop_is_not_counted_as_revoked() -> None:
+    db = _armed()
+    _seed(db, "ws-synthetic-done", enabled=False, in_debt=True)
+    db.open_leases["ws-synthetic-done"] = 1
+    db.before_transaction.append(lambda db: db.open_leases.update({"ws-synthetic-done": 0}))
+    report = _run(db).report
+    assert report["would_disable"] == {"in_debt": 1} and report["writes"] == {"already": 1}
+    assert report["revoked_leases"] == 0 and report["commit_times"] == []
 
 
 def test_a_mass_of_workspaces_let_go_is_stopped_under_the_guard() -> None:
@@ -251,6 +262,7 @@ def test_let_go_is_counted_over_the_run_and_up_to_a_failed_write() -> None:
         fe.logger.removeHandler(handler)
     [failed] = [json.loads(line.split(" ", 1)[1]) for line in lines if line.startswith("fastpath_enabler.write_failed ")]
     assert failed["writes"] == {"already": 1, "disabled": 2} and failed["let_go"] == 2
+    assert len(failed["commit_times"]) == 2
     assert db.switch[names[1]] == (False, T0) and db.open_leases[names[1]] == 1
     db.before_transaction.clear()
     report = _run(db).report
