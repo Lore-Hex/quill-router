@@ -20,7 +20,7 @@ from scripts import check_price_spike
 from scripts.check_price_spike import SpikingRoute
 from scripts.pricing import refresh
 from scripts.pricing.base import ModelPrice, PriceTier, ProviderPricingResult
-from scripts.pricing.price_rises import PRICE_FEEDS, PriceRises
+from scripts.pricing.price_rises import PRICE_FEEDS, PRICE_PAGES, PriceRises
 
 START = datetime(2026, 12, 29, 12, 40, tzinfo=UTC)
 MODEL = "z-ai/glm-5.3-flash"
@@ -122,66 +122,45 @@ def test_nothing_changes_without_the_state_between_runs() -> None:
     assert PriceRises([], None, START).waits("together", _read(ModelPrice(77_000, 1)), route) is route
 
 
-@pytest.mark.parametrize("listed", [[], [NEW * 2], [NEW, NEW * 2]])
 @pytest.mark.parametrize(("slug", "source"), [
     ("together", "deterministic"), ("together", "self_healed"), ("together", "stale_snapshot"), ("azure", "api"),
     ("phala", "api"), ("near_ai", "api"), ("grok", "api"),
 ])
-def test_time_alone_confirms_no_price_that_a_page_or_our_own_code_states(
-    tmp_path: Path, slug: str, source: str, listed: list[Decimal],
-) -> None:
-    openrouter = _listed(*({"prompt": str(price)} for price in listed))
-    assert _refreshes(tmp_path, [NEW] * 8, slug=slug, source=source, listed=openrouter) == [False] * 8
+def test_time_confirms_no_price_that_a_page_or_our_own_code_states(tmp_path: Path, slug: str, source: str) -> None:
+    assert _refreshes(tmp_path, [NEW] * 8, slug=slug, source=source) == [False] * 8
+    # OpenRouter's word does not help: some of these readers state an old price from our code.
+    assert _refreshes(tmp_path, [NEW] * 4, slug=slug, source=source, listed=_listed({"prompt": str(NEW)})) == [False] * 4
     # Those readings do not count for the API either.
     assert _refreshes(tmp_path, [NEW], hours=[8]) == [False]
 
 
-@pytest.mark.parametrize(("slug", "source", "published"), [
-    ("gemini", "deterministic", True), ("google_vertex", "api", True), ("together", "deterministic", True),
-    # A price that a model read from the page, and one that nobody read this time.
-    ("gemini", "self_healed", False), ("gemini", "stale_snapshot", False),
-])
-def test_a_price_page_is_confirmed_by_the_same_price_on_openrouter(
-    tmp_path: Path, slug: str, source: str, published: bool,
-) -> None:
-    same = _listed({"prompt": str(NEW)})
-    confirmed = _refreshes(tmp_path, [NEW] * 4, slug=slug, source=source, listed=same)
-    assert confirmed == [False, False, False, published]
-
-
+@pytest.mark.parametrize("slug", sorted(PRICE_PAGES))
 @pytest.mark.parametrize(("listed", "published"), [
+    (_listed({"prompt": str(NEW)}), True),
     (_listed({"prompt": str(NEW)}, tag="google-vertex/global"), True),
-    (_listed({"prompt": str(NEW), "completion_tiers": [{"completion": "1"}]}), True),  # Of another price.
-    # A dearer variant, whose column the reader may have taken, beside the standard one or not.
-    (_listed({"prompt": str(NEW)}, tag="together/ultrafast"), False),
-    (_listed({"prompt": str(NEW)}) + _listed({"prompt": str(NEW * 2)}, tag="together/fast"), False),
-    # The price of long prompts, which the reader may have taken for that of all.
-    (_listed({"overrides": [{"min_prompt_tokens": 200_001, "prompt": str(NEW)}]}), False),
-    (_listed({"long": {"prompt": str(NEW)}}), False),
-    (_listed({"prompt": str(NEW)}, max_prompt_tokens=200_000), False),
     (_listed({"prompt": str(NEW)}, max_prompt_tokens=1_000_000), True),
+    (_listed({"prompt": str(NEW), "completion_tiers": [{"completion": "1"}]}), True),  # Of another price.
+    ([], False),
+    (_listed({"prompt": str(NEW * 2)}), False),
+    (_listed({"prompt": str(NEW)}, {"prompt": str(NEW * 2)}), False),
+    # A dearer variant, whose column the reader may have taken.
+    (_listed({"prompt": str(NEW)}, tag="google-vertex/priority"), False),
+    # The price of short or long prompts, which the reader may have taken for that of all.
+    (_listed({"prompt": str(NEW)}, max_prompt_tokens=200_000), False),
+    (_listed({"long": {"prompt": str(NEW)}}), False),
+    (_listed({"overrides": [{"min_prompt_tokens": 200_001, "prompt": str(NEW)}]}), False),
     (_listed({"prompt": str(NEW), "overrides": [{"min_prompt_tokens": 200_001, "prompt": str(NEW * 2)}]}), False),
 ])
-def test_only_the_standard_price_at_every_length_confirms_a_price_page(
-    tmp_path: Path, listed: list[dict[str, Any]], published: bool,
+def test_googles_price_page_needs_the_same_standard_price_on_openrouter(
+    tmp_path: Path, slug: str, listed: list[dict[str, Any]], published: bool,
 ) -> None:
-    assert _refreshes(tmp_path, [NEW] * 4, source="deterministic", listed=listed) == [False, False, False, published]
-
-
-def test_hours_of_the_price_api_do_not_count_for_a_price_page(tmp_path: Path) -> None:
-    same = _listed({"prompt": str(NEW)})
-    assert _refreshes(tmp_path, [NEW] * 3, listed=same) == [False] * 3
-    page = {"source": "deterministic", "listed": same}
-    assert _refreshes(tmp_path, [NEW] * 4, hours=[3, 4, 5, 6], **page) == [False, False, False, True]
-    assert _refreshes(tmp_path, [NEW] * 4, hours=[7, 8, 9, 10], listed=same) == [False, False, False, True]
+    assert _refreshes(tmp_path, [NEW] * 4, slug=slug, listed=listed) == [False, False, False, published]
 
 
 def test_openrouter_has_to_confirm_a_price_page_in_every_refresh(tmp_path: Path) -> None:
-    for hour, listed in enumerate([NEW, NEW, OLD, NEW, NEW, NEW]):
-        openrouter = _listed({"prompt": str(listed)})
-        assert _refreshes(tmp_path, [NEW], slug="gemini", source="deterministic", listed=openrouter, hours=[hour]) == [False]
-    openrouter = _listed({"prompt": str(NEW)})
-    assert _refreshes(tmp_path, [NEW], slug="gemini", source="deterministic", listed=openrouter, hours=[6]) == [True]
+    for hour, price in enumerate([NEW, NEW, OLD, NEW, NEW, NEW, NEW]):
+        listed = _listed({"prompt": str(price)})
+        assert _refreshes(tmp_path, [NEW], slug="gemini", listed=listed, hours=[hour]) == [hour == 6]
 
 
 def _state(lowest: str = str(NEW), highest: str = str(NEW), *, since: str = "2026-12-29T09:00:00+00:00",
@@ -319,10 +298,7 @@ def test_a_kept_a_missing_and_a_tiered_price_were_not_just_read(tmp_path: Path) 
     assert _waits_for_a_person(tmp_path, _read(flat, price_holds={MODEL: "kept"}), _spike())
     assert not _waits_for_a_person(tmp_path, _read(flat, price_holds={"z-ai/glm-5.2": "kept"}), _spike())
     # Read from a page this time, by a reader that reads the other models from the API.
-    from_page = _read(flat, page_priced=frozenset({MODEL}))
-    assert _waits_for_a_person(tmp_path, from_page, _spike())
-    waiting = PriceRises(_listed({"prompt": str(NEW)}), tmp_path, START).waits("together", from_page, _spike())
-    assert waiting is not None and "its price page and OpenRouter have said so" in waiting.reasons[-1]
+    assert _waits_for_a_person(tmp_path, _read(flat, page_priced=frozenset({MODEL})), _spike())
     assert not _waits_for_a_person(tmp_path, _read(flat, page_priced=frozenset({"z-ai/glm-5.2"})), _spike())
     assert _waits_for_a_person(tmp_path, _read(flat), _spike(Decimal("7.7E-8"), route=CACHED))
     tiers = ModelPrice(tiers=[PriceTier(200_000, 77_000, 1), PriceTier(None, 154_000, 2)])
@@ -344,7 +320,7 @@ def test_every_rise_of_a_route_has_to_be_confirmed_and_other_failures_never_are(
 
 def test_every_price_feed_is_a_reader_that_reads_no_page_or_names_what_it_read_there() -> None:
     providers = Path(refresh.__file__).parent / "providers"
-    assert PRICE_FEEDS <= set(refresh.PROVIDER_SLUGS)
+    assert PRICE_FEEDS | PRICE_PAGES <= set(refresh.PROVIDER_SLUGS) and not PRICE_FEEDS & PRICE_PAGES
     for slug in PRICE_FEEDS:
         tree = ast.parse((providers / f"{slug}.py").read_text())
         names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}

@@ -19,19 +19,19 @@ publish only while a real rise is being confirmed, and only below 2x the lowest
 price read for it. A lower price of that
 provider for the model on OpenRouter stops it, if the refresh got one from there.
 
-A price of another reader, most of them of web pages, needs a second source for
-those three hours: the price of that provider for the model on OpenRouter has to
-be exactly the same, in its standard variant, at every prompt length, and the
-only one there. Hours in which the price API stated the rise do not count for it.
-A reader that takes the wrong column takes it every hour, but OpenRouter does not
-take it with us. Google's Gemini Flash models doubled on 2027-01-01, as its pages
-had announced for weeks, and two whole lists waited for a person.
+A reader of a web page that takes the wrong column takes it every hour. So a
+price from a page (PRICE_PAGES) needs a second source in every one of those
+refreshes: OpenRouter's price of that provider for the model has to be exactly
+the same, and the only one that the refresh got from there. Google's Gemini
+Flash models doubled on 2027-01-01, as its pages had announced for weeks, and
+two whole lists waited for a person.
 
-Everything else waits for a person as before: a price that only such a reader
-states, one that depends on the prompt's length, one that the reader did not
-just read (kept from the last refresh, guessed, or filled in from OpenRouter),
-larger rises, falls of 100x or more, and two prices that go to 0. The provider
-keeps its committed prices meanwhile.
+Everything else waits for a person as before: a price read from any other web
+page, one that depends on
+the prompt's length, one that the reader did not just read (kept from the last
+refresh, guessed, or filled in from OpenRouter), larger rises, falls of 100x or
+more, and two prices that go to 0. The provider keeps its committed prices
+meanwhile.
 
 The refresh runs once an hour in a new job, so what it has read so far travels
 in a file, beside the quarantine state in the ``price-quarantine`` workflow
@@ -88,6 +88,11 @@ PRICE_FEEDS = frozenset({
     "zero_g",
 })
 
+# The readers that take every token price from the provider's own price page.
+# One that fills in a price from its own source code does not belong here:
+# OpenRouter would confirm an old one.
+PRICE_PAGES = frozenset({"gemini", "google_vertex"})
+
 # A route's price and the published one that it rose from.
 Rise = tuple[str, str, Decimal]
 # The lowest and highest price read for it, since when, and when last.
@@ -134,21 +139,19 @@ class PriceRises:
         dim = "input_cache_read" if base != route else dim
         listed = self._listed.get((_model(model_id), route_provider(base), dim), set())
         rates = sorted({rate for rate, _ in listed})
-        by_api = slug in PRICE_FEEDS and result.source == "api" and model_id not in result.page_priced
-        if _just_read(result, model_id).get(dim) != new or not (by_api or listed == {(new, True)}):
-            return "waits for an approval: no price API confirms it" + (
-                f", and OpenRouter lists {' and '.join(map(str, rates))}" if rates else "")
+        if slug not in PRICE_FEEDS | PRICE_PAGES or _just_read(result, model_id).get(dim) != new:
+            return "waits for an approval: no price API confirms it"
+        if slug in PRICE_PAGES and listed != {(new, True)}:
+            return f"waits for an approval: OpenRouter lists {' and '.join(map(str, rates)) or 'no price'}"
         if rates and rates[0] < new:
             return f"waits for an approval: OpenRouter lists {rates[0]}"
-        if not by_api:
-            rise = route, f"{rise[1]} on its page", old
 
         lowest, highest, since, last = self._before.get(rise, (new, new, self._now, self._now))
         lowest, highest = min(lowest, new), max(highest, new)
         if not timedelta(0) <= self._now - last <= MAX_GAP or highest >= AGREE_BELOW * lowest:
             lowest, highest, since = new, new, self._now
         self._pending[rise] = lowest, highest, since, self._now
-        said = f"its price {'API has' if by_api else 'page and OpenRouter have'} said so since {since:%Y-%m-%dT%H:%MZ}"
+        said = f"its price {'API has' if slug in PRICE_FEEDS else 'page and OpenRouter have'} said so since {since:%Y-%m-%dT%H:%MZ}"
         if lowest != highest:
             said += f", from {lowest} to {highest}"
         if self._now - since < CONFIRM_AFTER:
@@ -170,9 +173,9 @@ class PriceRises:
 
 
 def _just_read(result: ProviderPricingResult, model_id: str) -> dict[str, Decimal]:
-    """The rates per token that the provider's API or price page just stated for a model."""
+    """The rates per token that the provider just stated for a model."""
     price = result.prices.get(model_id)
-    if (result.source not in ("api", "deterministic") or model_id in result.price_holds
+    if (result.source != "api" or model_id in result.price_holds or model_id in result.page_priced
             or price is None or len(price.tiers) != 1):
         return {}
     tier = price.tiers[0]
@@ -213,8 +216,8 @@ def _listed_rates(pricing: object, plain: bool) -> Iterator[tuple[str, Decimal, 
 
 
 def _standard(endpoint: dict[str, object]) -> bool:
-    """Whether an endpoint has no region or variant ("fireworks/ultrafast"), and
-    takes prompts of every length."""
+    """Whether an endpoint is no region or variant, such as "fireworks/ultrafast",
+    and takes prompts as long as its context."""
     tag = endpoint.get("tag")
     return (isinstance(tag, str) and ("/" not in tag or tag == "google-vertex/global")
             and endpoint.get("max_prompt_tokens") in (None, endpoint.get("context_length")))
@@ -223,7 +226,8 @@ def _standard(endpoint: dict[str, object]) -> bool:
 def _listed_by_route(models: Iterable[object]) -> dict[tuple[str, str | None, str], set[tuple[Decimal, bool]]]:
     """Every rate that OpenRouter lists for a model at a provider, and whether it
     is the standard one. Each can stop a rise, as one that is not for our route
-    costs an approval at most. Only the standard one can confirm a rise."""
+    costs an approval at most. Only the standard one can confirm a rise. (Of
+    Google's endpoints the refresh takes one each, never flex or priority.)"""
     listed: dict[tuple[str, str | None, str], set[tuple[Decimal, bool]]] = {}
     for model in models:
         if not isinstance(model, dict) or not isinstance(model.get("id"), str):
