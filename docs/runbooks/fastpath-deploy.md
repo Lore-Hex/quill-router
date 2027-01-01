@@ -2998,6 +2998,98 @@ to 4 are read from that.
    log lines were dropped, fix the cause if needed, and start a new window with
    S after the gap and a later E, reading all of the size's gates again.
 
+### Traffic of our own
+
+A size counts what customers happen to send, and a step that few of them use can
+wait a day for its thousand. `scripts/fastpath/bake_traffic.py` sends small
+requests of ours through the public gateway, so that it need not:
+
+```bash
+python3 scripts/fastpath/bake_traffic.py --key-file "$KEY_FILE" --routes messages \
+  --models openai/gpt-oss-20b,z-ai/glm-5.3-flash,qwen/qwen3.7-flash \
+  --without picture,picture_result --hours 4 --every 5 --most-dollars 2
+```
+
+`KEY_FILE` holds one key of our own workspace and nothing else. The workspace
+must be one that the fast path has (`fastpathctl -database "$DB" status
+WORKSPACE` exits 3 and says enabled) and whose requests get a ticket. Send a few
+first, and go on only when their authorizations' rows give the step's own reason
+(`stage_d_reason`) and their settles come by `async-v1`. The reason is
+`leased_messages` for every Claude-style request, and `leased_not_streaming` for
+the chat and Responses requests that don't stream. The script sends each kind on
+those two routes streamed as well. Such a request belongs to no step here:
+leave it out when you look for the step's reason, and it adds nothing to the
+step's thousand. It isn't left out of anything else: the closing looks at every
+settle, and a difference or a failure of a streamed one counts against the size
+as any other's does. One with a picture gets a ticket only where
+`TR_ASYNC_SETTLE_IMAGE_INPUT` is on. A lease and a ticket alone
+don't show it: while a step has a part of the workspaces only, the workspace can
+be outside that part, and what it sends then counts for nothing. Do not make a
+key for it, and do not use the load test's workspace, which must have none, nor
+the workspaces of the probes, which the fast path leaves out.
+
+Name models that answer on every route that is named. The script leaves out what
+a model's catalog entry doesn't take (pictures, tools, a long request), but the
+compact catalog, which it reads, doesn't say which routes a model answers on, and
+a request that the gateway refuses costs nothing and adds nothing. It takes no
+model of ours (`trustedrouter/…`): some of them run in stages with a charge each,
+and a later one can be refused after an earlier one was paid. The script names each request without a whole
+answer and says every hundred requests how it goes. When the gateway asks it to
+wait (`Retry-After`), it waits so long before the next one, or until its time is
+over. It stops at the time, or once
+the replies say that they cost `--most-dollars` together. It also stops, with exit
+code 1, after eight in a row without a whole answer, or five in all that don't
+say what they cost. A refusal with a 4xx is not one of the five: it costs
+nothing. So a run can pass the limit by what its last request cost and by those
+five. Each request asks for an answer of 400 tokens at most, which is no limit of
+what is billed: some providers count more, such as the steps that a model of
+theirs took by itself. Look at the workspace's usage whenever the last line has a
+`no cost told`, also after a run that ended with 0.
+
+- *It adds to a size and replaces nothing of it.* E, the thousand, the
+  hundredth's ten and the closing off stay as they are, and E is written down
+  before anything is read. The requests are few kinds from one workspace, so a
+  size that they filled says less of what customers send than one of
+  customers', and the thousand is not the reason to widen a step by itself:
+  look at the kinds too.
+- *It makes kinds of settle that no customer has sent*, and every kind has its
+  case in the corpus before a size begins. The kinds of the older wire can be
+  made at any time. Those of `async-v1` on a route that has no tickets yet can
+  only be made once the step's first percent is live, so S would pass before
+  they are known. Then make a first run of twenty minutes or more with the kinds
+  and the models of the later run, long enough for each of them to have its turn:
+  the script says at its start how many kinds of request it has, and at its end
+  how many it sent. Wait until the kinds are written (below), read them, add the
+  new ones and check again as `fastpath-terminal-counts.md` says ("Check the day
+  files against the corpus"), and take as S the first tenth minute after the last
+  check that names none. S may be later than "A size starts at S" has it, and
+  never earlier. A kind that turns up after S is added at once. The size goes on
+  if the new case passes with no change of the code compared, and begins again
+  after one ("Answering settles", 3 of "Before the first size"). The next size
+  waits for the case either way.
+- *A settle that Python saw is not in the logs yet.* Each process writes its
+  kinds once a minute, so read them ten minutes or more after the run's last
+  request. That makes a gap unlikely and proves nothing: no log says that every
+  process has written all that it counted, a process that ended badly never does
+  (`fastpath-terminal-counts.md`, "Each of the following is a limit on the
+  evidence"), and of the log lines of fast requests that went well only a tenth
+  is kept. A kind that was missed so is one that turns up after S, and is treated
+  as above.
+- *The kinds that are read are those of the settles that Python saw.* While the
+  edge only compares, that is every one of a step. Once the edge answers the step
+  it is a sample: the hundredth that stays Python's, and besides it the settles
+  that are unmarked, came by the older wire, or were asked of the edge and not
+  answered. So a check that names no new kind then doesn't show that all that the
+  script sent has a case. Make the run of twenty minutes while the edge only
+  compares.
+- *It is in the statistics like a customer's.* The title that it sends
+  (`TrustedRouter bake traffic`) keeps it out of nothing: its answers count for
+  the providers' success, for their speed as well where the settle says how long
+  the request took, and its tokens for the models. Look at those numbers with
+  that in mind while it runs.
+- *A picture on a Claude-style request* needs a gateway that passes it on.
+  Take `--without picture,picture_result` out once every gateway in use does.
+
 ### Closing off a day, or a size
 
 A window holds the packs whose work was done in it. A settle that the auditor
