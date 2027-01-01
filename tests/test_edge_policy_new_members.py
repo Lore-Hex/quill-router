@@ -90,18 +90,19 @@ def deploy(tmp_path_factory: pytest.TempPathFactory) -> DeployScriptHarness:
     return DeployScriptHarness(tmp_path_factory.mktemp("activity"))
 
 
-def _activity_given(deploy: DeployScriptHarness, rollout: str) -> dict[str, list[str]]:
-    """Runs the script, with stand-ins for the cloud's commands: each region's
-    router, and the values that it gets of the setting, whichever letters name it."""
-    run = deploy.run(deploy.write_script("scripts/deploy/rollout.sh", rollout), extra_env={"TR_DEPLOY_TARGET_REGIONS": ",".join(REGIONS)})
-    assert run.returncode == 0, summarise(run)
-    given: dict[str, list[str]] = {}
-    for call in run.calls:
-        if call[0] == "gcloud" and call[3:6] == ["run", "deploy", "trusted-router"]:
-            region = call[call.index("--region") + 1]
-            assert region not in given
-            settings = call[call.index("--set-env-vars") + 1].removeprefix("^|^").split("|")
-            given[region] = [value for name, _, value in (setting.partition("=") for setting in settings) if name.upper() == ACTIVITY]
+def _activity_given(deploy: DeployScriptHarness, rollout: str, regions: tuple[str, ...] = REGIONS) -> dict[str, list[str]]:
+    """Runs the script once for each region, as warm_region of deploy-production.yml
+    does, with stand-ins for the cloud's commands: each region's router, and the
+    values that it gets of the setting, whichever letters name it."""
+    script, given = deploy.write_script("scripts/deploy/rollout.sh", rollout), {}
+    for region in regions:
+        run = deploy.run(script, extra_env={
+            "TR_DEPLOY_TARGET_REGIONS": region, "TR_DEPLOY_NO_TRAFFIC": "1", "TR_DEPLOY_RECONCILE_LB": "1" if region == REGIONS[0] else "0"})
+        assert run.returncode == 0, summarise(run)
+        [call] = [call for call in run.calls if call[0] == "gcloud" and call[3:6] == ["run", "deploy", "trusted-router"]]
+        assert call[call.index("--region") + 1] == region
+        settings = call[call.index("--set-env-vars") + 1].removeprefix("^|^").split("|")
+        given[region] = [value for name, _, value in (setting.partition("=") for setting in settings) if name.upper() == ACTIVITY]
     return given
 
 
@@ -135,12 +136,11 @@ def test_a_settle_may_have_an_activity_only_while_the_nodes_read_one(monkeypatch
 
 def test_a_routers_setting_is_read_from_what_the_deploy_gives_it(deploy: DeployScriptHarness) -> None:
     text, end = ROLLOUT.read_text(encoding="utf-8"), 'SET_ENV_VARS="$('
-    bare = "".join(line for line in text.splitlines(keepends=True) if ACTIVITY not in line)
-    assert bare.count(end) == 1
-    assert _activity_given(deploy, bare) == {region: [] for region in REGIONS}
-    # However the script writes it, and as often as it gives it.
-    added = f'ENV_VARS+=("{ACTIVITY}=true" "tr_async_""settle_activity=false")\n'
-    assert _activity_given(deploy, bare.replace(end, added + end)) == {region: ["true", "false"] for region in REGIONS}
+    assert text.count(end) == 1
+    # However the script writes it, as often as it gives it, and to one region alone.
+    added = f'[ "$TR_DEPLOY_TARGET_REGIONS" != us-east4 ] || ENV_VARS+=("{ACTIVITY}=true" "tr_async_""settle_activity=false")\n'
+    assert _activity_given(deploy, text.replace(end, added + end), ("us-central1", "us-east4")) == {
+        "us-central1": [ACTIVITY_DEPLOYED], "us-east4": [ACTIVITY_DEPLOYED, "true", "false"]}
 
 
 def test_a_release_that_reads_no_activity_is_known_by_its_vectors() -> None:
