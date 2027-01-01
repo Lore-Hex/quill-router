@@ -428,6 +428,7 @@ def test_api_unknown_tier_labels_leave_the_model_unpriced() -> None:
 
 @pytest.mark.parametrize(("short", "long"), [
     ("Input length (0, 512k]", "Input length 512k+"),
+    ("Input length (0,512K]", "Input length 512K+"),
     ("Input≤512k", "Input>512k"),  # Sent since 2026-12-31, the long one first.
 ])
 def test_api_reads_the_two_tiers_in_either_order(short: str, long: str) -> None:
