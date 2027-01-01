@@ -4998,11 +4998,11 @@
       "upstream_id": "google/gemini-3.8-flash",
       "context_length": 1048576,
       "max_output_tokens": 65536,
-      "input_token_price_per_m": 750000,
-      "output_token_price_per_m": 3750000,
-      "cached_input_token_price_per_m": 75000,
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 7500000,
+      "cached_input_token_price_per_m": 150000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Opus 5.5",
@@ -6830,9 +6830,9 @@
         "top_k",
         "top_p"
       ],
-      "input_token_price_per_m": 417000,
-      "output_token_price_per_m": 1250500,
-      "cached_input_token_price_per_m": 21000,
+      "input_token_price_per_m": 834000,
+      "output_token_price_per_m": 2501000,
+      "cached_input_token_price_per_m": 42000,
       "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
@@ -6963,11 +6963,11 @@
       "upstream_id": "google/gemini-3.6-flash",
       "context_length": 1048576,
       "max_output_tokens": 65536,
-      "input_token_price_per_m": 750000,
-      "output_token_price_per_m": 3750000,
-      "cached_input_token_price_per_m": 75000,
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 7500000,
+      "cached_input_token_price_per_m": 150000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 3.7 Flash",
@@ -6988,11 +6988,11 @@
       "upstream_id": "google/gemini-3.7-flash",
       "context_length": 1048576,
       "max_output_tokens": 65536,
-      "input_token_price_per_m": 750000,
-      "output_token_price_per_m": 3750000,
-      "cached_input_token_price_per_m": 75000,
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 7500000,
+      "cached_input_token_price_per_m": 150000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Ergo 1.0",
@@ -7499,6 +7499,6 @@
       "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-12-31T16:02:36Z",
+  "generated_at": "2027-01-01T16:03:02Z",
   "model_count": 220
 }
