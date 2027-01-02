@@ -913,7 +913,16 @@ locals {
   #   The way back is 6f6359a7b, in the same order, once TR_ASYNC_SETTLE_ACTIVITY has
   #   been off in every region for as long as a ticket lasts: that release refuses a
   #   ticket that allows an activity, and leaves a settle that has one to Python.
-  fastpath_release        = "df06759dce5b1dcce1e2f78447f01e5b91b37eb4"
+  # 527fbf317 (#4300): retire_overdue waits for what may still be open. A stream that
+  #   its gateway left is over in the lease two hours after its admission, and its row
+  #   is booked up to about half an hour later. The alert came ten minutes after the
+  #   close, so a stopped gateway alone raised it. A closed lease now has 45 minutes
+  #   (RetireOverdue) before the alert. The allowance for a drain stays at ten.
+  #   Nothing else differs from df06759dc. No flag of the unit, permission or startup
+  #   attribute is new. The nodes, one at a time with the other serving, then the load
+  #   generator ("Taking a pinned release"). The way back is df06759dc, in the same
+  #   order, at any time.
+  fastpath_release        = "527fbf317f4988b34408b4871111c672ae3631cc"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -938,6 +947,10 @@ locals {
     "f04ded16c3af9befee6cd6bf6823b1fb250b6c77" = {
       fastpath   = "698c2f71686a42eca282b7da625ecc1d1ebfe227e176cc96c6c2afa82a4ba249"
       sha256sums = "0b7b72822bbdc6a623c34736321dbd9323ae81b52c963efed5b6747bc345d1b1"
+    }
+    "527fbf317f4988b34408b4871111c672ae3631cc" = {
+      fastpath   = "d6bd5fcf0ca551e0c6998189f97d96073fe1efbcbdcf059c21755bc257c39826"
+      sha256sums = "a093c2a47413df9a9838db0855c99b8d40d263eaf665e638baaf5d1f4c03360b"
     }
     "df06759dce5b1dcce1e2f78447f01e5b91b37eb4" = {
       fastpath   = "eb126b689e2b6bd97ea31983f6b9fd468c9cbaf96b3144431e10d61cffa1302b"
