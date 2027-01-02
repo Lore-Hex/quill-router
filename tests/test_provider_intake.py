@@ -146,7 +146,14 @@ def _check_open_edition(slug, model, native):
                   PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED):
         assert not endpoint_meets_privacy_requirement(ep, floor)
     caps = endpoint_capabilities(MODELS[model], ep)
-    assert not any(caps[name] for name in ("tools", "vision", "confidential"))
+    assert not any(caps[name] for name in ("vision", "confidential"))
+    if slug == "openuncensored" and native in {
+        "nemochonk-nano-95b-a7b-uncensored", "nemochonk-nano-95b-a7b-uncensored-thinking",
+    }:
+        assert caps["tools"] == ("tools" in ep.supported_parameters)
+        assert caps["tools"] == ("tool_choice" in ep.supported_parameters)
+    else:
+        assert not caps["tools"]
     for region in ("us-central1", "us-east4", "us-west1", "europe-west4"):
         assert provider_model_available_from_gateway_region(slug, model, region)
     for region in ("", "eu-west-1", "eu-west-3", "uaenorth", "australiaeast"):
@@ -237,6 +244,40 @@ def test_lebrel_new_edition_requires_own_id_and_matching_flat_tariff(monkeypatch
     assert next(intake._lebrel([item])).rates is None
     assert not open_edition_model("lebrel", "qwen/new-edition")
     assert provider_model_operator_held("lebrel", "lebrel/qwen--new-edition", "qwen/new-edition")
+
+
+@pytest.mark.parametrize("host_tools", [True, False, None, "true"])
+def test_openuncensored_function_editions_follow_own_host_detail(tmp_path, monkeypatch, host_tools):
+    from scripts.pricing.providers import _direct_openai, _open_edition
+
+    slug = "openuncensored"
+    base_id = "nemochonk-nano-95b-a7b-uncensored"
+    host = dict(name=slug, configured=True, status="online")
+    rows = [
+        dict(id=name, object="model", available=True, modality="text", input_modalities=["text"],
+             context_length=1000000, base_model="deepseek-ai/DeepSeek-V4.1-Flash-1214" if name == OPEN_CHAT_EDITIONS[slug]
+             else "mistralai/NemoChonk-Nano-95B-A7B-Preview", providers=[host])
+        for name in (OPEN_CHAT_EDITIONS[slug], base_id, base_id + "-thinking", base_id + "-other")
+    ]
+
+    def detail(url, **kwargs):
+        row = next(row for row in rows if url == intake.OU + "/" + row["id"])
+        price = dict(known=True, input_per_mtok=0.15, output_per_mtok=0.60, cache_read_per_mtok=0.03)
+        own = dict(host, pricing=price, supports_streaming=True, supports_tools=host_tools)
+        return dict(row, providers=[own, dict(name="other", supports_tools=True)])
+
+    monkeypatch.setenv("OPENUNCENSORED_API_KEY", "fixture")
+    monkeypatch.setattr(intake, "fetch_json", detail)
+    monkeypatch.setattr(_open_edition, "inventory", lambda *_: rows)
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: True)
+    monkeypatch.setattr(_open_edition, "_stream", lambda *_: True)
+    adapter = _open_edition.OpenEditionCatalog(slug, "Sample", 1000000, None, tmp_path / "fixture.json")
+    adapter.fetch()
+    for row in rows:
+        model = adapter.discovered_rows[slug + "/" + row["id"]]
+        assert model["routable"] is True
+        eligible = host_tools is True and row["id"] in (base_id, base_id + "-thinking")
+        assert model["supported_parameters"] == (["max_tokens", "tools", "tool_choice"] if eligible else ["max_tokens"])
 
 
 def test_openuncensored_only_qualifies_own_host(tmp_path, monkeypatch):

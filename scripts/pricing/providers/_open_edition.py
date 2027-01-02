@@ -21,6 +21,12 @@ from trusted_router.provider_contracts import OPEN_CHAT_EDITIONS, open_edition_m
 
 _PROMPT = "Reply with only PONG."
 _OU_PIN = {"routing": {"only": ["openuncensored"], "allow_fallbacks": False}}
+# Keep aligned with the gateway's ouFunctionEdition. Other editions and
+# relay hosts have not passed both automatic and forced function checks.
+_OU_FUNCTION_EDITIONS = {
+    "nemochonk-nano-95b-a7b-uncensored",
+    "nemochonk-nano-95b-a7b-uncensored-thinking",
+}
 _SOURCES = {
     "heabsy": intake.HEABSY,
     "refuseless": intake.CATALOGS["refuseless"],
@@ -166,6 +172,7 @@ class OpenEditionCatalog(DirectOpenAIProvider):
         self.upstream_id_map.clear()
         pending: dict[str, intake.Row] = {}
         selected: list[intake.Row] = []
+        function_models: set[str] = set()
         inventory_by_id = {row["id"]: row for row in rows}
         for candidate in intake.ADAPTERS[slug](rows):
             native = candidate.native_id
@@ -193,10 +200,14 @@ class OpenEditionCatalog(DirectOpenAIProvider):
                 continue
             self.joined[model] = ModelPrice(rates.prompt, rates.completion, prompt_cached_micro_per_m=rates.cached)
             selected.append(chat)
+            if slug == "openuncensored" and native in _OU_FUNCTION_EDITIONS and candidate.supports_tools:
+                function_models.add(model)
         if self.model not in self.joined and self.model not in self._hosting_holds:
             raise ValueError(f"{slug}: missing authorized edition")
         result = super()._price_rows(api_key, catalog_url, selected)
-        for row in self.discovered_rows.values():
+        for model, row in self.discovered_rows.items():
             row["supported_parameters"] = ["max_tokens"]
+            if model in function_models and row.get("routable") is True:
+                row["supported_parameters"].extend(("tools", "tool_choice"))
         self.discovered_rows.update(pending)
         return result
