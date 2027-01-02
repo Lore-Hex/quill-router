@@ -210,7 +210,7 @@
     }
   ],
   "source": "https://inference.muna.ai/integrations/trustedrouter/catalog",
-  "generated_at": "2027-01-02T11:46:38Z",
+  "generated_at": "2027-01-02T12:46:43Z",
   "price_scale": "microdollars_per_million",
   "model_count": 4
 }
