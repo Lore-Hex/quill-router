@@ -26,6 +26,7 @@ handling of the two to be the same, column by column.
 from __future__ import annotations
 
 import copy
+import itertools
 from typing import Any
 
 import pytest
@@ -46,6 +47,7 @@ from tests.test_fastpath_streams_terminals import (
     _leased_stream,
     fleet,  # noqa: F401 - pytest fixture
 )
+from trusted_router import storage_gcp
 from trusted_router.routes.internal import gateway
 from trusted_router.services import settle_outbox_drain
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome
@@ -225,6 +227,42 @@ def test_a_shard_past_its_share_of_the_cap_still_books(caplog: pytest.LogCapture
     rows = _rows(db, key)
     assert rows[target]["usage"] == 1_600 > rows[target]["limit_micro"] == 1_000
     assert [row["limit_micro"] for row in rows] == shares and all(row["reserved"] == 0 for row in rows)
+    _no_booking_fault(caplog)
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_a_key_of_several_rows_is_refused_once_none_has_room(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, order: tuple[int, ...],
+) -> None:
+    """Python reserves row by row, so a row that edge charges took past its
+    share does not stop the other: the key goes on past its cap until no row
+    has room, and ends past it by what those charges took beyond their row's
+    share, no more (section 4.5). Whichever row Python tries first."""
+    monkeypatch.setattr(storage_gcp, "randomized_credit_shards", lambda count: order if count == 2 else (0,))
+    store, db = _store()
+    share = 20 * ESTIMATE
+    workspace, key = _capped_key(store, limit=2 * share, shards=2)
+    # The edge answers two requests while each row has room for ten holds and
+    # more. Both are booked on the first row.
+    names = (name for name in (f"auth-edge-{n}" for n in itertools.count()) if leased_key_usage_shard(name, 2) == 0)
+    edge = [_leased(store, workspace, key, name) for name in itertools.islice(names, 2)]
+    # Python's own requests meanwhile fill that row, and the other but for one.
+    db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]["usage"] = share
+    db.typed[KEY_LIMIT_TABLE][(key.hash, 1)]["usage"] = share - ESTIMATE
+    for authorization in edge:
+        _settle_leased(store, authorization, actual=ESTIMATE)
+    assert [row["usage"] for row in _rows(db, key)] == [share + 2 * ESTIMATE, share - ESTIMATE]
+
+    # Past the cap as a whole, and one more is taken, on the row with room.
+    outcome, taken = _authorize(store, workspace, key, "auth-on-the-other-row", envelope=None)
+    assert outcome == AuthorizeOutcome.ACCEPTED and taken is not None
+    assert [row["reserved"] for row in _rows(db, key)] == [0, ESTIMATE]
+    assert store.typed_finalize_gateway_authorization(
+        taken.id, success=True, actual_microdollars=ESTIMATE, selected_usage_type="Credits",
+    )
+    outcome, refused = _authorize(store, workspace, key, "auth-with-no-room-left", envelope=None)
+    assert outcome == AuthorizeOutcome.KEY_LIMIT_EXCEEDED and refused is None
+    assert [(row["usage"], row["reserved"]) for row in _rows(db, key)] == [(share + 2 * ESTIMATE, 0), (share, 0)]
     _no_booking_fault(caplog)
 
 

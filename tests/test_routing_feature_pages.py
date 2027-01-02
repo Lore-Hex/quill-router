@@ -3,6 +3,7 @@ from __future__ import annotations
 from html.parser import HTMLParser
 
 import pytest
+from bs4 import BeautifulSoup
 from defusedxml import ElementTree
 from fastapi.testclient import TestClient
 
@@ -68,6 +69,29 @@ def test_feature_pages_are_in_sitemap_and_linked_for_people_and_agents(client: T
         assert f'href="{guide}"' in docs
         for index in ("/llms.txt", "/docs/llms.txt", "/docs/llms-full.txt"):
             assert guide in client.get(index).text
+
+
+# What the total limit of a key without strict mode promises, and what it does
+# not (docs/design/fast-admission-e2-soft-caps.md section 4.5): a promise about
+# money, so it is held whole.
+TOTAL_LIMIT = (
+    "An ordinary key can also go past its total limit: the servers that admit requests do not see all of each "
+    "other's requests in flight, so requests that run at the same time can together cost more than the key had "
+    "left, and further requests can still be admitted after that. A model request refused for the total limit gets 402."
+)
+
+
+@pytest.mark.parametrize("page,heading", [
+    ("/docs", "Spend-window rate limits"), ("/docs/spend-controls", "What strict mode counts"),
+])
+def test_the_docs_say_that_a_total_limit_can_be_passed(client: TestClient, page: str, heading: str) -> None:
+    soup = BeautifulSoup(client.get(page).text, "html.parser")
+    [section] = [h.find_parent("section") for h in soup.find_all("h2") if heading in " ".join(h.get_text().split())]
+    assert section is not None
+    # Its paragraphs in turn, a space between two of them and none added
+    # around a word in code.
+    paragraphs = " ".join(p.get_text() for p in section.find_all(["p", "li"]))
+    assert TOTAL_LIMIT in " ".join(paragraphs.split())
 
 
 def test_feature_docs_keep_guarantees_scoped(client: TestClient) -> None:
