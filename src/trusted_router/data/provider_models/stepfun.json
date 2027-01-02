@@ -102,7 +102,7 @@
   ],
   "source": "https://api.stepfun.ai/v1/models",
   "pricing_source": "https://platform.stepfun.ai/docs/en/guides/pricing/details",
-  "generated_at": "2027-01-01T23:46:36Z",
+  "generated_at": "2027-01-02T00:53:11Z",
   "price_scale": "microdollars_per_million",
   "model_count": 3
 }

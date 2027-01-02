@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for SiliconFlow models whose live /v1/models feed is ahead of the shared snapshot. Verified against https://api.siliconflow.com/v1/models on 2026-06-22.",
   "provider": "siliconflow",
   "source": "https://api.siliconflow.com/v1/models",
-  "generated_at": "2027-01-01T23:46:36Z",
+  "generated_at": "2027-01-02T00:53:11Z",
   "model_count": 91,
   "models": [
     {
@@ -1853,7 +1853,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "pricing_source": "https://www.siliconflow.com/models/kev-4b",
-      "pricing_valid_until": "2027-01-02T12:00:00+00:00",
+      "pricing_valid_until": "2027-01-03T00:00:00+00:00",
       "input_token_price_per_m": 42000,
       "output_token_price_per_m": 0
     },

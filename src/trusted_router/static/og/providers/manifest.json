@@ -595,10 +595,10 @@
   },
   "maple": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 2,
     "name": "Maple",
     "privacy": "Verified",
-    "route_count": 3,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "maple"
   },
