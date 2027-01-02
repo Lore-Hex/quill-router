@@ -4446,6 +4446,7 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 			cfg.Runtime.Wait = 2 * time.Minute
 			cfg.Runtime.ForgetAfter = 24 * time.Hour
 			cfg.Runtime.DrainOverdue = 0
+			cfg.Runtime.RetireOverdue = 0
 			cfg.Ticker.Every = 300 * time.Millisecond
 			cfg.Ticker.Wait = 2 * time.Minute
 			cfg.Pending.Every = 250 * time.Millisecond

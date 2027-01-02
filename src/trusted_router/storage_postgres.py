@@ -252,6 +252,7 @@ from trusted_router.storage_video_jobs import (
     VIDEO_SUBMISSION_TIMEOUT_SECONDS,
     _is_due,
     _iso_after_seconds,
+    tells_nothing_new,
 )
 from trusted_router.storage_wallet_challenges import (
     WALLET_CHALLENGE_SCOPE_KIND,
@@ -5123,6 +5124,15 @@ class PostgresStore(OperationalAnalyticsReads):
                     job.generation_id = generation_id
                     job.updated_at = iso_now()
                     self._write_entity_tx(conn, "video_job", job.id, job)
+                return job
+            if tells_nothing_new(
+                job,
+                status=status,
+                lease_owner=lease_owner,
+                provider_status=provider_status,
+                generation_id=generation_id,
+                error=error,
+            ):
                 return job
             old_due = _video_due_id(job)
             job.status = status

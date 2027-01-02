@@ -32,7 +32,7 @@ type RetireCounts struct {
 }
 
 // keptLeaseSubject is the alert subject for a closed lease kept past
-// DrainOverdue by an open authorization row: it names the lease and the row,
+// RetireOverdue by an open authorization row: it names the lease and the row,
 // and never a workspace.
 func keptLeaseSubject(leaseID, authID string) string {
 	return fmt.Sprintf("%s kept by open row %s", leaseID, authID)
@@ -101,7 +101,7 @@ func (rt *Runtime) retireIfDue(ctx context.Context) (RetireCounts, bool) {
 // sweepRetire pages through closed leases not yet retired and tries to retire
 // each in its own transaction. One lease's error is counted and does not stop
 // the others' turn. A closed lease still kept by an open row past its
-// closed_at plus DrainOverdue raises AlertRetireOverdue once per lease, naming
+// closed_at plus RetireOverdue raises AlertRetireOverdue once per lease, naming
 // the lease and the authorization id of the row that keeps it. It returns the
 // sweep's counts and whether it read every page without error or cancellation.
 func (rt *Runtime) sweepRetire(ctx context.Context) (RetireCounts, bool) {
@@ -134,8 +134,8 @@ func (rt *Runtime) sweepRetire(ctx context.Context) (RetireCounts, bool) {
 			case store.RetireOpenRow:
 				counts.OpenRow++
 				seen[ref.LeaseID] = true
-				if rt.cfg.DrainOverdue > 0 && !got.ClosedAt.IsZero() &&
-					!rt.retireNow().Before(got.ClosedAt.Add(rt.cfg.DrainOverdue)) {
+				if rt.cfg.RetireOverdue > 0 && !got.ClosedAt.IsZero() &&
+					!rt.retireNow().Before(got.ClosedAt.Add(rt.cfg.RetireOverdue)) {
 					rt.retireMu.Lock()
 					already := rt.retireTold[ref.LeaseID]
 					if !already {

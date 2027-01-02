@@ -384,9 +384,9 @@ func TestRetireSweepCountsAndErrorHandling(t *testing.T) {
 }
 
 // TestRetireSweepOverduePageNamesOpenRow verifies that a closed lease kept by
-// an open row pages AlertRetireOverdue once at closed_at + DrainOverdue (not
+// an open row pages AlertRetireOverdue once at closed_at + RetireOverdue (not
 // before, not again on repeat sweeps or after incomplete sweeps, and never
-// when DrainOverdue is 0 or when kept only by a pending pack), with the
+// when RetireOverdue is 0 or when kept only by a pending pack), with the
 // subject naming both the lease and the open row's authorization id and never
 // the workspace id.
 func TestRetireSweepOverduePageNamesOpenRow(t *testing.T) {
@@ -405,7 +405,7 @@ func TestRetireSweepOverduePageNamesOpenRow(t *testing.T) {
 		},
 	}
 	rt, _, alerts, amu := newRetireTestRuntime(t, st, clock, func(c *Config) {
-		c.DrainOverdue = 10 * time.Minute
+		c.RetireOverdue = 45 * time.Minute
 		c.RetireLimit = 1
 	})
 	snapshotAlerts := func() []recordedAlert {
@@ -414,18 +414,18 @@ func TestRetireSweepOverduePageNamesOpenRow(t *testing.T) {
 		return slices.Clone(*alerts)
 	}
 
-	// 1ns before DrainOverdue: no alert.
-	clock.advance(10*time.Minute - time.Nanosecond)
+	// 1ns before RetireOverdue: no alert.
+	clock.advance(45*time.Minute - time.Nanosecond)
 	if c, ok := rt.sweepRetire(ctx); !ok || c.Overdue != 0 || len(snapshotAlerts()) != 0 {
-		t.Fatalf("before DrainOverdue: ok=%v counts=%+v alerts=%+v", ok, c, snapshotAlerts())
+		t.Fatalf("before RetireOverdue: ok=%v counts=%+v alerts=%+v", ok, c, snapshotAlerts())
 	}
 
-	// At closed_at + DrainOverdue: paged once for refOpen (not refPack).
+	// At closed_at + RetireOverdue: paged once for refOpen (not refPack).
 	clock.advance(time.Nanosecond)
 	c, ok := rt.sweepRetire(ctx)
 	got := snapshotAlerts()
 	if !ok || c.Overdue != 1 || len(got) != 1 {
-		t.Fatalf("at DrainOverdue: ok=%v counts=%+v alerts=%+v", ok, c, got)
+		t.Fatalf("at RetireOverdue: ok=%v counts=%+v alerts=%+v", ok, c, got)
 	}
 	if got[0].what != AlertRetireOverdue || got[0].what == AlertDrainOverdue ||
 		AlertKind(got[0].what) != "retire_overdue" ||
@@ -470,20 +470,20 @@ func TestRetireSweepOverduePageNamesOpenRow(t *testing.T) {
 		t.Fatalf("retireTold still holds %d entries after complete sweep", keptTold)
 	}
 
-	// DrainOverdue == 0 disables the overdue page.
+	// RetireOverdue == 0 disables the overdue page.
 	clock0 := &fakeClock{t: start.Add(time.Hour)}
 	st0 := &fakeRetireStore{
 		blocking: &blocking{},
 		pages:    [][]store.LeaseRef{{refOpen}},
 		results:  map[store.LeaseRef]store.RetireResult{refOpen: {Outcome: store.RetireOpenRow, OpenAuthorizationID: authID, ClosedAt: start}},
 	}
-	rt0, _, alerts0, amu0 := newRetireTestRuntime(t, st0, clock0, func(c *Config) { c.DrainOverdue = 0 })
+	rt0, _, alerts0, amu0 := newRetireTestRuntime(t, st0, clock0, func(c *Config) { c.RetireOverdue = 0 })
 	rt0.sweepRetire(ctx)
 	amu0.Lock()
 	n0 := len(*alerts0)
 	amu0.Unlock()
 	if n0 != 0 {
-		t.Fatalf("DrainOverdue=0 still raised %d alerts", n0)
+		t.Fatalf("RetireOverdue=0 still raised %d alerts", n0)
 	}
 }
 
@@ -546,7 +546,7 @@ func TestRetireSweepEndToEndOnEmulator(t *testing.T) {
 		t.Fatalf("read closed lease: %+v %v", closedLease, err)
 	}
 	clock := &fakeClock{t: closedLease.ClosedAt.Time.UTC()}
-	rt, _, alerts, amu := newRetireTestRuntime(t, f.s, clock, func(c *Config) { c.DrainOverdue = 10 * time.Minute })
+	rt, _, alerts, amu := newRetireTestRuntime(t, f.s, clock, func(c *Config) { c.RetireOverdue = 10 * time.Minute })
 
 	// Sweep 1: pack still pending.
 	if c, ok := rt.sweepRetire(ctx); !ok || c.PendingPack != 1 || c.Retired != 0 || c.OpenRow != 0 {

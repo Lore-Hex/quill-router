@@ -9,6 +9,7 @@ from trusted_router.storage_video_jobs import (
     VIDEO_CONTENT_RETENTION_SECONDS,
     VIDEO_SUBMISSION_TIMEOUT_SECONDS,
     _is_due,
+    tells_nothing_new,
 )
 
 
@@ -175,6 +176,15 @@ class SpannerVideoJobs:
                     job.generation_id = generation_id
                     job.updated_at = iso_now()
                     self._io.write_entity_tx(transaction, "video_job", job.id, job)
+                return job
+            if tells_nothing_new(
+                job,
+                status=status,
+                lease_owner=lease_owner,
+                provider_status=provider_status,
+                generation_id=generation_id,
+                error=error,
+            ):
                 return job
             old_due = _due_id(job)
             job.status = status

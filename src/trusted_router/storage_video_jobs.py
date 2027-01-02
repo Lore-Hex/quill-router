@@ -125,6 +125,15 @@ class InMemoryVideoJobs:
                     job.generation_id = generation_id
                     job.updated_at = iso_now()
                 return job
+            if tells_nothing_new(
+                job,
+                status=status,
+                lease_owner=lease_owner,
+                provider_status=provider_status,
+                generation_id=generation_id,
+                error=error,
+            ):
+                return job
             job.status = status
             job.provider_status = provider_status
             if generation_id:
@@ -153,6 +162,31 @@ class InMemoryVideoJobs:
             job.lease_owner = None
             job.leased_until = None
             return job
+
+
+def tells_nothing_new(
+    job: VideoJob,
+    *,
+    status: str,
+    lease_owner: str | None,
+    provider_status: str | None,
+    generation_id: str | None,
+    error: str | None,
+) -> bool:
+    """Whether an update repeats what a job still on its way already says.
+
+    A caller's status request asks the provider and then updates the job, and
+    a caller may send many at once. If each wrote the job, each would wait for
+    all before it. So only the first writes, until the job is due again. A
+    worker's update always writes: it gives the job's lease back.
+    """
+    return (
+        lease_owner is None
+        and job.status == status == "in_progress"
+        and job.provider_status == provider_status
+        and not (generation_id or error or job.last_error)
+        and job.next_poll_at > iso_now()
+    )
 
 
 def _iso_after_seconds(seconds: int) -> str:
