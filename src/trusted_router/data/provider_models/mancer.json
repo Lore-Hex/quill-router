@@ -79,10 +79,9 @@
       "status": 1,
       "id": "gryphe/mythomax-l2-13b",
       "upstream_id": "mythomax",
-      "routable": false,
+      "routable": true,
       "input_token_price_per_m": 479040,
-      "output_token_price_per_m": 798400,
-      "routable_reason": "provider-canary-failed"
+      "output_token_price_per_m": 798400
     },
     {
       "display_name": "GPT OSS 120B",
@@ -185,10 +184,9 @@
       "upstream_id": "weaver-alpha",
       "context_length": 8000,
       "max_output_tokens": 6000,
-      "routable": false,
+      "routable": true,
       "input_token_price_per_m": 479040,
-      "output_token_price_per_m": 798400,
-      "routable_reason": "provider-canary-failed"
+      "output_token_price_per_m": 798400
     },
     {
       "display_name": "DansPE v1.3.0 24B",
@@ -216,7 +214,7 @@
   ],
   "source": "https://mancer.tech/oai/v1/models",
   "pricing_source": "https://mancer.tech/models",
-  "generated_at": "2027-01-02T02:45:00Z",
+  "generated_at": "2027-01-02T03:46:18Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }

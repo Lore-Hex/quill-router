@@ -2,7 +2,7 @@
   "provider": "nvidia-nim",
   "source": "https://integrate.api.nvidia.com/v1/models",
   "pricing_source": "https://docs.api.nvidia.com/nim/docs/run-anywhere",
-  "generated_at": "2027-01-02T02:45:00Z",
+  "generated_at": "2027-01-02T03:46:18Z",
   "model_count": 137,
   "models": [
     {
@@ -2204,7 +2204,8 @@
       "upstream_id": "z-ai/glm-5.3-flash",
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "routable": true
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "z-ai/glm-5.3",
