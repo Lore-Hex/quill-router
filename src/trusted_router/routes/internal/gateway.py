@@ -5740,7 +5740,11 @@ def _settle_gateway_authorization(
     # finalize so the one-commit settle can record it in its money commit.
     refund_benchmark = (
         None
-        if success or _is_synthetic_settlement(body, authorization)
+        if success
+        or _is_synthetic_settlement(body, authorization)
+        # The gateway refused a video for the caller's own picture or video,
+        # before it asked the provider (also routes/internal/video_jobs.py).
+        or (model.supports_video and body.error_type == "client_error")
         else _refund_benchmark_sample_safely(
             body,
             authorization,

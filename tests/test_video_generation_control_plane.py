@@ -525,10 +525,14 @@ def test_failed_video_job_records_one_public_safe_benchmark_sample(
 
 
 @pytest.mark.usefixtures("archived_video_routes")
-@pytest.mark.parametrize(("error", "samples"), [("client_error", 0), ("provider_error", 1)])
+@pytest.mark.parametrize(
+    ("refund", "error", "samples"),
+    [("client_error", "client_error", 0), ("video_provider_error", "provider_error", 2)],
+)
 def test_a_video_that_the_caller_got_wrong_is_no_failure_of_the_provider(
     client: TestClient,
     inference_key: str,
+    refund: str,
     error: str,
     samples: int,
 ) -> None:
@@ -546,14 +550,23 @@ def test_a_video_that_the_caller_got_wrong_is_no_failure_of_the_provider(
         },
     )
     assert prepared.status_code == 200, prepared.text
-    failed = client.post(
-        "/v1/internal/gateway/video/jobs/job-of-the-caller/update",
-        json={"status": "failed", "provider_status": "FAILED", "error": error},
+    refunded = client.post(
+        "/v1/internal/gateway/refund",
+        json={
+            "authorization_id": auth["authorization_id"],
+            "error_status": 400,
+            "error_type": refund,
+        },
     )
-    assert failed.status_code == 200, failed.text
-    assert failed.json()["data"]["status"] == "failed"
-    found = STORE.provider_benchmark_samples(date=None, limit=20)
-    assert [sample.route_type for sample in found] == ["videos"] * samples
+    assert refunded.status_code == 200, refunded.text
+    for said in (error, "another poller's"):  # what ended the job is what counts
+        failed = client.post(
+            "/v1/internal/gateway/video/jobs/job-of-the-caller/update",
+            json={"status": "failed", "provider_status": "FAILED", "error": said},
+        )
+        assert failed.status_code == 200, failed.text
+        assert failed.json()["data"]["status"] == "failed"
+    assert len(STORE.provider_benchmark_samples(date=None, limit=20)) == samples
 
 
 @pytest.mark.usefixtures("archived_video_routes")
