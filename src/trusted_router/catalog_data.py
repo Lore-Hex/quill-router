@@ -3491,7 +3491,7 @@ ORCHESTRATION_PRIMITIVE_MODEL_IDS = frozenset(
 ORCHESTRATION_PRIMITIVE_REQUIRED_CONFIGURATION: dict[str, tuple[str, ...]] = {
     SYNTH_MODEL_ID: ("preset or analysis_models",),
     SYNTH_CODE_MODEL_ID: ("preset or analysis_models",),
-    SELECTOR_MODEL_ID: ("selector_models, preset or analysis_models",),
+    SELECTOR_MODEL_ID: ("preset or analysis_models",),
     ADVISOR_MODEL_ID: ("worker_models", "advisor_models"),
     SUBAGENT_MODEL_ID: ("controller_model",),
     MAPREDUCE_MODEL_ID: (),
