@@ -1615,6 +1615,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def cline_docs() -> str:
         return public_page_html(settings, "docs/cline")
 
+    @public_html_route("/docs/omnara")
+    def omnara_docs() -> str:
+        return public_page_html(settings, "docs/omnara")
+
     @public_html_route("/docs/strix")
     def strix_docs() -> str:
         return public_page_html(settings, "docs/strix")

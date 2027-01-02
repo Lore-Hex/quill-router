@@ -25,6 +25,7 @@ CHECKED_ON = {
     "/docs/strix": "2026-12-29",
     "/docs/coder": "2026-12-29",
     "/docs/sonarqube": "2026-12-29",
+    "/docs/omnara": "2026-12-31",
 }
 MESSAGES_PATHS = ("/docs/claude-desktop",)
 OPENAI_COMPATIBLE_PATHS = tuple(path for path in CHECKED_ON if path not in MESSAGES_PATHS)

@@ -1,0 +1,54 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+{% macro cell(label, key=false) %}<td{% if key %} class="reference-key"{% endif %}><span class="reference-cell-label" aria-hidden="true">{{ label }}</span>{{ caller() }}</td>{% endmacro %}
+<div class="content-document" data-content-toc>
+<p><a href="https://github.com/omnara-ai/omnara">Omnara</a> is an open-source platform for running AI agents through an API, self-hosted or in its cloud. It connects to TrustedRouter as a custom endpoint. We followed these steps in a self-hosted Omnara, built from source, on <time datetime="2026-12-31">December 31, 2026</time>, and an agent called a tool and answered.</p>
+<section class="content-section" id="why"><h2>Why run Omnara agents on TrustedRouter</h2>
+<p>Your agents share one key and one bill for {{ public_catalog_claim() }}, with <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a> on the key. You can start on a low-cost model and move one agent to another by changing a line in its config.</p>
+</section>
+<section class="content-section" id="setup"><h2>Add TrustedRouter</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a> and set a spend limit on it, since agents run unattended.</li>
+<li>In Omnara, choose <strong>All projects</strong> in the project switcher, open <strong>Models</strong>, and choose <strong>New provider</strong>.</li>
+<li>Pick <strong>Custom endpoint</strong> and name it <code>trustedrouter</code>. Agent configs use this name.</li>
+<li>Under <strong>API key</strong>, choose <strong>New secret</strong>, name it, paste your TrustedRouter key, and choose <strong>Create secret</strong>.</li>
+<li>Leave <strong>API format</strong> on <strong>OpenAI Chat Completions</strong>, set <strong>Base URL</strong> to <code>{{ api_base_url }}</code>, and choose <strong>Add provider</strong>.</li>
+<li>In <strong>Add models</strong>, type a model ID from the next section and pick it. If the list does not load, choose the row that adds your ID as a custom model. Pick your project under <strong>Share with</strong>, then add the model.</li>
+<li>Back on <strong>Models</strong>, open the model's row actions, choose <strong>Edit</strong>, and set <strong>Default output</strong> to <code>8192</code>. Without it, Omnara can ask for the model's largest possible answer on every call, and a key with a small spend limit refuses the request.</li>
+</ol>
+</section>
+<section class="content-section" id="models"><h2>Which model to choose</h2>
+<p><strong>Start with DeepSeek V4.1 Flash.</strong> It is a low-cost model, and it called tools correctly in our test. Move to confidential when an agent works with private code or data.</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">When to use it</th></tr></thead><tbody>
+<tr>{% call cell("Model ID", true) %}<code>deepseek/deepseek-v4.1-flash</code>{% endcall %}{% call cell("When to use it") %}Everyday agents. See <a href="/models">current prices</a>.{% endcall %}</tr>
+<tr>{% call cell("Model ID", true) %}<code>trustedrouter/confidential</code>{% endcall %}{% call cell("When to use it") %}Private code or data. Runs only on confidential providers, which run open models on verified confidential-computing hardware. It can cost several times more, and the model can change between requests.{% endcall %}</tr>
+</tbody></table></div>
+<p>Confidential covers the model call. Omnara still stores the agent's messages and tool results, so host it yourself if those need to stay with you.</p>
+</section>
+<section class="content-section" id="agent"><h2>Use it in an agent</h2>
+<p>Name the provider and the model in the agent's config. Save this as <code>agent.yaml</code>:</p>
+<pre><code>version: v1
+instruction: Answer briefly.
+model:
+  provider_config: trustedrouter
+  name: deepseek/deepseek-v4.1-flash</code></pre>
+<p>Then start it with Omnara's command-line tool:</p>
+<pre><code>npx omnara agents launch --file agent.yaml \
+  --name "TrustedRouter check" \
+  --message "Say hello in one sentence."</code></pre>
+</section>
+<section class="content-section" id="costs"><h2>Costs and budgets</h2>
+<p>Omnara showed <strong>$0.00</strong> for our test, although TrustedRouter charged for it. Until you add prices, an Omnara budget will not stop these agents, so rely on the spend limit on your TrustedRouter key. To add prices, edit the model and open <strong>Advanced</strong>. TrustedRouter's <a href="/console/activity">Observability page</a> shows what each request cost.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401:</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>402:</strong> the account is out of credit.</li>
+<li><strong>429, "daily spend limit exceeded", on a key with money left:</strong> the request could cost more than what is left today. Set <strong>Default output</strong> as in the last setup step.</li>
+<li><strong>The agent will not start because the model is not configured, or the provider config was not found:</strong> the names in the YAML must match the names on the <strong>Models</strong> page exactly.</li>
+</ul>
+<p>For the rest of the provider settings, see <a href="https://docs.omnara.com/organization/model-providers">Omnara's model provider docs</a>.</p>
+</section>
+</div>
+{% endblock %}
