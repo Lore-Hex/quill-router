@@ -13,8 +13,7 @@
   color: var(--tr-legacy-050706, #050706);
 }
 
-.md-bar[hidden],
-html.signed-in .md-bar {
+.md-bar[hidden] {
   display: none;
 }
 

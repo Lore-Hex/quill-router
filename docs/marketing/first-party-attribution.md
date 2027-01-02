@@ -81,7 +81,8 @@ a few days from 2026-12-27. Clicks on bare
 provider rows were not recorded before this field existed, so compare
 provider_details only with later data. A row click that only selects text
 counts too. The three button names are for signed-out visitors: signed-in
-visitors get "Open console" links there, which log as plain links. Clicks from
+visitors get console links there, which log as plain links (this covers the
+bar, which signed-in visitors see too). Clicks from
 the hours around the first release can appear twice, once without a name, until
 the analytics worker is on the same version; start any baseline the day after. Adding a name means updating the lists in
 `dashboard.ts`, `routes/acquisition.py` and `scripts/axiom_growth/model.py`; a

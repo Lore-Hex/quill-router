@@ -156,7 +156,8 @@ function clickSection(element) {
         return "footer";
     if (element.closest(".public-hero, .compare-hero, main > section:first-of-type"))
         return "header";
-    if (element.closest("main"))
+    // The guides' signup bar sits after <main>.
+    if (element.closest("main, [data-md-bar]"))
         return "body";
     return null;
 }
@@ -524,12 +525,16 @@ function applyAuthAwareChrome() {
     if (!hasSignedInHint())
         return;
     removeHeaderSigninControls();
+    // Pages with the signup bar keep "Start building" on the bar and on their
+    // other page buttons, so every one of them reads the same.
+    const keepLabel = document.querySelectorAll("[data-md-bar]").length > 0;
     document.querySelectorAll('[data-action="open-signin"]').forEach((el) => {
         // The marketing chrome has two of these:
         //   header nav: <button>Sign up</button>
         //   hero CTA:   <button>Start building</button>
         // For a signed-in user, the header says "Console" and page buttons
-        // "Open console"; both link to the console.
+        // "Open console", or keep their label beside a signup bar; all link to the
+        // console.
         const replacement = document.createElement("a");
         replacement.href = "/console/api-keys";
         replacement.className = el.className;
@@ -543,7 +548,7 @@ function applyAuthAwareChrome() {
         else {
             const pageSignup = !el.closest(".trnav")
                 && (el.getAttribute("data-signin-mode") === "signup" || (el.textContent || "").trim().toLowerCase().includes("api key"));
-            replacement.textContent = pageSignup ? "Open console" : "Console";
+            replacement.textContent = !pageSignup ? "Console" : keepLabel ? el.textContent : "Open console";
         }
         el.replaceWith(replacement);
     });
