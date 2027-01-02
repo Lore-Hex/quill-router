@@ -20,7 +20,6 @@
       "id": "qwen/qwen3.6-35b-a3b",
       "upstream_id": "qwen3.6-35b-a3b",
       "context_length": 208192,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -30,7 +29,9 @@
       "input_token_price_per_m": 45000,
       "output_token_price_per_m": 300000,
       "cached_input_token_price_per_m": 15000,
-      "max_output_tokens": 8192
+      "max_output_tokens": 8192,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "glm-5.2",
@@ -49,7 +50,6 @@
       "id": "z-ai/glm-5.2",
       "upstream_id": "glm-5.2",
       "context_length": 262144,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -62,7 +62,9 @@
       "input_token_price_per_m": 680000,
       "output_token_price_per_m": 1500000,
       "cached_input_token_price_per_m": 180000,
-      "max_output_tokens": 32768
+      "max_output_tokens": 32768,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "glm-5.3-flash",
@@ -82,7 +84,6 @@
       "id": "z-ai/glm-5.3-flash",
       "upstream_id": "glm-5.3-flash",
       "context_length": 327680,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -95,7 +96,9 @@
       "input_token_price_per_m": 135000,
       "output_token_price_per_m": 450000,
       "cached_input_token_price_per_m": 27000,
-      "max_output_tokens": 32768
+      "max_output_tokens": 32768,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "deepseek-v4-flash-0731",
@@ -114,7 +117,6 @@
       "id": "deepseek/deepseek-v4-flash-0731",
       "upstream_id": "deepseek-v4-flash-0731",
       "context_length": 1048576,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -124,7 +126,9 @@
       "input_token_price_per_m": 90000,
       "output_token_price_per_m": 180000,
       "cached_input_token_price_per_m": 18000,
-      "max_output_tokens": 384000
+      "max_output_tokens": 384000,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "kimi-k3",
@@ -145,7 +149,6 @@
       "id": "moonshotai/kimi-k3",
       "upstream_id": "kimi-k3",
       "context_length": 1048576,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -155,7 +158,9 @@
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 8250000,
       "cached_input_token_price_per_m": 165000,
-      "max_output_tokens": 943718
+      "max_output_tokens": 943718,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "qwen3.8-27b",
@@ -175,7 +180,6 @@
       "id": "qwen/qwen3.8-27b",
       "upstream_id": "qwen3.8-27b",
       "context_length": 1001536,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -185,7 +189,9 @@
       "input_token_price_per_m": 45000,
       "output_token_price_per_m": 320000,
       "cached_input_token_price_per_m": 15000,
-      "max_output_tokens": 65536
+      "max_output_tokens": 65536,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "glm-5.3",
@@ -204,7 +210,6 @@
       "id": "z-ai/glm-5.3",
       "upstream_id": "glm-5.3",
       "context_length": 327680,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -214,7 +219,9 @@
       "input_token_price_per_m": 980000,
       "output_token_price_per_m": 3080000,
       "cached_input_token_price_per_m": 180000,
-      "max_output_tokens": 32768
+      "max_output_tokens": 32768,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "deepseek-v4.1-flash",
@@ -234,7 +241,6 @@
       "id": "deepseek/deepseek-v4.1-flash",
       "upstream_id": "deepseek-v4.1-flash",
       "context_length": 1048576,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -244,7 +250,9 @@
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 240000,
       "cached_input_token_price_per_m": 6000,
-      "max_output_tokens": 393216
+      "max_output_tokens": 393216,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "deepseek-v4.1-flash-1017",
@@ -264,7 +272,6 @@
       "id": "deepseek/deepseek-v4.1-flash-1017",
       "upstream_id": "deepseek-v4.1-flash-1017",
       "context_length": 1048576,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -274,7 +281,9 @@
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 240000,
       "cached_input_token_price_per_m": 6000,
-      "max_output_tokens": 393216
+      "max_output_tokens": 393216,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "kimi-k3.1-pro",
@@ -294,7 +303,6 @@
       "id": "moonshotai/kimi-k3.1-pro",
       "upstream_id": "kimi-k3.1-pro",
       "context_length": 1048576,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -304,7 +312,9 @@
       "input_token_price_per_m": 240000,
       "output_token_price_per_m": 6000000,
       "cached_input_token_price_per_m": 120000,
-      "max_output_tokens": 943718
+      "max_output_tokens": 943718,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "deepseek-v4.1-flash-1214",
@@ -324,7 +334,6 @@
       "id": "deepseek/deepseek-v4.1-flash-1214",
       "upstream_id": "deepseek-v4.1-flash-1214",
       "context_length": 1048576,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -334,7 +343,9 @@
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 240000,
       "cached_input_token_price_per_m": 3000,
-      "max_output_tokens": 393216
+      "max_output_tokens": 393216,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "qwen4-35b-a3b",
@@ -354,7 +365,6 @@
       "id": "qwen/qwen4-35b-a3b",
       "upstream_id": "qwen4-35b-a3b",
       "context_length": 1048576,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -364,7 +374,9 @@
       "input_token_price_per_m": 42000,
       "output_token_price_per_m": 252000,
       "cached_input_token_price_per_m": 2000,
-      "max_output_tokens": 131072
+      "max_output_tokens": 131072,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "glm-5.4",
@@ -385,7 +397,6 @@
       "upstream_id": "glm-5.4",
       "context_length": 1048576,
       "max_output_tokens": 943718,
-      "routable": true,
       "supported_features": [
         "chat",
         "completion",
@@ -394,9 +405,11 @@
       ],
       "input_token_price_per_m": 700000,
       "output_token_price_per_m": 2200000,
-      "cached_input_token_price_per_m": 130000
+      "cached_input_token_price_per_m": 130000,
+      "routable": true,
+      "canary_failures": 1
     }
   ],
-  "generated_at": "2027-01-02T03:46:18Z",
+  "generated_at": "2027-01-02T04:46:02Z",
   "model_count": 13
 }
