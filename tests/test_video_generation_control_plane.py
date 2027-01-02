@@ -525,6 +525,38 @@ def test_failed_video_job_records_one_public_safe_benchmark_sample(
 
 
 @pytest.mark.usefixtures("archived_video_routes")
+@pytest.mark.parametrize(("error", "samples"), [("client_error", 0), ("provider_error", 1)])
+def test_a_video_that_the_caller_got_wrong_is_no_failure_of_the_provider(
+    client: TestClient,
+    inference_key: str,
+    error: str,
+    samples: int,
+) -> None:
+    auth = _authorize_video(client, inference_key)
+    prepared = client.post(
+        "/v1/internal/gateway/video/jobs/prepare",
+        json={
+            "job_id": "job-of-the-caller",
+            "authorization_id": auth["authorization_id"],
+            "model": "minimax/hailuo-3",
+            "provider": auth["provider"],
+            "endpoint_id": auth["endpoint_id"],
+            "provider_model": "MiniMax-H3",
+            "quoted_microdollars": 850_500,
+        },
+    )
+    assert prepared.status_code == 200, prepared.text
+    failed = client.post(
+        "/v1/internal/gateway/video/jobs/job-of-the-caller/update",
+        json={"status": "failed", "provider_status": "FAILED", "error": error},
+    )
+    assert failed.status_code == 200, failed.text
+    assert failed.json()["data"]["status"] == "failed"
+    found = STORE.provider_benchmark_samples(date=None, limit=20)
+    assert [sample.route_type for sample in found] == ["videos"] * samples
+
+
+@pytest.mark.usefixtures("archived_video_routes")
 def test_video_job_prepare_rejects_mismatched_quote(
     client: TestClient,
     inference_key: str,
