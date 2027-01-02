@@ -292,11 +292,11 @@
       "context_length": 1048576,
       "pricing_source": "https://www.morphllm.com/api/models/json",
       "routable": true,
-      "input_token_price_per_m": 155000,
-      "output_token_price_per_m": 110000,
-      "cached_input_token_price_per_m": 12000
+      "input_token_price_per_m": 154000,
+      "output_token_price_per_m": 100000,
+      "cached_input_token_price_per_m": 8000
     }
   ],
-  "generated_at": "2027-01-02T05:46:33Z",
+  "generated_at": "2027-01-02T06:48:12Z",
   "model_count": 12
 }

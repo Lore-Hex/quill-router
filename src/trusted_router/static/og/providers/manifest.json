@@ -280,11 +280,11 @@
   },
   "engy": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 0,
     "name": "Engy",
     "privacy": "Policy documented",
-    "route_count": 13,
-    "route_mode": "Prepaid",
+    "route_count": 0,
+    "route_mode": "Catalog profile",
     "slug": "engy"
   },
   "fal": {
