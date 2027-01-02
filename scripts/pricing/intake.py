@@ -46,6 +46,7 @@ class Candidate:
     name: str = ""
     context: int | None = None
     output: int | None = None
+    supports_tools: bool = False
 
 
 def _micro(value: object) -> int:
@@ -185,7 +186,7 @@ def _openuncensored(rows: list[Row]) -> Iterator[Candidate]:
         except ValueError:
             yield Candidate(native, url, hold="invalid-rate")
             continue
-        yield Candidate(native, url, rates)
+        yield Candidate(native, url, rates, supports_tools=provider.get("supports_tools") is True)
 
 
 def _lebrel_cards(page: BeautifulSoup) -> dict[str, Row]:

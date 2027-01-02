@@ -5,6 +5,14 @@ These internally sourced API routes use Credits on the GCP gateways
 paid tools, image input, priority tier, data-collection denial or privacy
 guarantee beyond Open. A stronger request floor must not select them.
 
+Two direct OpenUncensored models also accept client-defined function tools
+and automatic or named `tool_choice` on Chat Completions:
+`openuncensored/nemochonk-nano-95b-a7b-uncensored` and
+`openuncensored/nemochonk-nano-95b-a7b-uncensored-thinking`.
+The client runs the function and returns the result as a text tool message.
+The refresh checks the pinned host's tool flag, not the aggregate listing.
+This does not enable hosted search or other server-side tools.
+
 The four launch examples below are regression checks, not a list of allowed models.
 For the current list see [Heabsy](/providers/heabsy), [Lebrel](/providers/lebrel),
 [OpenUncensored](/providers/openuncensored) and [Refuseless](/providers/refuseless).
