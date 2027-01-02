@@ -271,13 +271,24 @@ def test_openuncensored_function_editions_follow_own_host_detail(tmp_path, monke
     monkeypatch.setattr(_open_edition, "inventory", lambda *_: rows)
     monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: True)
     monkeypatch.setattr(_open_edition, "_stream", lambda *_: True)
-    adapter = _open_edition.OpenEditionCatalog(slug, "Sample", 1000000, None, tmp_path / "fixture.json")
-    adapter.fetch()
-    for row in rows:
-        model = adapter.discovered_rows[slug + "/" + row["id"]]
+    path = tmp_path / "openuncensored.json"
+    for cycle in range(2):
+        adapter = _open_edition.OpenEditionCatalog(slug, "Sample", 1000000, None, path)
+        if cycle:
+            monkeypatch.setattr(adapter, "_probe_model", lambda *_: pytest.fail("re-probed a healthy model"))
+        adapter.write_provider_manifest(adapter.fetch())
+        published = {r["id"]: r for r in json.loads(path.read_text())["models"]}
+        for row in rows:
+            model = published[slug + "/" + row["id"]]
+            assert model["routable"] is True
+            eligible = host_tools is True and row["id"] in (base_id, base_id + "-thinking")
+            assert model["supported_parameters"] == (["max_tokens", "tools", "tool_choice"] if eligible else ["max_tokens"])
+    # Losing the host declaration withdraws tools, not the healthy text route.
+    host_tools = False
+    adapter.write_provider_manifest(adapter.fetch())
+    for model in json.loads(path.read_text())["models"]:
         assert model["routable"] is True
-        eligible = host_tools is True and row["id"] in (base_id, base_id + "-thinking")
-        assert model["supported_parameters"] == (["max_tokens", "tools", "tool_choice"] if eligible else ["max_tokens"])
+        assert model["supported_parameters"] == ["max_tokens"]
 
 
 def test_openuncensored_only_qualifies_own_host(tmp_path, monkeypatch):

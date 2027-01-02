@@ -207,7 +207,9 @@ class OpenEditionCatalog(DirectOpenAIProvider):
         result = super()._price_rows(api_key, catalog_url, selected)
         for model, row in self.discovered_rows.items():
             row["supported_parameters"] = ["max_tokens"]
-            if model in function_models and row.get("routable") is True:
+            # A healthy, unchanged ID skips the canary and inherits routability
+            # in the manifest writer. Never grant routability here.
+            if model in function_models and row.get("routable") is not False:
                 row["supported_parameters"].extend(("tools", "tool_choice"))
         self.discovered_rows.update(pending)
         return result

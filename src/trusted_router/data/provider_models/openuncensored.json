@@ -903,7 +903,9 @@
       "routable": true,
       "context_length": 262144,
       "supported_parameters": [
-        "max_tokens"
+        "max_tokens",
+        "tools",
+        "tool_choice"
       ],
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
@@ -928,7 +930,9 @@
       "routable": true,
       "context_length": 262144,
       "supported_parameters": [
-        "max_tokens"
+        "max_tokens",
+        "tools",
+        "tool_choice"
       ],
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
