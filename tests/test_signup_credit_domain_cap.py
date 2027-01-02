@@ -1,5 +1,6 @@
-"""Google sign-ups outside Gmail get starter credit only for the first few
-accounts on each email domain (signup_gate.STARTER_CREDIT_ACCOUNTS_PER_DOMAIN).
+"""Google sign-ups outside Gmail, and GitHub and email sign-ups outside .com and
+.ai, get starter credit only for the first few accounts on each email domain
+(signup_gate.STARTER_CREDIT_ACCOUNTS_PER_DOMAIN).
 
 The 2026-11-12 wave created 50 verified Google accounts on one Workspace domain
 in an hour, each collecting the starter credit.
@@ -23,6 +24,7 @@ from trusted_router.main import create_app
 from trusted_router.signup_gate import (
     STARTER_CREDIT_ACCOUNTS_PER_DOMAIN,
     google_starter_credit_domain_limit,
+    starter_credit_domain_limit,
 )
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_postgres import PostgresStore
@@ -175,6 +177,46 @@ def test_google_signups_on_one_workspace_domain_stop_getting_credit(google_clien
         assert farm[allowance:] == [0, 0]
     gmail = [_google_signup(google_client, f"person{i}@gmail.com") for i in range(allowance + 2)]
     assert gmail == [CREDIT] * (allowance + 2)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_github_and_google_signups_share_one_allowance_on_other_endings(backend: str) -> None:
+    store = BACKENDS[backend]()
+    credits = [
+        _credit_for(store, f"u{i}@corp.io", limit=domain_limit(f"u{i}@corp.io"))
+        for i, domain_limit in enumerate([starter_credit_domain_limit, google_starter_credit_domain_limit] * STARTER_CREDIT_ACCOUNTS_PER_DOMAIN)
+    ]
+    assert credits == [CREDIT] * STARTER_CREDIT_ACCOUNTS_PER_DOMAIN + [0] * STARTER_CREDIT_ACCOUNTS_PER_DOMAIN
+
+
+@pytest.mark.parametrize(("domain", "funded"), [
+    ("startup.io", STARTER_CREDIT_ACCOUNTS_PER_DOMAIN),
+    ("startup.co.uk", STARTER_CREDIT_ACCOUNTS_PER_DOMAIN),
+    ("startup.com", STARTER_CREDIT_ACCOUNTS_PER_DOMAIN + 2),
+])
+def test_github_signup_credit_by_domain_ending(domain: str, funded: int) -> None:
+    from trusted_router.oauth_provider import OAUTH_PROVIDERS, OAuthUserInfo
+    from trusted_router.routes.oauth import _persist_login
+
+    credits = []
+    for i in range(STARTER_CREDIT_ACCOUNTS_PER_DOMAIN + 2):
+        info = OAuthUserInfo(
+            sub=str(i), email=f"dev{i}@{domain}", email_verified=True, display_name="Dev",
+            provider_login=f"dev{i}", provider_account_created_at="2011-01-25T18:44:36Z",
+        )
+        login = _persist_login(OAUTH_PROVIDERS["github"], Settings(environment="test"), info, None)
+        assert login.attribution is not None
+        credits.append(int(live_credit_summary(login.attribution[0])["total_credits"]))
+    assert credits == [CREDIT] * funded + [0] * (len(credits) - funded)
+
+
+def test_email_signup_is_limited_per_domain_on_other_endings(client: TestClient) -> None:
+    credits = []
+    for i in range(STARTER_CREDIT_ACCOUNTS_PER_DOMAIN + 1):
+        resp = client.post("/v1/signup", json={"email": f"dev{i}@startup.io"})
+        assert resp.status_code == 201, resp.text
+        credits.append(resp.json()["data"]["trial_credit_microdollars"])
+    assert credits == [CREDIT] * STARTER_CREDIT_ACCOUNTS_PER_DOMAIN + [0]
 
 
 def test_concurrent_first_signups_on_a_domain_grant_at_most_the_limit_spanner() -> None:

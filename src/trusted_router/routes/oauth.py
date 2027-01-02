@@ -56,6 +56,7 @@ from trusted_router.signup_gate import (
     google_starter_credit_domain_limit,
     require_new_account_creation,
     require_non_disposable_email,
+    starter_credit_domain_limit,
     starter_credit_for_email,
 )
 from trusted_router.social_rewards import campaign_enabled
@@ -254,7 +255,7 @@ def _persist_login(
                 "credit_domain_limit": (
                     google_starter_credit_domain_limit(info.email)
                     if provider.slug == "google"
-                    else None
+                    else starter_credit_domain_limit(info.email)
                 ),
             }
             if agent_signup:

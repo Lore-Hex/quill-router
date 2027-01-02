@@ -10,6 +10,7 @@ from trusted_router.schemas import SignupRequest
 from trusted_router.signup_gate import (
     require_new_account_creation,
     require_non_disposable_email,
+    starter_credit_domain_limit,
     starter_credit_for_email,
 )
 from trusted_router.storage import STORE
@@ -39,6 +40,7 @@ def register_signup_routes(router: APIRouter) -> None:
             trial_credit_microdollars=starter_credit_for_email(
                 str(body.email), settings.signup_trial_credit_microdollars
             ),
+            credit_domain_limit=starter_credit_domain_limit(str(body.email)),
         )
         if result is None:
             raise api_error(
