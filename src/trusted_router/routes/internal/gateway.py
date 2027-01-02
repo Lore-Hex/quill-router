@@ -4950,7 +4950,13 @@ def _refund_benchmark_sample_safely(
     input_tokens: int,
     selected_usage_type: UsageType,
 ) -> ProviderBenchmarkSample | None:
-    """The provider-error benchmark a refund records, or None if it cannot be built."""
+    """The provider-error benchmark a refund records, or None if it cannot be built.
+
+    None too if the gateway refused a video for the caller's own picture or
+    video, before it asked the provider (also routes/internal/video_jobs.py).
+    """
+    if model.supports_video and body.error_type == "client_error":
+        return None
     try:
         return ProviderBenchmarkSample.from_provider_error(
             model=model,
@@ -5740,11 +5746,7 @@ def _settle_gateway_authorization(
     # finalize so the one-commit settle can record it in its money commit.
     refund_benchmark = (
         None
-        if success
-        or _is_synthetic_settlement(body, authorization)
-        # The gateway refused a video for the caller's own picture or video,
-        # before it asked the provider (also routes/internal/video_jobs.py).
-        or (model.supports_video and body.error_type == "client_error")
+        if success or _is_synthetic_settlement(body, authorization)
         else _refund_benchmark_sample_safely(
             body,
             authorization,

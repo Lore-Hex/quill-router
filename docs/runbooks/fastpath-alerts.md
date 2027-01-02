@@ -227,8 +227,9 @@ hold nothing, but an open (`settled = FALSE`) row in `tr_gateway_authorization`
 still names the lease past `closed_at + RetireOverdue` (45 minutes by default).
 A stream whose gateway stopped is over in the lease two hours after its
 admission, but its row is open until the reaper's first pass after the row's
-reservation expires, up to half an hour later. That is no fault, and the
-allowance outlasts it.
+reservation expires, up to half an hour later if the reaper keeps up. That is
+no fault, and the allowance outlasts it. If many leases are told of at once,
+look first whether the reaper has more expired rows than its passes take.
 Until every open row naming the lease settles, the lease stays closed with
 `retire_at` NULL, the stager keeps staging records for it, and `fastpathctl
 status` reports the workspace not done. The alert is raised once per member for

@@ -559,6 +559,9 @@ def test_a_video_that_the_caller_got_wrong_is_no_failure_of_the_provider(
         },
     )
     assert refunded.status_code == 200, refunded.text
+    authorization = STORE.get_gateway_authorization(str(auth["authorization_id"]))
+    assert authorization is not None
+    assert authorization.finalization_outcome == "refunded"
     for said in (error, "another poller's"):  # what ended the job is what counts
         failed = client.post(
             "/v1/internal/gateway/video/jobs/job-of-the-caller/update",

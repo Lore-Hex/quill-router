@@ -148,6 +148,10 @@ func TestRetireSweepScheduleWithInjectedClock(t *testing.T) {
 		MaxLife: time.Minute, Records: &fakeRecords{}, Wait: time.Second, RetireLimit: -1}); err == nil {
 		t.Fatal("negative RetireLimit accepted")
 	}
+	if _, err := New(Config{Store: &blocking{}, Region: "us-central1", CommitEvery: time.Second, MaxBatch: 1, Retry: time.Millisecond,
+		MaxLife: time.Minute, Records: &fakeRecords{}, Wait: time.Second, RetireOverdue: -time.Second}); err == nil {
+		t.Fatal("negative RetireOverdue accepted")
+	}
 
 	ctx := context.Background()
 	for _, every := range []time.Duration{0, 15 * time.Second} {

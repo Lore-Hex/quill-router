@@ -27,11 +27,18 @@ Run against a real server-backed Postgres with:
 
 from __future__ import annotations
 
+import copy
+import dataclasses
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 
+from trusted_router import storage_gcp_video_jobs, storage_video_jobs
+from trusted_router.storage_gcp import SpannerStore
+from trusted_router.storage_gcp_video_jobs import SpannerVideoJobs
 from trusted_router.storage_models import VideoJob
+from trusted_router.storage_postgres import PostgresStore
 from trusted_router.store_protocol import Store
 
 # NOTE: do NOT re-parametrize `store` here. conftest already parametrizes it
@@ -180,46 +187,107 @@ def test_terminal_video_job_state_is_immutable(
     assert reopened.status == "completed"
 
 
-_HOUR = 3600
+def _touches(store: Store, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """What the store locks or writes from here on, as it happens."""
+    touched: list[str] = []
+
+    def recorded(
+        original: Callable[..., Any], *, when: Callable[..., bool] = lambda **_: True
+    ) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if when(**kwargs):
+                touched.append(original.__name__)
+            return original(*args, **kwargs)
+
+        return call
+
+    if isinstance(store, SpannerStore):
+        jobs = store.video_job_store
+        io = dataclasses.replace(
+            jobs._io,
+            write_entity_tx=recorded(jobs._io.write_entity_tx),
+            delete_entities_tx=recorded(jobs._io.delete_entities_tx),
+        )
+        monkeypatch.setattr(jobs, "_io", io)
+        name = "run_in_transaction_with_retry"  # it takes its locks by reading
+        monkeypatch.setattr(
+            storage_gcp_video_jobs, name, recorded(getattr(storage_gcp_video_jobs, name))
+        )
+    if isinstance(store, PostgresStore):
+        for name in ("_write_entity_tx", "_delete_entity_tx"):
+            monkeypatch.setattr(store, name, recorded(getattr(store, name)))
+        locks = recorded(store._read_entity_tx, when=lambda **said: said.get("for_update", False))
+        monkeypatch.setattr(store, "_read_entity_tx", locks)
+    return touched
+
+
+_LONG_AGO = "2000-01-01T00:00:00Z"
+_SAYS: dict[str, Any] = {"status": "in_progress", "provider_status": "QUEUED"}
 
 
 @pytest.mark.parametrize(
-    ("first", "again", "written"),
+    ("first", "again", "due", "written"),
     [
-        pytest.param({}, {}, 1, id="nothing new"),
-        pytest.param({}, {"provider_status": "RENDERING"}, 2, id="the provider's word is new"),
-        pytest.param({}, {"lease_owner": "worker"}, 2, id="a worker's"),
-        pytest.param({}, {"error": "late"}, 2, id="an error is new"),
-        pytest.param({"error": "late"}, {}, 2, id="an error is over"),
-        pytest.param({}, {"generation_id": "gen"}, 2, id="a generation is new"),
-        pytest.param({}, {"status": "completed"}, 2, id="it is done"),
-        pytest.param({"status": "pending"}, {}, 2, id="it has begun"),
-        pytest.param({"status": "pending"}, {"status": "pending"}, 2, id="it has not begun"),
-        pytest.param({"poll_after_seconds": 0}, {}, 2, id="it is due"),
+        pytest.param({}, {}, False, 1, id="nothing new"),
+        pytest.param({}, {"provider_status": "DRAWING"}, False, 2, id="the provider's word is new"),
+        pytest.param({}, {"lease_owner": "worker"}, False, 2, id="a worker's"),
+        pytest.param({}, {"error": "late"}, False, 2, id="an error is new"),
+        pytest.param({"error": "late"}, {}, False, 2, id="an error is over"),
+        pytest.param({}, {"generation_id": "gen"}, False, 2, id="a generation is new"),
+        pytest.param({}, {"status": "completed"}, False, 2, id="it is done"),
+        pytest.param({"status": "pending"}, {}, False, 2, id="it has begun"),
+        pytest.param({"status": "pending"}, {"status": "pending"}, False, 2, id="it waits still"),
+        pytest.param({}, {}, True, 2, id="it is due"),
     ],
 )
 def test_a_status_request_that_learns_nothing_new_writes_nothing(
     store: Store,
     workspace_id: str,
     unique: str,
+    monkeypatch: pytest.MonkeyPatch,
     first: dict[str, Any],
     again: dict[str, Any],
+    due: bool,
     written: int,
 ) -> None:
-    """A caller may ask for one job many times at once. If each wrote the job,
-    each would wait for all before it. `attempts` counts what was written."""
+    """A caller may ask for one job many times at once. If each locked or wrote
+    the job, each would wait for all before it. `attempts` counts the writes."""
     job, _ = store.prepare_video_job(_job(workspace_id, unique))
-    says: dict[str, Any] = {
-        "status": "in_progress", "provider_status": "QUEUED", "poll_after_seconds": _HOUR,
-    }
-    updated = store.update_video_job(job.id, **(says | first))
+    updated = store.update_video_job(job.id, **(_SAYS | first))
     assert updated is not None
     assert updated.attempts == 1
-    answered = store.update_video_job(job.id, **(says | again))
+    # A job is due from the very moment that its `next_poll_at` names.
+    now = updated.next_poll_at if due else _LONG_AGO
+    monkeypatch.setattr(storage_video_jobs, "iso_now", lambda: now)
+    touched = _touches(store, monkeypatch)
+    answered = store.update_video_job(job.id, **(_SAYS | again))
+    assert answered is not None
+    if written == 1:
+        assert touched == []
     kept = store.get_video_job(job.id)
-    assert answered is not None and kept is not None
+    assert kept is not None
     assert answered.attempts == kept.attempts == written
-    assert answered.status == kept.status == (says | again)["status"]
+    assert answered.status == kept.status == (_SAYS | again)["status"]
+
+
+def test_of_many_who_find_a_job_due_only_the_first_writes_it(
+    store: Store, workspace_id: str, unique: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All of them read the job before the first has written it."""
+    job, _ = store.prepare_video_job(_job(workspace_id, unique))
+    store.update_video_job(job.id, **_SAYS)
+    before = copy.deepcopy(store.get_video_job(job.id))
+    assert before is not None
+    before.next_poll_at = _LONG_AGO
+    monkeypatch.setattr(storage_video_jobs, "iso_now", lambda: _LONG_AGO)
+    with monkeypatch.context() as reads:
+        for owner, name in ((SpannerVideoJobs, "get"), (PostgresStore, "get_video_job")):
+            reads.setattr(owner, name, lambda *_: copy.deepcopy(before))
+        touched = _touches(store, reads)
+        answered = store.update_video_job(job.id, **_SAYS)
+    assert answered is not None
+    assert answered.attempts == 1
+    assert [name for name in touched if "write" in name or "delete" in name] == []
 
 
 def test_completed_job_accepts_a_missing_generation_link_once(
