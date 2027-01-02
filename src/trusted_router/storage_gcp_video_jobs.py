@@ -9,6 +9,7 @@ from trusted_router.storage_video_jobs import (
     VIDEO_CONTENT_RETENTION_SECONDS,
     VIDEO_SUBMISSION_TIMEOUT_SECONDS,
     _is_due,
+    tells_nothing_new,
 )
 
 
@@ -156,6 +157,24 @@ class SpannerVideoJobs:
         error: str | None = None,
         poll_after_seconds: int = 5,
     ) -> VideoJob | None:
+        def nothing_new(job: VideoJob) -> bool:
+            return tells_nothing_new(
+                job,
+                status=status,
+                lease_owner=lease_owner,
+                provider_status=provider_status,
+                generation_id=generation_id,
+                error=error,
+            )
+
+        # Read without a lock first: callers that ask for one job at once must
+        # not wait for one another. Inside, the same question is asked again,
+        # since one of them may have written in between.
+        if lease_owner is None:
+            seen = self.get(job_id)
+            if seen is not None and nothing_new(seen):
+                return seen
+
         def txn(transaction: Any) -> VideoJob | None:
             job = self._io.read_entity_tx(transaction, "video_job", job_id, VideoJob)
             if job is None:
@@ -175,6 +194,8 @@ class SpannerVideoJobs:
                     job.generation_id = generation_id
                     job.updated_at = iso_now()
                     self._io.write_entity_tx(transaction, "video_job", job.id, job)
+                return job
+            if nothing_new(job):
                 return job
             old_due = _due_id(job)
             job.status = status

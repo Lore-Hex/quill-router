@@ -398,6 +398,26 @@ def test_refund_logs_validated_client_context_without_writing_generation(
     ]
 
 
+def test_a_chat_that_the_provider_refused_for_its_caller_is_still_counted(
+    client: TestClient,
+) -> None:
+    """Only a video's "client_error" means that no provider was asked."""
+    authorization = _authorize(client, _create_key(client))
+    response = client.post(
+        "/v1/internal/gateway/refund",
+        json={
+            "authorization_id": authorization["authorization_id"],
+            "error_status": 400,
+            "error_type": "client_error",
+        },
+    )
+    assert response.status_code == 200, response.text
+    [sample] = STORE.provider_benchmark_samples(date=None, limit=20)
+    assert (sample.status, sample.error_status, sample.error_type) == (
+        "error", 400, "client_error",
+    )
+
+
 def test_authorize_with_client_extra_has_unchanged_response_shape(client: TestClient) -> None:
     key = _create_key(client)
 

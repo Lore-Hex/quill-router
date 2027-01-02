@@ -959,6 +959,21 @@ func TestTheOverdueAllowancesAreTenMinutes(t *testing.T) {
 	}
 }
 
+// TestAStreamLeftByItsGatewayEndsBeforeItsLeaseIsOverdue: its hold is over in
+// the lease two hours after its admission, and its row at the reaper's first
+// pass (one each five minutes) past the hold's longest life and five minutes.
+// A lease closed at the first is told of only well after the second.
+func TestAStreamLeftByItsGatewayEndsBeforeItsLeaseIsOverdue(t *testing.T) {
+	cfg := Defaults().agreed()
+	if cfg.Runtime.RetireOverdue != 45*time.Minute {
+		t.Errorf("a closed lease is told of after %v", cfg.Runtime.RetireOverdue)
+	}
+	rowEnds := cfg.Store.MaxLife + 5*time.Minute + 5*time.Minute
+	if told := cfg.Owner.StreamReap.AfterAdmission + cfg.Runtime.RetireOverdue; told < rowEnds+10*time.Minute {
+		t.Errorf("told %v after the admission, though the row may end at %v", told, rowEnds)
+	}
+}
+
 // TestThePendingWorkIsTwoWorkersDroppingOnceAMinute: the pending sweep
 // works two leases' packs at once by default, and drops retired leases'
 // staged records at most once a minute, and the defaults come through the

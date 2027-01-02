@@ -525,6 +525,54 @@ def test_failed_video_job_records_one_public_safe_benchmark_sample(
 
 
 @pytest.mark.usefixtures("archived_video_routes")
+@pytest.mark.parametrize(
+    ("refund", "error", "samples"),
+    [("client_error", "client_error", 0), ("video_provider_error", "provider_error", 2)],
+)
+def test_a_video_that_the_caller_got_wrong_is_no_failure_of_the_provider(
+    client: TestClient,
+    inference_key: str,
+    refund: str,
+    error: str,
+    samples: int,
+) -> None:
+    auth = _authorize_video(client, inference_key)
+    prepared = client.post(
+        "/v1/internal/gateway/video/jobs/prepare",
+        json={
+            "job_id": "job-of-the-caller",
+            "authorization_id": auth["authorization_id"],
+            "model": "minimax/hailuo-3",
+            "provider": auth["provider"],
+            "endpoint_id": auth["endpoint_id"],
+            "provider_model": "MiniMax-H3",
+            "quoted_microdollars": 850_500,
+        },
+    )
+    assert prepared.status_code == 200, prepared.text
+    refunded = client.post(
+        "/v1/internal/gateway/refund",
+        json={
+            "authorization_id": auth["authorization_id"],
+            "error_status": 400,
+            "error_type": refund,
+        },
+    )
+    assert refunded.status_code == 200, refunded.text
+    authorization = STORE.get_gateway_authorization(str(auth["authorization_id"]))
+    assert authorization is not None
+    assert authorization.finalization_outcome == "refunded"
+    for said in (error, "another poller's"):  # what ended the job is what counts
+        failed = client.post(
+            "/v1/internal/gateway/video/jobs/job-of-the-caller/update",
+            json={"status": "failed", "provider_status": "FAILED", "error": said},
+        )
+        assert failed.status_code == 200, failed.text
+        assert failed.json()["data"]["status"] == "failed"
+    assert len(STORE.provider_benchmark_samples(date=None, limit=20)) == samples
+
+
+@pytest.mark.usefixtures("archived_video_routes")
 def test_video_job_prepare_rejects_mismatched_quote(
     client: TestClient,
     inference_key: str,

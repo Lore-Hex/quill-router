@@ -123,11 +123,14 @@ type Config struct {
 	// DrainOverdue is how long past its expiry plus MaxLife plus Grace, by
 	// when every hold of a lease has had its time, a lease may still be
 	// draining before a person is told (AlertDrainOverdue), once per lease
-	// a member holds, and also how long past its closed_at a closed lease
-	// kept from retiring by an open row may wait before the retirement sweep
-	// tells of it (AlertRetireOverdue) with that row's authorization id; 0
-	// tells no one.
+	// a member holds; 0 tells no one.
 	DrainOverdue time.Duration
+	// RetireOverdue is how long past its closed_at a closed lease kept from
+	// retiring by an open row may wait before the retirement sweep tells of
+	// it (AlertRetireOverdue) with that row's authorization id; 0 tells no
+	// one. A request that its gateway left is over in the lease before its
+	// row's reservation expires, so this has to outlast the difference.
+	RetireOverdue time.Duration
 	// Records takes the full records of the reaps the runtime makes, and
 	// Wait bounds how long one's publish is waited for.
 	Records RecordLog
@@ -306,7 +309,7 @@ type handled struct {
 // New is a runtime with its configuration.
 func New(cfg Config) (*Runtime, error) {
 	if cfg.Store == nil || cfg.Region == "" || cfg.Skew < 0 || cfg.CommitEvery <= 0 || cfg.MaxBatch < 1 ||
-		cfg.Retry <= 0 || cfg.ForgetAfter < 0 || cfg.Grace < 0 || cfg.MaxLife <= 0 || cfg.DrainOverdue < 0 || cfg.Records == nil ||
+		cfg.Retry <= 0 || cfg.ForgetAfter < 0 || cfg.Grace < 0 || cfg.MaxLife <= 0 || cfg.DrainOverdue < 0 || cfg.RetireOverdue < 0 || cfg.Records == nil ||
 		cfg.Wait <= 0 || cfg.RetireEvery < 0 || cfg.RetireLimit < 0 {
 		return nil, errors.New("auditor: a runtime needs a store, its region, a skew allowance, a commit interval, a batch size, " +
 			"a retry wait, a grace, a hold's maximum life, the record topic and a publish wait")

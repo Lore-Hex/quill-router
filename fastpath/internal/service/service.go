@@ -309,7 +309,14 @@ func Defaults() Config {
 			// #3661's release (docs/runbooks/fastpath-deploy.md).
 			AnswerDigest: true, SendOrigin: true},
 		Runtime: auditor.Config{CommitEvery: time.Second, MaxBatch: 100, Retry: time.Second, ForgetAfter: 10 * time.Minute,
-			Wait: 5 * time.Second, DrainOverdue: 10 * time.Minute},
+			Wait: 5 * time.Second, DrainOverdue: 10 * time.Minute,
+			// A stream that its gateway left is over in the lease two hours
+			// after its admission (StreamReap), so the lease may close then.
+			// Its row's reservation expires at the hold's longest life, 20
+			// minutes later, plus a margin of five (gwauth's
+			// heartbeatMarkExpiryMargin), and the reaper runs every five.
+			// (2027-01-02: at ten minutes each such stream told a person.)
+			RetireOverdue: 45 * time.Minute},
 		Ticker: auditor.TickerConfig{Every: time.Second, Limit: 100, Wait: 5 * time.Second},
 		Pending: auditor.PendingConfig{Every: 5 * time.Second, Limit: 100, Wait: 5 * time.Second, Overdue: 10 * time.Minute,
 			Workers: auditor.DefaultPendingWorkers, DropEvery: auditor.DefaultDropEvery},

@@ -479,7 +479,7 @@ locals {
   #     auditor also sweeps the closed leases not yet retired
   #     (tr_lease_by_retirement, on state and retire_at), retiring each in a
   #     transaction of its own once no pack is pending and no open row names
-  #     it. A closed lease an open row keeps past DrainOverdue raises
+  #     it. A closed lease an open row keeps past RetireOverdue raises
   #     retire_overdue. fastpathctl status counts the closed leases not yet
   #     retired and names the open row that keeps each (first 100), and its
   #     shutdown check no longer reports the workspace closed, exiting 3,

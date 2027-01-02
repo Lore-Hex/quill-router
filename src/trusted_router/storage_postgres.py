@@ -252,6 +252,7 @@ from trusted_router.storage_video_jobs import (
     VIDEO_SUBMISSION_TIMEOUT_SECONDS,
     _is_due,
     _iso_after_seconds,
+    tells_nothing_new,
 )
 from trusted_router.storage_wallet_challenges import (
     WALLET_CHALLENGE_SCOPE_KIND,
@@ -5103,6 +5104,24 @@ class PostgresStore(OperationalAnalyticsReads):
         error: str | None = None,
         poll_after_seconds: int = 5,
     ) -> VideoJob | None:
+        def nothing_new(job: VideoJob) -> bool:
+            return tells_nothing_new(
+                job,
+                status=status,
+                lease_owner=lease_owner,
+                provider_status=provider_status,
+                generation_id=generation_id,
+                error=error,
+            )
+
+        # Read without a lock first: callers that ask for one job at once must
+        # not wait for one another. Inside, the same question is asked again,
+        # since one of them may have written in between.
+        if lease_owner is None:
+            seen = self.get_video_job(job_id)
+            if seen is not None and nothing_new(seen):
+                return seen
+
         def txn(conn: Any) -> VideoJob | None:
             job = self._read_entity_tx(conn, "video_job", job_id, VideoJob, for_update=True)
             if job is None:
@@ -5123,6 +5142,8 @@ class PostgresStore(OperationalAnalyticsReads):
                     job.generation_id = generation_id
                     job.updated_at = iso_now()
                     self._write_entity_tx(conn, "video_job", job.id, job)
+                return job
+            if nothing_new(job):
                 return job
             old_due = _video_due_id(job)
             job.status = status

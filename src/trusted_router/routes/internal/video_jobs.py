@@ -355,7 +355,9 @@ def register(router: APIRouter) -> None:
         )
         if job is None:
             raise api_error(404, "Video job not found", ErrorType.NOT_FOUND)
-        if job.status == "failed":
+        # A "client_error" is a picture or video of the caller's that was refused
+        # before the provider was asked, so it says nothing about the provider.
+        if job.status == "failed" and job.last_error != "client_error":
             provider = PROVIDERS.get(job.provider)
             await run_in_threadpool(
                 STORE.record_provider_benchmark,
