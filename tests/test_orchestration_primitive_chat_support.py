@@ -35,7 +35,8 @@ from trusted_router.dashboard import _model_detail_view
 REFUSES_BARE_CHAT = {
     SYNTH_MODEL_ID: ["preset or analysis_models"],
     SYNTH_CODE_MODEL_ID: ["preset or analysis_models"],
-    SELECTOR_MODEL_ID: ["selector_models, preset or analysis_models"],
+    # The models it chooses between. selector_models only name who chooses.
+    SELECTOR_MODEL_ID: ["preset or analysis_models"],
     ADVISOR_MODEL_ID: ["worker_models", "advisor_models"],
     SUBAGENT_MODEL_ID: ["controller_model"],
 }
